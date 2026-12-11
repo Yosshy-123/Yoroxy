@@ -1,10 +1,10 @@
 /*
  * T-80: a proxied page's script cannot reach the shell's own DOM/state
- * through window.top / window.parent — Ultraviolet rewrites those to
- * point at UV's own proxy objects rather than exposing the real shell.
- * This is a defence-in-depth regression check on UV's own behaviour, not
- * a Yoroxy-specific feature, but it's exactly the kind of thing that could
- * silently regress on a UV version bump.
+ * through window.top / window.parent — Scramjet masks those to point at
+ * the proxied page itself rather than exposing the real shell. This is a
+ * defence-in-depth regression check on Scramjet's own behaviour, not a
+ * Yoroxy-specific feature, but it's exactly the kind of thing that could
+ * silently regress on a Scramjet version bump.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -18,7 +18,7 @@ describe('security: top-frame isolation', () => {
     await withShellTest({ loadPath: '/top-probe' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-80', page, async () => {
         // The probe script runs as part of the page's own <script> tag, so
-        // it goes through Ultraviolet's normal JS rewriting — unlike a
+        // it goes through Scramjet's normal JS rewriting — unlike a
         // Playwright-injected evaluate(), which would bypass that pipeline
         // entirely and prove nothing about real page scripts.
         const frame = await activeFrame(page);

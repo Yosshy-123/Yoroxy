@@ -117,7 +117,7 @@ describe('new-window: window.open', () => {
       await withFailureArtifacts('T-73b', page, async () => {
         const results = await page.evaluate(() => {
           const Y = window.Yoroxy;
-          const site = (u) => Y.url.abs(Y.url.encodeProxy(u));
+          const site = (u) => Y.url.abs(Y.url.proxyPath('/sj/test-controller/test-frame/', u));
           const sent = [];
           const listeners = [];
           const A = 'https://a.example/x';
@@ -163,7 +163,7 @@ describe('new-window: window.open', () => {
           out.otherOriginWhileLoading = attempt(site('https://evil.example/'), { mutate: (t) => { t.loading = true; t.pending = site('https://evil.example/'); } });
           out.requestedOriginWhileLoading = attempt(site(A), { mutate: (t) => { t.loading = true; t.pending = site('https://evil.example/'); } });
           out.internalPage = attempt(Y.url.abs(Y.url.internalPath({ kind: 'internal', name: 'newtab' })));
-          out.unproxiedAppPath = attempt(window.location.origin + '/uv/uv.config.js');
+          out.unproxiedAppPath = attempt(window.location.origin + '/scramjet/scramjet.js');
           out.blank = attempt('about:blank');
           out.blankWithSiteTarget = attempt('about:blank', { args: ['https://a.example'] });
           out.locationThrows = attempt(site(A), { mutate: (t) => { Object.defineProperty(t.win, 'location', { get() { throw new Error('cross-origin'); } }); } });

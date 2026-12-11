@@ -1,10 +1,9 @@
 /*
- * Who is calling /bare/ (SEC-05).
+ * Who is calling /wisp/ (SEC-05).
  *
- * Bare is an open relay by design, and it answers with CORS `*`, so a page on
- * any other website could otherwise use a visitor's browser (or this server)
- * to reach arbitrary hosts. Two cheap checks, applied before Bare sees the
- * request:
+ * Wisp is an open relay by design, so a page on any other website could
+ * otherwise use a visitor's browser to reach arbitrary hosts through this
+ * server. Two cheap checks, applied before Wisp sees the upgrade:
  *
  *   clientKey(req)         the address rate limits are counted against
  *   isSameSiteRequest(req) rejects browser requests made from another origin
@@ -12,7 +11,7 @@
  *
  * The first two do not stop a non-browser client, which can send any headers
  * it likes. isLocalUser decides who may use the proxy to reach this machine's
- * own addresses (see bare-gateway.js).
+ * own addresses (see wisp-gateway.js).
  */
 import net from 'node:net';
 

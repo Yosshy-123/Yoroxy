@@ -73,10 +73,13 @@ describe('security: Content-Security-Policy', () => {
       policies[p] = csp;
 
       const scriptSrc = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('script-src '));
-      assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+$/, `${p}: script-src must list only hashes`);
-      assert.doesNotMatch(csp, /unsafe-eval|unsafe-hashes|\*/, `${p}: no unsafe-eval / wildcards`);
+      // Hashes, plus 'wasm-unsafe-eval' for the Scramjet / libcurl
+      // WebAssembly modules. That allowance compiles wasm from bytes; it
+      // does not permit eval() or inline scripts.
+      assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+( 'wasm-unsafe-eval')?$/, `${p}: script-src must list only hashes and wasm-unsafe-eval`);
+      assert.doesNotMatch(csp, /'unsafe-eval'|unsafe-hashes|\*/, `${p}: no unsafe-eval / wildcards`);
       assert.doesNotMatch(scriptSrc, /unsafe-inline|'self'/, `${p}: scripts are not allowed by 'self' or inline`);
-      for (const directive of ["default-src 'self'", "object-src 'none'", "base-uri 'self'", "frame-src 'self'", "worker-src 'self'"]) {
+      for (const directive of ["default-src 'self'", "object-src 'none'", "base-uri 'self'", "frame-src 'self'", "worker-src 'self'", "connect-src 'self' data:"]) {
         assert.ok(csp.includes(directive), `${p}: ${directive}`);
       }
       assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
@@ -91,7 +94,7 @@ describe('security: Content-Security-Policy', () => {
     }
 
     // Not only pages: assets and errors carry the headers too.
-    for (const p of ['/assets/js/common/config.js', '/uv/uv.config.js', '/nope']) {
+    for (const p of ['/assets/js/common/config.js', '/scramjet/scramjet.js', '/sw.js', '/nope']) {
       const res = await fetch(appBase + p);
       assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
       assert.equal(res.headers.get('referrer-policy'), 'no-referrer', p);

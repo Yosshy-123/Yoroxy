@@ -40,11 +40,9 @@
     /* sw-failed: start the worker again and retry the address that failed */
     var retry = params.get('url');
     if (type === 'sw-failed' && retry && /^https?:\/\//i.test(retry)) {
-      Y.sw.register().then(function () {
-        location.href = Y.url.encodeProxy(retry);
-      }, function () {
-        location.reload();
-      });
+      if (!Y.shellClient.submit(retry)) {
+        location.href = '/container.html?goto=' + encodeURIComponent(retry);
+      }
       return;
     }
     location.reload();

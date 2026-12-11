@@ -4,7 +4,7 @@
  * STRUCT-T1    No import cycle among the ES modules; no cycle among the
  *              browser scripts' use of the shared Yoroxy namespace.
  * STRUCT-T2    Removed mechanisms are gone from the code (version handshake,
- *              legacy Bare, test-only switches, ...).
+ *              the Ultraviolet/Bare proxy, test-only switches, ...).
  * STRUCT-T3    Every page ends with boot-seal.js; error.html loads no
  *              settings scripts; no script is both unused and exported.
  */
@@ -75,19 +75,24 @@ describe('structure', () => {
     const banned = {
       'API_VERSION': 'bridge version handshake',
       's.version ===': 'bridge version handshake',
-      'legacySupport: true': 'legacy Bare',
+      'legacySupport': 'the Bare server',
+      '@tomphttp/bare-server-node': 'the Bare server',
+      'x-bare-url': 'the Bare protocol',
+      'blockLocal': 'the Bare SSRF guard',
+      '__uv$config': 'the Ultraviolet config',
+      'encodeProxy': 'the Ultraviolet URL codec',
       'existingTests': 'migration-era test split',
       'newTests': 'migration-era test split',
       'YOROXY_PLAYWRIGHT_REQUIRE_PATH': 'Playwright lookup switch',
       'YOROXY_TEST_ALLOW_LOCAL_BARE': 'test-only environment switch',
     };
     for (const f of files) {
-      if (f === 'public/uv/uv.bundle.js' || f === 'public/uv/uv.client.js') continue;
+      if (f.startsWith('public/scramjet/') || f.startsWith('src/server/wisp/')) continue; // vendored bundles
       const text = read(f);
       for (const [needle, what] of Object.entries(banned)) assert.ok(!text.includes(needle), `${f} still contains ${needle} (${what})`);
     }
-    assert.ok(!/\blegacySupport\s*:\s*true/.test(read('src/server/create-server.js')));
-    assert.ok(/legacySupport:\s*false/.test(read('src/server/create-server.js')));
+    assert.ok(!fs.existsSync(path.join(root, 'public/uv')), 'the Ultraviolet bundles are gone');
+    assert.ok(!fs.existsSync(path.join(root, 'vendor/uv')), 'the Ultraviolet vendor record is gone');
     assert.ok(!fs.existsSync(path.join(root, 'lib')), 'lib/ moved to src/server/');
     assert.ok(!('main' in JSON.parse(read('package.json'))), 'package.json has no main');
   });

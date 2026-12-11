@@ -12,6 +12,11 @@
  *                  could pick their own address.
  *   HOST           address to listen on (default: every interface). A host
  *                  name or IP address without spaces.
+ *   LOCAL          "1" runs the server for the person on this machine only
+ *                  (npm run start:local): HOST defaults to 127.0.0.1,
+ *                  proxied connections may reach loopback / private
+ *                  addresses, and there is no rate limit. Any other value
+ *                  than "1" (or unset) is off.
  *
  * An invalid value throws; index.js reports it and exits.
  */
@@ -33,9 +38,11 @@ function hostName(name, value) {
 }
 
 export function readConfig(env) {
+  const local = env.LOCAL === '1';
   return {
     port: env.PORT === undefined ? DEFAULT_PORT : integerIn('PORT', env.PORT, 0, 65535),
     trustedProxy: env.TRUSTED_PROXY === undefined ? 0 : integerIn('TRUSTED_PROXY', env.TRUSTED_PROXY, 0, MAX_PROXY_HOPS),
-    host: env.HOST === undefined ? undefined : hostName('HOST', env.HOST),
+    host: env.HOST === undefined ? (local ? '127.0.0.1' : undefined) : hostName('HOST', env.HOST),
+    local,
   };
 }

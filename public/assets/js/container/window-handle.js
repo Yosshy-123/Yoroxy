@@ -3,7 +3,7 @@
  *
  * A plain facade is used instead of the tab's real Window: the real one would
  * let `w.location = url` leave the proxy, because it is not hooked by
- * Ultraviolet. Location changes are routed through the shell instead, which
+ * Scramjet. Location changes are routed through the shell instead, which
  * encodes them. The facade deliberately has NO `document` (and nothing else
  * that is a window, document or element of the shell or of the tab): a
  * proxied page must not get a way from the handle to the shell's DOM.
@@ -71,7 +71,7 @@
           if (!win) return;
           try {
             /* The tab's iframe always lives on this app's own origin (the
-               proxied site is served under /uv/service/...), so that origin
+               proxied site is served under the proxy prefix), so that origin
                is the only targetOrigin the browser will accept. Do NOT derive
                it from tab.url: that is the proxied site's URL, which never
                matches and makes the browser drop every message. Nor use
@@ -88,18 +88,10 @@
       };
       var locationAccessor = { get: function () { return loc; }, set: go, enumerable: false };
       Object.defineProperty(handle, 'location', locationAccessor);
-      /* Ultraviolet rewrites `w.location` in page scripts to `w.__uv$location` */
-      Object.defineProperty(handle, '__uv$location', locationAccessor);
-      /* ...and as `w.__uv$setSource(__uv).__uv$location`. Ultraviolet defines
-         __uv$setSource on the Object.prototype of the PAGE's realm, but this
-         handle is made in the container's realm, so it needs its own (it just
-         returns the handle). Without it, any `w.location` of a page script that
-         holds this handle throws "w.__uv$setSource is not a function". */
-      Object.defineProperty(handle, '__uv$setSource', { value: function () { return handle; } });
       Object.defineProperty(handle, 'closed', { get: function () { return tab.closed; } });
       Object.defineProperty(handle, 'name', { get: function () { return tab.name || ''; } });
       Object.defineProperty(handle, 'opener', { get: function () { return null; } });
-      ['top', 'parent', 'self', 'window', '__uv$top', '__uv$parent'].forEach(function (key) {
+      ['top', 'parent', 'self', 'window'].forEach(function (key) {
         Object.defineProperty(handle, key, { get: function () { return handle; } });
       });
       return handle;

@@ -120,7 +120,18 @@
       href = win.location.href;
     } catch (err) { return; }
     var url = Y.url.fromLocation(href).url;
+    // While a Back / Forward step is in flight, a poll that still sees the
+    // old URL must not settle the step on it; the step's own fallback
+    // decides when the native move did not take.
+    if (source !== 'load' && tab.history.pendingIndex() !== -1 &&
+        url !== tab.history.pendingUrl()) return;
     var sameDocument = source === 'event' || source === 'poll';
+    // The patch reports pushState / replaceState (proxied documents have no
+    // Navigation API to tell them apart); the next poll uses that type.
+    if (source === 'poll' && tab.nextHistoryType) {
+      type = tab.nextHistoryType;
+      tab.nextHistoryType = null;
+    }
     tab.history.observe(url, {
       type: source === 'load' && type === undefined ? loadType(win) : type,
       sameDocument: sameDocument,

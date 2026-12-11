@@ -1,14 +1,15 @@
 /*
- * T-33: a proxied URL opened outside the shell (no window.top.__yoroxyShell)
- * must never open a real browser window — every new-tab/new-window path
- * falls back to same-frame navigation.
+ * T-33: an internal page opened outside the shell hands its destination to
+ * a shell window (?goto=), because a proxied page only works while a shell
+ * owns it. Once there, new-tab/new-window requests open shell tabs, never
+ * real browser windows.
  *
  * T-76: TabManager's navToken guard against out-of-order async resolution
  * when a tab is navigated twice in rapid succession before the service
  * worker becomes ready (a race that's very hard to hit black-box, since
  * real SW registration is usually too fast to race against from outside;
  * exercised here directly against the TabManager module with a stubbed,
- * deliberately slow registerSW).
+ * deliberately slow Scramjet controller).
  *
  * T-77: a service worker registration failure surfaces as the sw-failed
  * error page, and Reload retries.
@@ -21,29 +22,43 @@ import {
   activeFrame,
   typeAddress,
   waitForActiveTab,
+  waitForInterface,
+  waitForTabCount,
+  waitForTabTitle,
+  wrapShellPage,
   withShellTest,
 } from '../support/shell.mjs';
 
 describe('new-window: standalone fallback and internal races', () => {
-  it('T-33: a /uv/service/... URL opened directly (no shell) falls back to same-frame navigation', async () => {
+  it('T-33: a standalone New Tab page hands its destination to a shell via ?goto=', async () => {
     covers('T-33', ['FR-NEW-20']);
     await withShellTest({ loadPath: '/' }, async (shellPage, { context, appBase, fixtureBase }) => {
-      const encoded = await shellPage.evaluate((u) => window.Yoroxy.url.encodeProxy(u), fixtureBase + '/');
-
       const realPagesBefore = context.pages().length;
       const solo = await context.newPage();
       await withFailureArtifacts('T-33', solo, async () => {
-        await solo.goto(appBase + encoded);
-        await solo.waitForSelector('#blank');
+        // The New Tab page on its own: no shell around it, so submitting
+        // must hand the destination over instead of proxying it directly.
+        await solo.goto(appBase + '/internal/newtab.html');
+        await solo.fill('#search-input', fixtureBase + '/');
+        await solo.press('#search-input', 'Enter');
+        await solo.waitForURL(appBase + '/container.html?goto=' + encodeURIComponent(fixtureBase + '/'), { timeout: 15000 });
 
-        await solo.click('#blank'); // target=_blank, but no shell present
-        await solo.waitForFunction(() => document.title === 'Page 2', null, { timeout: 15000 });
+        // That window is now a shell whose first tab is the destination.
+        const shell = wrapShellPage(solo);
+        await waitForInterface(shell);
+        await waitForTabTitle(shell, 'Target Home');
         assert.equal(context.pages().length, realPagesBefore + 1, 'only the one solo page we opened ourselves should exist');
 
-        await solo.goBack();
-        await solo.waitForSelector('#open');
-        await solo.click('#open'); // window.open(), still no shell
-        await new Promise((r) => setTimeout(r, 1500));
+        let frame = await activeFrame(shell);
+        await frame.click('#blank'); // target=_blank opens a shell tab
+        await waitForTabCount(shell, 2);
+        await waitForTabTitle(shell, 'Page 2');
+        assert.equal(context.pages().length, realPagesBefore + 1, 'no real browser window');
+
+        await shell.click('.tab:nth-child(1)');
+        frame = await activeFrame(shell);
+        await frame.click('#open'); // window.open() likewise
+        await waitForTabCount(shell, 3);
         assert.equal(context.pages().length, realPagesBefore + 1, 'window.open must not create a real window either');
       });
     });
@@ -58,13 +73,25 @@ describe('new-window: standalone fallback and internal races', () => {
             return new Promise((resolve) => {
               const container = document.createElement('div');
               document.body.appendChild(container);
-              // A deliberately slow, never-cached registerSW: both
-              // navigate() calls below will race on this same promise.
-              const slowRegister = () => new Promise((res) => setTimeout(res, 400));
-              const tm = window.Yoroxy.createTabManager({ content: container, registerSW: slowRegister });
+              // A deliberately slow controller start: both navigate()
+              // calls below will race on this same promise, as they do on
+              // the real container-scramjet ensure().
+              const slowEnsure = new Promise((res) => setTimeout(res, 400));
+              const scramjet = {
+                ensure: () => slowEnsure,
+                navigate: (tab, url) =>
+                  slowEnsure.then(() => {
+                    tab.iframe.src = window.Yoroxy.url.abs(
+                      window.Yoroxy.url.proxyPath('/sj/test-controller/test-frame/', url)
+                    );
+                  }),
+                framePrefix: () => '/sj/test-controller/test-frame/',
+                ensureFrame: () => '/sj/test-controller/test-frame/',
+              };
+              const tm = window.Yoroxy.createTabManager({ content: container, scramjet });
               const tab = tm.createTab({ target: { kind: 'blank' }, active: false, origin: 'user' });
               tm.navigate(tab, url1);
-              tm.navigate(tab, url2); // supersedes url1 before SW "resolves"
+              tm.navigate(tab, url2); // supersedes url1 before the controller is ready
               setTimeout(() => {
                 resolve({ finalUrl: tab.url, finalKind: tab.kind });
                 tm.destroy();

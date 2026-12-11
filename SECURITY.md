@@ -4,18 +4,30 @@ This file describes what Yoroxy protects against, what it deliberately does
 not, and the rules that keep it that way. Code comments refer to it by
 section name.
 
+The proxy engine is Scramjet: a service worker (`/sw.js`, root scope) routes
+proxied requests under `/sj/<controllerId>/<frameId>/<encoded URL>` back to
+the shell window that owns the tab, which fetches them through a libcurl
+transport over a Wisp WebSocket (`/wisp/`). A proxied page therefore only
+works while its shell window is alive; an internal page opened on its own
+hands its destination to a shell window (`/container.html?goto=<url>`)
+instead of proxying it directly.
+
 ## R1: proxied sites share the app's origin (residual risk)
 
-Every proxied site is served by the service worker under `/uv/service/...` on
-the same origin as the shell (`container.html`) and its tab `<iframe>`s are
-not sandboxed. A script of a proxied page therefore runs with the same
-origin as the shell:
+Every proxied site is served by the service worker under `/sj/...` on the
+same origin as the shell (`container.html`) and its tab `<iframe>`s are not
+sandboxed. A script of a proxied page therefore runs with the same origin
+as the shell:
 
-- Hardening in `public/uv/uv.handler.js` (`yoroxyHarden`) blocks 11 of the 13
-  techniques the suite probes for reaching the shell's document
-  (`test/specs/security/reach-paths.spec.mjs`). **Two cannot be blocked:**
-  `window['to'+'p']` (a computed property name), also from a fresh iframe.
-  The test snapshot is exact, so any change in this list is noticed.
+- Scramjet masks `top` / `parent` / `frameElement` inside the proxy, and
+  the hardening in `public/assets/js/container/scramjet-patch.js` answers
+  the `Reflect` / `Object` descriptor routes to them with the page itself
+  (or `null`). Together they block 12 of the 13 techniques the suite probes
+  for reaching the shell's document
+  (`test/specs/security/reach-paths.spec.mjs`). **One still reaches it:**
+  `Object.getOwnPropertyDescriptors(window).top.get`, whose getter returns
+  the real top window. The test snapshot is exact, so any change in this
+  list is noticed.
 - The browser interface (`shell-ui.html`) is the exception: it runs in an
   iframe with `sandbox="allow-scripts"` and no `allow-same-origin`, an opaque
   origin no page of the app can reach. It talks to the container by
@@ -23,7 +35,7 @@ origin as the shell:
   (`protocol/validators.js`, `protocol/ui-messages.js`).
 - What a script that reached the container can do is limited by the container's
   CSP (hash-only `script-src`, no inline script) and its small API surface
-  (`window.__yoroxyShell` has five methods, frozen).
+  (`window.__yoroxyShell` has seven methods, frozen).
 - The same origin also means a proxied page can read and write what the app
   keeps in `localStorage` (the settings under `yoroxy:settings`, including the
   default search engine) and the `window.top` property the settings fall back
@@ -34,28 +46,42 @@ origin as the shell:
 Removing R1 needs one origin per proxied site, which is an architecture change
 and is not part of the current design.
 
-## The Bare relay has no authentication
+## The Wisp relay has no authentication
 
-`/bare/` relays requests to other sites. There is no login. A request is
-accepted when:
+`/wisp/` relays TCP and UDP streams to other sites. There is no login. A
+connection is accepted when:
 
 1. it comes from a page of this same site, judged by the browser's `Origin`
    and `Sec-Fetch-Site` headers (`src/server/request-guard.js`). **A client that
    is not a browser can send any headers**, so this stops other websites from
    using the relay through their visitors' browsers, not a determined script;
-2. the client is within its rate limit: a burst of 300 requests, then 60 per
-   second per client (IPv6 clients are counted per /64).
+2. the client is within its rate limit: a burst of 300 connections, then 60
+   per second per client (IPv6 clients are counted per /64). The limit is
+   charged once per connection, because one connection carries a whole
+   shell's traffic; simultaneous connections are capped at 8 per client
+   (`src/server/wisp-gateway.js`).
+
+Only the WebSocket upgrade to `/wisp/` is the relay. A plain HTTP request to
+`/wisp/` is a 404, and an upgrade to any other path is refused.
 
 A server reachable from the internet is therefore an open relay for anyone who
 can send HTTP. If that is not acceptable, put authentication in front of it
 (a reverse proxy with a login, a VPN, an allow-list). This is a decision, not
 an oversight: the application itself does not add a login.
 
-Bare's SSRF guard (`blockLocal`) makes it refuse loopback, private,
-link-local, reserved and IPv4-mapped addresses, checked at connection time,
-so a DNS answer that changes cannot slip past it. It does not restrict
-public destinations. Two Bare servers run side by side
-(`src/server/create-server.js`):
+TLS for proxied sites is terminated in the browser (the libcurl transport),
+so for `https:` destinations the server relays encrypted bytes and sees the
+destination host and port, not the content. For `http:` destinations the
+content crosses the server in plain text, as it does on the network.
+
+The SSRF guard (`src/server/wisp/server/filter.js`) refuses streams to
+loopback, private, link-local, reserved, multicast, carrier-grade NAT and
+IPv4-mapped addresses. The destination name is resolved first and the
+address that was checked is the address that is connected to, so a DNS
+answer that changes cannot slip past it. It does not restrict public
+destinations, and a refused stream is answered with the Wisp `HostBlocked`
+close reason and nothing else. Whether a connection may reach local
+addresses is decided per connection (`src/server/wisp-gateway.js`):
 
 - **the person on this machine** can reach this machine's own addresses
   (`http://localhost:3000`, `http://192.168.x.x/`, and sites whose DNS answer
@@ -65,13 +91,22 @@ public destinations. Two Bare servers run side by side
   `127.x.x.x` address or `[::1]`, **no** forwarding header (`X-Forwarded-*`,
   `Forwarded`, `X-Real-IP`) is present, and `TRUSTED_PROXY` is not set
   (`isLocalUser` in `src/server/request-guard.js`);
-- **everyone else** goes through the guard and gets `Forbidden IP` for those
+- **everyone else** goes through the guard and gets `HostBlocked` for those
   addresses.
 
 A reverse proxy on the same machine that adds no forwarding header, and sends
 a `localhost` Host to the app, would make every visitor look local: configure
 it to send `X-Forwarded-For` and set `TRUSTED_PROXY`, which switches the local
 exception off.
+
+## Local mode (`npm run start:local`)
+
+`LOCAL=1` runs the server for the person on this machine only: it listens on
+`127.0.0.1` unless `HOST` is set, every proxied connection may reach
+loopback / private addresses, and there is no rate limit. It is for running
+Yoroxy on your own machine and using it from that same machine. Setting
+`HOST` to a non-loopback address in local mode exposes an unauthenticated
+relay with the SSRF guard off to the network; do not do that.
 
 ## Reverse proxies (`TRUSTED_PROXY`)
 
@@ -82,7 +117,8 @@ and one rate-limit bucket; too high (or set with no proxy) and clients can
 choose their own address.
 
 TLS and `Strict-Transport-Security` are not handled by the app; the TLS
-terminator must send HSTS.
+terminator must send HSTS. The Wisp WebSocket must be forwarded by the proxy
+as an upgrade to `/wisp/`.
 
 ## Content-Security-Policy
 
@@ -90,10 +126,15 @@ Pages built by the server (`src/server/pages/`) get a CSP as an HTTP header and
 as a `<meta>` element (the shell is also written into an `about:blank`
 window, where no header applies):
 
-- `script-src` lists the SHA-256 hash of each script and nothing else.
-  `'self'` is deliberately absent, as it would also allow any same-origin
-  script. The server computes the hashes at start-up and adds
-  `integrity` attributes; after changing a script, restart the server.
+- `script-src` lists the SHA-256 hash of each script and `'wasm-unsafe-eval'`
+  (the Scramjet core and the libcurl transport compile WebAssembly from
+  bytes; the allowance does not permit `eval()` or inline scripts). `'self'`
+  is deliberately absent, as it would also allow any same-origin script. The
+  server computes the hashes at start-up and adds `integrity` attributes;
+  after changing a script, restart the server.
+- `connect-src` is `'self' data:`: `'self'` covers the `/wisp/` WebSocket,
+  `data:` the libcurl transport's embedded WebAssembly module. It cannot
+  reach the network.
 - `style-src` is `'self'`: no page uses inline `<style>` or `style=""`.
 - `shell-ui.html` (the sandboxed interface) has its scripts written into the
   page and a stricter policy: no network, no frames, no forms.
@@ -107,37 +148,45 @@ window, where no header applies):
 
 ## Static files
 
-Only `/assets/*` and `/uv/*` are served as static files. HTML is served from
-memory, with its CSP, and never from disk. The server refuses to start if
-`assets/` or `uv/` contains an `.html` file.
+Only `/assets/*` and `/scramjet/*` are served as static files, plus `/sw.js`
+(the service worker entry, served with `Service-Worker-Allowed: /`). HTML is
+served from memory, with its CSP, and never from disk. The server refuses to
+start if `assets/` or `scramjet/` contains an `.html` file.
 
 ## Logging and errors
 
-- Error responses carry a short message only. Bare's `stack` is removed
-  (`src/server/bare-errors.js`).
+- Error responses carry a short message only (`{"error":"not found"}` and
+  the like); no stack trace or file path is sent. A refused Wisp stream
+  carries only its close-reason byte.
+- Proxied destinations are the visitor's browsing history: the Wisp server
+  logs warnings and errors only, not connections or destinations
+  (`src/server/wisp-gateway.js`).
 - Do not log environment variables, request headers, cookies or request
   bodies. The only environment variables the server reads are `PORT`,
-  `TRUSTED_PROXY` and `HOST` (`src/server/config.js`).
+  `TRUSTED_PROXY`, `HOST` and `LOCAL` (`src/server/config.js`).
 
 ## Resource limits
 
-Only keep-alive and header timeouts are set (`src/server/create-server.js`).
-The Node defaults apply to the request timeout and to the number of
-connections, and open WebSockets and long streams are not metered by the rate
-limit. No load test has been run, so no further limits are set yet.
+Keep-alive and header timeouts are set (`src/server/create-server.js`), Wisp
+connections are rate limited and capped per client (above), and the Wisp
+server bounds each stream's send buffer. The Node defaults apply to the
+request timeout and to the number of HTTP connections, and the number of
+streams inside one Wisp connection is not capped. No load test has been run,
+so no further limits are set yet.
 
 ## Test-only switches
 
-`createServer({ testOnly })` can allow Bare to reach local addresses for
-everyone (the guard above is off), turn the
-rate limit off, or keep `window.Yoroxy` in the pages. They exist for the test
-suite; `index.js` must never pass `testOnly` (checked by
-`test/specs/server/server.spec.mjs`).
+`createServer({ testOnly })` can allow proxied connections to reach local
+addresses for everyone (the guard above is off), turn the rate limit off, or
+keep `window.Yoroxy` in the pages. They exist for the test suite; `index.js`
+must never pass `testOnly` (checked by
+`test/specs/static/refactor-rules.spec.mjs`).
 
-## Vendored Ultraviolet
+## Vendored Scramjet / Wisp
 
-See `vendor/uv/UPSTREAM.md`. `npm run verify:vendor` checks that the served
-files are the recorded ones.
+See `vendor/scramjet/UPSTREAM.md`. `npm run verify:vendor` checks that the
+served bundles and the Wisp server sources are the recorded ones, including
+the local patches listed there.
 
 ## Reporting a vulnerability
 

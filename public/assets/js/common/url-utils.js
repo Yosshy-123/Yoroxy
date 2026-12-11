@@ -3,8 +3,8 @@
  *
  *   resolve()        address-bar input   -> navigation descriptor
  *   internalPath()   descriptor          -> real path of an internal page
- *   encodeProxy()    real URL            -> /uv/service/<encoded>
  *   fromLocation()   iframe location     -> { kind, url } for display
+ *   proxyPath()      real URL + frame prefix -> proxied path
  *   appOrigin()      this app's origin (correct inside about:blank too)
  *
  * Note: the shell may run inside an about:blank document, where
@@ -23,12 +23,6 @@
 
   var UNSUPPORTED_SCHEME_RE = /^(javascript|data|file|ftp|blob|vbscript|view-source|chrome):/i;
   var HOST_RE = /^((\d{1,3}\.){3}\d{1,3}|([a-z0-9-]+\.)+[a-z]{2,})(:\d+)?([/?#].*)?$/i;
-
-  function uvConfig() {
-    var cfg = global.__uv$config;
-    if (!cfg) throw new Error('Ultraviolet config is not loaded');
-    return cfg;
-  }
 
   /* Absolute URL for a site-relative path (works inside about:blank + <base>). */
   function abs(path) {
@@ -123,13 +117,50 @@
     return INTERNAL_PAGES.newtab;
   }
 
-  function encodeProxy(url) {
-    var cfg = uvConfig();
-    return cfg.prefix + cfg.encodeUrl(url);
+  /*
+   * Proxied URLs are {PROXY_PREFIX}{controllerId}/{frameId}/{encoded URL}:
+   * the ids name the shell tab that owns the request (see
+   * container/container-scramjet.js). The codec is encodeURIComponent of the
+   * whole URL without its fragment; the fragment stays literal.
+   */
+  function proxyPath(framePrefix, url) {
+    var u = new URL(url);
+    var hash = u.hash;
+    u.hash = '';
+    return framePrefix + encodeURIComponent(u.href) + hash;
   }
 
-  function decodeProxy(rest) {
-    return uvConfig().decodeUrl(rest);
+  var PROXY_PATH_RE = null;
+  function proxyPathRe() {
+    if (!PROXY_PATH_RE) {
+      var prefix = Y.config.PROXY_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      PROXY_PATH_RE = new RegExp('^' + prefix + '[^/]+/[^/]+/(.+)$');
+    }
+    return PROXY_PATH_RE;
+  }
+
+  /* The real URL inside a proxied path, or null when it is not one. */
+  function decodeProxyPath(pathname, search, hash) {
+    var m = proxyPathRe().exec(pathname);
+    if (!m) return null;
+    try {
+      var decoded = decodeURIComponent(m[1]);
+      // Scramjet appends its own parameters ($io and friends) to the
+      // proxied URL's query; they are not part of the real URL.
+      var extra = '';
+      if (search) {
+        var params = new URLSearchParams(search);
+        var kept = new URLSearchParams();
+        params.forEach(function (value, key) {
+          if (key !== '$io' && key.indexOf('$scram') !== 0) kept.append(key, value);
+        });
+        var keptText = kept.toString();
+        if (keptText) extra = '?' + keptText;
+      }
+      return decoded + extra + (hash || '');
+    } catch (err) {
+      return null;
+    }
   }
 
   /*
@@ -154,15 +185,8 @@
         };
       }
     }
-    var prefix = uvConfig().prefix;
-    if (u.pathname.indexOf(prefix) === 0) {
-      var rest = u.pathname.slice(prefix.length) + u.search + u.hash;
-      try {
-        return { kind: 'web', url: decodeProxy(rest) };
-      } catch (err) {
-        return { kind: 'web', url: href };
-      }
-    }
+    var decoded = decodeProxyPath(u.pathname, u.search, u.hash);
+    if (decoded) return { kind: 'web', url: decoded };
     return { kind: 'web', url: href };
   }
 
@@ -179,7 +203,8 @@
     appOrigin: appOrigin,
     resolve: resolve,
     internalPath: internalPath,
-    encodeProxy: encodeProxy,
+    proxyPath: proxyPath,
+    decodeProxyPath: decodeProxyPath,
     fromLocation: fromLocation,
     hostOf: hostOf
   };

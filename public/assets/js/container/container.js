@@ -34,7 +34,11 @@
 
   /* ------------------------------------------------------------- wiring */
 
-  var tabs = Y.createTabManager({ content: $('content'), registerSW: Y.containerSw.register });
+  var shellBridge = null;
+  var scramjet = Y.containerScramjet.create({
+    getShell: function () { return shellBridge; }
+  });
+  var tabs = Y.createTabManager({ content: $('content'), scramjet: scramjet });
   var uiFrame = $('ui');
 
   /* ---- to the interface: views of tabs (what the tab bar and toolbar need) ---- */
@@ -184,10 +188,11 @@
 
   /* --------------------------------------------------------------- bridge */
 
-  /* For proxied pages (called by the patched Ultraviolet handler through
-   * window.top): tab requests only. Read-only, so a page cannot swap it. */
+  /* For proxied pages (called by the Scramjet patch): tab requests only.
+   * Read-only, so a page cannot swap it. */
+  shellBridge = Y.createBridgeProxy({ tabs: tabs, toast: toast });
   Object.defineProperty(global, '__yoroxyShell', {
-    value: Y.createBridgeProxy({ tabs: tabs, toast: toast }),
+    value: shellBridge,
     writable: false,
     configurable: false,
     enumerable: false
@@ -211,8 +216,19 @@
 
   /* The first tab is created once the interface has said where the pages go,
    * so that it loads at its real size. */
+  /* A standalone internal page hands its destination over as ?goto=<url>
+   * (a proxied page only works while a shell window owns it). */
+  function initialTarget() {
+    try {
+      var goto = new URLSearchParams(global.location.search).get('goto');
+      if (goto && /^https?:\/\//i.test(goto)) return { kind: 'web', url: new URL(goto).href, via: 'url' };
+    } catch (err) { /* ignore */ }
+    return { kind: 'internal', name: 'newtab' };
+  }
+
   new Promise(function (resolve) { firstGeometry = resolve; }).then(function () {
-    tabs.createTab({ target: { kind: 'internal', name: 'newtab' }, active: true, origin: 'user' });
-    focusAddress();
+    var target = initialTarget();
+    tabs.createTab({ target: target, active: true, origin: 'user' });
+    if (target.kind === 'internal') focusAddress();
   });
 })(window);

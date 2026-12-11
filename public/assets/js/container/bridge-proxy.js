@@ -1,7 +1,7 @@
 /*
  * The API proxied pages use to ask the shell for tabs: window.__yoroxyShell.
  *
- * The (patched) Ultraviolet handler calls it synchronously through
+ * The Scramjet patch (scramjet-patch.js) calls it synchronously through
  * window.top, because window.open() has to return a value. Everything that
  * crosses it is validated: the callers are proxied web pages. It holds the
  * proxied-page-facing functions and nothing else (the New Tab / Error /
@@ -12,7 +12,9 @@
  *   closeTabOf(win)               -> boolean
  *   traverse(win, delta)          -> boolean   history.back/forward/go of a tab's page
  *   replaceNext(win)              -> boolean   the page's next load replaces it (meta refresh)
- *   prepareFormTarget(options)    -> { frameName, tabId } | null
+ *   consumeNativeTraverse(win)    -> boolean   the shell started this traversal itself
+ *   noteHistory(win, type)        -> boolean   pushState / replaceState in the tab
+ *   prepareFormTarget(options)    -> { frameName, tabId, framePrefix } | null
  *
  * Nothing returned contains a Window, Document or Element of the shell.
  */
@@ -152,6 +154,21 @@
       return true;
     }
 
+    function consumeNativeTraverse(win) {
+      var tab = tabs.tabForWindow(win);
+      if (!tab) return false;
+      try { if (tab.iframe.contentWindow !== win) return false; } catch (err) { return false; }
+      return tabs.consumeNativeTraverse(win);
+    }
+
+    function noteHistory(win, type) {
+      var tab = tabs.tabForWindow(win);
+      if (!tab) return false;
+      try { if (tab.iframe.contentWindow !== win) return false; } catch (err) { return false; }
+      tabs.noteHistory(tab, type);
+      return true;
+    }
+
     function prepareFormTarget(options) {
       options = options || {};
       var openerTab = options.opener ? tabs.tabForWindow(options.opener) : null;
@@ -165,7 +182,7 @@
       var existing = name ? tabs.findByName(name) : null;
       if (existing) {
         tabs.activate(existing.id);
-        return { frameName: existing.iframe.name, tabId: existing.id };
+        return { frameName: existing.iframe.name, tabId: existing.id, framePrefix: tabs.framePrefix(existing) };
       }
       var tab = tabs.createTab({
         target: 'about:blank',
@@ -175,10 +192,12 @@
         name: name
       });
       if (!tab) return null;
-      return { frameName: tab.iframe.name, tabId: tab.id };
+      /* The receiving tab needs its Scramjet frame before the form posts
+       * into it, so the request is owned by that tab. */
+      return { frameName: tab.iframe.name, tabId: tab.id, framePrefix: tabs.framePrefix(tab) };
     }
 
-    return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, prepareFormTarget: prepareFormTarget });
+    return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, prepareFormTarget: prepareFormTarget });
   }
 
   Y.createBridgeProxy = createBridgeProxy;

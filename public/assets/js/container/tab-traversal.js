@@ -38,10 +38,11 @@
    * pushState are traversable: in the launcher's about:blank window they are
    * not), `fallback` loads the entry's URL instead.
    */
-  function nativeTraverse(tab, step, fallback) {
+  function nativeTraverse(tab, step, fallback, markNativeTraverse) {
     var win = Y.tabRegistry.frameWindow(tab);
     if (!win) return false;
     try {
+      if (markNativeTraverse) markNativeTraverse(tab);
       var nav = win.navigation;
       if (nav && step.key && typeof nav.traverseTo === 'function') {
         var result = nav.traverseTo(step.key);
@@ -72,10 +73,14 @@
         return false;
       }
       function load() {
-        if (tab.closed || tab.history.pendingIndex() !== step.index) return; // settled or superseded
+        if (tab.closed) return;
+        // A native step may have landed without an event the shell saw yet
+        // (no Navigation API in proxied documents); check before loading.
+        if (deps.settle) deps.settle(tab, step.url);
+        if (tab.history.pendingIndex() !== step.index) return; // settled or superseded
         deps.navigate(tab, desc);
       }
-      if (step.sameDocument && nativeTraverse(tab, step, load)) {
+      if (step.sameDocument && nativeTraverse(tab, step, load, deps.markNativeTraverse)) {
         deps.refresh(tab);
         deps.emitUpdate(tab);
         return true;

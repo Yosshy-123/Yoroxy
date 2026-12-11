@@ -2,7 +2,7 @@
  * Yoroxy settings persistence: reads and writes the raw settings JSON.
  *
  * Storage: localStorage[C.SETTINGS_KEY]. The "yoroxy:" prefix keeps it apart
- * from Ultraviolet's own "__uv$<origin>@" namespace. When storage is
+ * from the proxy's own per-site storage namespaces. When storage is
  * unavailable the data is kept in memory (shared between same-origin frames
  * through the top window) and isPersistent() reports false.
  */

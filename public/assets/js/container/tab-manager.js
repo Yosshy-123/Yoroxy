@@ -23,7 +23,7 @@
   var Poller = Y.tabSyncPoller;
 
   /*
-   * opts: { content: HTMLElement, registerSW: () => Promise }
+   * opts: { content: HTMLElement, scramjet: container-scramjet instance }
    */
   function createTabManager(opts) {
     var content = opts.content;
@@ -33,7 +33,6 @@
     var seq = 0;
     var navSeq = 0;
     var handlers = {};
-    var sw = { ready: false, promise: null };
 
     /* ---------------------------------------------------------- events */
     function on(type, fn) {
@@ -45,18 +44,9 @@
       });
     }
 
-    /* ------------------------------------------------------ service worker */
+    /* ------------------------------------------------------------- proxy */
     function ensureSW() {
-      if (sw.ready) return Promise.resolve();
-      if (!sw.promise) {
-        sw.promise = opts.registerSW().then(function () {
-          sw.ready = true;
-        }, function (err) {
-          sw.promise = null;
-          throw err;
-        });
-      }
-      return sw.promise;
+      return opts.scramjet.ensure();
     }
 
     /* ----------------------------------------------------------- lookups */
@@ -110,8 +100,7 @@
     /* -------------------------------------------------------- navigating */
     var navCtx = {
       nextToken: function () { return ++navSeq; },
-      isSWReady: function () { return sw.ready; },
-      ensureSW: ensureSW,
+      navigateWeb: function (tab, url) { return opts.scramjet.navigate(tab, url); },
       refresh: function (tab) { return Poller.refresh(tab); },
       emit: emit
     };
@@ -146,7 +135,7 @@
        * load the page started on its own is believed when it says "replace". */
       var startedByShell = !!tab.pending;
       /* The page said its next load replaces it (a meta refresh, see
-       * uv.handler.js): in a window that records no session history the
+       * scramjet-patch.js): in a window that records no session history the
        * browser cannot tell. */
       var replaceAsked = tab.replaceNext;
       tab.replaceNext = false;
@@ -271,10 +260,33 @@
       emit('update', tab);
     }
 
+    /* Windows whose next history traversal the shell itself starts (a
+     * same-document Back / Forward step): the patch must let that one run
+     * natively instead of routing it back to the shell. */
+    var nativeTraverseMarks = new WeakSet();
+    function markNativeTraverse(tab) {
+      var win = frameWindow(tab);
+      if (win) nativeTraverseMarks.add(win);
+    }
+    function consumeNativeTraverse(win) {
+      if (!nativeTraverseMarks.has(win)) return false;
+      nativeTraverseMarks.delete(win);
+      return true;
+    }
+
     var traversal = Y.tabTraversal.create({
       navigate: function (tab, desc) { Nav.navigate(tab, desc, navCtx); },
       refresh: function (tab) { return Poller.refresh(tab); },
-      emitUpdate: function (tab) { emit('update', tab); }
+      emitUpdate: function (tab) { emit('update', tab); },
+      markNativeTraverse: markNativeTraverse,
+      settle: function (tab, expectedUrl) {
+        try {
+          var href = tab.iframe.contentWindow.location.href;
+          if (Y.url.fromLocation(href).url === expectedUrl) {
+            Poller.recordNavigation(tab, undefined, 'poll');
+          }
+        } catch (err) { /* ignore */ }
+      }
     });
     var traverse = traversal.traverse;
 
@@ -299,9 +311,16 @@
       indexOf: indexOf,
       getTabs: function () { return tabs.slice(); },
       getActive: getActive,
+      framePrefix: function (tab) { return opts.scramjet.ensureFrame(tab); },
       findByName: findByName,
       findInternal: findInternal,
       tabForWindow: tabForWindow,
+      consumeNativeTraverse: consumeNativeTraverse,
+      noteHistory: function (tab, type) {
+        if (tab && !tab.closed && (type === 'push' || type === 'replace')) {
+          tab.nextHistoryType = type;
+        }
+      },
       /* Stops the background poller. The tabs themselves are left as they are
        * (close them first if they should go): for a manager that is discarded,
        * such as in a test, so its interval does not keep running. */

@@ -6,8 +6,8 @@
  * i.e. the way production serves the pages: window.Yoroxy is gone once a page
  * has started. Everything is therefore driven through the DOM.
  *
- * SEC-T3   no namespace, and a bridge with exactly the five functions the
- *          Ultraviolet handler needs, that cannot be replaced
+ * SEC-T3   no namespace, and a bridge with exactly the seven functions the
+ *          Scramjet patch needs, that cannot be replaced
  * SEC-T4   the object window.open() returns holds nothing of the shell
  * SEC-T11  internal page -> shell messages: valid ones work, forged or
  *          malformed ones are dropped and never navigate anything
@@ -62,7 +62,7 @@ async function activeFrame(page) {
 }
 
 describe('security: what is exposed', () => {
-  it('SEC-T3: no Yoroxy namespace; the bridge has exactly five functions and cannot be replaced', async () => {
+  it('SEC-T3: no Yoroxy namespace; the bridge has exactly seven functions and cannot be replaced', async () => {
     covers('SEC-T3', ['SECURITY-EXPOSURE']);
     await withProdShell(async (page, { logs }) => {
       await withFailureArtifacts('SEC-T3', page, async () => {
@@ -74,7 +74,7 @@ describe('security: what is exposed', () => {
         await go(page, fixtureBase + '/exposure-probe', 'Exposure Probe Done');
         const frame = await activeFrame(page);
         const seen = JSON.parse(await frame.textContent('#result'));
-        const allowed = ['closeTabOf', 'openTab', 'prepareFormTarget', 'replaceNext', 'traverse'];
+        const allowed = ['closeTabOf', 'consumeNativeTraverse', 'noteHistory', 'openTab', 'prepareFormTarget', 'replaceNext', 'traverse'];
         assert.equal(seen.namespace, 'undefined');
         assert.deepEqual([...seen.keys].sort(), allowed);
         assert.deepEqual(seen.names, allowed, 'no hidden members such as version or submit');

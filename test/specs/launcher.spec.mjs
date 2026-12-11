@@ -140,10 +140,10 @@ describe('launcher (index.html)', () => {
         const deadline = Date.now() + 10000;
         let found = false;
         while (Date.now() < deadline && !found) {
-          found = context.serviceWorkers().some((w) => w.url() === appBase + '/uv/sw.js');
+          found = context.serviceWorkers().some((w) => w.url() === appBase + '/sw.js');
           if (!found) await new Promise((r) => setTimeout(r, 100));
         }
-        assert.ok(found, 'expected /uv/sw.js to be registered');
+        assert.ok(found, 'expected /sw.js to be registered');
       });
     } finally {
       await browser.close();

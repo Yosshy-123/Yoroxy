@@ -331,7 +331,7 @@
     },
     {
       "id": "SERVER-CREATE",
-      "description": "createServer: blockLocal・Bare v3のみ・listen/close",
+      "description": "createServer: Wisp SSRFガード・/wisp/ upgradeのみ・listen/close",
       "tests": [
         "SRV-T1",
         "SRV-T2",
@@ -341,9 +341,10 @@
     },
     {
       "id": "SERVER-CONFIG",
-      "description": "PORT/TRUSTED_PROXYの検証",
+      "description": "PORT/TRUSTED_PROXY/LOCALの検証",
       "tests": [
-        "SRV-T3"
+        "SRV-T3",
+        "SRV-T3c"
       ]
     },
     {
@@ -364,13 +365,14 @@
       ]
     },
     {
-      "id": "SECURITY-BARE-GUARD",
-      "description": "/bare/ のレート制限とOrigin検査",
+      "id": "SECURITY-WISP-GUARD",
+      "description": "/wisp/ のレート制限・同時接続上限とOrigin検査",
       "tests": [
         "SEC-T6",
         "SEC-T6b",
         "SEC-T6c",
-        "SEC-T6d"
+        "SEC-T6d",
+        "SEC-T6f"
       ]
     },
     {
@@ -540,7 +542,7 @@
     },
     {
       "id": "REFACTOR-VENDOR",
-      "description": "同梱UVがチェックサムと一致する",
+      "description": "同梱Scramjet/Wispがチェックサムと一致する",
       "tests": [
         "R-SUP-01"
       ]
@@ -554,7 +556,7 @@
     },
     {
       "id": "REFACTOR-STATIC-ALLOWLIST",
-      "description": "静的配信は /assets と /uv のみ(allow-list)",
+      "description": "静的配信は /assets と /scramjet のみ(allow-list、/sw.js含む)",
       "tests": [
         "R-SEC-01",
         "R-SEC-01b"

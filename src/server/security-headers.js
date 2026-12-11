@@ -1,6 +1,5 @@
 /*
- * Headers added to every response (SEC-06). Express pages and Bare responses
- * both get them; the Content-Security-Policy is page-specific and is added
+ * Headers added to every response (SEC-06). Express responses get them; the Content-Security-Policy is page-specific and is added
  * by the route that serves a shell page (see static-routes.js).
  */
 export function applySecurityHeaders(res) {

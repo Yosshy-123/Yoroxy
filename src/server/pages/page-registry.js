@@ -11,7 +11,7 @@
  * The CSP only applies to these pages. Proxied sites are served by the
  * service worker as separate documents and are not restricted by it.
  *
- * HTML files are allowed outside assets/ and uv/ only: those two directories
+ * HTML files are allowed outside assets/ and scramjet/ only: those two directories
  * are served as plain static files (static-routes.js), so a page there would
  * be sent without its policy. Start-up fails if one exists.
  *
@@ -49,7 +49,7 @@ export const INJECTED_PAGES = Object.freeze({ 'index.html': ['container.html'] }
 const SANDBOXED_UI_PAGES = Object.freeze(['shell-ui.html']);
 
 /* Directories served as plain static files, never as pages. */
-const STATIC_DIRS = /^(?:assets|uv)\//;
+const STATIC_DIRS = /^(?:assets|scramjet)\//;
 
 function listHtml(dir, base = dir) {
   const out = [];
@@ -92,7 +92,7 @@ export function buildShellPages({ publicDir, exposeTestHooks = false }) {
   const built = new Map();
   for (const rel of listHtml(root)) {
     if (STATIC_DIRS.test(rel)) {
-      throw new Error(`${rel}: HTML files are not allowed under assets/ or uv/ (those directories are served as static files)`);
+      throw new Error(`${rel}: HTML files are not allowed under assets/ or scramjet/ (those directories are served as static files)`);
     }
     const { html, hashes } = transformHtml(fs.readFileSync(path.join(root, rel), 'utf8'), root, rel, {
       inline: SANDBOXED_UI_PAGES.includes(rel),

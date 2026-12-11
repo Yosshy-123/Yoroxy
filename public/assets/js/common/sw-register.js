@@ -1,5 +1,5 @@
 /*
- * Service worker registration for the Ultraviolet proxy.
+ * Service worker registration for the Scramjet proxy.
  *
  * Idempotent and safe to call from several documents (the launcher, the
  * shell and the New Tab page all do): the registration itself is shared, and
@@ -14,7 +14,7 @@
   var TIMEOUT = C.SW_READY_TIMEOUT_MS;
 
   function scope() {
-    return (global.__uv$config && global.__uv$config.prefix) || C.SW_SCOPE;
+    return C.SW_SCOPE;
   }
 
   function whenActivated(registration) {

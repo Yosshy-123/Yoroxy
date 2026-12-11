@@ -7,8 +7,9 @@
  *     through by the "person on this machine" rule anyway; the switch keeps
  *     the suite independent of that rule. It is injected here, not read from
  *     the environment, so index.js has no way to turn it on.
- *   - rate limiting off: one test client makes far more /bare/ requests than
- *     a person would (SEC-T6 tests the limiter on a server of its own).
+ *   - rate limiting off: the suite opens and reopens shells (one /wisp/
+ *     connection each) far more often than a person would (SEC-T6 tests
+ *     the limiter on a server of its own).
  *   - test hooks on: window.Yoroxy stays reachable from the tests.
  *
  * PORT is the only environment variable used.

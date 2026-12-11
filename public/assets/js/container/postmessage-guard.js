@@ -55,8 +55,8 @@
       try {
         var href = tab.iframe.contentWindow.location.href;
         if (href === 'about:blank') return { kind: 'blank' };
-        var prefix = global.__uv$config && global.__uv$config.prefix;
-        if (!prefix || new URL(href).pathname.indexOf(prefix) !== 0) return null; // not a proxied page
+        var u = new URL(href);
+        if (!Y.url.decodeProxyPath(u.pathname, '', '')) return null; // not a proxied page
         var loc = Y.url.fromLocation(href);
         if (loc.kind !== 'web') return null;
         var origin = originOf(loc.url);

@@ -16,7 +16,7 @@ try {
 
 let app;
 try {
-  app = createServer({ trustedProxy: config.trustedProxy });
+  app = createServer({ trustedProxy: config.trustedProxy, local: config.local });
 } catch (err) {
   // Typically a page that cannot be served under the CSP (see pages/page-registry.js).
   console.error(`Cannot start: ${err.message}`);
@@ -25,7 +25,8 @@ try {
 
 installLifecycle(app);
 
-// config.host is undefined unless HOST is set, which listens on every interface.
+// config.host is undefined unless HOST is set (or LOCAL defaults it to
+// 127.0.0.1), which listens on every interface.
 app.server.listen(config.port, config.host, () => {
   console.log(`Server Listening on ${app.server.address().port}`);
 });

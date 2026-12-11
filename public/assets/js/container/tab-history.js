@@ -169,6 +169,7 @@
       beginTraversal: beginTraversal,
       cancelTraversal: cancelTraversal,
       pendingIndex: function () { return target; },
+      pendingUrl: function () { return target === NONE ? null : entries[target].url; },
       canGoBack: function () { return effective() > 0; },
       canGoForward: function () { var e = effective(); return e !== NONE && e < entries.length - 1; },
       /* plain data, for tests and for duplicating a tab */

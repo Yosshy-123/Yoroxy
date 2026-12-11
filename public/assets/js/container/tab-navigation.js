@@ -6,8 +6,7 @@
  * into the tab manager:
  *   ctx = {
  *     nextToken():    () => number   next navigation token (race control)
- *     isSWReady():    () => boolean
- *     ensureSW():     () => Promise  resolves once the service worker is active
+ *     navigateWeb(tab, url): Promise load a real URL through the proxy
  *     refresh(tab):   recompute displayed fields from the iframe
  *     emit(type, payload)
  *   }
@@ -94,13 +93,9 @@
       }
     } else if (desc.kind === 'blank') {
       load(tab, 'about:blank');
-    } else if (ctx.isSWReady()) {
-      load(tab, Y.url.abs(Y.url.encodeProxy(desc.url)));
     } else {
-      ctx.ensureSW().then(function () {
-        if (tab.closed || tab.navToken !== token) return;
-        load(tab, Y.url.abs(Y.url.encodeProxy(desc.url)));
-      }, function () {
+      ctx.navigateWeb(tab, desc.url).then(function () {}, function (err) {
+        if (global.console) global.console.warn('[Yoroxy] proxy navigation failed', err);
         if (tab.closed || tab.navToken !== token) return;
         navigate(tab, { kind: 'error', type: 'sw-failed', url: desc.url }, ctx);
       });
