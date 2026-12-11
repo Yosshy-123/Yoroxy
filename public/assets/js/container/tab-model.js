@@ -43,7 +43,17 @@
       faviconSource: null,
       faviconToken: 0,
       popupTimes: [],
-      closed: false
+      closed: false,
+      /* document the load listeners were last attached to (identity guard) */
+      listenedDocument: null,
+      /* last favicon value sent to the interface, and its short id */
+      faviconSent: null,
+      faviconId: null,
+      /* last href the poller parsed, for skipping unchanged background tabs */
+      lastPolledHref: null,
+      lastRefreshHref: null,
+      /* serialises async web navigations; see tab-manager navCtx */
+      webNavChain: null
     };
   }
 

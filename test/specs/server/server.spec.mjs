@@ -14,8 +14,8 @@ import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import WebSocket from 'ws';
 import { covers } from '../../support/traceability.mjs';
+import { WISP, wispAttempt, wispFetch, closeWs } from '../../support/wisp-client.mjs';
 import { createServer } from '../../../src/server/create-server.js';
 import { readConfig } from '../../../src/server/config.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
@@ -37,125 +37,6 @@ async function startTarget() {
   // 127.0.0.1 or ::1 first.
   await new Promise((resolve) => server.listen(0, resolve));
   return { port: server.address().port, close: () => new Promise((resolve) => server.close(resolve)) };
-}
-
-/*
- * Wisp over a real WebSocket, speaking just enough of the protocol
- * (src/server/wisp/packet.js): a packet is a type byte, a little-endian
- * uint32 stream id, then the payload. CONNECT (0x01) carries the stream
- * type (TCP = 0x01), a little-endian uint16 port and the hostname; DATA
- * (0x02) carries raw bytes; CLOSE (0x04) carries one reason byte
- * (HostBlocked = 0x48). No Sec-WebSocket-Protocol header is sent, so the
- * server speaks Wisp v1: it opens with a CONTINUE (0x03) on stream 0 and
- * then accepts CONNECT packets.
- */
-const WISP = { CONNECT: 0x01, DATA: 0x02, CONTINUE: 0x03, CLOSE: 0x04, TCP: 0x01, HOST_BLOCKED: 0x48 };
-
-function wispPacket(type, streamId, payload) {
-  const packet = Buffer.alloc(5 + payload.length);
-  packet[0] = type;
-  packet.writeUInt32LE(streamId, 1);
-  payload.copy(packet, 5);
-  return packet;
-}
-
-function connectPacket(streamId, hostname, port) {
-  const host = Buffer.from(hostname);
-  const payload = Buffer.alloc(3 + host.length);
-  payload[0] = WISP.TCP;
-  payload.writeUInt16LE(port, 1);
-  host.copy(payload, 3);
-  return wispPacket(WISP.CONNECT, streamId, payload);
-}
-
-/*
- * One WebSocket upgrade attempt to /wisp/ (or `path`) with exact control of
- * the Host header and of extra headers, as another machine's browser would
- * send it. Resolves { status: 101, ws } when the upgrade is accepted, or
- * { status, headers } with the refusal the gateway answered.
- */
-function wispAttempt(port, { host = `127.0.0.1:${port}`, headers = {}, path = '/wisp/' } = {}) {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers: { Host: host, ...headers } });
-    const timer = setTimeout(() => {
-      ws.terminate();
-      reject(new Error(`Wisp upgrade to ${path} neither opened nor was refused`));
-    }, 5000);
-    ws.once('open', () => {
-      clearTimeout(timer);
-      resolve({ status: 101, ws });
-    });
-    ws.once('unexpected-response', (_req, res) => {
-      clearTimeout(timer);
-      res.resume();
-      resolve({ status: res.statusCode, headers: res.headers });
-    });
-    ws.once('error', (err) => {
-      // A refused upgrade also surfaces as an error after the response;
-      // unexpected-response above has already settled those.
-      clearTimeout(timer);
-      reject(err);
-    });
-  });
-}
-
-function closeWs(ws) {
-  return new Promise((resolve) => {
-    if (ws.readyState === WebSocket.CLOSED) return resolve();
-    ws.once('close', resolve);
-    ws.close();
-    setTimeout(() => {
-      ws.terminate();
-      resolve();
-    }, 1000).unref();
-  });
-}
-
-/*
- * Opens a Wisp connection and asks it for a TCP stream to
- * hostname:targetPort, then sends a plain HTTP request over the stream.
- * Resolves { body, closeReason }: body is what came back over the stream
- * (the target's HTTP response when the stream was allowed), closeReason
- * is the CLOSE reason byte when the stream was refused or ended.
- */
-async function wispFetch(port, hostname, targetPort, options = {}) {
-  const attempt = await wispAttempt(port, options);
-  assert.equal(attempt.status, 101, 'the Wisp upgrade itself is accepted');
-  const ws = attempt.ws;
-  try {
-    return await new Promise((resolve, reject) => {
-      let body = '';
-      const timer = setTimeout(() => reject(new Error(`Wisp stream to ${hostname}:${targetPort} never answered (body so far: ${JSON.stringify(body)})`)), 5000);
-      const done = (closeReason) => {
-        clearTimeout(timer);
-        resolve({ body, closeReason });
-      };
-      ws.on('message', (data) => {
-        const packet = Buffer.from(data);
-        const type = packet[0];
-        const streamId = packet.readUInt32LE(1);
-        if (type === WISP.CONTINUE && streamId === 0) {
-          // the server's opening CONTINUE; the CONNECT below is already sent
-        } else if (type === WISP.DATA && streamId === 1) {
-          body += packet.subarray(5).toString();
-          if (body.includes('hello')) done(null);
-        } else if (type === WISP.CLOSE && streamId === 1) {
-          done(packet[5]);
-        }
-      });
-      ws.once('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-      // Sent without waiting for the opening CONTINUE (which can arrive
-      // before a handler could be attached): the server queues packets
-      // until its setup has finished.
-      ws.send(connectPacket(1, hostname, targetPort));
-      ws.send(wispPacket(WISP.DATA, 1, Buffer.from('GET / HTTP/1.1\r\nHost: target\r\nConnection: close\r\n\r\n')));
-    });
-  } finally {
-    await closeWs(ws);
-  }
 }
 
 /** Raw HTTP request with an exact request-target (fetch would normalise "/../"). */
@@ -344,19 +225,21 @@ describe('server: configuration', () => {
     }
   });
 
-  it('SRV-T3: LOCAL=1 is local mode and defaults HOST to loopback; anything else is off', () => {
+  it('SRV-T3: LOCAL=1 is local mode with a loopback HOST; any other LOCAL value is refused', () => {
     covers('SRV-T3c', ['SERVER-CONFIG']);
     assert.equal(readConfig({}).local, false);
     assert.equal(readConfig({}).host, undefined, 'no HOST and not local: every interface');
     assert.deepEqual(
       (({ local, host }) => ({ local, host }))(readConfig({ LOCAL: '1' })),
       { local: true, host: '127.0.0.1' },
-      'start:local binds loopback unless HOST says otherwise'
+      'start:local binds loopback by default'
     );
-    assert.equal(readConfig({ LOCAL: '1', HOST: '0.0.0.0' }).host, '0.0.0.0', 'an explicit HOST wins');
+    assert.equal(readConfig({ LOCAL: '1', HOST: '::1' }).host, '::1', 'an explicit loopback HOST is honoured');
+    for (const host of ['0.0.0.0', '192.168.1.5', 'example.com']) {
+      assert.throws(() => readConfig({ LOCAL: '1', HOST: host }), /loopback/, `LOCAL=1 with HOST=${host} is refused`);
+    }
     for (const off of ['0', '', 'true', 'yes']) {
-      assert.equal(readConfig({ LOCAL: off }).local, false, `LOCAL=${JSON.stringify(off)} is off`);
-      assert.equal(readConfig({ LOCAL: off }).host, undefined);
+      assert.throws(() => readConfig({ LOCAL: off }), /LOCAL/, `LOCAL=${JSON.stringify(off)} is refused, not silently off`);
     }
   });
 });
@@ -364,7 +247,7 @@ describe('server: configuration', () => {
 describe('server: routing', () => {
   it('SRV-T4: unknown paths are a JSON 404 and source files are not exposed', async () => {
     covers('SRV-T4', ['SERVER-ROUTES']);
-    covers('S-01', ['SERVER-NO-LEGACY-ROUTE']);
+    covers('S-01b', ['SERVER-NO-LEGACY-ROUTE']);
     const app = await start();
     try {
       for (const p of ['/nope', '/proxy.html', '/package.json', '/index.js', '/src/server/create-server.js', '/../index.js', '/%2e%2e/index.js', '/%2e%2e%2fpackage.json', '/..%2findex.js', '/internal/%2e%2e/%2e%2e/index.js']) {
@@ -506,8 +389,8 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: local mode has no rate limit', async () => {
-    covers('SEC-T6', ['SECURITY-WISP-GUARD']);
+  it('SEC-T6l: local mode has no rate limit', async () => {
+    covers('SEC-T6l', ['SECURITY-WISP-GUARD']);
     const app = await start({ local: true, testOnly: { rateLimit: { capacity: 1, refillPerSecond: 0.01 } } });
     try {
       for (let i = 0; i < 3; i++) {

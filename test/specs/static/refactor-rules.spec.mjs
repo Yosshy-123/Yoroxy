@@ -44,7 +44,7 @@ describe('refactoring rules', () => {
       const order = scriptsOf(page);
       assert.equal(order.at(-1), 'public/assets/js/common/boot-seal.js', `${page}: boot-seal.js is last`);
       for (const [i, script] of order.entries()) {
-        if (!files.includes(script)) continue; // UV files: not part of the Yoroxy namespace
+        if (!files.includes(script)) continue; // vendored bundles: not part of the Yoroxy namespace
         for (const dep of loadTimeUsesOf(script)) {
           assert.ok(order.indexOf(dep) !== -1 && order.indexOf(dep) < i, `${page}: ${script} needs ${dep} loaded before it`);
         }

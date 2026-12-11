@@ -1,63 +1,45 @@
-import * as logging from "../logging.js";
-import * as compat from "../compat.js";
+// Hands a WebSocket upgrade to a Wisp connection.
+//
+// Yoroxy patch: only the Wisp endpoint itself is served (a query string
+// is allowed); the wsproxy mode is not part of this server. Frames are
+// capped at 1 MiB and permessage-deflate is off, so a client cannot make
+// the server inflate or buffer unbounded frames.
 
+import { WebSocketServer } from "ws";
+import * as logging from "../logging.js";
 import { options } from "./options.js";
 import { AccessDeniedError } from "./filter.js";
 import { ServerConnection, HandshakeError } from "./connection.js";
-import { is_node, assert_on_node } from "./net.js";
 
-let ws_server = null;
-if (is_node) {
-  ws_server = new compat.WebSocketServer({ noServer: true });
+const MAX_PAYLOAD_BYTES = 1024 * 1024;
+
+const ws_server = new WebSocketServer({
+  noServer: true,
+  maxPayload: MAX_PAYLOAD_BYTES,
+  perMessageDeflate: false,
+});
+
+export function routeRequest(request, socket, head, conn_options = {}) {
+  conn_options.wisp_version = request.headers["sec-websocket-protocol"] ? options.wisp_version : 1;
+  ws_server.handleUpgrade(request, socket, head, (ws) => {
+    create_connection(ws, request.url, conn_options);
+  });
 }
 
-export function parse_real_ip(headers, client_ip) {
-  if (options.parse_real_ip && options.parse_real_ip_from.includes(client_ip)) {
-    if (headers["x-forwarded-for"]) {
-      return headers["x-forwarded-for"].split(",")[0].trim();
-    }
-    else if (headers["x-real-ip"]) {
-      return headers["x-real-ip"];
-    }
-  }
-  return client_ip;
-}
-
-export function routeRequest(request, socket, head, conn_options={}) {
-  assert_on_node();
-  if (request.headers["sec-websocket-protocol"] && options.wisp_version === 2)
-    conn_options.wisp_version = 2;
-  else 
-    conn_options.wisp_version = 1;
-
-  if (request instanceof compat.http.IncomingMessage) {
-    ws_server.handleUpgrade(request, socket, head, (ws) => {
-      create_connection(ws, request.url, request, conn_options);
-    });
-  }
-}
-
-async function create_connection(ws, path, request, conn_options) {
-  ws.binaryType = "arraybuffer";
-  let client_ip = request.socket.remoteAddress;
-  let real_ip = parse_real_ip(request.headers, client_ip);
-  let origin = request.headers["origin"];
-  logging.info(`new connection on ${path} from ${real_ip} (origin: ${origin})`);
-  
+async function create_connection(ws, path, conn_options) {
+  // Until AsyncWebSocket installs its handler, an error must not be
+  // unhandled; it also covers the close() below.
+  ws.on("error", () => {});
   try {
-    // Yoroxy patch: only the Wisp endpoint itself is served. The wsproxy
-    // mode (a path naming the destination) is not part of this server;
-    // the gateway only routes /wisp/ here and refuses everything else.
-    if (!path.endsWith("/")) {
+    const pathname = new URL(path, "http://wisp.invalid").pathname;
+    if (pathname !== "/wisp/") {
       ws.close();
       return;
     }
-    let wisp_conn = new ServerConnection(ws, path, conn_options);
+    const wisp_conn = new ServerConnection(ws, conn_options);
     await wisp_conn.setup();
     await wisp_conn.run();
-  }
-
-  catch (error) {
+  } catch (error) {
     ws.close();
     if (error instanceof HandshakeError) return;
     if (error instanceof AccessDeniedError) return;

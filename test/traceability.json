@@ -1,5 +1,5 @@
 {
-  "$schema": "informal: FR-ID -> { description, tests }. A test counts only when it passes.",
+  "$schema": "informal: FR-ID -> { description, tests }. A test counts only when it passes. tests lists exactly the testIds whose covers() declares the requirement (checked by traceability-report.mjs).",
   "requirements": [
     {
       "id": "FR-TAB-05",
@@ -59,7 +59,8 @@
         "T-43",
         "T-44",
         "T-45",
-        "T-46"
+        "T-46",
+        "T-46b"
       ]
     },
     {
@@ -115,7 +116,10 @@
       "description": "Reload⇄Stopトグル",
       "tests": [
         "T-06",
-        "T-63"
+        "T-06b",
+        "T-06d",
+        "T-63",
+        "T-06u3"
       ]
     },
     {
@@ -146,6 +150,7 @@
       "id": "FR-SET-22",
       "description": "エンジン名境界値",
       "tests": [
+        "T-14",
         "T-15",
         "T-68"
       ]
@@ -170,6 +175,7 @@
       "description": "window.openの戻り値",
       "tests": [
         "T-22",
+        "T-22b",
         "T-73"
       ]
     },
@@ -242,6 +248,7 @@
       "description": "axeによる自動アクセシビリティ検査",
       "tests": [
         "A-01",
+        "A-01b",
         "A-02",
         "A-03"
       ]
@@ -276,9 +283,10 @@
     },
     {
       "id": "SERVER-NO-LEGACY-ROUTE",
-      "description": "廃止した/proxy.htmlが404になる",
+      "description": "/proxy.htmlはルートではなく404",
       "tests": [
-        "S-01"
+        "S-01",
+        "S-01b"
       ]
     },
     {
@@ -295,7 +303,8 @@
         "N-01",
         "N-02",
         "N-03",
-        "N-04"
+        "N-04",
+        "SRV-T5"
       ]
     },
     {
@@ -334,9 +343,12 @@
       "description": "createServer: Wisp SSRFガード・/wisp/ upgradeのみ・listen/close",
       "tests": [
         "SRV-T1",
-        "SRV-T2",
+        "SRV-T1b",
         "SRV-T1d-switch",
-        "SRV-T1e"
+        "SRV-T1e",
+        "SRV-T1c",
+        "SRV-T1d",
+        "SRV-T2"
       ]
     },
     {
@@ -344,6 +356,7 @@
       "description": "PORT/TRUSTED_PROXY/LOCALの検証",
       "tests": [
         "SRV-T3",
+        "SRV-T3b",
         "SRV-T3c"
       ]
     },
@@ -369,10 +382,17 @@
       "description": "/wisp/ のレート制限・同時接続上限とOrigin検査",
       "tests": [
         "SEC-T6",
+        "SEC-T6l",
         "SEC-T6b",
         "SEC-T6c",
+        "SEC-T6f",
         "SEC-T6d",
-        "SEC-T6f"
+        "SEC-T6e",
+        "SEC-T6g",
+        "SEC-T6h",
+        "SEC-T6i",
+        "SEC-T6j",
+        "SEC-T6k"
       ]
     },
     {
@@ -473,11 +493,11 @@
       "id": "SHELL-SCROLL",
       "description": "縦タブ・横タブでホイールスクロールが効く（トースト表示中・メニューを閉じた後も）",
       "tests": [
+        "SCR-T3",
         "SCR-T1-horizontal",
         "SCR-T1-vertical",
         "SCR-T2-horizontal",
-        "SCR-T2-vertical",
-        "SCR-T3"
+        "SCR-T2-vertical"
       ]
     },
     {
@@ -506,9 +526,8 @@
     },
     {
       "id": "TAB-HISTORY",
-      "description": "戻る/進むの再設計（連打・ページのhistory.*・同一ドキュメント・リダイレクト・複製）",
+      "description": "戻る/進む（連打・ページのhistory.*・同一ドキュメント・リダイレクト・複製）",
       "tests": [
-        "T-06u",
         "HIST-T1",
         "HIST-T2",
         "HIST-T3",
@@ -612,6 +631,309 @@
       "description": "window.openハンドルのpostMessageが注入シェルでも届く",
       "tests": [
         "R-INT-01"
+      ]
+    },
+    {
+      "id": "BRIDGE-HANDLE-FACADE",
+      "description": "window.openハンドルfacade（top/parent/self・realm漏洩なし）",
+      "tests": [
+        "NEW-T4"
+      ]
+    },
+    {
+      "id": "FR-COM-01",
+      "description": "Settings AboutのDiscordリンク",
+      "tests": [
+        "T-38"
+      ]
+    },
+    {
+      "id": "FR-COM-02",
+      "description": "New TabフッターのDiscordリンク",
+      "tests": [
+        "T-37"
+      ]
+    },
+    {
+      "id": "FR-COM-04",
+      "description": "Discordリンクは実タブで開きシェルのタブ数は不変",
+      "tests": [
+        "T-37",
+        "T-38"
+      ]
+    },
+    {
+      "id": "FR-INT-01",
+      "description": "起動時はNew Tab 1つ・アドレス欄空",
+      "tests": [
+        "T-01"
+      ]
+    },
+    {
+      "id": "FR-INT-02",
+      "description": "歯車アイコンでSettingsを開く",
+      "tests": [
+        "T-11"
+      ]
+    },
+    {
+      "id": "FR-INT-03",
+      "description": "Settingsタブの再利用",
+      "tests": [
+        "T-11"
+      ]
+    },
+    {
+      "id": "FR-NEW-02",
+      "description": "target=_blankのリンク/フォームは前景シェルタブで開く",
+      "tests": [
+        "T-28",
+        "T-29",
+        "T-19",
+        "T-20",
+        "T-21"
+      ]
+    },
+    {
+      "id": "FR-NEW-03",
+      "description": "動的生成リンクも捕捉",
+      "tests": [
+        "T-30"
+      ]
+    },
+    {
+      "id": "FR-NEW-08",
+      "description": "programmatic form.submit()も新規タブ",
+      "tests": [
+        "T-28"
+      ]
+    },
+    {
+      "id": "FR-NEW-20",
+      "description": "単独New Tabから?goto=でシェルへ引き渡し",
+      "tests": [
+        "T-33"
+      ]
+    },
+    {
+      "id": "FR-NEW-21",
+      "description": "1ジェスチャ1タブ（ポップアップ抑制）",
+      "tests": [
+        "T-23",
+        "T-24",
+        "T-55",
+        "T-55b"
+      ]
+    },
+    {
+      "id": "FR-NEW-22",
+      "description": "ブロック時の復旧トースト",
+      "tests": [
+        "T-23"
+      ]
+    },
+    {
+      "id": "FR-NEW-23",
+      "description": "30タブ上限はスクリプト経由でも有効",
+      "tests": [
+        "T-53"
+      ]
+    },
+    {
+      "id": "FR-SET-10",
+      "description": "縦レイアウト切替の即時反映",
+      "tests": [
+        "T-12"
+      ]
+    },
+    {
+      "id": "FR-SET-21",
+      "description": "既定エンジン変更の反映",
+      "tests": [
+        "T-13"
+      ]
+    },
+    {
+      "id": "FR-SET-23",
+      "description": "既定カスタムエンジン削除時のフォールバック",
+      "tests": [
+        "T-16"
+      ]
+    },
+    {
+      "id": "FR-SET-30",
+      "description": "既定値リセット",
+      "tests": [
+        "RESET-DEFAULTS"
+      ]
+    },
+    {
+      "id": "FR-SET-40",
+      "description": "設定のlocalStorage永続化",
+      "tests": [
+        "T-17"
+      ]
+    },
+    {
+      "id": "FR-SET-41",
+      "description": "storage例外時の警告とメモリ内適用",
+      "tests": [
+        "T-18"
+      ]
+    },
+    {
+      "id": "FR-SET-43",
+      "description": "レイアウト設定の他シェル同期",
+      "tests": [
+        "T-12"
+      ]
+    },
+    {
+      "id": "FR-TAB-02",
+      "description": "+で新規タブ追加・フォーカス",
+      "tests": [
+        "T-07"
+      ]
+    },
+    {
+      "id": "FR-TAB-04",
+      "description": "背景タブの状態保持（再読込なし）",
+      "tests": [
+        "T-08"
+      ]
+    },
+    {
+      "id": "FR-UI-04",
+      "description": "縦レイアウトの表示文言・同期",
+      "tests": [
+        "T-12",
+        "T-46b"
+      ]
+    },
+    {
+      "id": "FR-UI-05",
+      "description": "レイアウト切替でタブを再読込しない",
+      "tests": [
+        "T-12"
+      ]
+    },
+    {
+      "id": "FR-URL-05",
+      "description": "戻る/進むと履歴記録",
+      "tests": [
+        "T-06",
+        "T-06b",
+        "T-06c",
+        "T-06d",
+        "T-06u1",
+        "T-06u2",
+        "T-06u3",
+        "T-06u4",
+        "T-06u5",
+        "T-06u6",
+        "T-06u7",
+        "T-06u8",
+        "T-06u9",
+        "T-06u10",
+        "T-06u11",
+        "T-06u12",
+        "T-06u13",
+        "T-06u14",
+        "T-06u15",
+        "T-06u16",
+        "T-06u17",
+        "T-06u18"
+      ]
+    },
+    {
+      "id": "PROXY-FRAGMENT-NAV",
+      "description": "fragment付き遷移とBack・target=_blank+fragment",
+      "tests": [
+        "NEW-T2",
+        "NEW-T3"
+      ]
+    },
+    {
+      "id": "PROXY-LINK-INPUT",
+      "description": "右クリック/SVGリンク/rel=noopener",
+      "tests": [
+        "NEW-T6",
+        "NEW-T7",
+        "NEW-T8"
+      ]
+    },
+    {
+      "id": "PROXY-META-REFRESH-DELAYED",
+      "description": "遅延meta refreshのreplace遷移",
+      "tests": [
+        "NEW-T1"
+      ]
+    },
+    {
+      "id": "PROXY-NESTED-CLOSE",
+      "description": "入れ子iframeのwindow.closeでタブが閉じない",
+      "tests": [
+        "NEW-T9"
+      ]
+    },
+    {
+      "id": "PROXY-WINDOW-OPEN-TARGETS",
+      "description": "window.openの_parent等の対象解決",
+      "tests": [
+        "NEW-T5"
+      ]
+    },
+    {
+      "id": "SECURITY-CSP-PAGES",
+      "description": "全ページ（controller-host含む）のCSP/SRI。wasm許可はcontroller-hostのみ",
+      "tests": [
+        "SEC-T7",
+        "SEC-T5"
+      ]
+    },
+    {
+      "id": "SECURITY-SSRF-ALLOWLIST",
+      "description": "SSRF許可リスト方式（unicastのみ許可）",
+      "tests": [
+        "SEC-T6g"
+      ]
+    },
+    {
+      "id": "SECURITY-STREAM-LIMITS",
+      "description": "Wispストリーム上限（接続あたり総数256/ホスト32）",
+      "tests": [
+        "SEC-T6j",
+        "SEC-T6k"
+      ]
+    },
+    {
+      "id": "SERVER-START-LOCAL",
+      "description": "start:local本体（loopbackバインド・ローカル宛到達・SIGTERM終了）",
+      "tests": [
+        "SRV-T7"
+      ]
+    },
+    {
+      "id": "SERVER-WASM-DELIVERY",
+      "description": "scramjet.wasm配信（型・マジック・チェックサム・圧縮・.b64非配信）",
+      "tests": [
+        "WASM-T1",
+        "WASM-T2",
+        "WASM-T3"
+      ]
+    },
+    {
+      "id": "SHELL-FRAME-POOL",
+      "description": "閉じたタブのframe再利用（frameが増え続けない）",
+      "tests": [
+        "NEW-T11"
+      ]
+    },
+    {
+      "id": "TAB-HISTORY-PUSHSTATE",
+      "description": "pushState連続呼び出しの履歴",
+      "tests": [
+        "NEW-T10"
       ]
     }
   ]

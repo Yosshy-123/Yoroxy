@@ -94,7 +94,23 @@
     } else if (desc.kind === 'blank') {
       load(tab, 'about:blank');
     } else {
-      ctx.navigateWeb(tab, desc.url).then(function () {}, function (err) {
+      /* Only http(s) ever reaches the proxy, whatever the caller passed. */
+      var webUrl = null;
+      try {
+        var parsed = new URL(desc.url);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') webUrl = parsed.href;
+      } catch (err) { /* handled below */ }
+      if (!webUrl) {
+        navigate(tab, { kind: 'error', type: 'unsupported-scheme', scheme: '' }, ctx);
+        return;
+      }
+      desc = { kind: 'web', url: webUrl, via: desc.via };
+      ctx.navigateWeb(tab, desc.url, token).then(function () {
+        /* The load itself is guarded where it happens; here a completion for
+         * a tab that closed or navigated elsewhere must not touch state. */
+        if (tab.closed || tab.navToken !== token) return;
+        if (ctx.refresh(tab)) ctx.emit('update', tab);
+      }, function (err) {
         if (global.console) global.console.warn('[Yoroxy] proxy navigation failed', err);
         if (tab.closed || tab.navToken !== token) return;
         navigate(tab, { kind: 'error', type: 'sw-failed', url: desc.url }, ctx);

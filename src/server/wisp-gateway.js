@@ -44,10 +44,18 @@ export const WISP_PATH = '/wisp/';
  */
 export const MAX_CONNECTIONS_PER_CLIENT = 8;
 
+/*
+ * Simultaneous Wisp connections across all clients. Each one can hold
+ * hundreds of streams, so the total is bounded well below what the
+ * process could otherwise be made to hold.
+ */
+export const MAX_CONNECTIONS_TOTAL = 512;
+
+// The path must be exactly /wisp/; a query string is allowed and
+// ignored (the vendored server applies the same rule to the pathname).
 function isWispPath(req) {
   const url = typeof req.url === 'string' ? req.url : '';
-  const path = url.split('?')[0];
-  return path === WISP_PATH;
+  return url.split('?')[0] === WISP_PATH;
 }
 
 /**
@@ -64,6 +72,7 @@ function isWispPath(req) {
  */
 export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets = false }) {
   const connections = new Map(); // client key -> Set<socket>
+  let total = 0;
   let closed = false;
 
   function track(key, socket) {
@@ -73,7 +82,12 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       connections.set(key, set);
     }
     set.add(socket);
+    total += 1;
+    let forgotten = false;
     const forget = () => {
+      if (forgotten) return;
+      forgotten = true;
+      total -= 1;
       set.delete(socket);
       if (set.size === 0) connections.delete(key);
     };
@@ -97,6 +111,10 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       reject(403);
       return true;
     }
+    if (total >= MAX_CONNECTIONS_TOTAL) {
+      reject(503);
+      return true;
+    }
     const key = clientKey(req, trustedProxy);
     const open = connections.get(key);
     if (open && open.size >= MAX_CONNECTIONS_PER_CLIENT) {
@@ -104,7 +122,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       return true;
     }
     if (limiter && !limiter.take(key)) {
-      reject(429, { 'Retry-After': String(limiter.retryAfterSeconds()) });
+      reject(429, { 'Retry-After': String(limiter.retryAfterSeconds(key)) });
       return true;
     }
     const allowLocal = allowLocalTargets || isLocalUser(req, trustedProxy);
@@ -123,6 +141,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       for (const socket of set) socket.destroy();
     }
     connections.clear();
+    total = 0;
     if (limiter) limiter.dispose();
   }
 

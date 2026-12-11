@@ -17,8 +17,12 @@
  * page would give the page the shell realm's Function constructor. So
  * yoroxyPagePatch below is written as a self-contained function, serialised
  * with toString(), and evaluated in the page through the client's native
- * indirect eval (unrewritten). Only plain data crosses in `boot`, plus the
- * shell bridge object itself, whose methods validate everything they get.
+ * indirect eval (unrewritten). `boot` carries plain data, the shell bridge
+ * object (whose methods validate everything they get) and a few host-realm
+ * accessor functions for the accesses Scramjet rewrites in this source.
+ * The patch captures them in closures and never returns a host-realm object
+ * or function to the page: window.open results are facades built in the
+ * page realm, location objects included.
  *
  *   Y.createScramjetPatchPlugin(getShell) -> ManagedPlugin
  *     getShell() returns the bridge object (bridge-proxy.js).
@@ -30,15 +34,17 @@
 
   /*
    * Runs inside the proxied document. `boot` is
-   *   { shell, framePrefix, isTopLevel }
+   *   { shell, framePrefix, tabTop, isTopLevel, nativeSetAttribute,
+   *     nativeGetAttribute, getLocation, getParent,
+   *     nativeAssign, setHash }
    * shell may be null (no shell: everything navigates the current frame and
    * a real browser window is never opened). This function must not reference
    * anything from the shell realm: it is serialised and evaluated in the page.
+   * Installing once per document is the plugin's job (a WeakSet there).
    */
   function yoroxyPagePatch(boot) {
     var o = window;
-    if (!o.document || boot.installed) return;
-    boot.installed = true;
+    if (!o.document) return;
 
     var shell = boot.shell || null;
     var framePrefix = boot.framePrefix || '';
@@ -48,7 +54,6 @@
     // Scramjet rewrites .location / .parent accesses in this source too
     // (computed ones included), so the real accesses arrive via boot.
     var getLocation = boot.getLocation;
-    var setLocation = boot.setLocation;
     var getParent = boot.getParent;
     var nativeAssign = boot.nativeAssign;
     var nativeSetTimeout = o.setTimeout;
@@ -65,9 +70,20 @@
       GUARDED.parent = true;
       GUARDED.frameElement = true;
       function guarded(k) { return typeof k === 'string' && GUARDED[k] === true; }
-      function safeValue(k) { return k === 'frameElement' ? null : o; }
-      function safeDescriptor(k) {
-        return { configurable: true, enumerable: true, get: function () { return safeValue(k); }, set: undefined };
+      /* Any window the page can name answers for itself: top / parent are
+       * the window itself, frameElement is null. That covers this document
+       * and any other window object a descriptor route is aimed at. */
+      function isWindow(target) {
+        try {
+          return !!target && (typeof target === 'object' || typeof target === 'function') &&
+            target.window === target;
+        } catch (err) {
+          return false;
+        }
+      }
+      function safeValue(target, k) { return k === 'frameElement' ? null : target; }
+      function safeDescriptor(target, k) {
+        return { configurable: true, enumerable: true, get: function () { return safeValue(target, k); }, set: undefined };
       }
       // top/parent are unforgeable and cannot be redefined; Scramjet's JS
       // rewriting masks them in page scripts. frameElement is masked by
@@ -83,11 +99,11 @@
         var reflectGet = R.get;
         var reflectGopd = R.getOwnPropertyDescriptor;
         R.get = function (target, key) {
-          if (target === o && guarded(key)) return safeValue(key);
+          if (guarded(key) && isWindow(target)) return safeValue(target, key);
           return reflectGet.apply(this, arguments);
         };
         R.getOwnPropertyDescriptor = function (target, key) {
-          if (target === o && guarded(key)) return safeDescriptor(key);
+          if (guarded(key) && isWindow(target)) return safeDescriptor(target, key);
           return reflectGopd.apply(this, arguments);
         };
       } catch (err) { /* ignore */ }
@@ -96,18 +112,18 @@
         var objectGopd = O.getOwnPropertyDescriptor;
         var objectGopds = O.getOwnPropertyDescriptors;
         O.getOwnPropertyDescriptor = function (target, key) {
-          if (target === o && guarded(key)) return safeDescriptor(key);
+          if (guarded(key) && isWindow(target)) return safeDescriptor(target, key);
           return objectGopd.apply(this, arguments);
         };
         O.getOwnPropertyDescriptors = function (target) {
           var all = objectGopds.apply(this, arguments);
-          if (target === o && all) {
+          if (all && isWindow(target)) {
             var copy = {};
             for (var name in all) {
               if (hasOwn.call(all, name)) copy[name] = all[name];
             }
             for (var key in GUARDED) {
-              if (hasOwn.call(copy, key)) copy[key] = safeDescriptor(key);
+              if (hasOwn.call(copy, key)) copy[key] = safeDescriptor(target, key);
             }
             return copy;
           }
@@ -120,11 +136,16 @@
     // The tab's top document is the frame the shell created; Scramjet tells
     // us whether this document is it. For nested frames, parent/top are the
     // proxied ancestors (Scramjet masks the shell out of the chain).
-    function tabTopWindow() {
-      return tabTop;
-    }
     function isTabTop() {
-      return boot.isTopLevel || tabTopWindow() === o;
+      return boot.isTopLevel || tabTop === o;
+    }
+
+    /* An opaque-origin document (a sandboxed frame without
+     * allow-same-origin, a data: document, ...) gets no new tabs and no
+     * top navigation, matching the sandbox restrictions a browser would
+     * apply to it. */
+    function isOpaque() {
+      try { return o.origin === 'null'; } catch (err) { return true; }
     }
 
     /* ---- user-activation bookkeeping (pop-up blocking) ----------------- */
@@ -176,14 +197,26 @@
     }
 
     /* ---- target handling ----------------------------------------------- */
-    function parseTarget(raw) {
-      var t = String(raw == null ? '' : raw).trim();
+    /* Link / form target attributes are trimmed, as browsers trim them.
+     * A window.open name is exact: only the keywords match (ASCII
+     * case-insensitively), surrounding spaces make it a named context. */
+    function parseTarget(raw, trim) {
+      var t = String(raw == null ? '' : raw);
+      if (trim !== false) t = t.trim();
       var l = t.toLowerCase();
       if (!t || l === '_self') return { kind: 'self' };
       if (l === '_blank') return { kind: 'blank' };
       if (l === '_top') return { kind: 'top' };
       if (l === '_parent') return { kind: 'parent' };
       return { kind: 'named', name: t };
+    }
+
+    /* rel=noopener / noreferrer on a link, area or form. noreferrer
+     * implies noopener. */
+    function relFlags(el) {
+      var rel = (getAttr.call(el, 'rel') || '').toLowerCase().split(/\s+/);
+      var noreferrer = rel.indexOf('noreferrer') !== -1;
+      return { noopener: noreferrer || rel.indexOf('noopener') !== -1, noreferrer: noreferrer };
     }
 
     function elementTarget(el, attr) {
@@ -195,19 +228,24 @@
       return t;
     }
 
-    function resolveMode(t) {
+    /* 'blocked': the request is swallowed (opaque origin). */
+    function resolveMode(t, noopener) {
       if (t.kind === 'self' || !shell) return 'self';
       switch (t.kind) {
-        case 'blank': return 'fg';
-        case 'named': return 'named';
-        case 'top': return isTabTop() ? 'self' : 'top';
+        case 'blank': return isOpaque() ? 'blocked' : 'fg';
+        case 'named':
+          if (isOpaque()) return 'blocked';
+          return noopener ? 'fg' : 'named'; // noopener always opens a fresh context
+        case 'top':
+          if (isTabTop()) return 'self';
+          return isOpaque() ? 'blocked' : 'top';
         case 'parent': return isTabTop() ? 'self' : 'parent';
       }
       return 'self';
     }
 
     function findFrameByName(name) {
-      var queue = [tabTopWindow()];
+      var queue = [tabTop];
       while (queue.length) {
         var w = queue.shift();
         try {
@@ -236,19 +274,20 @@
     }
 
     /* ---- talking to the shell ------------------------------------------ */
-    function openInShell(url, active, name, source, noopener) {
-      if (!shell) {
-        navigateWindow(o, url);
-        return null;
-      }
+    function openInShell(url, active, name, source, flags) {
+      flags = flags || {};
+      if (isOpaque() || !shell) return null;
       var userActivated = source === 'script' ? claimActivation() : true;
       try {
+        /* The shell navigates the new tab itself, so no Referer from this
+         * page is sent; that is what noreferrer asks for. */
         return shell.openTab({
           url: url,
           active: active,
-          name: name || null,
+          name: flags.noopener ? null : (name || null),
           opener: o,
-          noopener: !!noopener,
+          noopener: !!flags.noopener,
+          noreferrer: !!flags.noreferrer,
           userActivated: userActivated,
           source: source
         });
@@ -258,13 +297,13 @@
       }
     }
 
-    function openNamed(url, name, source) {
+    function openNamed(url, name, source, flags) {
       var frame = findFrameByName(name);
       if (frame) {
         navigateWindow(frame, url);
         return null;
       }
-      return openInShell(url, true, name, source);
+      return openInShell(url, true, name, source, flags);
     }
 
     function runPlan(plan) {
@@ -273,15 +312,17 @@
         return;
       }
       switch (plan.mode) {
+        case 'blocked':
+          return;
         case 'fg':
         case 'bg':
-          openInShell(plan.url, plan.mode === 'fg', null, plan.source);
+          openInShell(plan.url, plan.mode === 'fg', null, plan.source, plan);
           return;
         case 'named':
-          openNamed(plan.url, plan.name, plan.source);
+          openNamed(plan.url, plan.name, plan.source, plan);
           return;
         case 'top':
-          navigateWindow(tabTopWindow(), plan.url);
+          if (!isOpaque()) navigateWindow(tabTop, plan.url);
           return;
         case 'parent':
           navigateWindow(getParent(o), plan.url);
@@ -291,17 +332,27 @@
       }
     }
 
-    /* ---- links (<a>, <area>) ------------------------------------------- */
+    /* ---- links (<a>, <area>, SVG <a>) ---------------------------------- */
     var pending = new WeakMap();
+    var XLINK = 'http://www.w3.org/1999/xlink';
+
+    function linkHref(el) {
+      if (hasAttr.call(el, 'href')) return getAttr.call(el, 'href');
+      if (el.namespaceURI === 'http://www.w3.org/2000/svg') {
+        return el.getAttributeNS ? el.getAttributeNS(XLINK, 'href') : null;
+      }
+      return null;
+    }
 
     function findLink(path) {
       for (var i = 0; i < path.length; i++) {
         var n = path[i];
         if (!n || n.nodeType !== 1) continue;
         var tag = n.localName;
-        if ((tag === 'a' || tag === 'area') &&
-            n.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
-            hasAttr.call(n, 'href')) return n;
+        var html = n.namespaceURI === 'http://www.w3.org/1999/xhtml';
+        var svg = n.namespaceURI === 'http://www.w3.org/2000/svg';
+        if (((tag === 'a' || tag === 'area') && html || tag === 'a' && svg) &&
+            linkHref(n) !== null) return n;
       }
       return null;
     }
@@ -331,11 +382,19 @@
     }
 
     function planLink(ev, isAux) {
+      /* Only the middle button is a link activation; right click and the
+       * back / forward buttons must not produce a plan. */
+      if (isAux && ev.button !== 1) return null;
       var link = findLink(typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target]);
       if (!link || hasAttr.call(link, 'download')) return null;
-      if (NON_HTTP_HREF.test(getAttr.call(link, 'href') || '')) return null;
-      var url = toAbsolute(link.href);
+      var rawHref = linkHref(link) || '';
+      if (NON_HTTP_HREF.test(rawHref)) return null;
+      /* An HTML anchor's href property is resolved (and reported as the
+       * real URL); an SVG anchor's is an SVGAnimatedString, so use the
+       * attribute there. */
+      var url = toAbsolute(typeof link.href === 'string' ? link.href : rawHref);
       if (!url) return null;
+      var flags = relFlags(link);
       // A fragment-only change is a same-document navigation. It is handled
       // here because the native click would reload the proxied document.
       try {
@@ -355,8 +414,10 @@
       if (mode) {
         return {
           immediate: true,
-          mode: shell ? mode : 'self',
+          mode: !shell ? 'self' : (isOpaque() ? 'blocked' : mode),
           url: url,
+          noopener: flags.noopener,
+          noreferrer: flags.noreferrer,
           source: ev.isTrusted ? 'link' : 'script'
         };
       }
@@ -366,9 +427,11 @@
         immediate: false,
         holder: link,
         attr: 'target',
-        mode: resolveMode(t),
+        mode: resolveMode(t, flags.noopener),
         name: t.name,
         url: url,
+        noopener: flags.noopener,
+        noreferrer: flags.noreferrer,
         source: ev.isTrusted ? 'link' : 'script'
       };
     }
@@ -403,6 +466,7 @@
       }
       if (plan.mode === 'self') return; // default action navigates this frame
       ev.preventDefault();
+      if (plan.mode === 'blocked') { plan.restore(); return; }
       plan.restore();
       if (plan.mode === 'fragment') {
         try { if (boot.setHash) boot.setHash(o, plan.hash); } catch (err) { /* ignore */ }
@@ -425,19 +489,25 @@
         holder = submitter;
         attr = 'formtarget';
       }
-      var t = parseTarget(elementTarget(holder, attr));
-      if (t.kind === 'self') return null;
       var method = (submitter && hasAttr.call(submitter, 'formmethod')
         ? getAttr.call(submitter, 'formmethod')
         : getAttr.call(form, 'method')) || 'get';
+      method = String(method).toLowerCase();
+      /* method=dialog closes the dialog; it never navigates. */
+      if (method === 'dialog') return null;
+      var t = parseTarget(elementTarget(holder, attr));
+      if (t.kind === 'self') return null;
+      var flags = relFlags(form);
       return {
         form: form,
         submitter: submitter || null,
         holder: holder,
         attr: attr,
-        mode: resolveMode(t),
+        mode: resolveMode(t, flags.noopener),
         name: t.name,
-        method: String(method).toLowerCase(),
+        method: method,
+        noopener: flags.noopener,
+        noreferrer: flags.noreferrer,
         source: trusted ? 'link' : 'script'
       };
     }
@@ -464,6 +534,11 @@
     // 'native': the browser's own submission continues (the target attribute
     // may have been re-pointed). 'handled': Yoroxy already navigated.
     function handleFormPlan(plan, ev) {
+      if (plan.mode === 'blocked') {
+        if (ev) ev.preventDefault();
+        plan.restore();
+        return 'handled';
+      }
       if (plan.mode === 'self' || !shell) return 'native';
 
       if (plan.method !== 'post') {
@@ -483,7 +558,7 @@
       var frameName = null;
       var targetPrefix = null;
       if (plan.mode === 'top') {
-        frameName = tabTopWindow().name;
+        frameName = tabTop.name;
       } else if (plan.mode === 'parent') {
         frameName = getParent(o).name;
       } else if (plan.mode === 'named') {
@@ -496,13 +571,23 @@
           prep = shell.prepareFormTarget({
             opener: o,
             name: plan.mode === 'named' ? plan.name : null,
+            noopener: plan.noopener,
+            noreferrer: plan.noreferrer,
             source: plan.source,
             userActivated: claimActivation()
           });
         } catch (err) { /* ignore */ }
         if (prep && prep.frameName) {
+          /* Without the receiving tab's frame prefix the POST would be
+           * owned by this tab's frame instead: stop the submission rather
+           * than send it into the wrong browsing context. */
+          if (!prep.framePrefix) {
+            if (ev) ev.preventDefault();
+            plan.restore();
+            return 'handled';
+          }
           frameName = prep.frameName;
-          targetPrefix = prep.framePrefix || null;
+          targetPrefix = prep.framePrefix;
         }
       }
       if (!frameName) {
@@ -510,7 +595,10 @@
         return 'native';
       }
       if (targetPrefix) {
-        var action = toAbsolute(plan.form.action);
+        var rawAction = plan.submitter && hasAttr.call(plan.submitter, 'formaction')
+          ? plan.submitter.formAction
+          : plan.form.action;
+        var action = toAbsolute(rawAction);
         if (action) {
           var au = new URL(action);
           var ahash = au.hash;
@@ -521,6 +609,14 @@
           if (nativeSetAttr) nativeSetAttr(plan.form, 'action', proxiedAction);
           else setAttr.call(plan.form, 'action', proxiedAction);
         }
+      }
+      if (plan.noreferrer && !relFlags(plan.form).noreferrer) {
+        var oldRel = getAttr.call(plan.form, 'rel');
+        setAttr.call(plan.form, 'rel', oldRel ? oldRel + ' noreferrer' : 'noreferrer');
+        nativeSetTimeout.call(o, function () {
+          if (oldRel === null) removeAttr.call(plan.form, 'rel');
+          else setAttr.call(plan.form, 'rel', oldRel);
+        }, 0);
       }
       setAttr.call(plan.holder, plan.attr, frameName);
       return 'native';
@@ -565,74 +661,249 @@
     };
 
     /* ---- window.open / window.close ------------------------------------ */
-    // The shell's handle is a shell-realm object; page scripts access
-    // w.location / w.top through Scramjet's rewritten property names, which
-    // resolve on this realm's Object.prototype. Hand back a facade created
-    // in this realm that delegates to the shell handle.
+    /*
+     * window.open never returns a real Window. The shell's handle is a
+     * shell-realm object and a frame of this tab is a real window whose
+     * location would leave the proxy; either would also hand the page a
+     * foreign realm's Function constructor (w.location.assign.constructor).
+     * So every result is a facade built in this realm, location object
+     * included, delegating through closures the page cannot inspect. No
+     * shell-realm object or function is ever returned.
+     */
+    function realUrlOf(w) {
+      try {
+        var href = getLocation(w).href;
+        if (href === 'about:blank') return href;
+        var u = new URL(href);
+        if (framePrefix && u.pathname.indexOf(framePrefix) === 0) {
+          return new URL(decodeURIComponent(u.pathname.slice(framePrefix.length)) + u.hash).href;
+        }
+      } catch (err) { /* ignore */ }
+      return w === o ? o.document.baseURI : 'about:blank';
+    }
+
+    /* A page-realm Location facade. `read` gives the current real URL,
+     * `assign` / `replace` navigate, `reload` reloads, `setHash` sets the
+     * fragment of the same document. */
+    function makeLocation(read, assign, replace, reload, setHash) {
+      var loc = {};
+      function parsed() {
+        try { return new URL(read()); } catch (err) { return null; }
+      }
+      Object.defineProperty(loc, 'href', {
+        get: function () { return read(); },
+        set: function (value) { assign(value); },
+        enumerable: true
+      });
+      ['origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search']
+        .forEach(function (key) {
+          Object.defineProperty(loc, key, {
+            get: function () { var u = parsed(); return u ? u[key] : ''; },
+            enumerable: true
+          });
+        });
+      Object.defineProperty(loc, 'hash', {
+        get: function () { var u = parsed(); return u ? u.hash : ''; },
+        set: function (value) { setHash(String(value)); },
+        enumerable: true
+      });
+      loc.assign = function (value) { assign(value); };
+      loc.replace = function (value) { replace(value); };
+      loc.reload = function () { reload(); };
+      loc.toString = function () { return read(); };
+      loc.valueOf = function () { return read(); };
+      return loc;
+    }
+
+    function defineFacade(facade, loc, assign, closed, name) {
+      Object.defineProperty(facade, 'location', {
+        get: function () { return loc; },
+        set: function (value) { assign(value); },
+        enumerable: false
+      });
+      // Rewritten page scripts read location through Scramjet's property
+      // mapping; answer that name with the same facade location so no
+      // foreign-realm location object is substituted.
+      Object.defineProperty(facade, '$scramjet__location', {
+        get: function () { return loc; },
+        set: function (value) { assign(value); },
+        enumerable: false
+      });
+      Object.defineProperty(facade, 'closed', { get: closed });
+      Object.defineProperty(facade, 'name', name);
+      Object.defineProperty(facade, 'opener', { get: function () { return null; } });
+      Object.defineProperty(facade, 'self', { get: function () { return facade; } });
+      Object.defineProperty(facade, 'window', { get: function () { return facade; } });
+    }
+
+    /* Facade for a real frame of this tab (_self / _top / _parent / named). */
+    var wrappedWindows = new WeakMap();
+    function wrapWindow(w) {
+      var existing = wrappedWindows.get(w);
+      if (existing) return existing;
+      var facade = {};
+      function assign(value) {
+        var abs = toAbsolute(value);
+        if (abs) navigateWindow(w, abs);
+      }
+      function replace(value) {
+        var abs = toAbsolute(value);
+        if (!abs) return;
+        if (w === tabTop && shell && typeof shell.replaceNext === 'function') {
+          try { shell.replaceNext(w); } catch (err) { /* ignore */ }
+        }
+        navigateWindow(w, abs);
+      }
+      var loc = makeLocation(
+        function () { return realUrlOf(w); },
+        assign,
+        replace,
+        function () {
+          try { var l = getLocation(w); l.reload(); } catch (err) { /* ignore */ }
+        },
+        function (hash) {
+          try { if (boot.setHash) boot.setHash(w, hash); } catch (err) { /* ignore */ }
+        }
+      );
+      defineFacade(facade, loc, assign,
+        function () { try { return !!w.closed; } catch (err) { return true; } },
+        {
+          get: function () { try { return w.name || ''; } catch (err) { return ''; } },
+          set: function (value) { try { w.name = String(value); } catch (err) { /* ignore */ } }
+        });
+      Object.defineProperty(facade, 'top', {
+        get: function () { return wrapWindow(tabTop); }
+      });
+      Object.defineProperty(facade, 'parent', {
+        get: function () {
+          if (w === tabTop) return facade;
+          try { return wrapWindow(getParent(w)); } catch (err) { return facade; }
+        }
+      });
+      Object.defineProperty(facade, 'length', {
+        get: function () { try { return w.frames.length; } catch (err) { return 0; } }
+      });
+      facade.focus = function () { try { w.focus(); } catch (err) { /* ignore */ } };
+      facade.blur = function () { try { w.blur(); } catch (err) { /* ignore */ } };
+      facade.close = function () {
+        if (w === tabTop && shell) {
+          try { shell.closeTabOf(w); } catch (err) { /* ignore */ }
+        }
+      };
+      facade.postMessage = function (message, targetOrigin, transfer) {
+        try { w.postMessage(message, targetOrigin, transfer); } catch (err) { /* ignore */ }
+      };
+      wrappedWindows.set(w, facade);
+      return facade;
+    }
+
+    /* Facade for the shell's handle on another tab. The handle and its
+     * location stay inside these closures; only strings and booleans cross
+     * back to the page. */
     var wrappedHandles = new WeakMap();
     function wrapHandle(handle) {
-      if (!handle || typeof handle !== 'object') return handle;
       var existing = wrappedHandles.get(handle);
       if (existing) return existing;
       var facade = {};
-      ['focus', 'blur', 'close', 'postMessage'].forEach(function (key) {
-        facade[key] = function () { return handle[key].apply(handle, arguments); };
+      function shellLocation() { return getLocation(handle); }
+      function assign(value) {
+        var abs = toAbsolute(value);
+        if (abs) shellLocation().assign(abs);
+      }
+      function replace(value) {
+        var abs = toAbsolute(value);
+        if (abs) shellLocation().replace(abs);
+      }
+      var loc = makeLocation(
+        function () { return shellLocation().href; },
+        assign,
+        replace,
+        function () { shellLocation().reload(); },
+        function (hash) {
+          var cur = shellLocation().href;
+          if (cur && cur !== 'about:blank') {
+            var u = new URL(cur);
+            u.hash = hash.charAt(0) === '#' ? hash : '#' + hash;
+            shellLocation().assign(u.href);
+          }
+        }
+      );
+      defineFacade(facade, loc, assign,
+        function () { return !!handle.closed; },
+        { get: function () { return handle.name || ''; } });
+      ['top', 'parent'].forEach(function (key) {
+        Object.defineProperty(facade, key, { get: function () { return facade; } });
       });
-      Object.defineProperty(facade, 'location', {
-        get: function () { return getLocation(handle); },
-        set: function (value) { setLocation(handle, value); },
-        enumerable: false
-      });
-      ['closed', 'name', 'opener'].forEach(function (key) {
-        Object.defineProperty(facade, key, {
-          get: function () { return handle[key]; }
-        });
-      });
-      ['top', 'parent', 'self', 'window'].forEach(function (key) {
-        Object.defineProperty(facade, key, {
-          get: function () { return facade; }
-        });
-      });
+      facade.focus = function () { handle.focus(); };
+      facade.blur = function () { handle.blur(); };
+      facade.close = function () { handle.close(); };
+      facade.postMessage = function (message, targetOrigin, transfer) {
+        handle.postMessage(message, targetOrigin, transfer);
+      };
       wrappedHandles.set(handle, facade);
       return facade;
     }
+
+    /* window.open features: comma-separated key[=value]. A boolean feature
+     * is on unless its value is "0" (noopener=0 is off). */
+    function parseFeatures(features) {
+      var out = { noopener: false, noreferrer: false };
+      if (features == null) return out;
+      String(features).split(',').forEach(function (part) {
+        var eq = part.indexOf('=');
+        var key = (eq === -1 ? part : part.slice(0, eq)).trim().toLowerCase();
+        var value = eq === -1 ? null : part.slice(eq + 1).trim().toLowerCase();
+        if ((key === 'noopener' || key === 'noreferrer') && value !== '0') {
+          out[key] = true;
+        }
+      });
+      if (out.noreferrer) out.noopener = true;
+      return out;
+    }
+
     o.open = function (url, name, features) {
-      var featureText = features == null ? '' : String(features).toLowerCase();
-      var noopener = /(^|[\s,])no(opener|referrer)([\s,=]|$)/.test(featureText);
+      var flags = parseFeatures(features);
       var isBlank = url === undefined || url === null || String(url) === '' ||
         String(url).toLowerCase() === 'about:blank';
       var abs = isBlank ? 'about:blank' : toAbsolute(url);
       if (!abs) return null; // javascript:, data:, blob: ... are not supported
 
+      var nameText = name == null ? '' : String(name);
+      var t = nameText === '' ? { kind: 'blank' } : parseTarget(nameText, false);
+
+      if (t.kind === 'self' || t.kind === 'top' || t.kind === 'parent') {
+        /* At the tab's top document _parent is the document itself; the
+         * shell above it is never navigated or handed out. */
+        var w = t.kind === 'top' ? tabTop
+          : t.kind === 'parent' ? (isTabTop() ? o : getParent(o))
+          : o;
+        if (t.kind === 'top' && !isTabTop() && isOpaque()) return null;
+        if (!isBlank) navigateWindow(w, abs);
+        return wrapWindow(w);
+      }
+      if (isOpaque()) return null;
       if (!shell) {
-        if (abs !== 'about:blank') navigateWindow(o, abs);
+        if (!isBlank) navigateWindow(o, abs);
         return null;
       }
-
-      var nameText = name == null ? '' : String(name);
-      var t = nameText === '' ? { kind: 'blank' } : parseTarget(nameText);
-
-      if (abs !== 'about:blank' && t.kind !== 'blank' && t.kind !== 'named') {
-        var w = t.kind === 'top' ? tabTopWindow() : (t.kind === 'parent' ? getParent(o) : o);
-        navigateWindow(w, abs);
-        return w;
-      }
-      if (t.kind === 'named') {
+      if (t.kind === 'named' && !flags.noopener) {
         var frame = findFrameByName(t.name);
         if (frame) {
-          if (abs !== 'about:blank') navigateWindow(frame, abs);
-          return frame;
+          if (!isBlank) navigateWindow(frame, abs);
+          return wrapWindow(frame);
         }
       }
-      var res = openInShell(abs, true, t.kind === 'named' ? t.name : null, 'script', noopener);
-      if (noopener) return null;
+      var res = openInShell(abs, true, t.kind === 'named' ? t.name : null, 'script', flags);
+      if (flags.noopener) return null;
       return res && res.window ? wrapHandle(res.window) : null;
     };
 
     var nativeClose = o.close;
     o.close = function () {
       if (this === undefined || this === null || this === o) {
-        if (shell) {
+        /* Only the tab's top document may close the tab; a nested frame
+         * closing itself does nothing. */
+        if (shell && isTabTop()) {
           try { shell.closeTabOf(o); } catch (err) { /* ignore */ }
         }
         return undefined;
@@ -664,15 +935,21 @@
       var nativeBack = o.History.prototype.back;
       var nativeForward = o.History.prototype.forward;
       var nativeGo = o.History.prototype.go;
+      /* A call whose `this` is not this document's history (an extracted
+       * method, another frame's history) goes to the native method, which
+       * applies its own brand check. */
       var back = function () {
+        if (this !== o.history) return nativeBack.apply(this, arguments);
         if (shellTraverse(o.history, -1)) return undefined;
         return nativeBack.apply(o.history, arguments);
       };
       var forward = function () {
+        if (this !== o.history) return nativeForward.apply(this, arguments);
         if (shellTraverse(o.history, 1)) return undefined;
         return nativeForward.apply(o.history, arguments);
       };
       var go = function (n) {
+        if (this !== o.history) return nativeGo.apply(this, arguments);
         var delta = arguments.length ? Number(n) : 0;
         if (delta && isFinite(delta) && shellTraverse(o.history, Math.trunc(delta))) return undefined;
         return nativeGo.apply(o.history, arguments);
@@ -681,14 +958,14 @@
       var nativeReplaceState = o.History.prototype.replaceState;
       o.History.prototype.pushState = function () {
         var result = nativePushState.apply(this, arguments);
-        if (isTabTop() && shell && typeof shell.noteHistory === 'function') {
+        if (this === o.history && isTabTop() && shell && typeof shell.noteHistory === 'function') {
           try { shell.noteHistory(o, 'push'); } catch (err) { /* ignore */ }
         }
         return result;
       };
       o.History.prototype.replaceState = function () {
         var result = nativeReplaceState.apply(this, arguments);
-        if (isTabTop() && shell && typeof shell.noteHistory === 'function') {
+        if (this === o.history && isTabTop() && shell && typeof shell.noteHistory === 'function') {
           try { shell.noteHistory(o, 'replace'); } catch (err) { /* ignore */ }
         }
         return result;
@@ -701,65 +978,109 @@
     /* ---- meta refresh ---------------------------------------------------- */
     // Followed here instead of natively so the refresh replaces the current
     // history entry rather than adding one. The patch installs before the
-    // document is parsed, so watch for the meta element to appear.
+    // document is parsed, and a page may also insert the meta from script
+    // after load, so watch for it: the whole document until <head> exists,
+    // then only <head> (where refresh metas live), and only the added or
+    // changed nodes are examined.
     (function metaRefresh() {
       if (!isTabTop()) return;
       var done = false;
-      function scan() {
-        if (done) return true;
-        var metas;
-        try { metas = o.document.querySelectorAll('meta'); } catch (err) { return false; }
-        for (var i = 0; i < metas.length; i++) {
-          var equiv = nativeGetAttr
-            ? (nativeGetAttr(metas[i], 'http-equiv') || nativeGetAttr(metas[i], 'scramjet-attr-http-equiv'))
-            : metas[i].getAttribute('http-equiv');
-          if (!equiv || equiv.toLowerCase() !== 'refresh') continue;
-          var content = (nativeGetAttr
-            ? (nativeGetAttr(metas[i], 'content') || nativeGetAttr(metas[i], 'scramjet-attr-content'))
-            : metas[i].getAttribute('content')) || '';
-          var match = /^\s*(\d+(?:\.\d+)?)\s*(?:;\s*url\s*=\s*(.+?))?\s*$/i.exec(content);
-          if (!match) continue;
-          var delay = Math.min(parseFloat(match[1]) || 0, 3600);
-          var rawUrl = match[2] ? match[2].replace(/^['"]|['"]$/g, '') : null;
-          var target = null;
-          if (rawUrl) {
-            // Scramjet rewrites the refresh URL in the markup to the proxied
-            // path; unwrap it back to the real URL.
-            var proxied = rawUrl.indexOf(framePrefix) >= 0
-              ? rawUrl.slice(rawUrl.indexOf(framePrefix) + framePrefix.length)
-              : null;
-            if (proxied) {
-              try { target = toAbsolute(decodeURIComponent(proxied.split('?')[0])); } catch (err) { /* ignore */ }
-            }
-            if (!target) target = toAbsolute(rawUrl);
-          } else {
-            target = toAbsolute(o.document.baseURI);
-          }
-          try { metas[i].remove(); } catch (err) { /* ignore */ }
-          done = true;
-          if (!target) return true;
-          o.setTimeout(function () {
-            if (shell && typeof shell.replaceNext === 'function') {
-              try { shell.replaceNext(o); } catch (err) { /* ignore */ }
-            }
-            navigateWindow(o, target);
-          }, delay * 1000);
-          return true;
-        }
-        return false;
-      }
-      if (scan()) return;
       var observer = null;
+
+      function attr(el, name) {
+        if (nativeGetAttr) {
+          return nativeGetAttr(el, name) || nativeGetAttr(el, 'scramjet-attr-' + name);
+        }
+        return el.getAttribute(name);
+      }
+
+      /* True when this meta is the refresh that was taken over. */
+      function take(meta) {
+        var equiv = attr(meta, 'http-equiv');
+        if (!equiv || equiv.toLowerCase() !== 'refresh') return false;
+        var content = attr(meta, 'content') || '';
+        /* "5", "5; url=/next", "0; http://example.com/" are all refreshes;
+         * no URL means reload the current one. */
+        var match = /^\s*(\d+(?:\.\d+)?)\s*(?:;\s*(?:url\s*=\s*)?(.+?))?\s*$/i.exec(content);
+        if (!match) return false;
+        var delay = Math.min(parseFloat(match[1]) || 0, 3600);
+        var rawUrl = match[2] ? match[2].replace(/^['"]|['"]$/g, '') : null;
+        var target = null;
+        if (rawUrl) {
+          // Scramjet rewrites the refresh URL in the markup to the proxied
+          // path; unwrap it back to the real URL.
+          var proxied = framePrefix && rawUrl.indexOf(framePrefix) >= 0
+            ? rawUrl.slice(rawUrl.indexOf(framePrefix) + framePrefix.length)
+            : null;
+          if (proxied) {
+            try { target = toAbsolute(decodeURIComponent(proxied.split('?')[0])); } catch (err) { /* ignore */ }
+          }
+          if (!target) target = toAbsolute(rawUrl);
+        } else {
+          var cur = currentRealUrl();
+          target = cur ? cur.href : toAbsolute(o.document.baseURI);
+        }
+        try { meta.remove(); } catch (err) { /* ignore */ }
+        done = true;
+        if (observer) observer.disconnect();
+        if (!target) return true;
+        o.setTimeout(function () {
+          if (shell && typeof shell.replaceNext === 'function') {
+            try { shell.replaceNext(o); } catch (err) { /* ignore */ }
+          }
+          navigateWindow(o, target);
+        }, delay * 1000);
+        return true;
+      }
+
+      function scanNode(node) {
+        if (done || !node || node.nodeType !== 1) return;
+        if (node.localName === 'meta') {
+          take(node);
+          return;
+        }
+        var metas = node.querySelectorAll ? node.querySelectorAll('meta') : [];
+        for (var i = 0; i < metas.length && !done; i++) take(metas[i]);
+      }
+
+      function scanDocument() {
+        var metas;
+        try { metas = o.document.querySelectorAll('meta'); } catch (err) { return; }
+        for (var i = 0; i < metas.length && !done; i++) take(metas[i]);
+      }
+
+      scanDocument();
+      if (done) return;
       try {
-        observer = new o.MutationObserver(function () {
-          if (scan() && observer) observer.disconnect();
+        var watchingHead = false;
+        observer = new o.MutationObserver(function (records) {
+          for (var i = 0; i < records.length && !done; i++) {
+            var record = records[i];
+            if (record.type === 'attributes') {
+              scanNode(record.target);
+            } else {
+              for (var j = 0; j < record.addedNodes.length && !done; j++) {
+                scanNode(record.addedNodes[j]);
+              }
+            }
+          }
+          /* Once <head> exists, narrow the watch to it: body mutations on
+           * a busy page no longer reach this observer. */
+          if (!done && !watchingHead && o.document.head) {
+            watchingHead = true;
+            observer.disconnect();
+            observer.observe(o.document.head, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ['http-equiv', 'content',
+                'scramjet-attr-http-equiv', 'scramjet-attr-content']
+            });
+            scanNode(o.document.head);
+          }
         });
         observer.observe(o.document.documentElement, { childList: true, subtree: true });
       } catch (err) { /* ignore */ }
-      o.addEventListener('load', function () {
-        scan();
-        if (observer) observer.disconnect();
-      }, { once: true });
     })();
 
     /* ---- listeners ------------------------------------------------------ */
@@ -790,7 +1111,6 @@
             framePrefix: frame.prefix,
             tabTop: frame.element ? frame.element.contentWindow : win,
             getLocation: function (obj) { return obj.location; },
-            setLocation: function (obj, value) { obj.location = value; },
             getParent: function (obj) { return obj.parent; },
             nativeAssign: function (win, url) { win.location.assign(url); },
             setHash: function (win, hash) { win.location.hash = hash; },
@@ -804,8 +1124,7 @@
               ? function (el, name) {
                   return client.natives.call('Element.prototype.getAttribute', el, name);
                 }
-              : null,
-            installed: false
+              : null
           };
           var evaluate = context.client && context.client.indirectEval;
           if (typeof evaluate === 'function') evaluate(PATCH_SOURCE);

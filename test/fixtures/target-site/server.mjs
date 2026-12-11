@@ -26,6 +26,19 @@ import {
 } from './routes/probes.mjs';
 import { handleIconSized, handleFaviconPage, handleTitlePage } from './routes/icons.mjs';
 import { handleUiAttack } from './routes/ui-attack.mjs';
+import {
+  handleMetaRefreshDelayed,
+  handleFragmentLinks,
+  handleFragmentTarget,
+  handleHandleFacade,
+  handleOpenParent,
+  handleSvgLink,
+  handleNoopenerLink,
+  handleOpenerProbe,
+  handleNestedClose,
+  handleNestedCloseInner,
+  handleSpaPush3,
+} from './routes/behaviour.mjs';
 
 const PORT = Number(process.env.PORT || 9100);
 
@@ -33,7 +46,7 @@ const ROUTES = [
   { method: 'GET', path: '/', desc: 'Main page with links/buttons/forms exercising every new-tab/new-window path' },
   { method: 'GET', path: '/p2', desc: 'Simple page with a window.close() link and a back link' },
   { method: 'GET', path: '/p3', desc: 'Simple page (named-target destination)' },
-  { method: 'GET', path: '/inner', desc: 'Simple page loaded into a named in-page <iframname="inner">' },
+  { method: 'GET', path: '/inner', desc: 'Simple page loaded into a named in-page <iframe name="inner">' },
   { method: 'GET', path: '/search?q=', desc: 'Echoes the q= query param, for verifying search-engine substitution' },
   { method: 'POST', path: '/post', desc: 'Echoes the request method + raw body, for verifying real POST delivery' },
   { method: 'GET', path: '/icon.png', desc: 'A real 1x1 PNG, used as a <link rel=icon> target' },
@@ -44,7 +57,7 @@ const ROUTES = [
   { method: 'GET', path: '/xss-title', desc: 'Sets document.title to a literal HTML-tag-shaped string via script' },
   { method: 'GET', path: '/xss-favicon', desc: 'Page + link whose visible attributes contain HTML-tag-shaped text' },
   { method: 'GET', path: '/large-favicon.bin', desc: 'Content-Type: text/html served at an icon URL (non-image payload)' },
-  { method: 'GET', path: '/top-probe', desc: 'Inline <script> that probes window.top from a real (UV-rewritten) page script' },
+  { method: 'GET', path: '/top-probe', desc: 'Inline <script> that probes window.top from a real (Scramjet-rewritten) page script' },
   { method: 'GET', path: '/reach-probe', desc: 'Inline <script> that tries 13 ways to reach the shell document (SEC-T1)' },
   { method: 'GET', path: '/csp-probe', desc: 'Script that reaches the shell through window[\'to\'+\'p\'] and tries to run code there (SEC-T2)' },
   { method: 'GET', path: '/exposure-probe', desc: 'Reads what a page that reached the shell can see of it: namespace and bridge keys (SEC-T3)' },
@@ -59,6 +72,17 @@ const ROUTES = [
   { method: 'GET', path: '/meta-refresh', desc: '<meta http-equiv=refresh content="0;url=/p3"> (history: a redirect is not an entry)' },
   { method: 'GET', path: '/back-button', desc: 'A button #back that calls history.back() (history: a site\'s own Back button)' },
   { method: 'GET', path: '/open-handle', desc: 'Buttons that use the window.open() handle: w.location.href = ..., w.location = ..., reading w.location.href' },
+  { method: 'GET', path: '/meta-refresh-delayed', desc: '<meta http-equiv=refresh content="2;url=/p3"> (history: a delayed refresh replaces its entry)' },
+  { method: 'GET', path: '/fragment-links', desc: 'Links to /fragment-target#section, same tab (#frag-other) and target=_blank (#frag-blank)' },
+  { method: 'GET', path: '/fragment-target', desc: 'Tall page with <h2 id="section"> below the fold, the fragment links\' destination' },
+  { method: 'GET', path: '/handle-facade', desc: 'Button that opens /p2 and reports the window.open() handle\'s top/parent/self and location.assign realm' },
+  { method: 'GET', path: '/open-parent', desc: 'Button that calls window.open(\'/p3\', \'_parent\') from the top-level page' },
+  { method: 'GET', path: '/svg-link', desc: 'An SVG <a href="/p2" target="_blank"> link' },
+  { method: 'GET', path: '/noopener-link', desc: 'A rel=noopener target=_blank link to /opener-probe' },
+  { method: 'GET', path: '/opener-probe', desc: 'Reports what window.opener is on this page (title + window.__openerProbe)' },
+  { method: 'GET', path: '/nested-close', desc: 'Page with a nested iframe (/nested-close-inner) and a target=_blank link to itself' },
+  { method: 'GET', path: '/nested-close-inner', desc: 'Nested page whose button calls window.close()' },
+  { method: 'GET', path: '/spa-push3', desc: 'Button #push3 calls history.pushState three times in a row (/spa-push3/1, /2, /3)' },
   { method: 'GET', path: '/__test/health', desc: 'This route list, as JSON' },
 ];
 
@@ -94,6 +118,17 @@ const server = http.createServer((req, res) => {
   if (p === '/open-handle') {
     return send(res, 200, page('Open handle', '<button id="b1" onclick="var w=window.open(\'\');w.location.href=\'/p3\'">1</button><button id="b2" onclick="var w=window.open(\'/p2\');w.location=\'/p3\'">2</button><button id="b3" onclick="var w=window.open(\'/p2\');document.title=\'href \'+w.location.href">3</button>'));
   }
+  if (p === '/meta-refresh-delayed') return handleMetaRefreshDelayed(res);
+  if (p === '/fragment-links') return handleFragmentLinks(res);
+  if (p === '/fragment-target') return handleFragmentTarget(res);
+  if (p === '/handle-facade') return handleHandleFacade(res);
+  if (p === '/open-parent') return handleOpenParent(res);
+  if (p === '/svg-link') return handleSvgLink(res);
+  if (p === '/noopener-link') return handleNoopenerLink(res);
+  if (p === '/opener-probe') return handleOpenerProbe(res);
+  if (p === '/nested-close') return handleNestedClose(res);
+  if (p === '/nested-close-inner') return handleNestedCloseInner(res);
+  if (p === '/spa-push3') return handleSpaPush3(res);
   if (p === '/slow') return handleSlow(res, url.searchParams);
   if (p === '/xss-title') return handleXssTitle(res);
   if (p === '/xss-favicon') return handleXssFavicon(res);

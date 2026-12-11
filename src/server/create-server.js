@@ -62,6 +62,12 @@ export const DEFAULT_RATE_LIMIT = Object.freeze({ capacity: 300, refillPerSecond
  */
 const KEEP_ALIVE_TIMEOUT_MS = 65_000;
 const HEADERS_TIMEOUT_MS = 70_000;
+// A whole request (headers plus body; this server takes no bodies) must
+// finish well inside the header timeout's order of magnitude, and the
+// number of simultaneous sockets is bounded: each Wisp connection is
+// capped separately in wisp-gateway.js, this caps everything else.
+const REQUEST_TIMEOUT_MS = 120_000;
+const MAX_CONNECTIONS = 1024;
 
 export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0, local = false, testOnly = {} } = {}) {
   const {
@@ -110,21 +116,25 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
   installServerErrorHandlers(server);
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
   server.headersTimeout = HEADERS_TIMEOUT_MS;
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.maxConnections = MAX_CONNECTIONS;
 
   let closed = null;
-  /** Stops accepting connections, drops idle ones, closes Wisp and timers. */
+  /*
+   * Shutdown: Wisp first (its sockets are upgraded connections the HTTP
+   * server would otherwise wait on, and its streams should stop before
+   * the pages they belong to go away), then stop accepting and drop
+   * idle HTTP connections.
+   */
   function close() {
     if (closed) return closed;
     closed = new Promise((resolve) => {
-      const finish = () => {
-        gateway.close();
-        resolve();
-      };
+      gateway.close();
       if (!server.listening) {
-        finish();
+        resolve();
         return;
       }
-      server.close(finish);
+      server.close(() => resolve());
       server.closeIdleConnections();
     });
     return closed;

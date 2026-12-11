@@ -38,27 +38,48 @@
    * pushState are traversable: in the launcher's about:blank window they are
    * not), `fallback` loads the entry's URL instead.
    */
-  function nativeTraverse(tab, step, fallback, markNativeTraverse) {
+  function nativeTraverse(tab, step, fallback, markNativeTraverse, clearNativeTraverse) {
     var win = Y.tabRegistry.frameWindow(tab);
     if (!win) return false;
+    var nav = null;
+    try { nav = win.navigation; } catch (err) { /* ignore */ }
+    var useNav = !!(nav && step.key && typeof nav.traverseTo === 'function');
+    var useGo = !useNav && !!(step.delta && win.history && typeof win.history.go === 'function');
+    if (!useNav && !useGo) return false;
+
+    var settled = false;
+    function clearMark() {
+      if (clearNativeTraverse) clearNativeTraverse(tab);
+    }
+    function runFallback() {
+      if (settled) return;
+      settled = true;
+      clearMark();
+      fallback();
+    }
     try {
+      /* Marked only for the traversal started on the next line; the mark is
+       * consumed by the patch, or cleared by runFallback / the wait below. */
       if (markNativeTraverse) markNativeTraverse(tab);
-      var nav = win.navigation;
-      if (nav && step.key && typeof nav.traverseTo === 'function') {
+      if (useNav) {
         var result = nav.traverseTo(step.key);
         if (result) {
-          if (result.committed && result.committed.catch) result.committed.catch(fallback);
-          if (result.finished && result.finished.catch) result.finished.catch(fallback);
+          if (result.committed && result.committed.catch) result.committed.catch(runFallback);
+          if (result.finished && result.finished.catch) result.finished.catch(runFallback);
         }
-      } else if (step.delta && win.history && typeof win.history.go === 'function') {
-        win.history.go(step.delta);
       } else {
-        return false;
+        win.history.go(step.delta);
       }
     } catch (err) {
+      clearMark();
       return false;
     }
-    setTimeout(fallback, NATIVE_TRAVERSAL_WAIT_MS);
+    setTimeout(function () {
+      /* The wait is over either way: a mark nobody consumed must not let a
+       * later, page-started traversal slip through natively. */
+      clearMark();
+      runFallback();
+    }, NATIVE_TRAVERSAL_WAIT_MS);
     return true;
   }
 
@@ -80,7 +101,7 @@
         if (tab.history.pendingIndex() !== step.index) return; // settled or superseded
         deps.navigate(tab, desc);
       }
-      if (step.sameDocument && nativeTraverse(tab, step, load, deps.markNativeTraverse)) {
+      if (step.sameDocument && nativeTraverse(tab, step, load, deps.markNativeTraverse, deps.clearNativeTraverse)) {
         deps.refresh(tab);
         deps.emitUpdate(tab);
         return true;

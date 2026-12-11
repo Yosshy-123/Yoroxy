@@ -93,7 +93,6 @@
     }
 
     global.addEventListener('message', onMessage);
-    return { dispose: function () { global.removeEventListener('message', onMessage); } };
   }
 
   Y.createBridgeInternal = createBridgeInternal;

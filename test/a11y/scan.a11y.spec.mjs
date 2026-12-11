@@ -42,7 +42,7 @@ describe('accessibility scan', () => {
   });
 
   it('A-01b: each internal page (New Tab, Settings, Error) has no critical/serious axe violations', async () => {
-    covers('A-01', ['A11Y-SCAN']);
+    covers('A-01b', ['A11Y-SCAN']);
     const { appBase } = await ensureServers();
     const browser = await launchBrowser();
     try {

@@ -105,7 +105,7 @@ describe('browser units', () => {
     const view = (patch) => plain(Y.tabView.viewOf({ ...base, ...patch }));
 
     assert.deepEqual(view({}), {
-      id: 'tab-1', url: 'https://example.com/', title: 'T', favicon: null,
+      id: 'tab-1', url: 'https://example.com/', title: 'T', favicon: null, faviconId: null,
       loading: true, canGoBack: false, canGoForward: false, address: 'https://example.com/',
     });
     assert.equal(view({ title: 'x'.repeat(C.MAX_TAB_TITLE + 100) }).title.length, C.MAX_TAB_TITLE);

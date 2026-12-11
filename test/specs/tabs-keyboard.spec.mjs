@@ -1,7 +1,6 @@
 /*
  * Keyboard access: roving-tabindex arrow-key navigation on the tab strip
  * (FR-TAB-14), and shell-wide shortcuts Alt+T/W/L/1-9 (FR-TAB-16).
- * Previously untested despite being fully implemented.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';

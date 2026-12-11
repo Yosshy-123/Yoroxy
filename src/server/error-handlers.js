@@ -8,22 +8,27 @@ import { isIgnorableNetworkError, statusForIgnorableError } from './network-erro
 
 /** Express: 404 for anything no route handled. */
 export function notFound(_req, res) {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
   res.status(404).json({ error: 'not found' });
 }
 
 /** Express error handler (the 4-argument signature is what marks it as one). */
 export function expressErrorHandler(err, _req, res, _next) {
-  if (isIgnorableNetworkError(err)) {
-    if (!res.headersSent) {
-      const status = statusForIgnorableError(err);
-      return res.status(status).json({ error: status === 504 ? 'timeout' : 'client closed request' });
-    }
+  if (res.headersSent) {
+    // A partial response cannot be replaced by an error body; cutting the
+    // connection is the only honest signal left.
+    if (!isIgnorableNetworkError(err)) console.error('Express error:', err);
+    res.destroy();
     return;
   }
-
+  if (isIgnorableNetworkError(err)) {
+    const status = statusForIgnorableError(err);
+    return res.status(status).json({ error: status === 504 ? 'timeout' : 'client closed request' });
+  }
   console.error('Express error:', err);
-
-  if (res.headersSent) return;
   res.status(500).json({ error: 'internal error' });
 }
 
@@ -39,7 +44,10 @@ export function watchStreams(req, res) {
 
 /** Last-resort handler for an error thrown while routing a plain request. */
 export function handleRoutingError(err, res) {
-  if (isIgnorableNetworkError(err)) return;
+  if (isIgnorableNetworkError(err)) {
+    if (res.headersSent) res.destroy();
+    return;
+  }
 
   console.error('Request routing error:', err);
 
@@ -78,6 +86,9 @@ export function installServerErrorHandlers(server) {
   });
 
   server.on('error', (err) => {
-    console.error('HTTP server error:', err);
+    // Before a successful listen the caller owns the failure (index.js
+    // treats it as fatal); afterwards an error is logged and the server
+    // carries on.
+    if (server.listening) console.error('HTTP server error:', err);
   });
 }

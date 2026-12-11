@@ -53,7 +53,8 @@
 
     function pause() {
       if (timer === null) return;
-      remaining = Math.max(1000, remaining - (Date.now() - startedAt));
+      /* Never hand time back: a pause near expiry keeps only what is left. */
+      remaining = Math.max(0, remaining - (Date.now() - startedAt));
       stopTimer();
     }
 
@@ -93,9 +94,14 @@
       }
     });
     el.addEventListener('pointerenter', pause);
-    el.addEventListener('pointerleave', function () { if (!el.contains(document.activeElement)) startTimer(); });
+    el.addEventListener('pointerleave', function () {
+      if (!el.contains(document.activeElement) && timer === null && !closed) startTimer();
+    });
     el.addEventListener('focusin', pause);
-    el.addEventListener('focusout', function () { if (!el.matches(':hover')) startTimer(); });
+    el.addEventListener('focusout', function (ev) {
+      if (el.contains(ev.relatedTarget)) return;
+      if (!el.matches(':hover') && timer === null && !closed) startTimer();
+    });
 
     while (host.children.length >= MAX_TOASTS) {
       var oldest = host.firstChild;

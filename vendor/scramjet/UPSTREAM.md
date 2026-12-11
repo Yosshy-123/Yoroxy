@@ -24,24 +24,48 @@ Source: `@mercuryworkshop/wisp-js@0.5.4`, license **LGPL-3.0-or-later**.
 Copied from the package's `src/` tree, `.mjs` renamed to `.js` with import
 paths adjusted:
 
-- `packet.js`, `extensions.js`, `logging.js`, `websocket.js`, `compat.js`
+- `packet.js`, `logging.js`, `websocket.js`
 - `server/connection.js`, `server/filter.js`, `server/net.js`,
   `server/options.js`, `server/http.js`
 
-The client implementation, the CLI and the wsproxy mode are not included:
-the server only answers the Wisp endpoint (`/wisp/`).
+The client implementation, the CLI, the wsproxy mode, the extension
+classes and the browser compatibility shim are not included: the server
+only answers the Wisp endpoint (`/wisp/`, query string allowed), offers
+no extensions, and refuses UDP streams.
 
 Local patches, each marked with a `Yoroxy patch` comment at the site:
 
 - `server/connection.js` / `server/filter.js`: whether a connection may
   reach private / loopback destinations is a per-connection setting
-  (`allowPrivateIps` / `allowLoopbackIps`, both default `false`) decided by
-  `src/server/wisp-gateway.js`, instead of the process-wide
-  `options.allow_private_ips` / `options.allow_loopback_ips`. This keeps
-  the SSRF guard on for everyone except the person on this machine (and
-  local mode / tests, where the gateway allows it for every connection).
-- `server/http.js`: paths that do not end in `/` are refused instead of
-  being served by the wsproxy mode, which is not vendored.
+  (`allowPrivateIps` / `allowLoopbackIps`, both default `false`) decided
+  by `src/server/wisp-gateway.js`. The destination check is an
+  allow-list: globally routable unicast for everyone, loopback /
+  unspecified with the loopback permission, private / link-local /
+  carrier-grade NAT with the private permission, every other range
+  (reserved, multicast, 6to4, Teredo, NAT64/SIIT embeddings, ...) and
+  unparseable addresses refused for everyone. Destination ports 25 and
+  587 are refused, and stream counts are limited per connection (256
+  total, 32 per host).
+- `server/connection.js`: requests are validated before the hostname is
+  logged or resolved; invalid packets are counted and the connection is
+  dropped past a cap; streams are tracked by identity so a reused
+  stream_id cannot be closed by a previous stream's tasks; a client
+  that stops answering pings is terminated.
+- `server/net.js`: DNS answers are fetched whole (`all: true`), cached
+  by normalized hostname, coalesced while in flight and bounded in
+  concurrency; the caller filters the answers through the allow-list
+  and dials them in order with a connect deadline. Upstream sockets
+  pause when their receive queue grows past a byte cap and are
+  destroyed on close.
+- `websocket.js`: the send buffer is capped in bytes, sending to a
+  closed socket returns instead of polling it, and queues are
+  head-index FIFOs with byte accounting.
+- `packet.js`: payloads are views into the received frame and
+  serialization writes one buffer; invalid input throws `TypeError`.
+- `server/http.js`: frames are capped at 1 MiB, permessage-deflate is
+  off, and only the `/wisp/` pathname is served.
+- `server/options.js`: only settings the server reads, with the stream
+  limits above.
 
 Runtime dependencies of the vendored server are the npm packages `ws` and
 `ipaddr.js` (see `package.json`).

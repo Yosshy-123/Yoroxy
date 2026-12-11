@@ -3,7 +3,7 @@
  *
  * Wisp is an open relay by design, so a page on any other website could
  * otherwise use a visitor's browser to reach arbitrary hosts through this
- * server. Two cheap checks, applied before Wisp sees the upgrade:
+ * server. Three cheap checks, applied before Wisp sees the upgrade:
  *
  *   clientKey(req)         the address rate limits are counted against
  *   isSameSiteRequest(req) rejects browser requests made from another origin
@@ -61,7 +61,12 @@ export function clientKey(req, trustedProxy = 0) {
 function expectedHost(req, trustedProxy) {
   if (trustedProxy > 0) {
     const forwarded = req.headers['x-forwarded-host'];
-    if (typeof forwarded === 'string' && forwarded) return forwarded.split(',')[0].trim().toLowerCase();
+    if (typeof forwarded === 'string' && forwarded) {
+      // Same position rule as X-Forwarded-For: the entry the outermost
+      // trusted proxy appended. Entries further left are client-supplied.
+      const chain = forwarded.split(',').map((s) => s.trim()).filter(Boolean);
+      if (chain.length >= trustedProxy) return chain[chain.length - trustedProxy].toLowerCase();
+    }
   }
   const host = req.headers.host;
   return typeof host === 'string' ? host.toLowerCase() : '';

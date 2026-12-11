@@ -1,35 +1,17 @@
+// Wisp server limits. Only settings the server actually reads live here;
+// per-connection permission to reach local destinations is decided by
+// src/server/wisp-gateway.js and carried on the connection object.
 export const options = {
-  //destination hostname restrictions
-  hostname_blacklist: null,
-  hostname_whitelist: null,
-  port_blacklist: null,
-  port_whitelist: null,
-  allow_direct_ip: true,
-  allow_private_ips: false,
-  allow_loopback_ips: false,
-  
-  //client connection restrictions
-  client_ip_blacklist: null, //not implemented!
-  client_ip_whitelist: null, //not implemented!
-  stream_limit_per_host: -1,
-  stream_limit_total: -1,
-  allow_udp_streams: true,
-  allow_tcp_streams: true,
+  // streams per connection: total, and per destination host
+  stream_limit_total: 256,
+  stream_limit_per_host: 32,
 
-  //dns options
-  dns_ttl: 120,
+  // DNS answer cache
+  dns_ttl: 120, // seconds
   dns_cache_size: 4096,
-  dns_method: "lookup",
-  dns_servers: null,
-  dns_result_order: "verbatim",
 
-  //misc options
-  parse_real_ip: true,
-  parse_real_ip_from: ["127.0.0.1"],
+  // client send window, in packets (CONTINUE flow control)
   send_buffer_size: 128,
 
-  //wisp v2 options
   wisp_version: 2,
-  wisp_motd: null
-}
-
+};

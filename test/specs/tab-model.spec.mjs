@@ -1,10 +1,10 @@
 /*
  * TAB-T1: every field a tab ever carries is declared in createTabRecord().
  *
- * A field that only appears after some navigation (the old `pending*` ones)
- * is an implicit contract between modules. The tab is created, then driven
- * through every kind of navigation, and its own keys must still be exactly
- * the declared ones.
+ * A field that only appears after some navigation (such as the `pending*`
+ * ones) is an implicit contract between modules. The tab is created, then
+ * driven through every kind of navigation, and its own keys must still be
+ * exactly the declared ones.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';

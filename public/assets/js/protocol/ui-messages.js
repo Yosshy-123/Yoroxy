@@ -30,6 +30,7 @@
     url: V.str(C.MAX_BRIDGE_URL),
     title: V.str(C.MAX_TAB_TITLE),
     favicon: FAVICON,
+    faviconId: V.nullable(V.str(64)),
     loading: V.bool,
     canGoBack: V.bool,
     canGoForward: V.bool,

@@ -5,7 +5,9 @@
  *   - each page is transformed by html-transform.js (integrity / inlining);
  *   - each page gets a Content-Security-Policy (csp.js) that lists exactly
  *     its script hashes, delivered as an HTTP header and as a <meta
- *     http-equiv="Content-Security-Policy"> element inside the page;
+ *     http-equiv="Content-Security-Policy"> element inside the page (the
+ *     header additionally carries frame-ancestors, which a <meta> policy
+ *     ignores);
  *   - in test mode (exposeTestHooks) <html> gets data-yoroxy-test="1".
  *
  * The CSP only applies to these pages. Proxied sites are served by the
@@ -48,6 +50,29 @@ export const INJECTED_PAGES = Object.freeze({ 'index.html': ['container.html'] }
 /* Pages loaded into <iframe sandbox="allow-scripts"> (no allow-same-origin). */
 const SANDBOXED_UI_PAGES = Object.freeze(['shell-ui.html']);
 
+/*
+ * What each page needs from its policy (see csp.js). Everything not
+ * listed gets the restrictive default.
+ *   wasm    compiles WebAssembly (Scramjet core, libcurl transport)
+ *   worker  registers the service worker
+ *   frames  embeds same-origin frames (the shell's tab iframes)
+ *   framed  may be embedded by this origin: the interface and the
+ *           internal pages live in the shell's iframes. The launcher and
+ *           the shell itself are top-level documents; nothing may frame
+ *           them (clickjacking the shell would be framing the browser).
+ */
+const PAGE_NEEDS = Object.freeze({
+  // The launcher's policy is inherited by the shell document it injects
+  // into about:blank, so it needs the shell's frame allowance too.
+  'index.html': { worker: true, frames: true },
+  'container.html': { frames: true, worker: true },
+  'shell-ui.html': { framed: true },
+  'internal/controller-host.html': { wasm: true, worker: true, framed: true },
+  'internal/newtab.html': { worker: true, framed: true },
+  'internal/error.html': { framed: true },
+  'internal/settings.html': { framed: true },
+});
+
 /* Directories served as plain static files, never as pages. */
 const STATIC_DIRS = /^(?:assets|scramjet)\//;
 
@@ -72,10 +97,10 @@ function markTestMode(html) {
   return html.replace(/<html\b([^>]*)>/i, (_m, attrs) => `<html${attrs} data-yoroxy-test="1">`);
 }
 
-/* Start-up self-check: the finished policy must list every script of the page. */
+/* Start-up self-check: the finished policies must list every script. */
 function assertCspCoversScripts(rel, page) {
   for (const hash of scriptHashesIn(page.html)) {
-    if (!page.csp.includes(`'${hash}'`)) {
+    if (!page.csp.includes(`'${hash}'`) || !page.metaCsp.includes(`'${hash}'`)) {
       throw new Error(`${rel}: a script is missing from the page's Content-Security-Policy`);
     }
   }
@@ -83,7 +108,10 @@ function assertCspCoversScripts(rel, page) {
 
 /**
  * Reads every page under publicDir. Returns
- *   { pages: Map<relPath, { html, csp, hashes }>, routes: Map<urlPath, relPath> }
+ *   { pages: Map<relPath, { html, csp, metaCsp, framed, hashes }>,
+ *     routes: Map<urlPath, relPath> }
+ * `csp` is the header policy, `metaCsp` the <meta> copy inside `html`,
+ * and `framed` whether this origin may embed the page.
  * `routes` maps URL paths ('/', '/container.html', '/internal/newtab.html'...)
  * to the page served there.
  */
@@ -108,8 +136,21 @@ export function buildShellPages({ publicDir, exposeTestHooks = false }) {
       if (!extra) continue; // nothing to inject if that page does not exist
       for (const h of extra.hashes) if (!all.includes(h)) all.push(h);
     }
-    const csp = buildCsp(all, { sandboxedUi: SANDBOXED_UI_PAGES.includes(rel) });
-    const finished = { html: withMetaCsp(page.html, csp), hashes: all, csp };
+    const needs = PAGE_NEEDS[rel] || {};
+    const { header, meta } = buildCsp(all, {
+      sandboxedUi: SANDBOXED_UI_PAGES.includes(rel),
+      wasm: Boolean(needs.wasm),
+      worker: Boolean(needs.worker),
+      frames: Boolean(needs.frames),
+      frameAncestors: needs.framed ? "'self'" : "'none'",
+    });
+    const finished = {
+      html: withMetaCsp(page.html, meta),
+      hashes: all,
+      csp: header,
+      metaCsp: meta,
+      framed: Boolean(needs.framed),
+    };
     assertCspCoversScripts(rel, finished);
     pages.set(rel, finished);
   }

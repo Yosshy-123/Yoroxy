@@ -23,6 +23,7 @@ import { launchBrowser, launchBrowserStrictCsp } from '../../support/browser.mjs
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { covers } from '../../support/traceability.mjs';
 import { openShell, wrapShellPage, waitForInterface } from '../../support/shell.mjs';
+import { appPages } from '../../support/pages.mjs';
 
 const FLAGS = ['__csp_fn', '__csp_timer', '__csp_inline', '__csp_onerror'];
 
@@ -61,30 +62,59 @@ describe('security: Content-Security-Policy', () => {
   });
 
   it('SEC-T7: every HTML page has the CSP and the other security headers', async () => {
-    covers('SEC-T7', ['SECURITY-HEADERS']);
+    covers('SEC-T7', ['SECURITY-HEADERS', 'SECURITY-CSP-PAGES']);
     const { appBase } = await ensureServers();
-    const paths = ['/', '/index.html', '/container.html', '/internal/newtab.html', '/internal/settings.html', '/internal/error.html'];
+    // Every page under public/ (test/support/pages.mjs walks the tree the
+    // way the server's page registry does), so a new page cannot slip in
+    // without a policy. index.html is also served at '/'.
+    const pages = appPages();
+    assert.ok(pages.some((p) => p.kind === 'controller-host'), 'controller-host.html is in the page list');
     const policies = {};
-    for (const p of paths) {
-      const res = await fetch(appBase + p);
-      assert.equal(res.status, 200, p);
-      const csp = res.headers.get('content-security-policy');
-      assert.ok(csp, `${p}: Content-Security-Policy`);
-      policies[p] = csp;
+    for (const { rel, urlPath, kind, framed } of pages) {
+      for (const p of rel === 'index.html' ? ['/', urlPath] : [urlPath]) {
+        const res = await fetch(appBase + p);
+        assert.equal(res.status, 200, p);
+        const csp = res.headers.get('content-security-policy');
+        assert.ok(csp, `${p}: Content-Security-Policy`);
+        policies[p] = csp;
 
-      const scriptSrc = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('script-src '));
-      // Hashes, plus 'wasm-unsafe-eval' for the Scramjet / libcurl
-      // WebAssembly modules. That allowance compiles wasm from bytes; it
-      // does not permit eval() or inline scripts.
-      assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+( 'wasm-unsafe-eval')?$/, `${p}: script-src must list only hashes and wasm-unsafe-eval`);
-      assert.doesNotMatch(csp, /'unsafe-eval'|unsafe-hashes|\*/, `${p}: no unsafe-eval / wildcards`);
-      assert.doesNotMatch(scriptSrc, /unsafe-inline|'self'/, `${p}: scripts are not allowed by 'self' or inline`);
-      for (const directive of ["default-src 'self'", "object-src 'none'", "base-uri 'self'", "frame-src 'self'", "worker-src 'self'", "connect-src 'self' data:"]) {
-        assert.ok(csp.includes(directive), `${p}: ${directive}`);
+        const directive = (name) =>
+          csp.split(';').map((d) => d.trim()).find((d) => d === name || d.startsWith(name + ' '));
+        const scriptSrc = directive('script-src');
+        assert.ok(scriptSrc, `${p}: script-src`);
+        // Hashes only. 'wasm-unsafe-eval' compiles WebAssembly from bytes
+        // (it does not permit eval() or inline scripts) and belongs to the
+        // controller host alone: it is the only page that runs the
+        // Scramjet core and the libcurl transport.
+        if (kind === 'controller-host') {
+          assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+ 'wasm-unsafe-eval'$/, `${p}: hashes plus wasm-unsafe-eval`);
+          assert.equal(directive('connect-src'), "connect-src 'self' data:", `${p}: the transport fetches its wasm from a data: URL`);
+        } else {
+          assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+$/, `${p}: script-src lists hashes only`);
+          assert.ok(!csp.includes('wasm-unsafe-eval'), `${p}: no wasm allowance on a page that compiles no wasm`);
+          if (kind === 'sandboxed-ui') {
+            assert.equal(directive('connect-src'), "connect-src 'none'", `${p}: the interface has no network`);
+          } else {
+            assert.equal(directive('connect-src'), "connect-src 'self'", `${p}: no data: connect-src outside the controller host`);
+          }
+        }
+        assert.doesNotMatch(csp, /'unsafe-eval'|unsafe-hashes|\*/, `${p}: no unsafe-eval / wildcards`);
+        assert.doesNotMatch(scriptSrc, /unsafe-inline|'self'/, `${p}: scripts are not allowed by 'self' or inline`);
+        assert.ok(csp.includes("object-src 'none'"), `${p}: object-src 'none'`);
+        assert.equal(
+          directive('frame-ancestors'),
+          framed ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
+          `${p}: only the shell may frame its own pages; the launcher and shell may not be framed at all`
+        );
+        if (kind !== 'sandboxed-ui') {
+          for (const d of ["default-src 'self'", "base-uri 'self'"]) {
+            assert.ok(csp.includes(d), `${p}: ${d}`);
+          }
+        }
+        assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
+        assert.equal(res.headers.get('referrer-policy'), 'no-referrer', p);
+        assert.match(res.headers.get('cache-control'), /no-cache/, p);
       }
-      assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
-      assert.equal(res.headers.get('referrer-policy'), 'no-referrer', p);
-      assert.match(res.headers.get('cache-control'), /no-cache/, p);
     }
 
     // The launcher's policy must also admit the shell it injects (see INJECTED_PAGES).

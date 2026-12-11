@@ -1,7 +1,8 @@
 /*
  * R-SEC-01  Static files come from /assets and /scramjet only (plus /sw.js).
  * R-SEC-02  No page needs 'unsafe-inline' styles, and none carries inline
- *           style markup; the header and the <meta> policy are the same.
+ *           style markup; the <meta> policy is the header policy without
+ *           frame-ancestors (which a <meta> policy cannot carry).
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -48,7 +49,7 @@ function makeSite() {
   put('assets/.hidden', 'TOP-SECRET');
   put('scramjet/b.js', 'var b = 2;');
   put('scramjet/sw.js', 'var sw = 3;');
-  put('uv/c.js', 'TOP-SECRET');
+  put('other/c.js', 'TOP-SECRET');
   return { dir, put };
 }
 
@@ -58,7 +59,7 @@ describe('static files', () => {
     const site = makeSite();
     const app = await listen(site.dir);
     try {
-      for (const p of ['/secret.txt', '/.env', '/private/data.json', '/assets/.hidden', '/assets/', '/scramjet/', '/uv/c.js', '/wisp/', '/bare/']) {
+      for (const p of ['/secret.txt', '/.env', '/private/data.json', '/assets/.hidden', '/assets/', '/scramjet/', '/other/c.js', '/wisp/', '/bare/']) {
         const res = await rawGet(app.port, p);
         assert.equal(res.status, 404, `${p} must be 404`);
         assert.ok(!res.body.includes('TOP-SECRET'), p);
@@ -93,7 +94,7 @@ describe('static files', () => {
     }
   });
 
-  it('R-SEC-02: no page allows inline styles, and the header policy equals the <meta> policy', async () => {
+  it('R-SEC-02: no page allows inline styles; the <meta> policy is the header policy minus frame-ancestors', async () => {
     covers('R-SEC-02', ['REFACTOR-CSP-STYLE']);
     const app = await listen(realPublic);
     try {
@@ -111,10 +112,16 @@ describe('static files', () => {
         assert.equal(res.status, 200, p);
         const header = res.headers['content-security-policy'];
         const meta = res.body.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
-        assert.equal(meta, header, `${p}: header and meta policy are the same`);
+        assert.match(header, /(?:^|; )frame-ancestors ('self'|'none')(?:;|$)/, `${p}: the header policy restricts who may frame the page`);
+        assert.doesNotMatch(meta, /frame-ancestors/, `${p}: frame-ancestors is ignored in a <meta> policy, so it is not repeated there`);
+        const headerWithoutFrameAncestors = header
+          .split(';')
+          .map((d) => d.trim())
+          .filter((d) => !d.startsWith('frame-ancestors'))
+          .join('; ');
+        assert.equal(meta, headerWithoutFrameAncestors, `${p}: apart from frame-ancestors, header and meta policy are the same`);
         assert.doesNotMatch(header, /unsafe-inline/, p);
         assert.match(header, /style-src 'self'(?:;|$)/, p);
-        assert.doesNotMatch(meta, /frame-ancestors/, `${p}: frame-ancestors is ignored in a <meta> policy`);
         assert.doesNotMatch(res.body, /<style\b|\sstyle\s*=/i, `${p}: no inline style markup`);
       }
     } finally {

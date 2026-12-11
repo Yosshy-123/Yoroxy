@@ -21,7 +21,12 @@
   function installShortcuts(deps) {
     document.addEventListener('keydown', function (ev) {
       if (ev.key === 'Escape') {
-        deps.closeDrawer();
+        /* While the address bar is being edited, Escape belongs to it
+         * (revert); it must not also close the drawer. */
+        var target = ev.target;
+        var editing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+        if (!editing) deps.closeDrawer();
         return;
       }
       if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;

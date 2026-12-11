@@ -1,17 +1,15 @@
 /*
  * Pixel-level screenshot regression checks, built on pixelmatch.
  *
- * On first run for a given name, no baseline exists yet: the screenshot is
- * saved as the new baseline and the check passes (bootstrap mode) — this
- * mirrors how most visual-regression tools behave, and avoids failing a
- * fresh checkout that has never captured baselines before. Every run after
- * that compares against the stored baseline and fails if more than
- * `maxDiffRatio` of pixels differ.
+ * A name with no baseline yet bootstraps: the screenshot is saved as the
+ * baseline and the check passes. A name with a baseline compares against
+ * it and fails if more than `maxDiffRatio` of pixels differ, writing the
+ * actual screenshot and a diff image under test/reports/visual-diffs/.
  *
- * Baselines live under test/visual/baselines/<name>.png and are meant to be
- * committed; a deliberate visual change should be reviewed and the
- * baseline updated (delete the old PNG and re-run once) rather than the
- * threshold being loosened.
+ * Baselines live under test/visual/baselines/<name>.png and are committed.
+ * Updating one is a deliberate, reviewed step: delete that baseline PNG,
+ * re-run the visual spec once to recapture it, and review the new image
+ * before committing — the threshold is not loosened to absorb a change.
  */
 import fs from 'node:fs';
 import path from 'node:path';

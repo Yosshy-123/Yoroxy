@@ -1,6 +1,6 @@
 /*
- * Tab reordering by drag & drop (FR-TAB-12). Previously untested despite
- * tab-ui.js implementing full HTML5 drag/drop handling.
+ * Tab reordering by drag & drop (FR-TAB-12): the HTML5 drag/drop handling
+ * in tab-ui.js, its drop-target marks, and the resulting tab order.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';

@@ -22,8 +22,8 @@ const state = (h) => [h.canGoBack(), h.canGoForward()];
 const url = (step) => (step ? step.url : null);
 
 describe('tab history', () => {
-  it('T-06u: starts empty and records navigations', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u1: starts empty and records navigations', () => {
+    covers('T-06u1', ['FR-URL-05']);
     const h = newHistory();
     assert.deepEqual(state(h), [false, false]);
     assert.equal(url(h.beginTraversal(-1)), null);
@@ -33,8 +33,8 @@ describe('tab history', () => {
     assert.deepEqual(state(h), [true, false]);
   });
 
-  it('T-06u: ignores an empty URL and the URL it is already at (reload)', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u2: ignores an empty URL and the URL it is already at (reload)', () => {
+    covers('T-06u2', ['FR-URL-05']);
     const h = newHistory();
     h.observe('a');
     h.observe('');
@@ -42,8 +42,8 @@ describe('tab history', () => {
     assert.deepEqual(state(h), [false, false]);
   });
 
-  it('T-06u: back / forward move through entries and report the target URL', () => {
-    covers('T-06u', ['FR-URL-05', 'FR-URL-06']);
+  it('T-06u3: back / forward move through entries and report the target URL', () => {
+    covers('T-06u3', ['FR-URL-05', 'FR-URL-06']);
     const h = newHistory();
     ['a', 'b', 'c'].forEach((u) => h.observe(u));
     assert.equal(url(h.beginTraversal(-1)), 'b');
@@ -59,8 +59,8 @@ describe('tab history', () => {
     assert.deepEqual(state(h), [true, false]);
   });
 
-  it('T-06u: a traversal that redirects replaces the entry instead of adding one', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u4: a traversal that redirects replaces the entry instead of adding one', () => {
+    covers('T-06u4', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b'].forEach((u) => h.observe(u));
     assert.equal(url(h.beginTraversal(-1)), 'a');
@@ -69,8 +69,8 @@ describe('tab history', () => {
     assert.equal(url(h.beginTraversal(1)), 'b');
   });
 
-  it('T-06u: a new navigation after going back drops the forward entries', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u5: a new navigation after going back drops the forward entries', () => {
+    covers('T-06u5', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b', 'c'].forEach((u) => h.observe(u));
     h.beginTraversal(-1);
@@ -80,16 +80,16 @@ describe('tab history', () => {
     assert.equal(url(h.beginTraversal(-1)), 'b');
   });
 
-  it('T-06u: returning to an earlier URL by navigating is a new entry, not a back step', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u6: returning to an earlier URL by navigating is a new entry, not a back step', () => {
+    covers('T-06u6', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b', 'a'].forEach((u) => h.observe(u));
     assert.deepEqual(state(h), [true, false]);
     assert.equal(url(h.beginTraversal(-1)), 'b');
   });
 
-  it('T-06u: repeated traversal requests before the load settles compose', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u7: repeated traversal requests before the load settles compose', () => {
+    covers('T-06u7', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b', 'c', 'd'].forEach((u) => h.observe(u));
     assert.equal(url(h.beginTraversal(-1)), 'c');
@@ -103,8 +103,8 @@ describe('tab history', () => {
     assert.equal(url(h.beginTraversal(1)), 'b');
   });
 
-  it('T-06u: Back availability follows the position, not the loading state', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u8: Back availability follows the position, not the loading state', () => {
+    covers('T-06u8', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b'].forEach((u) => h.observe(u));
     h.beginTraversal(-1);
@@ -113,8 +113,8 @@ describe('tab history', () => {
     assert.deepEqual(state(h), [true, false]);
   });
 
-  it('T-06u: a step reports its distance from the committed entry', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u9: a step reports its distance from the committed entry', () => {
+    covers('T-06u9', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b', 'c'].forEach((u) => h.observe(u));
     assert.equal(h.beginTraversal(-2).delta, -2);
@@ -123,8 +123,8 @@ describe('tab history', () => {
     assert.equal(h.beginTraversal(-1).delta, -2); // second step while the first is in flight
   });
 
-  it('T-06u: entries made without a page load share a document; a step between them is same-document', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u10: entries made without a page load share a document; a step between them is same-document', () => {
+    covers('T-06u10', ['FR-URL-05']);
     const h = newHistory();
     h.observe('/spa');
     h.observe('/spa/one', { sameDocument: true, key: 'k1' });
@@ -140,8 +140,8 @@ describe('tab history', () => {
     assert.equal(h.beginTraversal(-2).sameDocument, false);
   });
 
-  it('T-06u: a second step while one is in flight is never a native same-document step', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u11: a second step while one is in flight is never a native same-document step', () => {
+    covers('T-06u11', ['FR-URL-05']);
     const h = newHistory();
     h.observe('/spa');
     h.observe('/spa/one', { sameDocument: true });
@@ -150,8 +150,8 @@ describe('tab history', () => {
     assert.equal(h.beginTraversal(-1).sameDocument, false);
   });
 
-  it('T-06u: a replacement rewrites the current entry, a reload changes nothing', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u12: a replacement rewrites the current entry, a reload changes nothing', () => {
+    covers('T-06u12', ['FR-URL-05']);
     const h = newHistory();
     h.observe('a');
     h.observe('b');
@@ -165,8 +165,8 @@ describe('tab history', () => {
     assert.deepEqual(state(h), [true, false]);
   });
 
-  it('T-06u: a move made by someone else (page history.back, the browser) moves the position', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u13: a move made by someone else (page history.back, the browser) moves the position', () => {
+    covers('T-06u13', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b', 'c'].forEach((u) => h.observe(u));
     h.observe('b', { type: 'traverse' }); // not through beginTraversal
@@ -179,8 +179,8 @@ describe('tab history', () => {
     assert.deepEqual(state(h), [true, false]);
   });
 
-  it('T-06u: a traverse that matches no entry is a new entry', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u14: a traverse that matches no entry is a new entry', () => {
+    covers('T-06u14', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b'].forEach((u) => h.observe(u));
     h.observe('zzz', { type: 'traverse' });
@@ -188,8 +188,8 @@ describe('tab history', () => {
     assert.equal(url(h.beginTraversal(-1)), 'b');
   });
 
-  it('T-06u: the same URL twice in a stack stays two distinct entries', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u15: the same URL twice in a stack stays two distinct entries', () => {
+    covers('T-06u15', ['FR-URL-05']);
     const h = newHistory();
     h.observe('a');
     h.observe('b');
@@ -202,8 +202,8 @@ describe('tab history', () => {
     assert.deepEqual(state(h), [false, true], 'the first "a" is a different entry from the last one');
   });
 
-  it('T-06u: a snapshot starts a new history at the same position (duplicate tab)', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u16: a snapshot starts a new history at the same position (duplicate tab)', () => {
+    covers('T-06u16', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b', 'c'].forEach((u) => h.observe(u));
     h.beginTraversal(-1);
@@ -216,8 +216,8 @@ describe('tab history', () => {
     copy.observe('b'); // loading the duplicate's current URL is not a new entry
   });
 
-  it('T-06u: a cancelled traversal leaves the position unchanged', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u17: a cancelled traversal leaves the position unchanged', () => {
+    covers('T-06u17', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b'].forEach((u) => h.observe(u));
     assert.equal(url(h.beginTraversal(-1)), 'a');
@@ -227,8 +227,8 @@ describe('tab history', () => {
     assert.equal(url(h.beginTraversal(-1)), 'b');
   });
 
-  it('T-06u: cannot go past either end', () => {
-    covers('T-06u', ['FR-URL-05']);
+  it('T-06u18: cannot go past either end', () => {
+    covers('T-06u18', ['FR-URL-05']);
     const h = newHistory();
     ['a', 'b'].forEach((u) => h.observe(u));
     assert.equal(url(h.beginTraversal(1)), null);

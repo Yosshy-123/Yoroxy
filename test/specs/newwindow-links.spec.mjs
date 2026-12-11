@@ -169,8 +169,8 @@ describe('new-window: links', () => {
         assert.ok(tabs[1].active);
         assert.equal(tabs[1].name, 'foo');
 
-        // T-72: close the named tab, then click again — must open a *new*
-        // tab, not resurrect/misuse the old (now-gone) mapping.
+        // T-72: close the named tab, then click again — a *new* tab must
+        // open; the name mapping of a closed tab is not reused.
         await page.click('.tab:nth-child(2) .tab-close');
         await waitForTabCount(page, 1);
         frame = await activeFrame(page);

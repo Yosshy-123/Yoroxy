@@ -143,7 +143,11 @@
   var channel = Y.uiChannel.createContainerEnd({
     frame: uiFrame,
     handlers: {
-      'ui:ready': function () { sendLayout(); sendTabs('ui:active'); },
+      'ui:ready': function () {
+        Y.tabView.resetFavicons(tabs.getTabs());
+        sendLayout();
+        sendTabs('ui:active');
+      },
       'ui:geometry': applyGeometry,
       'ui:new': newTab,
       'ui:activate': function (m) { if (tabs.find(m.id)) tabs.activate(m.id); },
@@ -226,7 +230,18 @@
     return { kind: 'internal', name: 'newtab' };
   }
 
+  /* If the interface never reports geometry (it failed to load), start with
+   * the content area filling the window rather than staying blank; a later
+   * real report still repositions everything. */
+  var geometryTimer = setTimeout(function () {
+    if (!firstGeometry) return;
+    applyGeometry({
+      content: { x: 0, y: 0, w: global.innerWidth || 0, h: global.innerHeight || 0 },
+      modal: false
+    });
+  }, 3000);
   new Promise(function (resolve) { firstGeometry = resolve; }).then(function () {
+    clearTimeout(geometryTimer);
     var target = initialTarget();
     tabs.createTab({ target: target, active: true, origin: 'user' });
     if (target.kind === 'internal') focusAddress();

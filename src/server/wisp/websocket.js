@@ -1,141 +1,145 @@
-//async websocket wrapper for both node and the browser
+// Async wrapper around one server-side WebSocket, plus the FIFO queue the
+// stream tasks read from.
+//
+// Yoroxy patch: the send buffer is capped in bytes (a slow client pauses
+// the upstream socket instead of growing memory), send() returns as soon
+// as the socket is no longer open instead of polling a dead socket
+// forever, and the queue is a head-index FIFO with byte accounting.
 
-import * as compat from "./compat.js";
+import { randomUUID } from "node:crypto";
 import { WispPacket } from "./packet.js";
 
 export function get_conn_id() {
-  return compat.crypto.randomUUID().split("-")[0];
+  return randomUUID().split("-")[0];
 }
 
-//an async websocket wrapper
+// Pause sending while more than this is queued in the WebSocket; resume
+// once it drains to half. One shell's traffic is far below this; the cap
+// exists so a client that stops reading cannot make the server buffer an
+// unbounded download.
+const SEND_BUFFER_LIMIT = 2 * 1024 * 1024;
+
+// Inbound frames buffered while the run loop is busy. The loop only routes
+// packets, so a queue anywhere near this size is a misbehaving client.
+const RECV_QUEUE_LIMIT_BYTES = 16 * 1024 * 1024;
+
 export class AsyncWebSocket {
-  send_buffer_size = 32*1024*1024;
-  
   constructor(ws) {
     this.ws = ws;
-    this.connected = false;
-    this.data_queue = new AsyncQueue(1);
+    this.closed = false;
+    this.data_queue = new AsyncQueue();
     this.ws.binaryType = "arraybuffer";
+    this.ws.on("message", (data) => {
+      if (this.data_queue.bytes + data.byteLength > RECV_QUEUE_LIMIT_BYTES) {
+        this.terminate();
+        return;
+      }
+      this.data_queue.put(data);
+    });
+    this.ws.on("close", () => {
+      this.closed = true;
+      this.data_queue.close();
+    });
+    // An error event with no listener would end the process; the close
+    // event that follows carries everything the cleanup needs.
+    this.ws.on("error", () => {});
   }
 
-  async connect() {
-    await new Promise((resolve, reject) => {
-      this.ws.onopen = () => {
-        this.connected = true;
-        resolve();
-      }
-      this.ws.onmessage = (event) => {
-        this.data_queue.put(event.data);
-      }
-      this.ws.onclose = () => {
-        if (!this.connected) reject();
-        else this.data_queue.close();
-      }
-      //an error event with no listener (e.g. an invalid frame) would end the process
-      this.ws.onerror = () => {};
-      if (this.ws.readyState === this.ws.OPEN) {
-        this.connected = true;
-        resolve();
-      }
-    });
+  get is_open() {
+    return !this.closed && this.ws.readyState === this.ws.OPEN;
   }
 
   async recv() {
-    return await this.data_queue.get();
+    return this.data_queue.get();
   }
 
+  // Resolves true once the frame is handed to the socket and the send
+  // buffer is back under the limit; false when the socket is gone.
   async send(data) {
-    if (data instanceof WispPacket) {
-      data = data.serialize().bytes
-    }
-
+    if (data instanceof WispPacket) data = data.serialize();
+    if (!this.is_open) return false;
     this.ws.send(data);
-    if (this.ws.bufferedAmount <= this.send_buffer_size) {
-      return;
+    while (this.is_open && this.ws.bufferedAmount > SEND_BUFFER_LIMIT / 2) {
+      // Above the limit the caller (an upstream socket task) stays parked
+      // here, which is what stops it reading more from the destination.
+      if (this.ws.bufferedAmount <= SEND_BUFFER_LIMIT) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
     }
+    return this.is_open;
+  }
 
-    //if the send buffer is too full, throttle the upload
-    while (true) {
-      if (this.ws.bufferedAmount <= this.send_buffer_size / 2) {
-        break;
-      }
-      await new Promise((resolve) => {setTimeout(resolve, 10)});
-    }
+  ping() {
+    if (this.is_open) this.ws.ping();
+  }
+
+  on_pong(callback) {
+    this.ws.on("pong", callback);
   }
 
   close(code, reason) {
-    this.ws.close(code, reason);
+    this.closed = true;
     this.data_queue.close();
+    if (this.ws.readyState === this.ws.OPEN || this.ws.readyState === this.ws.CONNECTING) {
+      this.ws.close(code, reason);
+    }
   }
 
-  get buffered_amount() {
-    return this.ws.bufferedAmount;
+  terminate() {
+    this.closed = true;
+    this.data_queue.close();
+    this.ws.terminate();
   }
 }
 
-//an async fifo queue
+// An async FIFO queue. Items are Buffers / Uint8Arrays / ArrayBuffers;
+// `bytes` tracks their total size for backpressure decisions. close()
+// lets readers drain what is already queued, then get() resolves
+// undefined. Puts after close are dropped.
 export class AsyncQueue {
-  constructor(max_size) {
-    this.max_size = max_size;
+  constructor() {
+    this.items = [];
+    this.head = 0;
+    this.bytes = 0;
     this.closed = false;
-    this.queue = [];
-    this.put_callbacks = [];
     this.get_callbacks = [];
   }
 
-  put_now(data) {
-    if (this.closed) {
-      return;
-    }
-    this.queue.push(data);
-    this.get_callbacks.shift()?.();
+  get size() {
+    return this.items.length - this.head;
   }
 
-  async put(data) {
-    if (this.size < this.max_size) {
-      this.put_now(data);
-      return;
-    }
-
-    //wait until there is a place to put the item
-    await new Promise((resolve) => {
-      this.put_callbacks.push(resolve);
-    });
-    this.put_now(data);
+  put(data) {
+    if (this.closed) return false;
+    this.items.push(data);
+    this.bytes += data.byteLength ?? data.length ?? 0;
+    this.get_callbacks.shift()?.();
+    return true;
   }
 
   get_now() {
-    this.put_callbacks.shift()?.();
-    return this.queue.shift();
+    if (this.size === 0) return undefined;
+    const data = this.items[this.head];
+    this.items[this.head] = undefined;
+    this.head += 1;
+    this.bytes -= data.byteLength ?? data.length ?? 0;
+    if (this.head >= 1024 && this.head * 2 >= this.items.length) {
+      this.items = this.items.slice(this.head);
+      this.head = 0;
+    }
+    return data;
   }
 
   async get() {
-    if (this.closed) {
-      return;
+    while (this.size === 0) {
+      if (this.closed) return undefined;
+      await new Promise((resolve) => this.get_callbacks.push(resolve));
     }
-    if (this.size > 0) {
-      return this.get_now();
-    }
-
-    //wait until there is an item available in the queue
-    await new Promise((resolve) => {
-      this.get_callbacks.push(resolve);
-    });
     return this.get_now();
   }
 
   close() {
-    this.queue = [];
     this.closed = true;
     let callback;
-    //resolve all pending operations
-    while (callback = this.get_callbacks.shift())
-      callback();
-    while (callback = this.put_callbacks.shift())
-      callback();
-  }
-
-  get size() {
-    return this.queue.length;
+    while ((callback = this.get_callbacks.shift())) callback();
   }
 }

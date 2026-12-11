@@ -56,7 +56,7 @@ describe('launcher (index.html)', () => {
   });
 
   it('L-03: a blocked pop-up shows an in-page notice and a retry button, never alert()', async () => {
-    covers('L-03', ['LAUNCHER-POPUP-BLOCKED']);
+    covers('L-03', ['LAUNCHER-POPUP-BLOCKED', 'LAUNCHER-NO-MANUAL-LINK']);
     const { appBase } = await ensureServers();
     const browser = await launchBrowser(BROWSER_OPTIONS);
     try {

@@ -1,252 +1,216 @@
+// DNS resolution and the upstream TCP socket.
+//
+// Yoroxy patch: lookup returns every answer (all: true) so the caller can
+// filter them through the SSRF guard and fall back across addresses;
+// identical lookups coalesce, resolver concurrency is bounded, and the
+// cache is keyed by the normalized hostname. The socket connects with a
+// deadline, keeps the connection alive, and pauses when its receive
+// queue holds too much.
+
+import dns from "node:dns/promises";
+import net from "node:net";
 import * as logging from "../logging.js";
 import { AsyncQueue } from "../websocket.js";
 import { options } from "./options.js";
-import { net, dgram, dns } from "../compat.js";
 
-//wrappers for node networking apis
-//in the browser these can be redefined to allow for custom transports
+const MAX_CONCURRENT_LOOKUPS = 32;
+const CONNECT_TIMEOUT_MS = 10_000;
+const KEEP_ALIVE_MS = 30_000;
+// Pause reading from the destination while this much is queued for the
+// client; resume at half. The WebSocket send cap parks the consumer
+// first, so this bounds what a slow client can make the server hold.
+const RECV_QUEUE_LIMIT_BYTES = 1024 * 1024;
 
-export const is_node = (typeof process !== "undefined");
+const dns_cache = new Map(); // normalized hostname -> { time, addresses } | { time, error }
+const dns_inflight = new Map(); // normalized hostname -> Promise<string[]>
+let lookups_running = 0;
+const lookup_waiters = [];
 
-const dns_cache = new Map();
-let dns_servers = null;
-let resolver = null;
+export function normalize_hostname(hostname) {
+  const name = String(hostname).trim().toLowerCase();
+  return name.endsWith(".") ? name.slice(0, -1) : name;
+}
 
-export function assert_on_node() {
-  if (!is_node) {
-    throw new Error("not running on node.js");
+function acquire_lookup_slot() {
+  if (lookups_running < MAX_CONCURRENT_LOOKUPS) {
+    lookups_running += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => lookup_waiters.push(resolve));
+}
+
+function release_lookup_slot() {
+  const next = lookup_waiters.shift();
+  if (next) next(); // the slot passes straight to the waiter
+  else lookups_running -= 1;
+}
+
+// Entries are inserted in time order, so expired ones sit at the front;
+// sweeping stops at the first fresh entry. An entry read after its TTL
+// is still caught by the per-access check in lookup_ip.
+function sweep_dns_cache(now) {
+  const ttl_ms = options.dns_ttl * 1000;
+  for (const [key, entry] of dns_cache) {
+    if (now - entry.time <= ttl_ms) break;
+    dns_cache.delete(key);
   }
 }
 
-//wrapper for node resolver methods
-//resolve4 and resolve6 need to be wrapped to work around a nodejs bug
-function resolve4(hostname) {
-  return resolver.resolve4(hostname);
-}
-function resolve6(hostname) {
-  return resolver.resolve6(hostname);
-}
-async function resolve_with_fallback(resolve_first, resolve_after, hostname) {
-  let result; 
-  try {
-    result = (await resolve_first(hostname))[0];
-    if (result == null)
-      throw Error("address not resolved");
-  }
-  catch {
-    result = (await resolve_after(hostname))[0];
-    if (result == null)
-      throw Error("address not resolved");
-  }
-  return result;
-}  
-
-//a wrapper for the actual dns lookup
 async function perform_lookup(hostname) {
-  //resolve using system dns
-  if (options.dns_method === "lookup") {
-    let result = await dns.lookup(hostname, {order: options.dns_result_order}); 
-    return result.address;
-  }
-
-  //resolve using dns.resolve4 / dns.resolve6, which bypasses the system dns
-  else if (options.dns_method === "resolve") {
-    //we need to make a new resolver at first run because setServers doesn't work otherwise
-    if (!resolver) resolver = new dns.Resolver();
-
-    //set custom dns servers if needed
-    if (options.dns_servers !== dns_servers) {
-      logging.debug("Setting custom DNS servers to: " + options.dns_servers.join(", "));
-      resolver.setServers(options.dns_servers);
-      dns_servers = options.dns_servers;
-    }
-
-    if (options.dns_result_order === "verbatim" || options.dns_result_order === "ipv6first") 
-      return await resolve_with_fallback(resolve6, resolve4, hostname);
-    else if (options.dns_result_order === "ipv4first")
-      return await resolve_with_fallback(resolve4, resolve6, hostname);
-    else
-      throw new Error("Invalid result order. options.dns_result_order must be either 'ipv6first', 'ipv4first', or 'verbatim'.");
-  }
-
-  //use a custom function for dns resolution
-  else if (typeof options.dns_method === "function") {
-    return await options.dns_method(hostname);
-  }
-
-  throw new Error("Invalid DNS method. options.dns_method must either be 'lookup' or 'resolve'.");
-}
-
-//perform a dns lookup and use the cache
-export async function lookup_ip(hostname) {
-  if (!is_node) { //we cannot do the dns lookup on the browser
-    return hostname;
-  }
-
-  let ip_level = net.isIP(hostname);
-  if (ip_level === 4 || ip_level === 6) {
-    return hostname; //hostname is already an ip address
-  }
-
-  //remove stale entries from the cache
-  let now = Date.now();
-  for (let [entry_hostname, cache_entry] of dns_cache) {
-    let ttl = now - cache_entry.time;
-    if (ttl > options.dns_ttl * 1000) {
-      dns_cache.delete(entry_hostname);
-    }
-  }
-
-  //look in the cache first before using the system resolver
-  let cache_entry = dns_cache.get(hostname);
-  if (cache_entry) {
-    if (cache_entry.error) 
-      throw cache_entry.error
-    return cache_entry.address;
-  }
-
-  //evict oldest entry if cache is full
-  if (dns_cache.size >= options.dns_cache_size) 
-    dns_cache.delete(dns_cache.keys().next().value);
-
-  //try to perform the actual dns lookup and store the result
-  let address;
+  await acquire_lookup_slot();
   try {
-    address = await perform_lookup(hostname);
-    logging.debug(`Domain resolved: ${hostname} -> ${address}`);
-    dns_cache.set(hostname, {time: Date.now(), address: address});
+    const answers = await dns.lookup(hostname, { all: true, order: "verbatim" });
+    const addresses = [...new Set(answers.map((answer) => answer.address))];
+    if (addresses.length === 0) throw new Error("address not resolved");
+    return addresses;
+  } finally {
+    release_lookup_slot();
   }
-  catch (e) {
-    dns_cache.set(hostname, {time: Date.now(), error: e});
-    throw e;
-  }
-
-  return address;
 }
 
-//async tcp and udp socket wrappers
+// Every address the hostname resolves to, in resolver order. A literal IP
+// answers itself. Throws when resolution fails (the failure is cached
+// for the same TTL as an answer).
+export async function lookup_ip(hostname) {
+  if (net.isIP(hostname)) return [hostname];
+  const key = normalize_hostname(hostname);
+  const now = Date.now();
+  const cached = dns_cache.get(key);
+  if (cached && now - cached.time <= options.dns_ttl * 1000) {
+    if (cached.error) throw cached.error;
+    return cached.addresses;
+  }
+  if (cached) dns_cache.delete(key);
+
+  let inflight = dns_inflight.get(key);
+  if (!inflight) {
+    inflight = (async () => {
+      try {
+        const addresses = await perform_lookup(key);
+        logging.debug(`Domain resolved: ${key} -> ${addresses.join(", ")}`);
+        store_dns(key, { time: Date.now(), addresses });
+        return addresses;
+      } catch (error) {
+        store_dns(key, { time: Date.now(), error });
+        throw error;
+      } finally {
+        dns_inflight.delete(key);
+      }
+    })();
+    dns_inflight.set(key, inflight);
+  }
+  return inflight;
+}
+
+function store_dns(key, entry) {
+  sweep_dns_cache(entry.time);
+  if (!dns_cache.has(key)) {
+    while (dns_cache.size >= options.dns_cache_size) {
+      dns_cache.delete(dns_cache.keys().next().value);
+    }
+  }
+  dns_cache.set(key, entry);
+}
+
 export class NodeTCPSocket {
   constructor(hostname, port) {
-    assert_on_node();
     this.hostname = hostname;
     this.port = port;
-    this.recv_buffer_size = 128;
-
     this.socket = null;
-    this.paused = false;
     this.connected = false;
-    this.data_queue = new AsyncQueue(this.recv_buffer_size);
+    this.destroyed = false;
+    this.data_queue = new AsyncQueue();
   }
 
-  async connect(ip_override = null) {
-    let ip = ip_override ?? await lookup_ip(this.hostname);
-    await new Promise((resolve, reject) => {
-      this.socket = new net.Socket();
-      this.socket.setNoDelay(true);
-      this.socket.on("connect", () => {
+  // Tries each address in order until one connects. The addresses are
+  // already filtered by the SSRF guard; the hostname is never dialed
+  // directly, so DNS cannot answer differently between check and dial.
+  async connect(addresses) {
+    let last_error = null;
+    for (const address of addresses) {
+      if (this.destroyed) throw new Error("stream closed while connecting");
+      try {
+        await this.connect_one(address);
+        return;
+      } catch (error) {
+        last_error = error;
+      }
+    }
+    throw last_error ?? new Error("address not resolved");
+  }
+
+  connect_one(address) {
+    return new Promise((resolve, reject) => {
+      const socket = new net.Socket();
+      this.socket = socket;
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, KEEP_ALIVE_MS);
+      const timer = setTimeout(() => {
+        socket.destroy(new Error(`connect to ${this.hostname} timed out`));
+      }, CONNECT_TIMEOUT_MS);
+      timer.unref();
+      socket.once("connect", () => {
+        clearTimeout(timer);
         this.connected = true;
         resolve();
       });
-      this.socket.on("data", (data) => {
+      socket.on("data", (data) => {
         this.data_queue.put(data);
+        if (this.data_queue.bytes >= RECV_QUEUE_LIMIT_BYTES) socket.pause();
       });
-      this.socket.on("close", (error) => {
-        if (error && !this.connected) reject();
-        else this.data_queue.close();
-        this.socket = null;
+      socket.on("error", (error) => {
+        clearTimeout(timer);
+        if (!this.connected) reject(error);
+        else logging.warn(`tcp stream to ${this.hostname} ended with error - ${error.message}`);
       });
-      this.socket.on("error", (error) => {
-        logging.warn(`tcp stream to ${this.hostname} ended with error - ${error}`);
+      socket.on("close", () => {
+        clearTimeout(timer);
+        const was_connected = this.connected;
+        if (this.socket === socket) this.socket = null;
+        this.connected = false;
+        // A failed attempt leaves the queue open for the next address.
+        if (was_connected || this.destroyed) this.data_queue.close();
+        if (!was_connected) reject(new Error(`connect to ${this.hostname} closed`));
       });
-      this.socket.on("end", () => {
-        if (!this.socket) return;
-        this.socket.destroy();
-        this.socket = null;
-      });
-      this.socket.connect({
-        host: ip,
-        port: this.port
-      });
+      socket.connect({ host: address, port: this.port });
     });
   }
 
   async recv() {
-    return await this.data_queue.get();
-  }
-
-  async send(data) {
-    await new Promise((resolve) => {
-      this.socket.write(data, resolve);
-    });
-  }
-
-  async close() {
-    if (!this.socket) return;
-    this.socket.end();
-    this.socket = null;
-  }
-
-  pause() {
-    if (this.data_queue.size >= this.data_queue.max_size) {
-      this.socket.pause();
-      this.paused = true;
-    }
-  }
-  resume() {
-    if (!this.socket) return;
-    if (this.paused) {
+    const data = await this.data_queue.get();
+    if (this.socket && this.data_queue.bytes < RECV_QUEUE_LIMIT_BYTES / 2) {
       this.socket.resume();
-      this.paused = false;
     }
-  }
-}
-
-export class NodeUDPSocket {
-  constructor(hostname, port) {
-    assert_on_node();
-    this.hostname = hostname;
-    this.port = port;
-
-    this.connected = false;
-    this.recv_buffer_size = 128;
-    this.data_queue = new AsyncQueue(this.recv_buffer_size);
+    return data;
   }
 
-  async connect(ip_override = null) {
-    let ip = ip_override ?? await lookup_ip(this.hostname);
-    let ip_level = net.isIP(ip);
-    await new Promise((resolve, reject) => {
-      this.socket = dgram.createSocket(ip_level === 6 ? "udp6" : "udp4");
-      this.socket.on("connect", () => {
-        this.connected = true;
-        resolve();
+  // Resolves once the chunk is flushed (or the socket is gone, in which
+  // case the stream tasks observe the close through recv()).
+  async send(data) {
+    const socket = this.socket;
+    if (!socket || socket.destroyed) return;
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      socket.once("close", done);
+      socket.write(data, () => {
+        socket.removeListener("close", done);
+        done();
       });
-      this.socket.on("message", (data) => {
-        this.data_queue.put(data);
-      });
-      this.socket.on("error", () => {
-        if (!this.connected) reject();
-        this.data_queue.close();
-        this.socket = null;
-      });
-      this.socket.connect(this.port, ip);
     });
   }
 
-  async recv() {
-    return await this.data_queue.get();
+  close() {
+    this.destroyed = true;
+    this.data_queue.close();
+    if (this.socket) {
+      this.socket.destroy();
+      this.socket = null;
+    }
   }
-
-  async send(data) {
-    this.socket.send(data);
-  }
-
-  async close() {
-    if (!this.socket) return;
-    this.socket.close();
-    this.socket = null;
-  }
-
-  pause() {}
-  resume() {}
 }

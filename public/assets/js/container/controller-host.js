@@ -8,7 +8,7 @@
  * shell window (and this host inside it) is alive.
  *
  * The shell calls window.__yoroxyControllerHost same-origin:
- *   ensure(getShell): Promise<void>        register the worker, build the
+ *   ensure(): Promise<void>                register the worker, build the
  *                                          controller and transport, once
  *   navigate(iframe, url, getShell)        load a real URL into the tab
  *   ensureFrame(iframe, getShell): string  the tab frame's URL prefix,
@@ -16,6 +16,10 @@
  *                                          when the controller exists
  * getShell() returns the shell bridge object (bridge-proxy.js) for the
  * patch plugin; it is called in the shell realm.
+ *
+ * Frames are keyed by the tab's iframe element: navigating the same
+ * element again (a pooled element reused for a new tab) reuses its frame
+ * instead of creating another one.
  */
 (function (global) {
   'use strict';
@@ -34,14 +38,29 @@
     return base.href;
   }
 
+  /* Best-effort teardown of a half-built controller / transport after a
+   * failed ensure(), so a retry starts clean instead of stacking another
+   * transport (and its Wisp connection) on top of the failed one. Neither
+   * library exposes a documented close; call one if it exists. */
+  function dispose(obj) {
+    if (!obj) return;
+    ['destroy', 'disconnect', 'close'].forEach(function (name) {
+      try {
+        if (typeof obj[name] === 'function') obj[name]();
+      } catch (err) { /* ignore */ }
+    });
+  }
+
   function ensure() {
     if (controller) return Promise.resolve();
     if (ensuring) return ensuring;
+    var transport = null;
+    var created = null;
     ensuring = Y.sw.register().then(function (registration) {
       var worker = registration && (registration.active || registration.waiting || registration.installing);
       if (!worker) throw new Error('No service worker instance');
-      var transport = new global.LibcurlTransport.LibcurlClient({ wisp: wispUrl() });
-      var created = new global.$scramjetController.Controller({
+      transport = new global.LibcurlTransport.LibcurlClient({ wisp: wispUrl() });
+      created = new global.$scramjetController.Controller({
         serviceworker: worker,
         transport: transport,
         config: {
@@ -51,12 +70,15 @@
           wasmPath: '/scramjet/scramjet.wasm'
         }
       });
-      return created.wait().then(function () {
-        controller = created;
-      });
+      return created.wait();
     }).then(function () {
+      controller = created;
       ensuring = null;
     }, function (err) {
+      dispose(created);
+      dispose(transport);
+      created = null;
+      transport = null;
       ensuring = null;
       throw err;
     });

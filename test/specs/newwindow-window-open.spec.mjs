@@ -47,7 +47,7 @@ describe('new-window: window.open', () => {
   });
 
   it('T-22b: window.open() / window.open("about:blank") returns a handle for a blank tab', async () => {
-    covers('T-22', ['FR-NEW-07']);
+    covers('T-22b', ['FR-NEW-07']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-22b', page, async () => {
         const frame = await activeFrame(page);
@@ -88,7 +88,7 @@ describe('new-window: window.open', () => {
   });
 
   it('T-73: a window.open() handle can postMessage into the tab it opened', async () => {
-    covers('T-73', ['BRIDGE-POSTMESSAGE']);
+    covers('T-73', ['BRIDGE-POSTMESSAGE', 'FR-NEW-07']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-73', page, async () => {
         const opener = await activeFrame(page);
