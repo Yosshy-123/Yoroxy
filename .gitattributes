@@ -1,0 +1,3 @@
+# Visual baselines are base64 text generated from screenshots; they are
+# not hand-written source and must not count as such in language stats.
+*.png.b64 linguist-generated

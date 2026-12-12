@@ -2,7 +2,7 @@
  * The app's own HTML pages, discovered by walking public/ the same way the
  * server's page registry does: every .html file outside the static
  * directories (assets/, scramjet/) is a page, served at '/' + its path
- * relative to public/, with index.html also at '/'. Tests that must cover
+ * relative to public/. Tests that must cover
  * every page (CSP, SRI) use this list, so a new page is covered without
  * editing the tests.
  */
@@ -51,11 +51,4 @@ export function appPages() {
             ? 'sandboxed-ui'
             : 'page',
     }));
-}
-
-/** Every URL path that serves a page, including '/' for index.html. */
-export function appPagePaths() {
-  const paths = appPages().map((p) => p.urlPath);
-  if (paths.includes('/index.html')) paths.unshift('/');
-  return paths;
 }

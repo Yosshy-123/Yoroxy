@@ -13,6 +13,13 @@
  * as "null", is a different thing - a sandboxed frame's), but its own
  * URL names no origin, so this app's origin is derived from the base
  * URL the launcher sets, via document.baseURI.
+ *
+ * proxyPath(), decodeProxyPath() and the proxied branch of
+ * fromLocation() need common/url-codec.js loaded before this file;
+ * resolve(), internalPath(), stripPassword(), hostOf() and appOrigin()
+ * do not. A bundle that only resolves address-bar input (the new-tab
+ * page) therefore carries no codec, and decodeProxyPath() there
+ * answers null for a proxied path instead of decoding it.
  */
 (function (global) {
   'use strict';
@@ -223,9 +230,9 @@
    * container/container-scramjet.js). The codec is common/url-codec.js
    * over the whole URL without its fragment, and the fragment goes
    * through the same codec after the '#', exactly as Scramjet's own URL
-   * rewriting writes it (the codec leaves fragments percent-encoded, so
-   * the browser still scrolls to them). No readable part of the real
-   * URL's host, path or query appears in the proxied path.
+   * rewriting writes it: the codec keeps a fragment in its serialised
+   * form, so the browser still scrolls to it. No readable part of the
+   * real URL's host, path or query appears in the proxied path.
    */
   function proxyPath(framePrefix, url) {
     var u = new URL(url);
@@ -244,15 +251,44 @@
     return PROXY_PATH_RE;
   }
 
-  /* The real URL inside a proxied path, or null when it is not one. */
+  /*
+   * The longest encoded part, and the longest fragment, decodeProxyPath
+   * will decode. A proxied location is re-read on every poll, so the
+   * work one reading can cause is bounded; a part past the cap is not
+   * decoded at all (null, as for a malformed one) rather than decoded
+   * in part. The cap sits far past the display cap
+   * (config.MAX_BRIDGE_URL), so a merely long URL still decodes.
+   */
+  var MAX_PROXIED_PART = 64 * 1024;
+
+  /* The real URL inside a proxied path, or null when it is not one:
+   * not a proxied shape, past the length cap, malformed, or decoding
+   * to something that is not an http(s) URL. */
   function decodeProxyPath(pathname, search, hash) {
+    if (typeof pathname !== 'string' || pathname.length > MAX_PROXIED_PART ||
+        (search && search.length > MAX_PROXIED_PART) ||
+        (hash && hash.length > MAX_PROXIED_PART)) return null;
     var m = proxyPathRe().exec(pathname);
-    if (!m) return null;
+    if (!m || m[1].length > MAX_PROXIED_PART) return null;
     try {
       var decoded = Y.urlCodec.decode(m[1]);
+      /* What the codec hands back must be the http(s) URL a proxied
+       * path carries. A fragment-shaped or otherwise non-URL decoding
+       * is not a real URL, and treating it as one would let a crafted
+       * proxied path name whatever it decodes to. */
+      var parsed = new URL(decoded);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
       /* The fragment in a proxied URL went through the codec, as
-       * Scramjet writes it; the real fragment is its decoding. */
-      var realHash = hash ? '#' + Y.urlCodec.decode(hash.slice(1)) : '';
+       * Scramjet writes it; the real fragment is its decoding, in the
+       * serialised form the codec keeps. This is fragment position,
+       * so only the escaped leading '~' is read back: a literal
+       * leading '~' here is fragment text (a page script assigning
+       * location.hash writes it unencoded), never the encoded-URL
+       * marker, which only appears in the path segment. */
+      var frag = hash ? hash.slice(1) : '';
+      var realHash = hash
+        ? '#' + (frag.slice(0, 3) === '%7E' ? '~' + frag.slice(3) : frag)
+        : '';
       // Scramjet appends its own parameters ($io and friends) to the
       // proxied URL's query; they are not part of the real URL.
       var kept = [];
@@ -261,13 +297,21 @@
           if (key !== '$io' && key.indexOf('$scram') !== 0) kept.push([key, value]);
         });
       }
-      if (!kept.length) return decoded + realHash;
+      if (!kept.length) {
+        /* The encoded part carries no fragment of its own in a proxied
+         * URL Scramjet wrote; one that decodes with a fragment keeps
+         * it only when the proxied URL has none, never two. */
+        if (!parsed.hash) return decoded + realHash;
+        if (!realHash) return decoded;
+        parsed.hash = '';
+        return parsed.href + realHash;
+      }
       /*
        * The decoded URL may already carry a query of its own: the kept
        * parameters merge into it (never a second "?"), and a parameter that
        * is already there is not repeated.
        */
-      var u = new URL(decoded);
+      var u = parsed;
       var present = Object.create(null);
       u.searchParams.forEach(function (value, key) {
         var pair = key + '\0' + value;
@@ -291,7 +335,14 @@
 
   /*
    * Maps the real location of a tab's iframe to what the user should see.
-   * Returns { kind: 'blank' | 'internal' | 'web', url, name? }.
+   * Returns { kind: 'blank' | 'internal' | 'web', url, name? }. A
+   * location in proxied form whose decoding fails (malformed, past the
+   * length cap, or not an http(s) URL) is { kind: 'web', url: href,
+   * undecodable: true }: the href is this app's own URL, so it must
+   * never be read as the page's real URL or origin - a caller deriving
+   * an origin from it would attribute the page to this app. Callers
+   * that need the real origin derive it from decodeProxyPath() and
+   * treat null as no origin.
    */
   function fromLocation(href) {
     if (!href || href === 'about:blank') return { kind: 'blank', url: 'about:blank' };
@@ -318,6 +369,9 @@
       }
       var decoded = decodeProxyPath(u.pathname, u.search, u.hash);
       if (decoded) return { kind: 'web', url: decoded };
+      if (proxyPathRe().test(u.pathname)) {
+        return { kind: 'web', url: href, undecodable: true };
+      }
     }
     return { kind: 'web', url: href };
   }

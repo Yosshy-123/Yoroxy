@@ -37,7 +37,7 @@ import { isUnderStaticRoot } from '../static-dirs.js';
  * The launcher (index.html) fetches container.html and document.write()s it
  * into an about:blank window it opened. That window is not a response from
  * this server, so the HTTP header never applies to it, and Chromium does not
- * make it inherit the opener's policy either (verified by SEC-T7). The
+ * make it inherit the opener's policy either. The
  * policy therefore also travels inside the HTML, as a <meta> element, which
  * is enforced wherever the markup ends up.
  *

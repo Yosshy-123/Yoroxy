@@ -42,6 +42,74 @@ export function handleFragmentTarget(res) {
   );
 }
 
+/* Anchor targets whose ids need percent-encoding in a fragment (a
+ * space, non-ASCII) or start with '~', each far below the fold. */
+function anchorTargets() {
+  return ['a b', '\u3042\u3044\u3046', '~abc', '~AA']
+    .map((id) => `<div style="height:1200px"></div><h2 id="${id}">Target ${id}</h2>`)
+    .join('') + '<div style="height:1200px"></div>';
+}
+
+export function handleFragmentAnchors(res) {
+  send(
+    res,
+    200,
+    page(
+      'Fragment Anchors',
+      '<h1>Fragment Anchors</h1>' +
+        '<a id="link-space" href="#a b">space</a><br>' +
+        '<a id="link-japanese" href="#\u3042\u3044\u3046">japanese</a><br>' +
+        '<a id="link-tilde" href="#~abc">tilde</a><br>' +
+        '<a id="link-cross-japanese" href="/fragment-anchor-target#\u3042\u3044\u3046">cross japanese</a><br>' +
+        '<button id="hash-space">hash space</button>' +
+        '<button id="hash-japanese">hash japanese</button>' +
+        '<button id="hash-tilde-aa">hash tilde aa</button>' +
+        '<button id="push-japanese">push japanese</button>' +
+        '<button id="push-tilde-aa">push tilde aa</button>' +
+        anchorTargets() +
+        '<script>' +
+        "document.getElementById('hash-space').addEventListener('click', function () { location.hash = 'a b'; });" +
+        "document.getElementById('hash-japanese').addEventListener('click', function () { location.hash = '\u3042\u3044\u3046'; });" +
+        "document.getElementById('hash-tilde-aa').addEventListener('click', function () { location.hash = '~AA'; });" +
+        "document.getElementById('push-japanese').addEventListener('click', function () { history.pushState({}, '', '#\u3042\u3044\u3046'); });" +
+        "document.getElementById('push-tilde-aa').addEventListener('click', function () { history.pushState({}, '', '#~AA'); });" +
+        '</script>'
+    )
+  );
+}
+
+export function handleFragmentAnchorTarget(res) {
+  send(
+    res,
+    200,
+    page('Fragment Anchor Target', '<h1>Fragment Anchor Target</h1>' + anchorTargets())
+  );
+}
+
+export function handleMetaRefreshFragment(res) {
+  send(
+    res,
+    200,
+    page(
+      'Meta Refresh Fragment',
+      '<p>redirecting</p>',
+      '<meta http-equiv="refresh" content="0;url=/fragment-anchor-target?q=1#~AA">'
+    )
+  );
+}
+
+export function handleMetaRefreshFragmentJapanese(res) {
+  send(
+    res,
+    200,
+    page(
+      'Meta Refresh Fragment Japanese',
+      '<p>redirecting</p>',
+      '<meta http-equiv="refresh" content="0;url=/fragment-anchor-target#\u3042\u3044\u3046">'
+    )
+  );
+}
+
 /*
  * Opens a tab and reports what the returned handle looks like from inside
  * the page: whether top/parent/self/window are the handle itself, and which

@@ -7,10 +7,12 @@
 // hostname) before anything is logged or resolved; UDP streams are
 // refused. Stream-count limits are enforced when the CONNECT arrives,
 // counting streams still connecting, and aggregate per-client / global
-// stream budgets are acquired there and released on close. Every queue
-// on the connection shares one byte budget, and the gateway's
-// aggregate budgets bound streams, connecting streams and queued
-// bytes across connections. Invalid packets are counted: a few
+// stream budgets are acquired there and released on close. The bytes
+// queued on the connection - inbound frames, per-stream queues both
+// ways, unflushed sends - count toward one byte budget that pauses
+// the producers when crossed, and the gateway's aggregate budgets
+// bound streams, connecting streams and counted queued bytes across
+// connections. Invalid packets are counted: a few
 // warnings, then the connection is dropped; DATA or CLOSE for a
 // stream that is already gone is teardown traffic, not invalid. A client
 // that stops answering pings is terminated, and a connection or stream

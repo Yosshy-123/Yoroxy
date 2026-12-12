@@ -385,12 +385,20 @@
     /* The real origin of the document in `win` right now, decoded from
      * its proxied location, or null when it is not a proxied web page.
      * A nested frame answers for itself, so a subframe's request is
-     * attributed to the subframe's site, not the tab's top site. */
+     * attributed to the subframe's site, not the tab's top site. The
+     * origin comes from decoding the proxied path itself, never from
+     * the location as displayed: a location in proxied form that does
+     * not decode, and any other page on this app's origin, has no
+     * requesting origin here - reading its href as a real URL would
+     * attribute the request to this app. The fragment and query play
+     * no part, so neither can change the attribution. */
     function requestingOrigin(win) {
       try {
-        var loc = Y.url.fromLocation(win.location.href);
-        if (loc.kind !== 'web') return null;
-        var u = new URL(loc.url);
+        var here = new URL(win.location.href);
+        if (here.origin !== Y.url.appOrigin()) return null;
+        var decoded = Y.url.decodeProxyPath(here.pathname, '', '');
+        if (!decoded) return null;
+        var u = new URL(decoded);
         if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
         return u.origin.length <= MAX_PERMISSION_ORIGIN ? u.origin : null;
       } catch (err) {

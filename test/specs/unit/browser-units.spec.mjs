@@ -22,7 +22,14 @@ const JS = new URL('../../../public/assets/js/', import.meta.url);
 /* Loads the scripts, in order, into one context; returns the Yoroxy namespace. */
 function load(...files) {
   const win = { crypto: webcrypto, addEventListener: () => {} }; // what a page's window has
-  const context = vm.createContext({ window: win, console, URL });
+  const context = vm.createContext({
+    window: win,
+    console,
+    URL,
+    URLSearchParams,
+    TextDecoder,
+    document: { baseURI: 'http://app.example/container.html' },
+  });
   for (const f of files) vm.runInContext(fs.readFileSync(new URL(f, JS), 'utf8'), context, { filename: f });
   return win.Yoroxy;
 }
@@ -260,13 +267,106 @@ describe('browser units', () => {
     assert.equal(dec(enc('https://\u4f8b\u3048.\u30c6\u30b9\u30c8/\u30d1\u30b9')), 'https://\u4f8b\u3048.\u30c6\u30b9\u30c8/\u30d1\u30b9');
     assert.equal(enc(''), '');
     assert.equal(dec(''), '');
-    // Fragments (anything that is not an http(s) URL) stay percent-encoded,
-    // so the browser still scrolls to them and reports them as location.hash.
+    // A lone surrogate becomes U+FFFD in both forms.
+    assert.equal(dec(enc('https://example.com/\ud800')), 'https://example.com/\ufffd');
+    assert.equal(enc('\ud800'), '%EF%BF%BD');
+    // Fragments (anything that is not an http(s) URL) keep their
+    // serialised form, so the browser still scrolls to them and
+    // reports them as location.hash: percent-escapes already in the
+    // fragment are not encoded a second time, and a raw character
+    // that cannot appear in a serialised fragment is escaped once.
     assert.equal(enc('section'), 'section');
     assert.equal(dec('section'), 'section');
-    assert.equal(dec(enc('a b&c')), 'a b&c');
-    for (const bad of ['~a', '~ab=c', '~ab c', '%zz']) {
+    assert.equal(enc('a%20b&c'), 'a%20b&c', 'already encoded: kept, not double-encoded');
+    assert.equal(dec('a%20b&c'), 'a%20b&c');
+    assert.equal(enc('a b&c'), 'a%20b&c');
+    assert.equal(dec(enc('a b&c')), 'a%20b&c', 'decoding gives the serialised fragment');
+    assert.equal(enc('%E3%81%82'), '%E3%81%82');
+    assert.equal(enc('\u3042'), '%E3%81%82');
+    assert.equal(dec(enc('\u3042')), '%E3%81%82');
+    assert.equal(enc('/route?x=1&y=2'), '/route?x=1&y=2', 'hash-routing text is kept');
+    assert.equal(enc('%zz'), '%zz', 'a stray percent is fragment text');
+    assert.equal(dec('%zz'), '%zz');
+    // A fragment starting with '~' is escaped clear of the marker and
+    // round-trips, instead of being read as an encoded URL.
+    for (const frag of ['~abc', '~AA', '~']) {
+      assert.equal(enc(frag), '%7E' + frag.slice(1), 'leading ~ escaped: ' + frag);
+      assert.equal(dec(enc(frag)), frag, 'round-trip: ' + frag);
+    }
+    assert.equal(enc('a~b'), 'a~b', 'only a leading ~ is escaped');
+    for (const bad of ['~a', '~ab=c', '~ab c', '~____']) {
       assert.throws(() => dec(bad), URIError, 'malformed input throws: ' + bad);
     }
+    // Non-zero padding bits: encode writes them as zero, so flipping
+    // the last character's low bit makes a form encode never produced.
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const short = enc('http://a');
+    const flipped = short.slice(0, -1) +
+      alphabet[alphabet.indexOf(short.at(-1)) ^ 1];
+    assert.throws(() => dec(flipped), URIError, 'non-zero padding bits throw');
+
+    // The shell side (url-utils.js): a proxied path decodes only to an
+    // http(s) URL, within the length cap, and a proxied form that does
+    // not decode is marked undecodable rather than read as this app's
+    // own URL - the distinction permission attribution relies on.
+    const Y = load('common/config.js', 'common/url-codec.js', 'common/url-utils.js');
+    const prefix = '/sj/ctrl/frame/';
+    for (const real of [
+      'https://example.com/p#~AA',
+      'https://example.com/p#~abc',
+      'https://example.com/p#a%20b',
+      'https://example.com/p#%E3%81%82',
+    ]) {
+      const proxied = Y.url.proxyPath(prefix, real);
+      const parsed = new URL(proxied, 'http://app.example/');
+      assert.equal(
+        Y.url.decodeProxyPath(parsed.pathname, parsed.search, parsed.hash),
+        real,
+        'proxied round-trip: ' + real
+      );
+      assert.deepEqual(
+        plain(Y.url.fromLocation(parsed.href)),
+        { kind: 'web', url: real },
+        'fromLocation: ' + real
+      );
+      // The origin a permission request is attributed to is decoded
+      // from the proxied path: the site's, never this app's.
+      assert.equal(
+        new URL(Y.url.decodeProxyPath(parsed.pathname, '', '')).origin,
+        'https://example.com'
+      );
+    }
+    assert.ok(Y.url.proxyPath(prefix, 'https://example.com/p#~AA').endsWith('#%7EAA'));
+    // Fragment position: a literal leading '~' in the hash (a page
+    // script assigning location.hash writes it unencoded) is fragment
+    // text, not the encoded-URL marker.
+    const tildePath = new URL(
+      Y.url.proxyPath(prefix, 'https://example.com/p'), 'http://app.example/');
+    assert.equal(
+      Y.url.decodeProxyPath(tildePath.pathname, '', '#~AA'),
+      'https://example.com/p#~AA'
+    );
+    assert.ok(Y.url.proxyPath(prefix, 'https://example.com/p#a b').endsWith('#a%20b'));
+    for (const badPath of [
+      prefix + '~ab=c', // malformed encoded form
+      prefix + 'section', // decodes to a fragment, not an http(s) URL
+      prefix + '~AA', // decodes to text that is not an http(s) URL
+      prefix + '~' + 'A'.repeat(70000), // past the length cap
+    ]) {
+      assert.equal(Y.url.decodeProxyPath(badPath, '', ''), null, 'null: ' + badPath.slice(0, 40));
+      const loc = Y.url.fromLocation('http://app.example' + badPath);
+      assert.equal(loc.kind, 'web');
+      assert.equal(loc.undecodable, true, 'marked undecodable: ' + badPath.slice(0, 40));
+      assert.equal(loc.url, 'http://app.example' + badPath);
+    }
+    const goodPath = new URL(Y.url.proxyPath(prefix, 'https://example.com/p'), 'http://app.example/');
+    assert.equal(
+      Y.url.decodeProxyPath(goodPath.pathname, '', '#' + 'a'.repeat(70000)),
+      null,
+      'an over-long fragment is not decoded'
+    );
+    // Another origin serving a proxied shape is just a web page.
+    const foreign = Y.url.fromLocation('https://other.example' + prefix + '~ab=c');
+    assert.equal(foreign.undecodable, undefined);
   });
 });

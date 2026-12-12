@@ -51,14 +51,16 @@ export function is_valid_hostname(hostname) {
   return name.split(".").every((part) => label.test(part));
 }
 
-export function is_ip_blocked(ip_str, allow_private = false, allow_loopback = false) {
+// Local permission is one flag (see allowed_addresses): loopback and
+// private ranges are reachable together or not at all, so the judge
+// takes the single allow_local the connection carries.
+export function is_ip_blocked(ip_str, allow_local = false) {
   if (typeof ip_str !== "string" || !ipaddr.isValid(ip_str)) return true;
   let ip = ipaddr.parse(ip_str);
   if (ip.range() === "ipv4Mapped") ip = ip.toIPv4Address();
   const range = ip.range();
   if (range === "unicast") return false;
-  if (LOOPBACK_RANGES.has(range)) return !allow_loopback;
-  if (PRIVATE_RANGES.has(range)) return !allow_private;
+  if (LOOPBACK_RANGES.has(range) || PRIVATE_RANGES.has(range)) return !allow_local;
   return true;
 }
 
@@ -122,7 +124,7 @@ function is_own_address(ip_str) {
 export function allowed_addresses(connection, addresses) {
   const allow_local = connection?.allowLocalTargets ?? false;
   return addresses.filter(
-    (ip) => !is_ip_blocked(ip, allow_local, allow_local) && (allow_local || !is_own_address(ip)),
+    (ip) => !is_ip_blocked(ip, allow_local) && (allow_local || !is_own_address(ip)),
   );
 }
 

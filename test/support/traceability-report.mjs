@@ -7,7 +7,8 @@
  *
  *   1. Statically: every requirement ID a test declares must exist in the
  *      matrix, every requirement in the matrix must be declared by at
- *      least one test, and no testId may be declared by two tests. A
+ *      least one test, no testId may be declared by two tests, and every
+ *      covers() call must be in a form the reader understands. A
  *      mismatch fails the run even if every test passed.
  *   2. Against test/reports/coverage.ndjson (what passed, per covers()
  *      calls): every requirement in the matrix must have at least one
@@ -26,11 +27,18 @@ const coveragePath = process.env.YOROXY_COVERAGE_FILE || path.join(root, 'report
 const matrix = JSON.parse(fs.readFileSync(matrixPath, 'utf8'));
 
 /*
- * The covers() declarations, read from the spec sources. Template-literal
- * testIds (covers(`SCR-T1-${layout}`, ...)) are expanded over the values
- * their loops iterate; the table below is the complete list of such loops.
+ * The covers() declarations, read from the spec sources. Single- and
+ * double-quoted declarations are both read. Template-literal testIds
+ * (covers(`SCR-T1-${layout}`, ...)) are expanded over the values their
+ * loops iterate; the table below is the complete list of such loops.
  * The SAMPLE-* declarations in test-support.spec.mjs are sample code the
  * test writes to a temporary file, not tests of this suite.
+ *
+ * A covers( call in a form this reader does not understand - a variable
+ * testId, a missing requirement list, an unlisted template - fails the
+ * run instead of being silently skipped: a declaration the matrix never
+ * sees would leave its requirement reported uncovered (or, worse, let a
+ * requirement look covered by a test that declares something else).
  */
 const TEMPLATE_EXPANSIONS = [
   ['SEC-T8-ok-', ['length', 'chunked']],
@@ -63,19 +71,33 @@ function declaredCoverage() {
       if (!byRequirement.get(frId).includes(testId)) byRequirement.get(frId).push(testId);
     }
   };
+  const requirementIds = (list) => [...list.matchAll(/(['"])([^'"]+)\1/g)].map((x) => x[2]);
   for (const file of specFiles(root)) {
     const source = fs.readFileSync(file, 'utf8');
     const rel = path.relative(root, file);
-    for (const m of source.matchAll(/covers\('([^']+)',\s*\[([^\]]*)\]\)/g)) {
-      declare(m[1], [...m[2].matchAll(/'([^']+)'/g)].map((x) => x[1]), rel);
+    const parsedAt = new Set();
+    for (const m of source.matchAll(/covers\(\s*(['"])([^'"]+)\1\s*,\s*\[([^\]]*)\]\s*\)/g)) {
+      parsedAt.add(m.index);
+      declare(m[2], requirementIds(m[3]), rel);
     }
-    for (const m of source.matchAll(/covers\(`([^`$]+)\$\{[^}]+\}`,\s*\[([^\]]*)\]\)/g)) {
+    for (const m of source.matchAll(/covers\(\s*`([^`$]+)\$\{[^}]+\}`\s*,\s*\[([^\]]*)\]\s*\)/g)) {
+      parsedAt.add(m.index);
       const expansion = TEMPLATE_EXPANSIONS.find(([prefix]) => prefix === m[1]);
       if (!expansion) {
         throw new Error(`${rel}: covers() template \`${m[1]}...\` has no expansion in traceability-report.mjs`);
       }
-      const frIds = [...m[2].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+      const frIds = requirementIds(m[2]);
       for (const suffix of expansion[1]) declare(m[1] + suffix, frIds, rel);
+    }
+    for (const m of source.matchAll(/\bcovers\(/g)) {
+      if (!parsedAt.has(m.index)) {
+        const snippet = source.slice(m.index, m.index + 60).split('\n')[0];
+        throw new Error(
+          `${rel}: covers() declaration the traceability reader cannot parse: ${snippet}... ` +
+            "Write it as covers('TEST-ID', ['REQUIREMENT-ID']) (either quote style), " +
+            'or teach traceability-report.mjs the new form.'
+        );
+      }
     }
   }
   const duplicates = [...declarations.entries()].filter(([, files]) => files.length > 1);

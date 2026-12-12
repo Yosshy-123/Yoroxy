@@ -21,6 +21,15 @@
  *   NEW-T13  the proxied URL of a loaded page contains no readable part of
  *            the real URL - host, path or query keyword - and neither does
  *            a plain base64 decode of its encoded part
+ *   NEW-T14  same-page anchors whose ids contain a space or non-ASCII, or
+ *            start with '~', scroll to their target, by link click and by
+ *            a page script assigning location.hash
+ *   NEW-T15  a cross-page anchor and address-bar URLs with those fragments
+ *            land on their target with the fragment intact
+ *   NEW-T16  a meta refresh to a URL with a fragment (and a query) lands
+ *            on the fragment target and replaces its history entry
+ *   NEW-T17  a permission request from a page at a '~' fragment is
+ *            attributed to the site's origin, not this app's
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -37,6 +46,7 @@ import {
   withShellTest,
 } from '../support/shell.mjs';
 import { assertStable } from '../support/stable.mjs';
+import { decide, waitForPrompt } from '../support/permission-dialog.mjs';
 
 const atUrl = (page, url) =>
   page.waitForFunction(
@@ -45,6 +55,19 @@ const atUrl = (page, url) =>
       return t.url === u && !t.loading;
     },
     url,
+    { timeout: 15000 }
+  );
+
+/* The frame has scrolled its anchor target with this id into view. */
+const atAnchor = (frame, id) =>
+  frame.waitForFunction(
+    (targetId) => {
+      const el = document.getElementById(targetId);
+      if (!el) return false;
+      const top = el.getBoundingClientRect().top;
+      return scrollY > 50 && top > -5 && top < 200;
+    },
+    id,
     { timeout: 15000 }
   );
 
@@ -390,6 +413,139 @@ describe('proxied-page behaviour', () => {
         }
         // The shell still displays the real URL.
         assert.equal((await tabsInfo(page))[0].url, real);
+      });
+    });
+  });
+
+  it('NEW-T14: same-page anchors with a space, non-ASCII, or leading ~ id scroll to their target', async () => {
+    covers('NEW-T14', ['PROXY-FRAGMENT-NAV']);
+    await withShellTest({ loadPath: '/fragment-anchors' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T14', page, async () => {
+        const frame = await activeFrame(page);
+        const japanese = '\u3042\u3044\u3046';
+        const japaneseHash = '#%E3%81%82%E3%81%84%E3%81%86';
+        // [control, target id, fragment as the tab shows it, location.hash]
+        // location.hash is the proxied fragment form: a leading '~'
+        // in a rewritten link is escaped there (%7E) so it cannot be
+        // mistaken for the encoded-URL marker, while a page script
+        // assigning location.hash writes it literally. Either way the
+        // tab shows the real fragment and the anchor scrolls.
+        for (const [control, id, shown, hash] of [
+          ['#link-space', 'a b', '#a%20b', '#a%20b'],
+          ['#link-japanese', japanese, japaneseHash, japaneseHash],
+          ['#link-tilde', '~abc', '#~abc', '#%7Eabc'],
+          // A page script assigning the raw fragment: the form the
+          // script rewriting hands the codec must land the same way.
+          ['#hash-tilde-aa', '~AA', '#~AA', '#~AA'],
+          ['#hash-space', 'a b', '#a%20b', '#a%20b'],
+          ['#hash-japanese', japanese, japaneseHash, japaneseHash],
+        ]) {
+          await frame.click(control);
+          await atUrl(page, fixtureBase + '/fragment-anchors' + shown);
+          await atAnchor(frame, id);
+          assert.equal(await frame.evaluate(() => location.hash), hash, control);
+          assert.ok(
+            (await frame.evaluate(() => location.href)).endsWith(hash),
+            control + ' location.href carries the fragment'
+          );
+          assert.equal((await tabsInfo(page)).length, 1, 'same-page anchor stays in the tab');
+        }
+        // pushState with a fragment-only URL, from a page script: the
+        // tab shows the real fragment either way the rewriting writes
+        // it. (No anchor scroll: pushState does not scroll.)
+        await frame.click('#push-japanese');
+        await atUrl(page, fixtureBase + '/fragment-anchors' + japaneseHash);
+        await frame.click('#push-tilde-aa');
+        await atUrl(page, fixtureBase + '/fragment-anchors#~AA');
+      });
+    });
+  });
+
+  it('NEW-T15: cross-page and address-bar fragments with a space, non-ASCII, or leading ~ land intact', async () => {
+    covers('NEW-T15', ['PROXY-FRAGMENT-NAV']);
+    await withShellTest({ loadPath: '/fragment-anchors' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T15', page, async () => {
+        const japanese = '\u3042\u3044\u3046';
+        const japaneseHash = '#%E3%81%82%E3%81%84%E3%81%86';
+        let frame = await activeFrame(page);
+        await frame.click('#link-cross-japanese');
+        await atUrl(page, fixtureBase + '/fragment-anchor-target' + japaneseHash);
+        frame = await activeFrame(page);
+        await atAnchor(frame, japanese);
+        assert.equal(await frame.evaluate(() => location.hash), japaneseHash);
+
+        for (const [typed, shown, id, hash] of [
+          ['#~AA', '#~AA', '~AA', '#%7EAA'],
+          ['#~abc', '#~abc', '~abc', '#%7Eabc'],
+          ['#a%20b', '#a%20b', 'a b', '#a%20b'],
+        ]) {
+          await typeAddress(page, fixtureBase + '/fragment-anchor-target' + typed);
+          await atUrl(page, fixtureBase + '/fragment-anchor-target' + shown);
+          frame = await activeFrame(page);
+          await atAnchor(frame, id);
+          assert.equal(await frame.evaluate(() => location.hash), hash, typed);
+        }
+      });
+    });
+  });
+
+  it('NEW-T16: a meta refresh to a URL with a query and fragment lands on the fragment target', async () => {
+    covers('NEW-T16', ['PROXY-META-REFRESH-DELAYED', 'PROXY-FRAGMENT-NAV']);
+    await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T16', page, async () => {
+        await typeAddress(page, fixtureBase + '/meta-refresh-fragment');
+        await atUrl(page, fixtureBase + '/fragment-anchor-target?q=1#~AA');
+        let frame = await activeFrame(page);
+        await atAnchor(frame, '~AA');
+        assert.equal(await frame.evaluate(() => location.hash), '#%7EAA');
+
+        // The refresh replaced its entry: Back lands on /p2.
+        await clickBack(page);
+        await atUrl(page, fixtureBase + '/p2');
+
+        await typeAddress(page, fixtureBase + '/meta-refresh-fragment-japanese');
+        await atUrl(page, fixtureBase + '/fragment-anchor-target#%E3%81%82%E3%81%84%E3%81%86');
+        frame = await activeFrame(page);
+        await atAnchor(frame, '\u3042\u3044\u3046');
+        assert.equal(
+          await frame.evaluate(() => location.hash),
+          '#%E3%81%82%E3%81%84%E3%81%86'
+        );
+      });
+    });
+  });
+
+  it('NEW-T17: a permission request at a ~ fragment is attributed to the site origin', async () => {
+    covers('NEW-T17', ['SECURITY-SITE-PERMISSIONS', 'PROXY-FRAGMENT-NAV']);
+    await withShellTest({
+      contextOptions: {
+        permissions: ['geolocation'],
+        geolocation: { latitude: 35.68, longitude: 139.69 },
+      },
+    }, async (page, { appBase, fixtureBase }) => {
+      await withFailureArtifacts('NEW-T17', page, async () => {
+        await typeAddress(page, fixtureBase + '/fragment-anchor-target#~AA');
+        await atUrl(page, fixtureBase + '/fragment-anchor-target#~AA');
+        const frame = await activeFrame(page);
+        await frame.evaluate(() => {
+          window.__perm = 'pending';
+          navigator.geolocation.getCurrentPosition(
+            () => { window.__perm = 'granted'; },
+            (err) => { window.__perm = 'error:' + err.code; }
+          );
+        });
+        const title = await waitForPrompt(page);
+        assert.ok(
+          title.includes(new URL(fixtureBase).origin),
+          `prompt names the site origin: ${title}`
+        );
+        assert.ok(
+          !title.includes(new URL(appBase).origin),
+          `prompt does not name this app's origin: ${title}`
+        );
+        await decide(page, 'block');
+        await frame.waitForFunction(() => window.__perm !== 'pending');
+        assert.equal(await frame.evaluate(() => window.__perm), 'error:1');
       });
     });
   });

@@ -59,10 +59,13 @@
         var href = tab.iframe.contentWindow.location.href;
         if (href === 'about:blank') return { kind: 'blank' };
         var u = new URL(href);
-        if (!Y.url.decodeProxyPath(u.pathname, '', '')) return null; // not a proxied page
-        var loc = Y.url.fromLocation(href);
-        if (loc.kind !== 'web') return null;
-        var origin = originOf(loc.url);
+        if (u.origin !== Y.url.appOrigin()) return null;
+        /* The site origin is decoded from the proxied path itself: a
+         * proxied form that does not decode is not a receiver, and its
+         * href on this app's origin is never the site. */
+        var decoded = Y.url.decodeProxyPath(u.pathname, '', '');
+        if (!decoded) return null; // not a proxied page
+        var origin = originOf(decoded);
         return origin ? { kind: 'web', origin: origin } : null;
       } catch (err) {
         return null;

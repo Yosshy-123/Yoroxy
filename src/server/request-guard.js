@@ -1,5 +1,5 @@
 /*
- * Who is calling /wisp/ (SEC-05).
+ * Who is calling /wisp/.
  *
  * Wisp is an open relay by design, so a page on any other website could
  * otherwise use a visitor's browser to reach arbitrary hosts through this
@@ -18,24 +18,57 @@
  * same identities as their canonical forms, for rate limits and for the
  * loopback decision alike.
  */
+import net from 'node:net';
+import { domainToASCII } from 'node:url';
 import { isLoopbackAddress, normalizeIp, normalizeIpExact } from './ip-address.js';
 
 
 /*
- * trustedProxy = number of reverse proxies in front of this server (0: none).
- * Only then is X-Forwarded-For read, and only the entry the outermost
- * trusted proxy appended: entries further left are client-controlled.
+ * trustedProxy = number of reverse proxies in front of this server
+ * (0: none). Only then are the X-Forwarded-* headers read, and the
+ * hop count applies to every one of them the same way: each trusted
+ * proxy appends its own entry, so the rightmost trustedProxy entries
+ * are the trusted segment and the leftmost of those is the value the
+ * outermost trusted proxy saw. Entries further left are
+ * client-controlled and ignored. A chain shorter than the hop count
+ * - or with an empty entry, which no appending proxy produces - is
+ * not believed at all (fail-closed): the deployment does not match
+ * the configuration, and guessing which entry to trust would let a
+ * client that reached the server directly pick the value. The
+ * proxies must append to X-Forwarded-For, X-Forwarded-Host and
+ * X-Forwarded-Proto; Forwarded and X-Forwarded-Port are never read
+ * (see config.js).
  */
+function trustedChainValue(header, trustedProxy) {
+  if (trustedProxy <= 0 || typeof header !== 'string') return null;
+  const chain = header.split(',').map((entry) => entry.trim());
+  if (chain.length < trustedProxy || chain.some((entry) => entry === '')) return null;
+  return chain[chain.length - trustedProxy];
+}
+
 export function clientIp(req, trustedProxy = 0) {
-  const socketIp = req.socket && req.socket.remoteAddress;
-  if (trustedProxy > 0) {
-    const header = req.headers['x-forwarded-for'];
-    if (typeof header === 'string') {
-      const chain = header.split(',').map((s) => s.trim()).filter(Boolean);
-      if (chain.length >= trustedProxy) return chain[chain.length - trustedProxy];
-    }
+  return trustedChainValue(req.headers['x-forwarded-for'], trustedProxy) ??
+    (req.socket && req.socket.remoteAddress);
+}
+
+/*
+ * True when the request carried more than one Host header. That is a
+ * malformed request (RFC 9112 3.2), and Node's parser keeps only the
+ * first in req.headers, so which host the request was for is
+ * ambiguous - and the page CSP and the same-site check both read
+ * that host. rawHeaders is the only place the duplicate is still
+ * visible; callers refuse the request instead of silently picking
+ * one of the hosts.
+ */
+export function hasDuplicateHost(req) {
+  const raw = req.rawHeaders ?? [];
+  let seen = false;
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    if (raw[i].toLowerCase() !== 'host') continue;
+    if (seen) return true;
+    seen = true;
   }
-  return socketIp;
+  return false;
 }
 
 export function clientKey(req, trustedProxy = 0) {
@@ -43,20 +76,24 @@ export function clientKey(req, trustedProxy = 0) {
 }
 
 function expectedHost(req, trustedProxy) {
-  if (trustedProxy > 0) {
-    const forwarded = req.headers['x-forwarded-host'];
-    if (typeof forwarded === 'string' && forwarded) {
-      // The first entry is the host the outermost trusted proxy
-      // received the request for; proxies that append their own
-      // view of the host add it to the right. (X-Forwarded-For is
-      // the opposite shape: each proxy appends the address it saw,
-      // so the trusted entry is counted from the right there.)
-      const chain = forwarded.split(',').map((s) => s.trim()).filter(Boolean);
-      if (chain.length > 0) return chain[0];
-    }
-  }
+  const forwarded = trustedChainValue(req.headers['x-forwarded-host'], trustedProxy);
+  if (forwarded !== null) return forwarded;
   const host = req.headers.host;
   return typeof host === 'string' ? host : '';
+}
+
+/*
+ * The scheme the client used: https when this socket is encrypted, or
+ * when the trusted segment of X-Forwarded-Proto says the outermost
+ * trusted proxy terminated https. Anything else - no header, a chain
+ * shorter than the hop count, a value that is not https - is http,
+ * so HSTS and the spelled origin never claim a scheme no trusted
+ * proxy reported.
+ */
+export function isSecureRequest(req, trustedProxy = 0) {
+  if (req.socket && req.socket.encrypted) return true;
+  const proto = trustedChainValue(req.headers['x-forwarded-proto'], trustedProxy);
+  return proto !== null && proto.toLowerCase() === 'https';
 }
 
 /*
@@ -67,14 +104,20 @@ function splitHost(value) {
   const text = String(value).trim().toLowerCase();
   if (text === '' || /[\s/@]/.test(text)) return null;
   const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(text);
-  if (bracketed) return { hostname: bracketed[1], port: bracketed[2] ? Number(bracketed[2]) : null };
+  if (bracketed) {
+    return { hostname: bracketed[1], port: bracketed[2] ? Number(bracketed[2]) : null, bracketed: true };
+  }
   const colon = text.lastIndexOf(':');
   if (colon !== -1) {
+    const hostname = text.slice(0, colon);
     const port = text.slice(colon + 1);
-    if (!/^\d+$/.test(port)) return null;
-    return { hostname: text.slice(0, colon), port: Number(port) };
+    // A colon left in the hostname is an unbracketed IPv6 literal (or
+    // a second port): a Host header spells IPv6 in brackets, so this
+    // is not a host at all.
+    if (hostname.includes(':') || !/^\d+$/.test(port)) return null;
+    return { hostname, port: Number(port), bracketed: false };
   }
-  return { hostname: text, port: null };
+  return { hostname: text, port: null, bracketed: false };
 }
 
 const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'ws:': 80, 'wss:': 443 };
@@ -88,34 +131,49 @@ const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'ws:': 80, 'wss:': 443 };
  * styles are refused there without the explicit spelling.
  *
  * The host comes from the same place isSameSiteRequest trusts (the
- * forwarded host only behind a trusted proxy) and is rebuilt from
- * validated parts, never copied raw: a Host header is client input,
- * and nothing of it may reach a response header unexamined. Naming
- * the requested host grants nothing 'self' would not - a spoofed Host
- * only changes the policy in the response to that same request.
+ * forwarded host only behind a trusted proxy, counted by hops like
+ * X-Forwarded-For) and is normalized before it is spelled, never
+ * copied raw: a Host header is client input, and nothing of it may
+ * reach a response header unexamined. Normalization is the URL
+ * parser's: IDN names become punycode, a non-canonical IPv4 spelling
+ * (0x7f.1, 0177.0.0.1, 127.1) becomes the dotted quad a browser's
+ * origin would carry, an IPv6 literal is compressed, and the scheme's
+ * default port is dropped. What cannot be a host a browser would
+ * spell in an origin - an unbracketed colon, a zone id or percent
+ * spelling, an underscore or hyphen-edged label, a name over 253
+ * characters or a label over 63 - is refused, and the page is served
+ * with the origin-less policy instead. Naming the requested host
+ * grants nothing 'self' would not - a spoofed Host only changes the
+ * policy in the response to that same request.
  */
 export function requestOrigin(req, trustedProxy = 0) {
-  const parts = splitHost(expectedHost(req, trustedProxy));
+  const raw = expectedHost(req, trustedProxy);
+  // A percent is never part of a host spelling here: in a name it is
+  // an encoding the URL parser would silently decode, in an IPv6
+  // literal a zone id naming a local interface.
+  if (raw.includes('%')) return null;
+  const parts = splitHost(raw);
   if (!parts) return null;
-  const { hostname, port } = parts;
+  const { hostname, port, bracketed } = parts;
   if (port !== null && (port < 1 || port > 65535)) return null;
-  const isIpv6 = hostname.includes(':');
-  const name = hostname.replace(/\.$/, '');
-  const valid = isIpv6
-    ? /^[0-9a-f:.]+$/.test(name)
-    : /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(name);
-  if (!valid) return null;
-  let scheme = 'http';
-  if (req.socket && req.socket.encrypted) {
-    scheme = 'https';
-  } else if (trustedProxy > 0) {
-    const proto = req.headers['x-forwarded-proto'];
-    if (typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https') {
-      scheme = 'https';
-    }
+  const scheme = isSecureRequest(req, trustedProxy) ? 'https' : 'http';
+  let host;
+  if (bracketed) {
+    if (net.isIP(hostname) !== 6) return null;
+    // The URL parser's spelling: compressed, lower-case, an
+    // IPv4-mapped tail in hex groups.
+    host = new URL(`http://[${hostname}]`).hostname;
+  } else {
+    const name = hostname.replace(/\.$/, '');
+    if (name === '' || name.length > 253) return null;
+    const ascii = domainToASCII(name);
+    if (!ascii || ascii.length > 253) return null;
+    const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+    if (!ascii.split('.').every((part) => label.test(part))) return null;
+    host = ascii;
   }
-  const host = isIpv6 ? `[${name}]` : name;
-  return `${scheme}://${host}${port === null ? '' : `:${port}`}`;
+  const shownPort = port === null || port === DEFAULT_PORTS[`${scheme}:`] ? '' : `:${port}`;
+  return `${scheme}://${host}${shownPort}`;
 }
 
 /*

@@ -14,9 +14,10 @@
  *
  * Parallelism: YOROXY_TEST_JOBS caps how many spec files run at once
  * (default: min(2, available parallelism) — each worker drives a
- * browser, so more workers than that mostly contend; CI sets 4.
- * 1 restores the fully serial
- * run). A file that proves flaky under parallelism can be pinned to the
+ * browser, and a development machine is shared with everything else on
+ * it, so the local default stays conservative; CI sets 4 explicitly in
+ * both browser jobs, where the runner is dedicated to the job.
+ * 1 restores the fully serial run). A file that proves flaky under parallelism can be pinned to the
  * serial tail instead of slowing the whole suite: list a path substring
  * in SERIAL_FILES below, or pass YOROXY_TEST_SERIAL_FILES as a
  * comma-separated list of substrings. Serial files run after the

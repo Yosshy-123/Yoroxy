@@ -1,11 +1,12 @@
 /*
- * Numeric layout assertions, built on getBoundingClientRect(): centering,
- * symmetric padding, overlap, and same-line checks at sub-pixel
- * precision, where a screenshot diff or a visibility check cannot tell
- * a 1px asymmetry from a correct layout.
+ * Numeric layout assertions, built on getBoundingClientRect(): centering
+ * and symmetric-padding checks at sub-pixel precision, where a
+ * screenshot diff or a visibility check cannot tell a 1px asymmetry
+ * from a correct layout.
  *
- * Every function takes Playwright `Locator`s (or a Page/Frame + selector
- * string, for convenience) and throws a descriptive AssertionError.
+ * The assertions take Playwright element handles and throw a
+ * descriptive AssertionError. rectOf() is exported for tests that need
+ * the raw rectangle; it also accepts a Page/Frame + selector string.
  */
 import assert from 'node:assert/strict';
 
@@ -56,28 +57,6 @@ export async function assertSymmetricPadding(container, child, axis = 'x', toler
   assert.ok(
     diff <= tolerance,
     `${message || `asymmetric ${axis === 'x' ? 'left/right' : 'top/bottom'} padding`}: start=${gapStart.toFixed(2)}px end=${gapEnd.toFixed(2)}px diff=${diff.toFixed(2)}px > ${tolerance}px`
-  );
-}
-
-/** Asserts two elements' bounding boxes do not overlap. */
-export async function assertNoOverlap(a, b, message = '') {
-  const ra = await rectOf(a);
-  const rb = await rectOf(b);
-  const overlaps = ra.left < rb.right && rb.left < ra.right && ra.top < rb.bottom && rb.top < ra.bottom;
-  assert.ok(!overlaps, message || `elements unexpectedly overlap: ${JSON.stringify(ra)} vs ${JSON.stringify(rb)}`);
-}
-
-/**
- * Asserts that a row of elements all share (approximately) the same
- * vertical center — i.e. none of them wrapped onto a different line.
- */
-export async function assertSameLine(elements, tolerance = 1, message = '') {
-  const rects = await Promise.all(elements.map((e) => rectOf(e)));
-  const centers = rects.map(centerY);
-  const spread = Math.max(...centers) - Math.min(...centers);
-  assert.ok(
-    spread <= tolerance,
-    `${message || 'elements are not on the same line'}: center-y spread = ${spread.toFixed(2)}px > ${tolerance}px (${centers.map((c) => c.toFixed(1)).join(', ')})`
   );
 }
 

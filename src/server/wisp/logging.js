@@ -1,6 +1,9 @@
-// Leveled logging for the vendored Wisp server. The gateway sets the
-// level to WARN: destinations are the visitor's browsing history and are
-// only ever logged at info/debug.
+// Leveled logging for the vendored Wisp server.
+//
+// Yoroxy patch: the gateway sets the level to WARN, so destinations -
+// the visitor's browsing history - are only ever logged at
+// info/debug, and the warning / error paths a client can trigger at
+// will go through the server-wide rate limiter (log-limit.js).
 import { warnLimited, errorLimited } from "../log-limit.js";
 
 export const DEBUG = 0;

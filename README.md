@@ -29,11 +29,11 @@ In local mode, sites running locally can also be opened through the proxy. Use `
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PORT` | `8080` | Listen port. `0` lets the OS pick a free port |
-| `HOST` | All interfaces | Listen address. In local mode the default is `127.0.0.1`, and only loopback addresses may be specified |
-| `TRUSTED_PROXY` | `0` | Number of reverse proxies in front of the server. `X-Forwarded-For` / `X-Forwarded-Host` are trusted only when this is set |
+| `PORT` | `8080` | Listen port, `0`-`65535`. `0` lets the OS pick a free port |
+| `HOST` | All interfaces | Listen address (an IP address, or a host name the resolver maps to one). In local mode the default is `127.0.0.1`, and only loopback addresses (or `localhost`) may be specified |
+| `TRUSTED_PROXY` | `0` | Number of reverse proxies in front of the server, `0`-`10`. `X-Forwarded-For` / `X-Forwarded-Host` / `X-Forwarded-Proto` are trusted only when this is set, counted by hops. Must be `0` (or unset) in local mode |
 
-Invalid values cause startup to fail with an error. Local mode is enabled only by `npm run start:local`.
+Invalid values cause startup to fail with an error. Local mode is enabled only by `npm run start:local`; no environment variable enables it. In local mode a non-loopback `HOST` or a non-zero `TRUSTED_PROXY` is a startup error, not a mode.
 
 ## Architecture
 
@@ -43,9 +43,9 @@ The shell has a two-layer structure.
 - **UI** (`public/shell-ui.html`): the tab bar, address bar, and other chrome. It runs in a `sandbox="allow-scripts"` iframe with an opaque origin and talks to the container only through validated `postMessage`.
 - **controller-host** (`public/internal/controller-host.html`): a hidden document holding the Scramjet controller and the libcurl transport. The controller lives in a real document so it can talk to the service worker even when the shell runs inside `about:blank`. Proxied pages work only while the shell tab is alive.
 - **Patch plugin** (`public/assets/js/container/scramjet-patch.js`): enters proxied pages and routes `window.open`, link and form targets, history operations, and the like into the shell's tabs. It also intercepts requests for powerful features and asks the shell for permission before the page's API runs (see Site permissions below).
-- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and SRI; static files are loaded at startup, compressed with gzip / brotli on first request, and the wasm modules are decoded from their base64 sources at startup.
+- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and SRI; static files are loaded into memory at startup, and the wasm modules are decoded from their base64 sources at startup. Compressible bodies of at least 1 KB (pages, scripts, stylesheets, wasm, and the like) are also served gzip- or brotli-compressed by `Accept-Encoding`: each compressed variant is built on the first request that selects it, cached for the life of the server, and dropped in favour of the plain body when it is not smaller. The large vendored bodies a first navigation needs have their brotli variant built once the server is listening and idle, so that navigation does not pay for the compression.
 
-Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>` and cannot be used for reloading or sharing. The encoded part is the real URL's UTF-8 bytes XORed with a fixed keystream and written as unpadded base64url behind a `~` marker (`public/assets/js/common/url-codec.js`), so no readable part of the real URL - host, path, or query - appears in the proxied URL, and a plain base64 decode of it yields no readable text either. The fragment stays percent-encoded, as the browser needs it for anchor scrolling and `location.hash`. This is obfuscation against keyword scanning of request URLs, not encryption: the keystream is fixed and ships in the client. Cookies and storage are virtualized by Scramjet.
+Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>` and cannot be used for reloading or sharing. The encoded part is the real URL's UTF-8 bytes XORed with a keystream and written as unpadded base64url behind a `~` marker (`public/assets/js/common/url-codec.js`), so no readable part of the real URL - host, path, or query - appears in the proxied URL, and a plain base64 decode of it yields no readable text either. The keystream is seeded from the URL's byte length: URLs of different lengths use different keystreams, and URLs of the same byte length share one. The fragment is not obfuscated at all - it stays percent-encoded, readable as-is, because the browser needs it for anchor scrolling and `location.hash`. This is obfuscation against keyword scanning of request URLs, not encryption: the codec ships in the client, so anyone who reads it can decode, and a filter that knows a URL it is looking for can encode that URL itself and match the result. The encoded length also reveals the real URL's byte length. Cookies and storage are virtualized by Scramjet.
 
 ## Site permissions
 
@@ -54,6 +54,7 @@ When a proxied site asks for a powerful feature (camera, microphone, location, a
 ## Directory layout
 
 ```text
+index.js           Server entry point (`npm start`)
 public/            Shell pages and static files
   assets/js/       Scripts for the shell, UI, and internal pages (sources)
   assets/css/      Stylesheets (sources)
@@ -61,10 +62,19 @@ public/            Shell pages and static files
   internal/        controller-host, new tab, error, and settings pages
   scramjet/        Vendored Scramjet / controller / libcurl (see vendor/scramjet/UPSTREAM.md)
 src/server/        HTTP server and Wisp gateway
+  pages/           Page registry, CSP, and HTML rewriting
   wisp/            Vendored Wisp server (see above)
 scripts/           Asset bundling, start:local, vendored-file checksum verification
 test/              Unit / E2E / visual / a11y tests
+  specs/           Spec files (server/, security/, static/, unit/ subdirectories)
+  support/         Test harness, browser/shell helpers, traceability, visual checks
+  visual/          Visual spec and baselines/ (base64 screenshots)
+  a11y/            Accessibility scan spec
+  fixtures/        Target site the proxy tests navigate to
+  fonts/           Bundled test fonts (base64 woff2) pinned for screenshots
+  traceability.json  Requirement IDs the specs declare coverage of
 vendor/scramjet/   Provenance and checksums of the vendored files
+.github/workflows/ CI workflow (ci.yml)
 ```
 
 ## Development
@@ -83,14 +93,38 @@ npm run test:unit   # Unit tests only
 npm run lint        # eslint
 npm run check       # lint + unit
 npm run verify:vendor  # Verify vendored-file checksums
-npm run audit       # Audit production dependencies
+npm run audit       # npm audit: fail on moderate-or-higher advisories in any dependency, development ones included
 ```
 
 Restart the server after changing scripts or bundles (CSP hashes and static files are loaded at startup).
 
-A single spec file runs standalone, with its own servers: `node --test test/specs/newwindow-links.spec.mjs`. The full run executes spec files in parallel worker processes, each with its own app and fixture server pair; `YOROXY_TEST_JOBS` caps the parallelism (`1` is fully serial) and `YOROXY_TEST_SERIAL_FILES` (comma-separated path substrings) pins individual files to a serial tail. `node test/run-coverage.mjs` runs the server unit tests with Node's built-in coverage and writes `test/reports/lcov.info` (report only, no thresholds). CI (`.github/workflows/ci.yml`) runs lint, unit tests, and coverage, the full suite on Chromium, and the injected-shell / internal-page / permission subset on Firefox.
+A single spec file runs standalone, with its own servers: `node --test test/specs/newwindow-links.spec.mjs`. The full run executes spec files in parallel worker processes, each with its own app and fixture server pair. `node test/run-coverage.mjs` runs the server unit tests with Node's built-in coverage and writes `test/reports/lcov.info` (report only, no thresholds; a coverage failure does not fail CI either).
 
-The visual tests compare screenshots against committed baselines (`test/visual/baselines/*.png.b64`, base64 text like the bundled fonts) with the fonts pinned to the bundled subsets under `test/fonts/`, so they do not depend on the host's installed fonts. Recapture a baseline only for an intentional layout change: `YOROXY_UPDATE_BASELINES=1 node test/run-all.mjs layout.visual`, then review the new images before committing.
+| Test variable | Default | Meaning |
+| --- | --- | --- |
+| `YOROXY_TEST_JOBS` | `2` (capped by available parallelism) | Spec files run in parallel; `1` is fully serial. CI sets `4` |
+| `YOROXY_TEST_SERIAL_FILES` | Unset | Comma-separated path substrings pinning spec files to a serial tail after the parallel batch |
+| `YOROXY_TEST_BROWSER` | `chromium` | Browser engine for the E2E specs: `chromium` or `firefox` |
+| `YOROXY_UPDATE_BASELINES` | Unset | `1` recaptures the visual baselines instead of comparing against them |
+
+CI (`.github/workflows/ci.yml`) runs three jobs on pushes to `main` and on pull requests: lint, `verify:vendor` (the vendored files under `public/scramjet/` and `src/server/wisp/` still match the checksums in `vendor/scramjet/checksums.json`), unit tests, and report-only coverage; the full suite on Chromium, visual tests included; and a Firefox subset - the launcher-injected shell, the internal pages, and the CSP and site-permission specs, the routes whose behaviour differs by engine. Reports and failure artifacts are uploaded only when a job fails. Playwright's browser binaries are cached between runs, keyed to `package-lock.json`.
+
+To run the Firefox subset locally, install the browser once and select the engine; the arguments are spec-file path substrings, the same list CI passes:
+
+```sh
+npx playwright install firefox
+YOROXY_TEST_BROWSER=firefox node test/run-all.mjs launcher newwindow-standalone-fallback newwindow-handle-modes tab-history-e2e discord-cta settings-appearance settings-search-engines settings-storage-fallback i18n-english-ui urlbar-resolution security/csp security/permissions
+```
+
+The visual spec is not part of the Firefox subset.
+
+The visual tests compare screenshots against committed baselines (`test/visual/baselines/*.png.b64`, base64 text like the bundled fonts) with the fonts pinned to the bundled subsets under `test/fonts/`, so they do not depend on the host's installed fonts. A baseline decodes to an ordinary PNG for viewing:
+
+```sh
+base64 -d test/visual/baselines/newtab-horizontal-light.png.b64 > /tmp/newtab-horizontal-light.png
+```
+
+Recapture a baseline only for an intentional layout change: `YOROXY_UPDATE_BASELINES=1 node test/run-all.mjs layout.visual`, then decode and review the new images before committing. A baseline no spec names any more fails the visual run; delete it with the screenshot that used it.
 
 ## License
 

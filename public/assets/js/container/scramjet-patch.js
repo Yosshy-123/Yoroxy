@@ -254,9 +254,8 @@
      * codec (common/url-codec.js) over the whole URL without its
      * fragment, and the fragment through the same codec after the '#',
      * exactly as Scramjet's own rewriting writes it. Building it
-     * directly keeps a
-     * navigation inside this tab's frame prefix whichever frame it
-     * targets. */
+     * directly keeps a navigation inside this tab's frame prefix
+     * whichever frame it targets. */
     function proxiedTarget(url, prefix) {
       var u = new URL(url);
       var hash = u.hash;
@@ -265,13 +264,22 @@
         (hash ? '#' + codecEncode(hash.slice(1)) : '');
     }
 
+    /* A fragment in proxied form read back as the real fragment, in
+     * its serialised form. Fragment position only: a literal leading
+     * '~' is fragment text (a page script assigning location.hash
+     * writes it unencoded), never the encoded-URL marker, and only
+     * the escaped form %7E is read back as '~'. */
+    function decodeFragment(frag) {
+      return frag.slice(0, 3) === '%7E' ? '~' + frag.slice(3) : frag;
+    }
+
     /* The real URL inside a proxied location href, or null when the
      * href is not under this tab's frame prefix. */
     function decodeProxied(href) {
       var u = new URL(href);
       if (!framePrefix || u.pathname.indexOf(framePrefix) !== 0) return null;
       return new URL(codecDecode(u.pathname.slice(framePrefix.length)) +
-        (u.hash ? '#' + codecDecode(u.hash.slice(1)) : ''));
+        (u.hash ? '#' + decodeFragment(u.hash.slice(1)) : ''));
     }
 
     // Navigate a frame of this tab to a real URL.
@@ -1780,7 +1788,19 @@
             ? rawUrl.slice(rawUrl.indexOf(framePrefix) + framePrefix.length)
             : null;
           if (proxied) {
-            try { target = toAbsolute(codecDecode(proxied.split('?')[0])); } catch (err) { /* ignore */ }
+            /* The proxied form is the encoded URL, then any parameters
+             * Scramjet appended as a query, then the fragment through
+             * the codec after '#'. The fragment is decoded and rejoined
+             * as the target's fragment; a '?' inside it is fragment
+             * text, not the start of the query, so the split is at the
+             * first '#' first and at the '?' before it. */
+            var hashAt = proxied.indexOf('#');
+            var beforeHash = hashAt === -1 ? proxied : proxied.slice(0, hashAt);
+            var frag = hashAt === -1 ? null : proxied.slice(hashAt + 1);
+            try {
+              target = toAbsolute(codecDecode(beforeHash.split('?')[0]) +
+                (frag === null ? '' : '#' + decodeFragment(frag)));
+            } catch (err) { /* ignore */ }
           }
           if (!target) target = toAbsolute(rawUrl);
         } else {

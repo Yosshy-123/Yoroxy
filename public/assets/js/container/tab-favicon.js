@@ -193,7 +193,7 @@
     return /^https?:/i.test(url) && url.length <= C.MAX_BRIDGE_URL;
   }
 
-  function collectCandidates(doc, tab) {
+  function collectCandidates(doc, docUrl) {
     var scored = [];
     var seen = Object.create(null);
     var declared = false;
@@ -210,20 +210,21 @@
       for (var i = 0; i < scanned; i++) {
         var link = links[i];
         try {
-          if (link.href) declared = true;
+          var href = link.href;
+          if (href) declared = true;
           var rel = (link.getAttribute('rel') || '').toLowerCase().split(/\s+/);
           var appleTouch = rel.indexOf('apple-touch-icon') !== -1 ||
             rel.indexOf('apple-touch-icon-precomposed') !== -1;
-          add(link.href, candidateScore(
-            link.href, link.getAttribute('type'),
+          add(href, candidateScore(
+            href, link.getAttribute('type'),
             link.getAttribute('sizes'), appleTouch));
         } catch (err) { /* one unreadable link is not the page's only icon */ }
       }
     } catch (err) { /* no readable links: the fallback below still applies */ }
     if (!declared) {
       try {
-        add(new URL('/favicon.ico', tab.url).href, 200);
-      } catch (err) { /* no fallback for this tab URL */ }
+        add(new URL('/favicon.ico', docUrl).href, 200);
+      } catch (err) { /* no fallback for this document URL */ }
     }
     scored.sort(function (a, b) {
       return a.score - b.score || a.order - b.order;
@@ -244,6 +245,19 @@
     return text.length + ':' + (hash >>> 0).toString(36);
   }
 
+  /* Whether two URLs name the same document for icon purposes: the
+   * fragment aside (a hash step keeps the document and its icon), and
+   * allowing for the tab's stored URL being cut at the display cap
+   * (config.MAX_BRIDGE_URL) where the document's is not. */
+  function sameDocumentUrl(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+    var x = a.split('#')[0];
+    var y = b.split('#')[0];
+    return x === y ||
+      x.slice(0, C.MAX_BRIDGE_URL) === y ||
+      x === y.slice(0, C.MAX_BRIDGE_URL);
+  }
+
   function updateFavicon(tab, onChange) {
     if (tab.closed) {
       cancelFavicon(tab);
@@ -257,10 +271,11 @@
       setFavicon(tab, null, onChange);
       return;
     }
-    var win, doc;
+    var win, doc, href;
     try {
       win = tab.iframe.contentWindow;
       doc = win.document;
+      href = win.location.href;
     } catch (err) {
       invalidate(tab); // the frame moved on; its icon fetch is stale
       return;
@@ -268,12 +283,19 @@
     /*
      * The tab's kind already says web while a web navigation is still
      * pending, but the frame may still show the previous document - an
-     * internal page, whose declared icon is this app's own. Reading
-     * candidates from it would put that icon on the web tab until the
-     * real page's icon settles. Only a web document declares the tab's
-     * icon; anything else clears it, exactly as a non-web tab does.
+     * internal page, whose declared icon is this app's own, or the
+     * previous web page. Reading candidates from it would put that
+     * icon on the web tab until the real page's icon settles. Only
+     * the document the tab is actually on - its URL, or the pending
+     * navigation's URL when that document has already arrived -
+     * declares the tab's icon; anything else, a proxied form that
+     * does not decode included, clears it, exactly as a non-web tab
+     * does.
      */
-    if (!Y.url || Y.url.fromLocation(win.location.href).kind !== 'web') {
+    var loc = Y.url ? Y.url.fromLocation(href) : null;
+    if (!loc || loc.kind !== 'web' || loc.undecodable ||
+        !(sameDocumentUrl(loc.url, tab.url) ||
+          sameDocumentUrl(loc.url, tab.pending))) {
       cancelFavicon(tab);
       tab.faviconSource = null;
       tab.faviconCandidateKey = null;
@@ -281,7 +303,7 @@
       setFavicon(tab, null, onChange);
       return;
     }
-    var candidates = collectCandidates(doc, tab);
+    var candidates = collectCandidates(doc, loc.url);
     if (!candidates.length) {
       invalidate(tab);
       tab.faviconSource = null;

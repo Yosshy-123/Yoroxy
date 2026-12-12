@@ -28,8 +28,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 // identity, gzip and br variants all exist.
 const ASSET = '/assets/dist/shell-ui.css';
 
-async function start(publicDir) {
-  const app = createServer({ publicDir, testOnly: { disableRateLimit: true } });
+async function start(publicDir, { trustedProxy = 0 } = {}) {
+  const app = createServer({ publicDir, trustedProxy, testOnly: { disableRateLimit: true } });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   return { port: app.server.address().port, close: app.close };
 }
@@ -389,6 +389,19 @@ describe('server: lazy compression', () => {
       const again = await get(app.port, '/assets/dist/big.js', { 'Accept-Encoding': 'br' });
       assert.deepEqual(again.body, answers[0].body, 'the built variant is cached for later requests');
 
+      // Revalidation is answered from the ETag alone, before any
+      // variant is built: this body's brotli variant does not exist
+      // (it cannot shrink, as shown below), yet a request naming the
+      // brotli ETag still revalidates instead of paying for the
+      // compression and falling back to identity.
+      const brEtag = `"${Buffer.from(crypto.createHash('sha256').update(incompressible).digest('hex'), 'hex').toString('base64url').slice(0, 27)}-br"`;
+      const revalidated = await get(app.port, '/assets/dist/random.js', {
+        'Accept-Encoding': 'br',
+        'If-None-Match': brEtag,
+      });
+      assert.equal(revalidated.status, 304, 'If-None-Match is judged before the variant is built');
+      assert.equal(revalidated.headers.etag, brEtag);
+
       // A body compression cannot shrink has no compressed variant:
       // identity when the client accepts it, 406 when it refuses
       // identity and only offers encodings that do not beat identity.
@@ -474,18 +487,75 @@ describe('server: methods and versioned pages', () => {
       // A v parameter earns immutable caching only on versionable
       // assets. Pages and the service worker script keep stable URLs,
       // so a versioned spelling of either must still revalidate.
+      // Pages spell the requested origin into the body and CSP, so
+      // they are private: a shared cache must not store one host's
+      // rendering to serve to another. /sw.js names no origin and
+      // stays plain no-cache.
       for (const requestPath of [
         '/container.html?v=anything',
         '/index.html?v=anything',
         '/internal/settings.html?v=anything',
-        '/sw.js?v=anything',
       ]) {
         const res = await get(app.port, requestPath);
         assert.equal(res.status, 200, requestPath);
-        assert.equal(res.headers['cache-control'], 'no-cache', requestPath);
+        assert.equal(res.headers['cache-control'], 'private, no-cache', requestPath);
       }
       const sw = await get(app.port, '/sw.js?v=anything');
+      assert.equal(sw.headers['cache-control'], 'no-cache');
       assert.equal(sw.headers['service-worker-allowed'], '/');
+
+      // Vary names only the headers the rendering reads: with no
+      // trusted proxy the forwarded headers are ignored, so they are
+      // not named.
+      const page = await get(app.port, '/container.html', {
+        'Accept-Encoding': 'br',
+        'X-Forwarded-Host': 'ignored.example',
+        'X-Forwarded-Proto': 'https',
+      });
+      assert.equal(page.headers.vary, 'Accept-Encoding, Host');
+      assert.doesNotMatch(page.headers['content-security-policy'], /ignored\.example/);
+    } finally {
+      await app.close();
+    }
+
+    // Behind a trusted proxy the forwarded pair is read, so Vary
+    // names it and the CSP spells the forwarded origin.
+    const proxied = await start(undefined, { trustedProxy: 1 });
+    try {
+      const page = await get(proxied.port, '/container.html', {
+        'Accept-Encoding': 'br',
+        'X-Forwarded-Host': 'spoofed.example, real.example',
+        'X-Forwarded-Proto': 'https, http',
+      });
+      assert.equal(page.headers.vary, 'Accept-Encoding, Host, X-Forwarded-Host, X-Forwarded-Proto');
+      assert.match(page.headers['content-security-policy'], /'self' http:\/\/real\.example(?:;| )/);
+      assert.equal(page.headers['strict-transport-security'], undefined, 'the trusted segment said http, so no HSTS');
+    } finally {
+      await proxied.close();
+    }
+  });
+
+  it('HTTP-T13b: a duplicate Host header is a 400, on a page and on the upgrade alike', async () => {
+    covers('HTTP-T13b', ['SERVER-STATIC-HTTP']);
+    const app = await start();
+    const raw = (request) => new Promise((resolve, reject) => {
+      const socket = net.connect(app.port, '127.0.0.1', () => socket.end(request));
+      const chunks = [];
+      socket.on('data', (c) => chunks.push(c));
+      socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      socket.on('error', reject);
+    });
+    try {
+      const page = await raw('GET /container.html HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\nConnection: close\r\n\r\n');
+      assert.match(page, /^HTTP\/1\.1 400 /, 'two Host headers on a page request');
+      assert.match(page, /"error":"bad request"/);
+      const upgrade = await raw(
+        'GET /wisp/ HTTP/1.1\r\nHost: a.example\r\nhost: b.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+      );
+      assert.match(upgrade, /^HTTP\/1\.1 400 /, 'two Host headers on a WebSocket upgrade');
+      const single = await raw('GET /container.html HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n');
+      assert.match(single, /^HTTP\/1\.1 200 /, 'one Host header is served as usual');
     } finally {
       await app.close();
     }

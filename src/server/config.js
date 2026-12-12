@@ -4,12 +4,22 @@
  *
  *   PORT           0-65535 (default 8080). 0 lets the OS pick a free port.
  *   TRUSTED_PROXY  how many reverse proxies sit in front of the server
- *                  (default 0 = none). Only when it is set is the
- *                  X-Forwarded-For / X-Forwarded-Host header believed (see
- *                  request-guard.js). Behind a proxy without it, every
- *                  visitor shares the proxy's address and one rate-limit
- *                  bucket; with it set but no proxy actually there, clients
- *                  could pick their own address.
+ *                  (default 0 = none). Only when it is set are
+ *                  X-Forwarded-For, X-Forwarded-Host and
+ *                  X-Forwarded-Proto believed, each counted by hops:
+ *                  every proxy in the chain must append its own entry
+ *                  to all three (the host and scheme it received the
+ *                  request with, port included in the host when it is
+ *                  not the scheme's default), and the value adopted
+ *                  is the leftmost of the rightmost TRUSTED_PROXY
+ *                  entries. A chain shorter than the hop count is not
+ *                  believed at all. Forwarded and X-Forwarded-Port
+ *                  are never read, so a proxy that sets only those
+ *                  does not satisfy this. Behind a proxy without it,
+ *                  every visitor shares the proxy's address and one
+ *                  rate-limit bucket; with it set but no proxy
+ *                  actually there, clients could pick their own
+ *                  address.
  *   HOST           address to listen on (default: every interface). An IP
  *                  address, or a host name the resolver maps to one; a
  *                  name is resolved once at listen time, so what it binds

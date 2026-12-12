@@ -43,12 +43,14 @@ import { createRateLimiter } from './rate-limit.js';
 import { isIgnorableNetworkError } from './network-errors.js';
 import { warnLimited } from './log-limit.js';
 import { WISP_PATH } from './wisp-path.js';
+import { hasDuplicateHost } from './request-guard.js';
 import {
   watchStreams,
   handleRoutingError,
   handleUpgradeError,
   installServerErrorHandlers,
 } from './error-handlers.js';
+import { securityHeaderLines } from './security-headers.js';
 
 const DEFAULT_PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../public');
 
@@ -163,6 +165,15 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
       }
     };
 
+    // A duplicate Host header is a malformed request, refused the
+    // same way as on the plain-HTTP path (static-routes.js): the
+    // same-site check reads that host, and Node kept only the first.
+    if (hasDuplicateHost(req)) {
+      const headers = securityHeaderLines().join('\r\n');
+      socket.end(`HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\nCache-Control: no-store\r\n${headers}\r\n\r\n`);
+      setTimeout(() => socket.destroy(), 1000).unref();
+      return;
+    }
     const url = typeof req.url === 'string' ? req.url : '';
     if (url.split('?')[0] !== WISP_PATH) {
       socket.destroy();
