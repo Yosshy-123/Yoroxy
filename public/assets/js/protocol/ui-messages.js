@@ -26,21 +26,14 @@
    * A site permission request names the real origin asking (scheme, host and
    * port exactly as a URL serialises them, nothing else) and the features it
    * wants. The feature names are every powerful feature the Scramjet
-   * patch intercepts; settings/schema.js stores a permanent grant
-   * under the same names, and the two lists must agree.
+   * patch intercepts, defined once in common/config.js
+   * (PERMISSION_FEATURES) and read from there; the wording keyed by
+   * these names lives in ui/permission-dialog.js (the prompt) and
+   * pages/settings.js (the grant labels).
    */
   var MAX_PERMISSION_ORIGIN = C.MAX_PERMISSION_ORIGIN;
   var MAX_PERMISSION_FEATURES = C.MAX_PERMISSION_FEATURES;
-  var PERMISSION_FEATURE = V.oneOf([
-    'camera', 'microphone', 'display-capture', 'geolocation',
-    'clipboard-read', 'payment', 'notifications',
-    'publickey-credentials-get', 'publickey-credentials-create',
-    'credential-management', 'midi', 'usb', 'serial', 'hid', 'bluetooth',
-    'idle-detection', 'device-motion', 'device-orientation',
-    'window-management', 'local-fonts', 'storage-access',
-    'screen-wake-lock', 'xr-spatial-tracking', 'encrypted-media',
-    'speaker-selection', 'persistent-storage'
-  ]);
+  var PERMISSION_FEATURE = V.oneOf(C.PERMISSION_FEATURES);
   var ORIGIN = function (v) {
     if (typeof v !== 'string' || v.length > MAX_PERMISSION_ORIGIN) return NO;
     try {
@@ -51,10 +44,51 @@
     }
   };
 
+  /*
+   * The detail of a request (config.js Y.permissionDetail): null, or
+   * the canonical detail object for the one feature it names. The
+   * validator here only bounds the shape that crosses the wire - a
+   * plain object of at most the known keys, strings, booleans and
+   * short string lists within the config caps - and the entry check
+   * below runs the one definition over it, so what reaches the
+   * prompt is exactly the detail the container validated.
+   */
+  var DETAIL_KEYS = Y.permissionDetail.keys;
+  var DETAIL_VALUE = function (v) {
+    if (typeof v === 'boolean') return ok(v);
+    if (typeof v === 'string') {
+      return v.length <= MAX_PERMISSION_ORIGIN ? ok(v) : NO;
+    }
+    if (Array.isArray(v)) {
+      if (v.length > C.MAX_PERMISSION_DETAIL_LIST) return NO;
+      for (var i = 0; i < v.length; i++) {
+        if (typeof v[i] !== 'string' ||
+            v[i].length > C.MAX_PERMISSION_DETAIL_ITEM) return NO;
+      }
+      return ok(v.slice());
+    }
+    return NO;
+  };
+  var DETAIL = V.nullable(function (v) {
+    if (!Y.validators.isPlainObject(v)) return NO;
+    var keys = Object.keys(v);
+    if (!keys.length || keys.length > DETAIL_KEYS.length) return NO;
+    var out = {};
+    for (var i = 0; i < keys.length; i++) {
+      if (DETAIL_KEYS.indexOf(keys[i]) === -1) return NO;
+      var r = DETAIL_VALUE(v[keys[i]]);
+      if (!r.ok) return NO;
+      out[keys[i]] = r.value;
+    }
+    return ok(out);
+  });
+
   /* One request, one decision: the features are a non-empty set, so a
-   * decision (and a permanent grant) covers each of them exactly once. */
+   * decision (and a permanent grant) covers each of them exactly once.
+   * A detail beside them must be the canonical detail for the one
+   * feature it names, exactly as the container sends it. */
   var PERMISSION_REQUEST = entry(
-    { id: PERMISSION_ID, origin: ORIGIN, features: V.list(PERMISSION_FEATURE, MAX_PERMISSION_FEATURES) },
+    { id: PERMISSION_ID, origin: ORIGIN, features: V.list(PERMISSION_FEATURE, MAX_PERMISSION_FEATURES), detail: DETAIL },
     function (msg) {
       if (msg.features.length < 1) return false;
       var seen = Object.create(null);
@@ -62,11 +96,17 @@
         if (seen[msg.features[i]]) return false;
         seen[msg.features[i]] = true;
       }
-      return true;
+      var canonical = Y.permissionDetail.normalize(msg.detail, msg.features);
+      return canonical !== undefined &&
+        Y.permissionDetail.key(canonical) ===
+          Y.permissionDetail.key(msg.detail);
     }
   );
 
-  /* A tab icon is a data:image/ URL (or none); see config.js MAX_FAVICON_DATA_URL. */
+  /* A tab icon is a data:image/ URL (or none); see config.js
+   * MAX_FAVICON_DATA_URL for the wire limit, the encoded form of the
+   * 64 KiB image cap. The interface drops a larger one rather than
+   * showing it (ui/shell-ui.js). */
   var FAVICON = V.nullable(function (v) {
     return typeof v === 'string' && v.length <= C.MAX_FAVICON_DATA_URL && /^data:image\//i.test(v) ? ok(v) : NO;
   });
@@ -166,6 +206,26 @@
     'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT },
     'ui:focusAddress': NONE,
     'ui:closeDrawer': NONE,
+    /*
+     * A shell shortcut pressed while focus was inside a tab's page,
+     * forwarded by the container so it does exactly what the same
+     * shortcut does with focus in the interface (ui/shortcuts.js):
+     * Alt+T/W/L, Alt+1..9 (index is the digit, 9 meaning the last tab),
+     * and the mouse back / forward buttons. index is null for every
+     * action except activateAt.
+     */
+    'ui:shortcut': entry(
+      {
+        action: V.oneOf(['newTab', 'closeActive', 'focusAddress',
+          'activateAt', 'back', 'forward']),
+        index: V.nullable(V.int(1, 9))
+      },
+      function (msg) {
+        return msg.action === 'activateAt'
+          ? msg.index !== null
+          : msg.index === null;
+      }
+    ),
     'ui:permissionRequest': PERMISSION_REQUEST,
     /* The requesting tab went away or moved on: withdraw the request. The
      * interface closes it without sending a decision. */

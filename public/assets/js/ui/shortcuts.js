@@ -7,25 +7,48 @@
  *   Alt+L         focus the address bar
  *   Alt+1..8      tab by position    Alt+9   the last tab
  *   Escape        close the tab drawer
+ *   mouse back / forward buttons     history back / forward
  *
  *   Y.installShortcuts({ newTab(), closeActive(), focusAddress(),
- *                        closeDrawer(), activateAt(n) })
+ *                        closeDrawer(), activateAt(n), back(), forward() })
  *
- * activateAt(n): n is 1..8 for that position, 9 for the last tab.
+ * activateAt(n): n is 1..8 for that position, 9 for the last tab. The
+ * same actions arrive from the container as 'ui:shortcut' messages when
+ * the shortcut is pressed with focus inside a tab's page
+ * (protocol/ui-messages.js); both paths run the same handlers.
  * Held keys do not repeat a shortcut, keys belonging to an IME composition
  * are left to the composition, and no shortcut runs while the context menu
- * is open (the menu owns the keyboard then).
+ * or a permission prompt is open (they own the keyboard then).
  */
 (function (global) {
   'use strict';
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
+  function overlayOpen() {
+    var menu = document.getElementById('ctxmenu');
+    if (menu && !menu.hidden) return true;
+    var prompt = document.getElementById('permission-backdrop');
+    return !!(prompt && !prompt.hidden);
+  }
+
   function installShortcuts(deps) {
+    /* The mouse back / forward buttons navigate the active tab, never
+     * this document: their default action would move the interface
+     * frame itself through its own history. */
+    document.addEventListener('mousedown', function (ev) {
+      if (ev.button === 3 || ev.button === 4) ev.preventDefault();
+    });
+    document.addEventListener('auxclick', function (ev) {
+      if (ev.button !== 3 && ev.button !== 4) return;
+      ev.preventDefault();
+      if (overlayOpen()) return;
+      if (ev.button === 3) deps.back();
+      else deps.forward();
+    });
     document.addEventListener('keydown', function (ev) {
       if (ev.repeat || ev.isComposing || ev.keyCode === 229) return;
-      var menu = document.getElementById('ctxmenu');
-      if (menu && !menu.hidden) return;
+      if (overlayOpen()) return;
       if (ev.key === 'Escape') {
         /* While the address bar is being edited, Escape belongs to it
          * (revert); it must not also close the drawer. */

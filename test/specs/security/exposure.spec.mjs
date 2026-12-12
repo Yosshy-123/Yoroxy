@@ -84,9 +84,11 @@ describe('security: what is exposed', () => {
           'noteHistory',
           'noteTempWindowName',
           'openTab',
+          'openerHandle',
           'prepareFormTarget',
           'replaceNext',
           'requestPermission',
+          'shortcut',
           'traverse',
         ];
         assert.equal(seen.namespace, 'undefined');

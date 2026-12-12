@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 /*
- * Cross-checks the traceability matrix (test/traceability.json) two ways:
+ * Cross-checks the traceability matrix (test/traceability.json), which
+ * lists only requirement IDs and descriptions. The tests covering each
+ * requirement are generated here from the covers() declarations in the
+ * spec files, so the matrix cannot drift away from the suite:
  *
- *   1. Statically, against the covers() declarations in the spec files:
- *      every requirement ID a test declares must exist in the matrix, the
- *      matrix must list exactly the testIds that declare each requirement
- *      (no more, no fewer), and no testId may be declared by two tests.
- *      A mismatch fails the run even if every test passed, so the matrix
- *      cannot quietly drift away from the suite.
+ *   1. Statically: every requirement ID a test declares must exist in the
+ *      matrix, every requirement in the matrix must be declared by at
+ *      least one test, and no testId may be declared by two tests. A
+ *      mismatch fails the run even if every test passed.
  *   2. Against test/reports/coverage.ndjson (what passed, per covers()
  *      calls): every requirement in the matrix must have at least one
  *      passing test. A failing test leaves its requirement uncovered.
@@ -88,25 +89,14 @@ for (const [testId, files] of duplicates) {
 }
 const matrixById = new Map(matrix.requirements.map((r) => [r.id, r]));
 for (const [frId, testIds] of byRequirement) {
-  const req = matrixById.get(frId);
-  if (!req) {
+  if (!matrixById.has(frId)) {
     problems.push(`covers() declares unknown requirement ${frId} (tests: ${testIds.join(', ')}); add it to traceability.json`);
-    continue;
-  }
-  for (const testId of testIds) {
-    if (!req.tests.includes(testId)) {
-      problems.push(`${testId} declares ${frId} but traceability.json does not list it under ${frId}`);
-    }
   }
 }
 for (const req of matrix.requirements) {
-  const declared = byRequirement.get(req.id) || [];
-  for (const testId of req.tests) {
-    if (!declared.includes(testId)) {
-      problems.push(`traceability.json lists ${testId} under ${req.id} but no test declares it with covers()`);
-    }
+  if (!byRequirement.has(req.id)) {
+    problems.push(`requirement ${req.id} is declared by no test; add a covers() declaration or remove it from traceability.json`);
   }
-  if (req.tests.length === 0) problems.push(`requirement ${req.id} lists no tests`);
 }
 if (problems.length > 0) {
   console.error('Traceability matrix does not match the covers() declarations:');
@@ -121,7 +111,7 @@ const executedTestIds = new Set(lines.map((l) => l.testId));
 
 let missing = 0;
 const rows = matrix.requirements.map((req) => {
-  const allTestIds = req.tests;
+  const allTestIds = byRequirement.get(req.id) || [];
   const executed = allTestIds.filter((id) => executedTestIds.has(id));
   const covered = executed.length > 0;
   if (!covered) missing++;
@@ -144,9 +134,16 @@ fs.writeFileSync(
   JSON.stringify({ generatedAt: new Date().toISOString(), rows, problems }, null, 2)
 );
 
-if (missing > 0) {
+/*
+ * A filtered run (one spec file, or the Firefox subset in CI) cannot
+ * cover every requirement; run-all.mjs sets YOROXY_TRACEABILITY_STATIC_ONLY
+ * for those, and only the static mismatches fail the run. The full run
+ * leaves it unset and uncovered requirements fail as usual.
+ */
+const staticOnly = process.env.YOROXY_TRACEABILITY_STATIC_ONLY === '1';
+if (missing > 0 && !staticOnly) {
   console.error(`\n${missing} requirement(s) have NO passing test. See reports/traceability-report.json.`);
 }
-if (missing > 0 || problems.length > 0) {
+if ((missing > 0 && !staticOnly) || problems.length > 0) {
   process.exit(1);
 }

@@ -46,8 +46,9 @@
       detail: 'It looks like it contains a username and password, but the host part is not a valid address. It was not sent to a search engine.'
     },
     'sw-failed': {
-      heading: "The proxy couldn't start",
-      detail: 'The service worker failed to start. Reload the page and try again.'
+      heading: "Yoroxy couldn't start",
+      detail: 'Something Yoroxy needs in order to open pages failed to ' +
+        'start. Reload the page and try again.'
     }
   };
   /* Own properties only: "?type=constructor" is an unknown error. */
@@ -58,7 +59,9 @@
   };
 
   /* textContent only: the parameters come from the address bar */
-  document.getElementById('code').textContent = known ? type : 'error';
+  /* The code shown is a plain label; internal type names stay internal. */
+  document.getElementById('code').textContent =
+    known && type !== 'sw-failed' ? type : 'error';
   document.getElementById('heading').textContent = page.heading;
   document.getElementById('detail').textContent = page.detail;
 
@@ -89,7 +92,8 @@
     reloadBtn.hidden = true;
     if (type === 'sw-failed') {
       document.getElementById('detail').textContent =
-        'The service worker failed to start. Open a new tab and try again.';
+        'Something Yoroxy needs in order to open pages failed to start. ' +
+        'Open a new tab and try again.';
     }
   }
   reloadBtn.addEventListener('click', function () {

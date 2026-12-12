@@ -97,15 +97,19 @@ describe('structure rules', () => {
     assert.match(factory, /allowLocalTargets = false/);
     assert.match(factory, /local = false/, 'local mode is off unless the entry point asks for it');
     assert.match(factory, /allowLocalTargets: allowLocalTargets \|\| local/);
-    // The SSRF guard defaults on per connection: the gateway passes the
-    // per-connection allowance through, and the Wisp server defaults both
-    // allowances to false.
+    // The SSRF guard defaults on per connection: local permission is
+    // the single allowLocalTargets flag. The gateway decides it per
+    // connection (the factory's allowance, or the person on this
+    // machine) and passes it through, and the Wisp connection defaults
+    // it to false. No separate private / loopback allowance exists at
+    // either boundary for a caller to set one without the other.
     const gateway = read('src/server/wisp-gateway.js');
-    assert.match(gateway, /allowPrivateIps: allowLocal/);
-    assert.match(gateway, /allowLoopbackIps: allowLocal/);
-    assert.match(gateway, /isLocalUser\(req, trustedProxy\)/);
+    assert.match(gateway, /allowLocalTargets = false/);
+    assert.match(gateway, /const allowLocal = allowLocalTargets \|\| isLocalUser\(req, trustedProxy\)/);
+    assert.match(gateway, /allowLocalTargets: allowLocal/);
+    assert.doesNotMatch(gateway, /allowPrivateIps|allowLoopbackIps/);
     const connection = read('src/server/wisp/server/connection.js');
-    assert.match(connection, /allowPrivateIps = false/);
-    assert.match(connection, /allowLoopbackIps = false/);
+    assert.match(connection, /allowLocalTargets = false/);
+    assert.doesNotMatch(connection, /allowPrivateIps|allowLoopbackIps/);
   });
 });

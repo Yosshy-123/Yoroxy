@@ -24,6 +24,7 @@ import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { covers } from '../../support/traceability.mjs';
 import { activeFrame, loadFixturePath, openShell, withShellTest, wrapShellPage, waitForInterface } from '../../support/shell.mjs';
 import { appPages } from '../../support/pages.mjs';
+import { decide, waitForPrompt } from '../../support/permission-dialog.mjs';
 
 const FLAGS = ['__csp_fn', '__csp_timer', '__csp_inline', '__csp_onerror'];
 
@@ -258,11 +259,10 @@ describe('security: Content-Security-Policy', () => {
         // Block: the prompt names the real origin, and the page gets
         // the ordinary denial error without the API ever running.
         await askCamera();
-        await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
-        const title = await page.ui.textContent('#permission-title');
+        const title = await waitForPrompt(page);
         assert.ok(title.includes(new URL(fixtureBase).host), `prompt names the site: ${title}`);
         assert.ok(title.includes('camera'), `prompt names the feature: ${title}`);
-        await page.ui.click('#permission-block');
+        await decide(page, 'block');
         await waitResult('NotAllowedError');
         assert.equal(await result(), 'NotAllowedError');
 
@@ -270,7 +270,7 @@ describe('security: Content-Security-Policy', () => {
         // same origin and feature does not prompt again.
         await askLocation();
         await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
-        await page.ui.click('#permission-always');
+        await decide(page, 'always');
         await waitResult('granted');
         await askLocation();
         await waitResult('granted');
@@ -301,7 +301,7 @@ describe('security: Content-Security-Policy', () => {
           );
         });
         await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
-        await page.ui.click('#permission-block');
+        await decide(page, 'block');
         await back.waitForFunction(() => window.__perm === 'error:1', null, { timeout: 15000 });
       });
     });

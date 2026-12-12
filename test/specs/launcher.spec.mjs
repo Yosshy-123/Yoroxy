@@ -137,13 +137,33 @@ describe('launcher (index.html)', () => {
         await original.goto(appBase + '/');
         const shell = wrapShellPage(await popupPromise);
         await waitForShell(shell);
+        // Observe the registration through the platform API from a real
+        // document of the origin: Playwright's context.serviceWorkers()
+        // reports nothing on Firefox even when a worker is registered
+        // and activated, and the shell document itself cannot query
+        // registrations on Chromium (about:blank). The error page
+        // registers nothing itself, so it only observes what the
+        // launcher flow registered.
+        const probe = await context.newPage();
+        await probe.goto(appBase + '/internal/error.html');
         const deadline = Date.now() + 10000;
-        let found = false;
-        while (Date.now() < deadline && !found) {
-          found = context.serviceWorkers().some((w) => w.url() === appBase + '/sw.js');
-          if (!found) await new Promise((r) => setTimeout(r, 100));
+        let registration = null;
+        while (Date.now() < deadline && !registration) {
+          const registrations = await probe.evaluate(async () => {
+            const all = await navigator.serviceWorker.getRegistrations();
+            return all.map((r) => ({
+              scope: r.scope,
+              active: r.active && { scriptURL: r.active.scriptURL, state: r.active.state },
+            }));
+          });
+          registration = registrations.find(
+            (r) => r.scope === appBase + '/' &&
+              r.active && r.active.scriptURL === appBase + '/sw.js' &&
+              r.active.state === 'activated'
+          ) || null;
+          if (!registration) await new Promise((r) => setTimeout(r, 100));
         }
-        assert.ok(found, 'expected /sw.js to be registered');
+        assert.ok(registration, 'expected /sw.js to be registered and activated for the / scope');
       });
     } finally {
       await browser.close();

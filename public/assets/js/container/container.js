@@ -53,7 +53,28 @@
 
   var shellBridge = null;
   var scramjet = Y.containerScramjet.create({
-    getShell: function () { return shellBridge; }
+    getShell: function () { return shellBridge; },
+    /* A controller that had started is gone (container-scramjet.js):
+     * pages already loaded through it keep showing, but their requests
+     * now route to a controller that no longer exists. Say so, once per
+     * burst, instead of leaving the tabs silently broken; the next
+     * navigation rebuilds the controller, and reloading a tab puts it
+     * on the new one. */
+    onHostLost: function () {
+      if (!tabs || !toast) return;
+      var anyWeb = tabs.getTabs().some(function (tab) { return tab.kind === 'web'; });
+      if (!anyWeb) return;
+      toast({
+        message: 'The proxy controller restarted. Pages already open may need to be reloaded.',
+        actionLabel: 'Reload active tab',
+        timeout: 10000,
+        dedupeKey: 'controller-lost',
+        onAction: function () {
+          var active = tabs.getActive();
+          if (active && !active.closed && active.kind === 'web') tabs.reload(active);
+        }
+      });
+    }
   });
   var contentEl = $('content');
   var tabs = Y.createTabManager({ content: contentEl, scramjet: scramjet });
@@ -74,6 +95,35 @@
    * final list. Requests in one microtask become a single send, of the
    * strongest type asked for ('ui:active' also re-syncs the toolbar).
    */
+  /*
+   * Sending to the interface, gated on the interface document being the
+   * one this shell loaded. The interface frame has no name, so no page
+   * can aim a navigation at it by name; a load of the frame beyond the
+   * loads this shell itself started means the document was replaced
+   * anyway (see the load listener at the channel below), and from then
+   * until the restored interface announces itself again nothing is sent
+   * to the frame - tab state must not reach a document that is not the
+   * interface - and nothing it sends is acted on. Toasts raised in the
+   * meantime are held for the restored interface; tab state, layout and
+   * focus requests are not, because the restored interface is sent all
+   * of those fresh when it announces itself. A permission cancel is
+   * held too: the channel counts the request outstanding until the
+   * cancel is sent, and the restored interface simply has no such
+   * dialog to close.
+   */
+  var uiSwapped = false;
+  var uiSendQueue = [];
+  var MAX_UI_SEND_QUEUE = 32;
+  function sendToUi(msg) {
+    if (!uiSwapped) {
+      channel.send(msg);
+      return;
+    }
+    if (msg.type !== 'ui:toast' && msg.type !== 'ui:permissionCancel') return;
+    uiSendQueue.push(msg);
+    while (uiSendQueue.length > MAX_UI_SEND_QUEUE) uiSendQueue.shift();
+  }
+
   var pendingTabsType = null;
   var tabsSendScheduled = false;
   function sendTabs(type) {
@@ -84,7 +134,7 @@
       tabsSendScheduled = false;
       var sendType = pendingTabsType;
       pendingTabsType = null;
-      channel.send({ type: sendType, tabs: tabs.getTabs().map(viewOf), activeId: activeId() });
+      sendToUi({ type: sendType, tabs: tabs.getTabs().map(viewOf), activeId: activeId() });
     };
     if (typeof queueMicrotask === 'function') queueMicrotask(flush);
     else setTimeout(flush, 0);
@@ -92,7 +142,7 @@
 
   /* ---- toasts: shown by the interface; an action comes back as a message ---- */
 
-  var toasts = Y.toastRegistry.create(function (msg) { channel.send(msg); });
+  var toasts = Y.toastRegistry.create(sendToUi);
   var toast = toasts.toast;
 
   /* ---- actions the interface asks for ---- */
@@ -111,8 +161,12 @@
     if (desc.kind === 'none') return;
     if (newTab) {
       suppressLimitToast = true;
-      var created = tabs.createTab({ target: desc, active: true, origin: 'user', index: tabs.indexOf(tab.id) + 1 });
-      suppressLimitToast = false;
+      var created;
+      try {
+        created = tabs.createTab({ target: desc, active: true, origin: 'user', index: tabs.indexOf(tab.id) + 1 });
+      } finally {
+        suppressLimitToast = false;
+      }
       if (!created) {
         /* At the tab limit the typed address must not just vanish: it stays
          * in the address bar, and the toast can open it in this tab. */
@@ -138,7 +192,7 @@
 
   function focusAddress() {
     try { uiFrame.focus(); } catch (err) { /* ignore */ }
-    channel.send({ type: 'ui:focusAddress' });
+    sendToUi({ type: 'ui:focusAddress' });
   }
 
   function newTab() {
@@ -218,10 +272,17 @@
   var geometryReported = false;
   var prewarmStarted = false;
 
-  function saveData() {
+  /* A connection that asks for less data, or is slow enough that the
+   * controller's wasm would compete with the first page the user
+   * actually asked for, skips the prewarm; the first navigation builds
+   * the controller then, as it would without a prewarm. */
+  function connectionSaver() {
     try {
       var connection = global.navigator && global.navigator.connection;
-      return !!(connection && connection.saveData);
+      if (!connection) return false;
+      if (connection.saveData) return true;
+      return connection.effectiveType === 'slow-2g' ||
+        connection.effectiveType === '2g';
     } catch (err) {
       return false;
     }
@@ -238,7 +299,7 @@
     if (prewarmStarted) return;
     if (!startupOver && (!uiReady || !geometryReported)) return;
     prewarmStarted = true;
-    if (saveData()) return;
+    if (connectionSaver()) return;
     schedulePrewarm();
   }
 
@@ -252,7 +313,7 @@
         });
         return;
       }
-      if (saveData()) return;
+      if (connectionSaver()) return;
       scramjet.ensure().catch(function () { /* surfaced on first navigation */ });
     };
     setTimeout(function () {
@@ -269,56 +330,115 @@
   /*
    * Site permission prompts. Every powerful-feature request the Scramjet
    * patch intercepts (camera, microphone, geolocation, device pickers,
-   * passkeys, DRM, ... - the full list is the settings schema's
-   * PERMISSION_FEATURES) reaches the shell through the bridge
+   * passkeys, DRM, ... - the full list is config PERMISSION_FEATURES)
+   * reaches the shell through the bridge
    * (bridge-proxy.js), which resolves the requesting window to its tab
    * and supplies the requesting document's real origin; the origin is
    * derived there, never taken from a page-supplied string. The bridge
    * calls:
    *
-   *   requestPermission({ tab, origin, features, document })
+   *   requestPermission({ tab, origin, features, detail, document })
    *     -> Promise<boolean>
    *
    * `tab` is the tab record, `origin` the real origin
    * ("https://example.com"), `document` the requesting document (a frame
    * inside the tab may ask; omitted means the tab's top document), and
    * `features` a non-empty subset of PERMISSION_FEATURES, at most
-   * C.MAX_PERMISSION_FEATURES of them. The promise never rejects: every
+   * C.MAX_PERMISSION_FEATURES of them. `detail` is the granularity
+   * inside the one feature the request names (config.js
+   * Y.permissionDetail), or null; it is part of the request's identity
+   * everywhere below - the joining of identical requests, the block
+   * cooldown and the stored grant - so a decision for one form of a
+   * feature never answers for another. The promise never rejects: every
    * failure - malformed request, tab gone, dialog unanswered - is a
    * denial.
    *
    * The user decides in the interface, over the channel:
-   *   container -> interface  ui:permissionRequest { id, origin, features }
+   *   container -> interface  ui:permissionRequest { id, origin, features, detail }
    *   interface -> container  ui:permissionDecision { id, decision }
    *                           decision: 'allow' | 'always' | 'block'
    *   container -> interface  ui:permissionCancel  { id }
    *                           (the request was withdrawn: tab closed or
    *                           navigated, or the dialog timed out)
    * Ids are "perm-<n>", one outstanding dialog at a time, like toast
-   * ids. Requests queue in order; an identical request (same tab, origin
-   * and feature set) joins the dialog already queued or showing instead
-   * of opening another. A request whose tab has closed or navigated away
-   * from the page that asked - checked when it is shown and again when
-   * the answer arrives - is denied, and an "always" answer for it saves
-   * nothing.
+   * ids. Requests queue in order; an identical request (same tab, same
+   * requesting document, origin, feature set and detail) joins the dialog
+   * already queued or showing instead of opening another. A dialog is
+   * only shown for the active tab: a request from a background tab is
+   * held in the queue until its tab is brought forward, so the prompt
+   * is never attributed to whichever tab happens to be showing. A
+   * request whose asking document is gone - the tab closed, its top
+   * document replaced, or the requesting document itself replaced or
+   * no longer on the origin that asked, checked when it is shown and
+   * again when the answer arrives - is denied, and an "always" answer
+   * for it saves nothing. A same-document step (pushState, a hash link)
+   * in the top document or the requesting frame is not the document
+   * going away and does not stale the request.
+   *
+   * A "block" answer also starts a cooldown: for
+   * PERMISSION_BLOCK_COOLDOWN_MS the same origin asking for any of the
+   * blocked features in the same form is denied without a dialog, in
+   * memory only, so a site cannot wear the user down by asking again
+   * at once. A dialog that times out or is withdrawn is not a block
+   * and starts none.
    *
    * "Always allow" is stored by the settings store
    * (common/settings/store.js, in this bundle) as
-   *   settings.permissions = [ { origin, feature }, ... ]
+   *   settings.permissions = [ { origin, feature, detail? }, ... ]
+   * where an entry covers a request only when its detail is exactly
+   * the request's (an entry with no detail covers a request with
+   * none).
    * at most the schema's MAX_PERMISSIONS entries. The store is read
    * fresh for every request (and again as a queued dialog would show),
    * so revoking a grant in Settings takes effect on the next request
    * and a damaged value simply prompts again. At the cap a new "always"
-   * answer is not stored and behaves as allow-once. Proxied pages cannot
+   * answer is not stored, behaves as allow-once, and the user is told
+   * it was not saved. Proxied pages cannot
    * read or write the grants: their storage is the proxy's per-site
    * namespace, not this origin's localStorage.
    */
-  var PERMISSION_FEATURES = Y.settingsSchema.PERMISSION_FEATURES;
+  var PERMISSION_FEATURES = C.PERMISSION_FEATURES;
   var MAX_PERMISSION_QUEUE = 8;
   var PERMISSION_DIALOG_TIMEOUT_MS = 120000;
+  var PERMISSION_BLOCK_COOLDOWN_MS = 5 * 60 * 1000;
+  var MAX_PERMISSION_COOLDOWNS = 512;
   var permissionSeq = 0;
   var permissionQueue = [];
   var permissionActive = null;
+  var permissionCooldowns = Object.create(null); // origin + feature + detail -> expiry
+  var permissionCooldownOrder = [];
+
+  function cooldownKey(origin, feature, detail) {
+    return origin + '\n' + feature + '\n' + Y.permissionDetail.key(detail);
+  }
+
+  /* True when any of `features`, in the form `detail` names, is in its
+   * block cooldown for `origin`. Expired entries are dropped as they
+   * are met. */
+  function inBlockCooldown(origin, features, detail) {
+    var now = Date.now();
+    var cooled = false;
+    features.forEach(function (feature) {
+      var key = cooldownKey(origin, feature, detail);
+      var until = permissionCooldowns[key];
+      if (!until) return;
+      if (until > now) cooled = true;
+      else delete permissionCooldowns[key];
+    });
+    return cooled;
+  }
+
+  function noteBlockCooldown(origin, features, detail) {
+    var until = Date.now() + PERMISSION_BLOCK_COOLDOWN_MS;
+    features.forEach(function (feature) {
+      var key = cooldownKey(origin, feature, detail);
+      if (!permissionCooldowns[key]) permissionCooldownOrder.push(key);
+      permissionCooldowns[key] = until;
+    });
+    while (permissionCooldownOrder.length > MAX_PERMISSION_COOLDOWNS) {
+      delete permissionCooldowns[permissionCooldownOrder.shift()];
+    }
+  }
 
   function validPermissionOrigin(origin) {
     return Y.settingsSchema.isPermissionOrigin(origin);
@@ -350,41 +470,92 @@
     }
   }
 
+  /* The features of a request that still need asking about: a stored
+   * entry covers a feature only when its detail is exactly the
+   * request's, so a grant for MIDI without sysex does not cover a
+   * request with it, and the reverse. */
+  function uncoveredFeatures(entries, origin, features, detail) {
+    var detailKey = Y.permissionDetail.key(detail);
+    return features.filter(function (feature) {
+      return !entries.some(function (e) {
+        return e.origin === origin && e.feature === feature &&
+          Y.permissionDetail.key(e.detail || null) === detailKey;
+      });
+    });
+  }
+
   /* Remember an "always" answer through the store. False when it could
-   * not be stored (the grant cap, damaged settings): the answer then
-   * stands as allow-once. */
-  function saveAlwaysAllow(origin, features) {
+   * not be stored (the grant cap, the stored-detail caps, damaged
+   * settings): the answer then stands as allow-once. */
+  function saveAlwaysAllow(origin, features, detail) {
     try {
-      return Y.settings.grantPermissions(origin, features);
+      return Y.settings.grantPermissions(origin, features, detail);
     } catch (err) {
       return false;
     }
   }
 
-  /* The tab still shows the page that asked: same tab, same document
-   * (a reload or a navigation to the same URL is a different document),
-   * same displayed URL (a same-document step is a navigation too). */
+  /* The real origin of a document inside a tab, decoded from its
+   * proxied location, or null when it is not a proxied web page. */
+  function documentOrigin(doc) {
+    try {
+      var loc = Y.url.fromLocation(doc.location.href);
+      if (loc.kind !== 'web') return null;
+      var u = new URL(loc.url);
+      return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  /* The asking document is still there to be granted: same tab, same
+   * top document, and the requesting document itself - which may be a
+   * frame inside the tab - still inside that tab and still on the
+   * origin that asked. Identity, not URL: a reload or a navigation to
+   * the same URL is a different document, and a same-document step
+   * keeps the document it started in. */
   function permissionTabCurrent(entry) {
     if (tabs.find(entry.tab.id) !== entry.tab || entry.tab.closed ||
-        entry.tab.kind !== 'web' || entry.tab.url !== entry.tabUrl) {
+        entry.tab.kind !== 'web') {
       return false;
     }
     try {
-      var doc = entry.tabDocument;
-      return !!(doc.defaultView && doc.location.href === entry.documentUrl);
+      if (entry.tab.iframe.contentDocument !== entry.topDocument) return false;
+      var win = entry.document && entry.document.defaultView;
+      if (!win) return false;
+      var top = entry.tab.iframe.contentWindow;
+      var w = win;
+      var inside = false;
+      for (var depth = 0; w && depth < 32; depth++) {
+        if (w === top) { inside = true; break; }
+        if (!w.parent || w.parent === w) break;
+        w = w.parent;
+      }
+      return inside && documentOrigin(entry.document) === entry.origin;
     } catch (err) {
       return false;
     }
   }
 
-  function settlePermission(entry, decision) {
+  /* `userDecided` marks an answer the user actually gave, as opposed
+   * to a withdrawal or timeout settled as a denial: only a user's
+   * "block" starts the cooldown. */
+  function settlePermission(entry, decision, userDecided) {
     if (permissionActive !== entry) return;
     permissionActive = null;
     clearTimeout(entry.timer);
-    var granted = (decision === 'allow' || decision === 'always') &&
-      permissionTabCurrent(entry);
-    if (granted && decision === 'always') {
-      saveAlwaysAllow(entry.origin, entry.features);
+    var current = permissionTabCurrent(entry);
+    var granted = (decision === 'allow' || decision === 'always') && current;
+    if (decision === 'block' && userDecided) {
+      noteBlockCooldown(entry.origin, entry.features, entry.detail);
+    }
+    if (granted && decision === 'always' &&
+        !saveAlwaysAllow(entry.origin, entry.features, entry.detail)) {
+      toast({
+        message: 'Always allow could not be saved, so this site will ask again next time.',
+        timeout: 10000,
+        dedupeKey: 'permission-save'
+      });
     }
     entry.waiters.forEach(function (resolve) { resolve(granted); });
     pumpPermissionQueue();
@@ -393,7 +564,7 @@
   function cancelPermission(entry) {
     if (permissionActive !== entry) return;
     try {
-      channel.send({ type: 'ui:permissionCancel', id: entry.id });
+      sendToUi({ type: 'ui:permissionCancel', id: entry.id });
     } catch (err) { /* interface gone or protocol without the message */ }
     settlePermission(entry, 'block');
   }
@@ -412,21 +583,24 @@
   }
 
   function pumpPermissionQueue() {
-    if (permissionActive) return;
-    while (permissionQueue.length) {
-      var entry = permissionQueue.shift();
-      if (!permissionTabCurrent(entry)) {
+    if (permissionActive || uiSwapped) return;
+    for (var i = 0; i < permissionQueue.length; i++) {
+      var entry = permissionQueue[i];
+      /* Held until its tab is the active one (see the note above);
+       * later requests for the active tab are not held behind it. */
+      if (entry.tab !== tabs.getActive()) continue;
+      permissionQueue.splice(i, 1);
+      i--;
+      if (!permissionTabCurrent(entry) ||
+          inBlockCooldown(entry.origin, entry.features, entry.detail)) {
         entry.waiters.forEach(function (resolve) { resolve(false); });
         continue;
       }
       /* Always-allow is re-read as the dialog would show: an entry saved
        * or revoked while this request queued decides it here. */
       var entries = alwaysAllowEntries();
-      entry.features = entry.features.filter(function (feature) {
-        return !entries.some(function (e) {
-          return e.origin === entry.origin && e.feature === feature;
-        });
-      });
+      entry.features = uncoveredFeatures(
+        entries, entry.origin, entry.features, entry.detail);
       if (!entry.features.length) {
         entry.waiters.forEach(function (resolve) { resolve(true); });
         continue;
@@ -436,11 +610,12 @@
         cancelPermission(entry);
       }, PERMISSION_DIALOG_TIMEOUT_MS);
       try {
-        channel.send({
+        sendToUi({
           type: 'ui:permissionRequest',
           id: entry.id,
           origin: entry.origin,
-          features: entry.features.slice()
+          features: entry.features.slice(),
+          detail: entry.detail
         });
       } catch (err) {
         /* No interface to ask (or no such message in its protocol):
@@ -455,44 +630,61 @@
     if (!permissionActive || m.id !== permissionActive.id) return;
     if (m.decision !== 'allow' && m.decision !== 'always' &&
         m.decision !== 'block') return;
-    settlePermission(permissionActive, m.decision);
+    settlePermission(permissionActive, m.decision, true);
   }
 
   function requestPermission(req) {
     return new Promise(function (resolve) {
       var tab = req && req.tab;
       var features = req && normalizePermissionFeatures(req.features);
+      /* The bridge already validated the detail; it is read through
+       * the one definition again here, so the queue, the prompt and
+       * the stored grant all name the canonical form. */
+      var detail = features
+        ? Y.permissionDetail.normalize(
+          req.detail === undefined ? null : req.detail, features)
+        : undefined;
       if (!tab || typeof tab.id !== 'string' || tabs.find(tab.id) !== tab ||
           tab.closed || tab.kind !== 'web' ||
-          !validPermissionOrigin(req.origin) || !features) {
+          !validPermissionOrigin(req.origin) || !features ||
+          detail === undefined) {
         resolve(false);
         return;
       }
       var entries = alwaysAllowEntries();
-      var ask = features.filter(function (feature) {
-        return !entries.some(function (e) {
-          return e.origin === req.origin && e.feature === feature;
-        });
-      });
+      var ask = uncoveredFeatures(entries, req.origin, features, detail);
       if (!ask.length) {
         resolve(true);
         return;
       }
-      var tabDocument = null;
-      var documentUrl = null;
-      try {
-        tabDocument = req.document || tab.iframe.contentDocument;
-        documentUrl = tabDocument && tabDocument.location.href;
-      } catch (err) { /* denied below */ }
-      if (!tabDocument || !documentUrl) {
+      if (inBlockCooldown(req.origin, ask, detail)) {
         resolve(false);
         return;
       }
-      var key = tab.id + '\n' + req.origin + '\n' + documentUrl + '\n' +
-        ask.join(',');
-      var existing = permissionActive && permissionActive.key === key
+      var topDocument = null;
+      var document = null;
+      try {
+        topDocument = tab.iframe.contentDocument;
+        document = req.document || topDocument;
+      } catch (err) { /* denied below */ }
+      /* The document handed over must be the one on the origin asking,
+       * inside this tab: the entry below is judged by its identity. */
+      var probe = {
+        tab: tab, origin: req.origin,
+        topDocument: topDocument, document: document
+      };
+      if (!topDocument || !document || !permissionTabCurrent(probe)) {
+        resolve(false);
+        return;
+      }
+      var key = tab.id + '\n' + req.origin + '\n' + ask.join(',') + '\n' +
+        Y.permissionDetail.key(detail);
+      var sameRequest = function (e) {
+        return e.key === key && e.document === document;
+      };
+      var existing = permissionActive && sameRequest(permissionActive)
         ? permissionActive
-        : permissionQueue.filter(function (e) { return e.key === key; })[0];
+        : permissionQueue.filter(sameRequest)[0];
       if (existing) {
         existing.waiters.push(resolve);
         return;
@@ -506,11 +698,11 @@
         id: 'perm-' + (++permissionSeq),
         key: key,
         tab: tab,
-        tabUrl: tab.url,
-        tabDocument: tabDocument,
-        documentUrl: documentUrl,
+        topDocument: topDocument,
+        document: document,
         origin: req.origin,
         features: ask,
+        detail: detail,
         waiters: [resolve],
         timer: null
       });
@@ -520,47 +712,125 @@
 
   /* ---- the channel ---- */
 
+  var uiHandlers = {
+    'ui:ready': function () {
+      uiReady = true;
+      if (uiSwapped) {
+        /* The restored interface: held toasts and cancels go out, then
+         * the fresh layout and tab state below supersede anything the
+         * replaced document was shown. */
+        uiSwapped = false;
+        var held = uiSendQueue;
+        uiSendQueue = [];
+        held.forEach(function (msg) {
+          try { channel.send(msg); } catch (err) { /* stale id: dropped */ }
+        });
+      }
+      Y.tabView.resetFavicons(tabs.getTabs());
+      sendLayout();
+      sendTabs('ui:active');
+      pumpPermissionQueue();
+      maybePrewarmController();
+    },
+    'ui:geometry': function (m) {
+      geometryReported = true;
+      applyGeometry(m);
+      maybePrewarmController();
+    },
+    'ui:new': newTab,
+    'ui:activate': function (m) { if (tabs.find(m.id)) tabs.activate(m.id); },
+    'ui:close': function (m) { if (tabs.find(m.id)) tabs.close(m.id); },
+    'ui:move': function (m) { if (tabs.find(m.id)) tabs.move(m.id, Math.min(m.index, tabs.getTabs().length - 1)); },
+    'ui:context': function (m) { contextAction(m.id, m.action); },
+    'ui:back': function () { withActive(tabs.back); },
+    'ui:forward': function () { withActive(tabs.forward); },
+    'ui:reload': function () { withActive(tabs.reload); },
+    'ui:stop': function () { withActive(tabs.stop); },
+    'ui:home': function () { withActive(function (t) { tabs.navigate(t, { kind: 'internal', name: 'newtab' }); }); },
+    'ui:settings': openSettings,
+    'ui:submit': function (m) { withActive(function (t) { submitText(m.text, t, m.newTab); }); },
+    'ui:toastAction': function (m) { toasts.onAction(m.id); },
+    /* A toast is gone (closed, expired, acted on): drop its action. */
+    'ui:toastDismiss': function (m) { toasts.onDismiss(m.id); },
+    'ui:permissionDecision': onPermissionDecision
+  };
+
+  /*
+   * While the interface document is replaced (uiSwapped, above), the
+   * channel still delivers whatever the frame sends - a sandboxed frame
+   * keeps its opaque origin and its window across documents, so the
+   * channel cannot tell the documents apart - and every handler but
+   * 'ui:ready' is gated off here. 'ui:ready' is the restored
+   * interface announcing itself; geometry only follows it, because the
+   * interface reports geometry once it has the layout the ready
+   * handler sends.
+   */
+  var gatedHandlers = {};
+  Object.keys(uiHandlers).forEach(function (type) {
+    gatedHandlers[type] = function (m) {
+      if (uiSwapped && type !== 'ui:ready') return;
+      uiHandlers[type](m);
+    };
+  });
+
   var channel = Y.uiChannel.createContainerEnd({
     frame: uiFrame,
-    handlers: {
-      'ui:ready': function () {
-        uiReady = true;
-        Y.tabView.resetFavicons(tabs.getTabs());
-        sendLayout();
-        sendTabs('ui:active');
-        maybePrewarmController();
-      },
-      'ui:geometry': function (m) {
-        geometryReported = true;
-        applyGeometry(m);
-        maybePrewarmController();
-      },
-      'ui:new': newTab,
-      'ui:activate': function (m) { if (tabs.find(m.id)) tabs.activate(m.id); },
-      'ui:close': function (m) { if (tabs.find(m.id)) tabs.close(m.id); },
-      'ui:move': function (m) { if (tabs.find(m.id)) tabs.move(m.id, Math.min(m.index, tabs.getTabs().length - 1)); },
-      'ui:context': function (m) { contextAction(m.id, m.action); },
-      'ui:back': function () { withActive(tabs.back); },
-      'ui:forward': function () { withActive(tabs.forward); },
-      'ui:reload': function () { withActive(tabs.reload); },
-      'ui:stop': function () { withActive(tabs.stop); },
-      'ui:home': function () { withActive(function (t) { tabs.navigate(t, { kind: 'internal', name: 'newtab' }); }); },
-      'ui:settings': openSettings,
-      'ui:submit': function (m) { withActive(function (t) { submitText(m.text, t, m.newTab); }); },
-      'ui:toastAction': function (m) { toasts.onAction(m.id); },
-      /* A toast is gone (closed, expired, acted on): drop its action. */
-      'ui:toastDismiss': function (m) { toasts.onDismiss(m.id); },
-      'ui:permissionDecision': onPermissionDecision
+    handlers: gatedHandlers
+  });
+
+  /*
+   * Loading the interface, and noticing its document being replaced.
+   * The frame has no name (container.html), so no page can navigate it
+   * by name; if a load nevertheless arrives that this shell did not
+   * start - the second load of the frame, or any later one that is not
+   * a restore below - the document in the frame is not the interface:
+   * the channel is gated (uiSwapped), the modal stacking and the toast
+   * actions the old interface held are dropped, a showing permission
+   * dialog is withdrawn, and the interface document is loaded again.
+   * The restored interface announces itself with 'ui:ready', which
+   * lifts the gate. A load this shell started is counted in
+   * expectedUiLoads and is never a replacement, unless the frame's
+   * address says otherwise: a document loaded from a srcdoc attribute
+   * or from any src but the interface's own is a replacement even
+   * while a restore is outstanding, because it superseded that
+   * restore. Loading the interface therefore sets src first and then
+   * removes any srcdoc attribute: srcdoc takes precedence over src,
+   * so removing it is what navigates the frame back, to the src just
+   * set.
+   */
+  var uiLoads = 0;
+  var expectedUiLoads = 0;
+  function loadUi() {
+    expectedUiLoads++;
+    uiFrame.src = Y.url.abs('/shell-ui.html');
+    uiFrame.removeAttribute('srcdoc');
+  }
+  uiFrame.addEventListener('load', function () {
+    uiLoads++;
+    var foreignAddress = uiFrame.hasAttribute('srcdoc') ||
+      (uiFrame.getAttribute('src') !== null &&
+        uiFrame.getAttribute('src') !== Y.url.abs('/shell-ui.html'));
+    if (!foreignAddress && expectedUiLoads > 0) {
+      expectedUiLoads--;
+      return;
     }
+    if (!foreignAddress && uiLoads < 2) return;
+    uiSwapped = true;
+    uiFrame.classList.remove('is-modal');
+    toasts.clear();
+    if (permissionActive) cancelPermission(permissionActive);
+    /* Any restore this load superseded will never arrive. */
+    expectedUiLoads = 0;
+    loadUi();
   });
 
   /* Only now, with the listener in place (see container.html). */
-  uiFrame.src = Y.url.abs('/shell-ui.html');
+  loadUi();
 
   /* ------------------------------------------------------------ settings */
 
   function sendLayout() {
-    channel.send({ type: 'ui:layout', layout: Y.settings.load().tabLayout });
+    sendToUi({ type: 'ui:layout', layout: Y.settings.load().tabLayout });
   }
 
   tryStep('settings subscription', function () {
@@ -573,11 +843,16 @@
     invalidateStalePermissions();
     sendTabs('ui:tabs');
   });
-  tabs.on('active', function () { sendTabs('ui:active'); });
+  tabs.on('active', function () {
+    sendTabs('ui:active');
+    /* A permission request held for the tab just brought forward can
+     * show now. */
+    pumpPermissionQueue();
+  });
   tabs.on('update', function (tab) {
     if (tab.closed) return;
     invalidateStalePermissions();
-    channel.send({ type: 'ui:update', tab: viewOf(tab), activeId: activeId() });
+    sendToUi({ type: 'ui:update', tab: viewOf(tab), activeId: activeId() });
   });
   tabs.on('limit', function () {
     if (suppressLimitToast) return;
@@ -591,7 +866,17 @@
    * Read-only, so a page cannot swap it. */
   tryStep('proxy bridge', function () {
     shellBridge = Y.createBridgeProxy({
-      tabs: tabs, toast: toast, requestPermission: requestPermission
+      tabs: tabs, toast: toast, requestPermission: requestPermission,
+      /* A shortcut pressed inside the active tab's page goes to the
+       * interface, which performs it as it performs the same shortcut
+       * pressed with focus in the interface itself. While the
+       * interface document is replaced nothing is sent to it, and the
+       * shortcut is not taken. */
+      shortcut: function (action, index) {
+        if (uiSwapped) return false;
+        sendToUi({ type: 'ui:shortcut', action: action, index: index });
+        return true;
+      }
     });
     Object.defineProperty(global, '__yoroxyShell', {
       value: shellBridge,
@@ -617,17 +902,22 @@
    * The shell's tabs exist only in this window: reloading or closing it
    * discards every tab, on both routes (the injected about:blank shell
    * cannot even be reloaded back into existence). Ask first, but only
-   * when something would actually be lost - more than one tab, or a web
-   * page showing or loading - so leaving a fresh New Tab shell stays
+   * when something would actually be lost: a web page showing or
+   * loading in any tab, or more than one tab that is not a fresh New
+   * Tab page. A shell of New Tab pages, and a single internal page
+   * (Settings saves as it goes), lose nothing by leaving and stay
    * silent. A proxied page's own beforeunload handler is not replaced by
    * this: the browser shows a single confirmation for the window either
    * way, and this only ensures there is one when the page has none.
    */
   global.addEventListener('beforeunload', function (event) {
     var list = tabs.getTabs();
-    var wouldLose = list.length > 1 || list.some(function (tab) {
+    var wouldLose = list.some(function (tab) {
       return tab.kind === 'web' || tab.pendingKind === 'web';
-    });
+    }) || list.filter(function (tab) {
+      return !(tab.kind === 'internal' && tab.internalName === 'newtab' &&
+        !tab.pending);
+    }).length > 1;
     if (!wouldLose) return;
     event.preventDefault();
     event.returnValue = '';
@@ -657,16 +947,49 @@
    * launcher's URL, and browsers differ in which parts of that URL the
    * written document ends up with.
    */
-  function initialTarget() {
+  /* Removes goto from this window's own URL once it has been read: the
+   * address it carries may hold credentials, and neither they nor an
+   * unusable value belong in the shell window's address bar or its
+   * history entry for the life of the shell. Best effort: a written
+   * about:blank document may refuse the rewrite. */
+  function stripGotoParam() {
     try {
-      var goto = new URLSearchParams(global.location.search).get('goto');
+      var u = new URL(global.location.href);
+      var changed = false;
+      if (u.searchParams.has('goto')) {
+        u.searchParams.delete('goto');
+        changed = true;
+      }
+      if (u.hash.length > 1) {
+        var hash = new URLSearchParams(u.hash.slice(1));
+        if (hash.has('goto')) {
+          hash.delete('goto');
+          var rest = hash.toString();
+          u.hash = rest ? '#' + rest : '';
+          changed = true;
+        }
+      }
+      if (changed) global.history.replaceState(null, '', u.href);
+    } catch (err) { /* the parameter stays; nothing else depends on it */ }
+  }
+
+  function initialTarget() {
+    var goto = null;
+    try {
+      goto = new URLSearchParams(global.location.search).get('goto');
       if (!goto && global.location.hash.length > 1) {
         goto = new URLSearchParams(global.location.hash.slice(1)).get('goto');
       }
+    } catch (err) { /* no handover address */ }
+    if (goto) stripGotoParam();
+    /* Only an http(s) address within the bridge cap is handed over;
+     * anything else - another scheme, an over-long or unparseable
+     * value - starts on a New Tab page instead of navigating. */
+    try {
       if (goto && goto.length <= C.MAX_BRIDGE_URL && /^https?:\/\//i.test(goto)) {
         return { kind: 'web', url: new URL(goto).href, via: 'url' };
       }
-    } catch (err) { /* ignore */ }
+    } catch (err) { /* unparseable: New Tab below */ }
     return { kind: 'internal', name: 'newtab' };
   }
 

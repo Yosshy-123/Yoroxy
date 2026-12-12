@@ -4,7 +4,8 @@
  * to a preloaded body, matched case-sensitively: /CONTAINER.HTML and
  * /container.html/ are not the page, they are 404s. One canonical URL
  * per resource keeps caches and the CSP story unambiguous. Only GET and
- * HEAD are served; anything else is a 404. Wisp (/wisp/) is a WebSocket
+ * HEAD are served; another method on a known resource is a 405, on an
+ * unknown path a 404. Wisp (/wisp/) is a WebSocket
  * upgrade handled in create-server.js, and there are no CORS headers on
  * purpose - every page that loads these assets is on this same origin.
  *
@@ -31,8 +32,8 @@
  * variant. A variant is built on the first request that selects it -
  * only that encoding, only that file - and cached on the entry for the
  * life of the server, so start-up compresses nothing and a first visit
- * pays for the files it actually fetches. The ETag hash is likewise
- * computed on first use, not at start-up.
+ * pays for the files it actually fetches. The content hash behind the
+ * ETag and the version check is likewise computed once, on first use.
  *
  * Caching: a static asset requested with a `v` query parameter equal
  * to its content-hash version (`?v=<hash>`, see versionHashOf in
@@ -55,7 +56,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { notFound, sendJsonError } from './error-handlers.js';
 import { applyAssetHeaders, applyPageHeaders } from './security-headers.js';
-import { SERVED_DIRS, versionHashOf } from './static-dirs.js';
+import { SERVED_DIRS, VERSION_HASH_LENGTH } from './static-dirs.js';
 // Below this, compression costs more in headers and CPU than it saves.
 const COMPRESS_MIN_BYTES = 1024;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
@@ -86,8 +87,9 @@ const PREWARM_PATHS = [
  * there, a compressed variant appears when a request first selects it,
  * and null records "built, but not smaller than identity" so it is not
  * rebuilt. `pending` coalesces concurrent first requests for the same
- * variant into one compression. `etagBase` is the content hash every
- * variant's ETag is derived from, computed on first use.
+ * variant into one compression. The content hash every variant's
+ * ETag and the version check derive from is computed once, on
+ * first use.
  */
 function createEntry(body, contentType, { compressible = false, page = false, container = false, versionable = false, stylesheet = false, headers = [] } = {}) {
   return {
@@ -97,21 +99,27 @@ function createEntry(body, contentType, { compressible = false, page = false, co
     page,
     container,
     versionable,
-    // Only a `v` equal to this hash earns immutable caching.
-    versionHash: versionable ? versionHashOf(body) : null,
     stylesheet,
     headers,
-    etagBase: null,
+    // The body's SHA-256 (hex), computed once on first use and
+    // shared by the ETag and the version hash: hashing a multi-MB
+    // wasm twice, once per purpose, is startup work for nothing.
+    hash: null,
     variants: { identity: body, br: undefined, gzip: undefined },
     pending: new Map(),
   };
 }
 
-function etagFor(entry, encoding) {
-  if (entry.etagBase === null) {
-    entry.etagBase = crypto.createHash('sha256').update(entry.body).digest('base64url').slice(0, 27);
+function hashOfEntry(entry) {
+  if (entry.hash === null) {
+    entry.hash = crypto.createHash('sha256').update(entry.body).digest('hex');
   }
-  return `"${entry.etagBase}${encoding === 'identity' ? '' : '-' + encoding}"`;
+  return entry.hash;
+}
+
+function etagFor(entry, encoding) {
+  const base = Buffer.from(hashOfEntry(entry), 'hex').toString('base64url').slice(0, 27);
+  return `"${base}${encoding === 'identity' ? '' : '-' + encoding}"`;
 }
 
 function compress(fn, body, options) {
@@ -121,12 +129,13 @@ function compress(fn, body, options) {
 }
 
 /*
- * Brotli quality 5 and gzip level 6: measured on the two large scripts,
- * the next step up (brotli 6, gzip 9) buys under 1% smaller bodies for
- * roughly a fifth more compression time, which the first request for a
- * file would pay. Returns the compressed body, or null when it is not
- * smaller than identity (or compression failed): the variant then does
- * not exist and identity is served instead.
+ * Brotli quality 5 and gzip level 6. Measured on the two large
+ * vendored scripts (227 KB and 238 KB): brotli 6 saves a further
+ * 0.5-1.4% and gzip 9 a further 0.1-0.6% over these settings, at
+ * equal or greater compression time, which the first request for a
+ * file would pay. Returns the compressed body, or null when it is
+ * not smaller than identity (or compression failed): the variant
+ * then does not exist and identity is served instead.
  */
 function buildVariant(entry, encoding) {
   const existing = entry.variants[encoding];
@@ -201,7 +210,7 @@ function pickEncoding(header, available) {
   return candidates[0][0];
 }
 
-async function sendEntry(req, res, entry, version) {
+async function sendEntry(req, res, entry, version, secure) {
   const acceptEncoding = req.headers['accept-encoding'];
   let encoding = pickEncoding(acceptEncoding, {
     br: entry.compressible && entry.variants.br !== null,
@@ -232,13 +241,14 @@ async function sendEntry(req, res, entry, version) {
   // Headers go on only once the response is known to be this entry:
   // a 406 above carries the error body's headers and nothing of the
   // page's (no CSP, no Permissions-Policy).
-  if (entry.page) applyPageHeaders(res, { container: entry.container });
+  if (entry.page) applyPageHeaders(res, { container: entry.container, secure });
   else applyAssetHeaders(res, { stylesheet: entry.stylesheet });
   for (const [name, value] of entry.headers) res.setHeader(name, value);
 
   const etag = etagFor(entry, encoding);
   res.setHeader('Content-Type', entry.contentType);
-  const immutable = entry.versionable && version !== null && version === entry.versionHash;
+  const immutable = entry.versionable && version !== null &&
+    version === hashOfEntry(entry).slice(0, VERSION_HASH_LENGTH);
   res.setHeader('Cache-Control', immutable ? IMMUTABLE_CACHE_CONTROL : 'no-cache');
   res.setHeader('ETag', etag);
   if (entry.compressible) res.setHeader('Vary', 'Accept-Encoding');
@@ -332,7 +342,7 @@ function parseTarget(url) {
  * @param {{ publicDir: string, pages: { pages: Map, routes: Map } }} deps
  *   `pages` is the result of buildShellPages().
  */
-export function createRequestHandler({ publicDir, pages }) {
+export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
   const routes = new Map();
 
   const pageEntries = new Map(); // rel -> entry, shared by its routes
@@ -405,18 +415,36 @@ export function createRequestHandler({ publicDir, pages }) {
     }));
   }
 
+  // Whether the client reached this server over HTTPS: directly, or
+  // through a trusted proxy reporting the scheme it terminated.
+  // Only then does the page response carry HSTS (security-headers.js).
+  function isSecureRequest(req) {
+    if (req.socket?.encrypted) return true;
+    if (trustedProxy <= 0) return false;
+    const proto = req.headers['x-forwarded-proto'];
+    return typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https';
+  }
+
   function handleRequest(req, res) {
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      notFound(req, res);
-      return;
-    }
     const { pathname, version } = parseTarget(req.url);
     const entry = routes.get(pathname);
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      // A known resource with a wrong method is a 405 naming the
+      // methods it does take; an unknown path is a 404 whatever the
+      // method. No CORS headers either way.
+      if (entry) {
+        res.setHeader('Allow', 'GET, HEAD');
+        sendJsonError(req, res, 405, 'method not allowed');
+      } else {
+        notFound(req, res);
+      }
+      return;
+    }
     if (!entry) {
       notFound(req, res);
       return;
     }
-    sendEntry(req, res, entry, version).catch(() => {
+    sendEntry(req, res, entry, version, isSecureRequest(req)).catch(() => {
       sendJsonError(req, res, 500, 'internal error');
     });
   }

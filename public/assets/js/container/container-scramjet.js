@@ -4,7 +4,7 @@
  * shell, because the shell may run in an about:blank window, which has no
  * service-worker client for the controller to talk through.
  *
- *   Y.containerScramjet.create({ getShell }) -> {
+ *   Y.containerScramjet.create({ getShell, onHostLost? }) -> {
  *     registerSW(): Promise<void>      register the worker only; no host
  *                                      document is created
  *     ensure(): Promise<void>          host loaded, worker registered,
@@ -22,8 +22,14 @@
  * host document, registering the worker, checking the wasm modules and
  * starting the controller all draw on CONTROLLER_TIMEOUT_MS, and the host
  * is handed what remains of it, so no stage can hang past the caller's
- * deadline. A start that fails or runs out of budget discards the host
- * iframe wholesale; the next call builds a fresh one.
+ * deadline. A host that fails - its document did not load, or the start
+ * inside it failed or timed out and poisoned it - is discarded wholesale
+ * and, while attempts and budget remain, the same call starts over on a
+ * fresh host within the same deadline instead of reporting the failure
+ * and leaving the retry to the next call. onHostLost, when given, is
+ * called when a host whose controller had started is discarded: pages
+ * already loaded through it are stranded on a controller that no longer
+ * exists, which the shell has to tell the user about.
  */
 (function (global) {
   'use strict';
@@ -54,14 +60,18 @@
    * frames to inherit.
    */
   var DENY_ALLOW = [
-    'accelerometer', 'autoplay', 'bluetooth', 'browsing-topics', 'camera',
-    'clipboard-read', 'clipboard-write', 'display-capture',
-    'encrypted-media', 'fullscreen', 'geolocation', 'gyroscope', 'hid',
-    'idle-detection', 'interest-cohort', 'local-fonts', 'magnetometer',
-    'microphone', 'midi', 'payment', 'picture-in-picture',
+    'accelerometer', 'ambient-light-sensor', 'attribution-reporting',
+    'autoplay', 'bluetooth', 'browsing-topics', 'camera',
+    'clipboard-read', 'clipboard-write', 'compute-pressure',
+    'display-capture', 'encrypted-media', 'fullscreen', 'gamepad',
+    'geolocation', 'gyroscope', 'hid', 'identity-credentials-get',
+    'idle-detection', 'interest-cohort', 'join-ad-interest-group',
+    'keyboard-map', 'local-fonts', 'magnetometer', 'microphone', 'midi',
+    'otp-credentials', 'payment', 'picture-in-picture',
     'publickey-credentials-create', 'publickey-credentials-get',
-    'screen-wake-lock', 'serial', 'speaker-selection', 'storage-access',
-    'usb', 'window-management', 'xr-spatial-tracking'
+    'run-ad-auction', 'screen-wake-lock', 'serial', 'shared-storage',
+    'shared-storage-select-url', 'speaker-selection', 'storage-access',
+    'usb', 'web-share', 'window-management', 'xr-spatial-tracking'
   ].map(function (feature) { return feature + " 'none'"; }).join('; ');
 
   function remaining(deadline) {
@@ -119,6 +129,9 @@
         state.reject(state.discardError);
       }
       state.discard(state.discardError);
+      if (state.controllerReady && deps.onHostLost) {
+        try { deps.onHostLost(); } catch (err) { /* the notice must not break the drop */ }
+      }
     }
 
     function cachedPrefix(tab) {
@@ -284,11 +297,13 @@
 
     /*
      * One attempt at `work(hostRef)` against the current host, under the
-     * shared deadline. When the host this attempt waited on was discarded
-     * under it (replaced, or found poisoned), the attempt starts over
-     * against the current host within the same deadline; a failure of the
-     * work itself discards that host and is reported, so the next call
-     * rebuilds. A successful retry is this call's success.
+     * shared deadline. Every way an attempt can lose its host - discarded
+     * under it, replaced, the host document failing to load, or the work
+     * itself failing or timing out inside the host (which poisons that
+     * document) - discards the host and, while attempts remain and enough
+     * of the budget is left to hand a fresh host, starts over on a fresh
+     * host within the same deadline. Only when attempts or budget run out
+     * is the failure reported. A successful retry is this call's success.
      */
     function attempt(deadline, attemptsLeft, work) {
       return withTimeout(host(deadline), remaining(deadline),
@@ -312,26 +327,31 @@
             /* Discarded after the work reported success: its controller
              * is gone, so the result cannot be trusted. Retry on the
              * current host within the same deadline. */
-            if (attemptsLeft > 1) return attempt(deadline, attemptsLeft - 1, work);
+            if (attemptsLeft > 1 && remaining(deadline) > HOST_BUDGET_MARGIN_MS) {
+              return attempt(deadline, attemptsLeft - 1, work);
+            }
             throw new Error('Controller host was replaced while starting');
           }
+          hostRef.state.controllerReady = true;
           return value;
         }, function (err) {
-          if (err === hostRef.state.discardError && attemptsLeft > 1) {
+          /* A host that failed to start is poisoned (its wasm modules
+           * cannot be retried in place), and a start that timed out has
+           * poisoned it the same way: discard the whole iframe. Only
+           * when it is still the current host; a newer host is not this
+           * failure's to drop. With attempts and budget left, the call
+           * retries on a fresh host instead of failing. */
+          dropHost(hostRef.frame);
+          if (attemptsLeft > 1 && remaining(deadline) > HOST_BUDGET_MARGIN_MS) {
             return attempt(deadline, attemptsLeft - 1, work);
           }
-          /* A host that failed to start is poisoned (its wasm modules
-           * cannot be retried in place): discard the whole iframe so the
-           * next call builds a fresh host. Only when it is still the
-           * current host; a newer host is not this failure's to drop. */
-          dropHost(hostRef.frame);
           throw err;
         });
       }, function (err) {
         /* The host load itself failed or timed out; host() has already
-         * discarded that frame. A discard under this call retries on the
-         * current host within the same deadline. */
-        if (attemptsLeft > 1 && err && err.message === 'Controller host was discarded') {
+         * discarded that frame. With attempts and budget left, the call
+         * retries on a fresh host within the same deadline. */
+        if (attemptsLeft > 1 && remaining(deadline) > HOST_BUDGET_MARGIN_MS) {
           return attempt(deadline, attemptsLeft - 1, work);
         }
         throw err;

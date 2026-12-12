@@ -7,7 +7,7 @@ A web proxy with a tabbed UI. [Scramjet](https://github.com/MercuryWorkshop/scra
 Requires Node.js 22 or later.
 
 ```sh
-npm install
+npm ci --omit=dev
 npm start          # http://localhost:8080
 ```
 
@@ -49,11 +49,7 @@ Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>
 
 ## Site permissions
 
-When a proxied site asks for a powerful feature — camera, microphone, screen sharing, location, clipboard reading, payments, notifications, passkeys, USB / Serial / HID / Bluetooth devices, MIDI, idle detection, device motion and orientation, window management, local fonts, storage access, screen wake lock, XR, DRM playback, speaker selection, persistent storage, or saved credentials — the shell shows a dialog naming the site's real origin and the feature, with **Block**, **Always allow**, and **Allow** choices. The site's request runs only if you allow it, and the browser's own prompt or device picker may still follow. Blocking gives the site the usual denial error (such as `NotAllowedError`).
-
-**Always allow** is remembered per origin and feature. Grants are listed under **Settings → Site permissions**, where each one can be removed individually or all at once; a removed grant makes the site ask again next time.
-
-Fullscreen, clipboard writing, picture-in-picture, and autoplay work without the dialog, subject to the browser's own gesture and autoplay rules. Accelerometer, gyroscope, magnetometer, browsing-topics, and interest-cohort are always denied.
+When a proxied site asks for a powerful feature (camera, microphone, location, and the like), the shell shows a dialog naming the site's real origin and the feature, with **Block**, **Always allow**, and **Allow** choices. The site's request runs only if you allow it. **Block** also stops the same site asking again for the same feature in the same form for 5 minutes. **Always allow** is remembered per origin, feature, and request form (such as MIDI with or without sysex); grants are listed under **Settings → Site permissions**, where each one can be removed individually or all at once. See [SECURITY.md](SECURITY.md) for the full list of prompted, unprompted, and always-denied features, and for the connection, stream, and rate limits.
 
 ## Directory layout
 
@@ -80,6 +76,7 @@ npm run build       # Rebuild public/assets/dist/ and the pages' bundle referenc
 ```
 
 ```sh
+npm ci                           # Development dependencies
 npx playwright install chromium  # First-time setup for the E2E tests
 npm test            # All tests (including Playwright E2E)
 npm run test:unit   # Unit tests only
@@ -91,7 +88,9 @@ npm run audit       # Audit production dependencies
 
 Restart the server after changing scripts or bundles (CSP hashes and static files are loaded at startup).
 
-A single spec file runs standalone, with its own servers: `node --test test/specs/newwindow-links.spec.mjs`. The visual tests compare screenshots against committed baselines and are sensitive to the local font environment, so a small diff there is not by itself a layout change.
+A single spec file runs standalone, with its own servers: `node --test test/specs/newwindow-links.spec.mjs`. The full run executes spec files in parallel worker processes, each with its own app and fixture server pair; `YOROXY_TEST_JOBS` caps the parallelism (`1` is fully serial) and `YOROXY_TEST_SERIAL_FILES` (comma-separated path substrings) pins individual files to a serial tail. `node test/run-coverage.mjs` runs the server unit tests with Node's built-in coverage and writes `test/reports/lcov.info` (report only, no thresholds). CI (`.github/workflows/ci.yml`) runs lint, unit tests, and coverage, the full suite on Chromium, and the injected-shell / internal-page / permission subset on Firefox.
+
+The visual tests compare screenshots against committed baselines with the fonts pinned to the bundled subsets under `test/fonts/`, so they do not depend on the host's installed fonts. Recapture a baseline only for an intentional layout change: `YOROXY_UPDATE_BASELINES=1 node test/run-all.mjs layout.visual`, then review the new images before committing.
 
 ## License
 

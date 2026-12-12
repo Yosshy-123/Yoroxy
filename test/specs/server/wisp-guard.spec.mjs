@@ -17,7 +17,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { covers } from '../../support/traceability.mjs';
-import { WISP, connectPacket, wispAttempt, wispFetch, wispPacket, closeWs } from '../../support/wisp-client.mjs';
+import { WISP, PacketCollector, connectPacket, wispAttempt, wispFetch, wispPacket, closeWs } from '../../support/wisp-client.mjs';
 import { createServer } from '../../../src/server/create-server.js';
 
 async function start(testOnly = {}) {
@@ -228,6 +228,84 @@ describe('server: Wisp stream limits', () => {
       }
     } finally {
       await Promise.all([app.close(), target.close()]);
+    }
+  });
+});
+
+describe('server: Wisp teardown traffic and CONNECT rate', () => {
+  it('SEC-T6m: DATA and CLOSE for an ended stream do not drop the connection', async () => {
+    covers('SEC-T6m', ['SECURITY-WISP-GUARD', 'WISP-ENDED-STREAM-DATA']);
+    // A target that answers once and hangs up, so the stream ends from
+    // the server side while the client may still have data in flight.
+    const target = net.createServer((socket) => {
+      socket.on('error', () => {});
+      socket.end('hello');
+    });
+    await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve));
+    const app = await start({ allowLocalTargets: true });
+    try {
+      const attempt = await wispAttempt(app.port);
+      assert.equal(attempt.status, 101);
+      const ws = attempt.ws;
+      const packets = new PacketCollector(ws);
+      try {
+        ws.send(connectPacket(1, '127.0.0.1', target.address().port));
+        // The server's CLOSE for stream 1 is the point after which the
+        // stream is ended; everything sent to it from here is teardown
+        // traffic crossing that close.
+        await packets.waitFor((p) => p.type === WISP.CLOSE && p.streamId === 1);
+        for (let i = 0; i < 60; i++) {
+          ws.send(wispPacket(WISP.DATA, 1, Buffer.from('late')));
+          ws.send(wispPacket(WISP.DATA, 999, Buffer.from('never existed')));
+        }
+        ws.send(wispPacket(WISP.CLOSE, 1, Buffer.from([0x02])));
+        ws.send(wispPacket(WISP.CLOSE, 999, Buffer.from([0x02])));
+        // The connection is still usable: a fresh stream reaches the
+        // target and its answer comes back.
+        ws.send(connectPacket(2, '127.0.0.1', target.address().port));
+        const data = await packets.waitFor((p) => p.type === WISP.DATA && p.streamId === 2);
+        assert.match(data.payload.toString(), /hello/);
+        assert.equal(packets.closed, false, 'the connection survived teardown traffic');
+      } finally {
+        await closeWs(ws);
+      }
+    } finally {
+      await app.close();
+      await new Promise((resolve) => target.close(resolve));
+    }
+  });
+
+  it('SEC-T6n: CONNECT packets are rate-limited per client', async () => {
+    covers('SEC-T6n', ['SECURITY-WISP-GUARD', 'WISP-CONNECT-RATE-LIMIT']);
+    // Rate limiting on (the start() default turns it off): one client
+    // churning CONNECTs is throttled once its burst is spent, even
+    // though every CONNECT here is refused on its own merits (port 25)
+    // and no stream ever opens.
+    const app = await start({ disableRateLimit: false });
+    try {
+      const attempt = await wispAttempt(app.port);
+      assert.equal(attempt.status, 101);
+      const ws = attempt.ws;
+      const packets = new PacketCollector(ws);
+      try {
+        const total = 700;
+        for (let id = 1; id <= total; id++) {
+          ws.send(connectPacket(id, '127.0.0.1', 25));
+        }
+        const throttled = await packets.waitFor(
+          (p) => p.type === WISP.CLOSE && p.closeReason === WISP.CONN_THROTTLED,
+          30000
+        );
+        const blockedBefore = packets.packets.filter(
+          (p) => p.type === WISP.CLOSE && p.closeReason === WISP.HOST_BLOCKED && p.streamId < throttled.streamId
+        ).length;
+        assert.ok(blockedBefore >= 500, `the burst is generous before throttling (saw ${blockedBefore} refusals first)`);
+        assert.ok(throttled.streamId <= total, 'throttling starts within the burst of CONNECTs');
+      } finally {
+        await closeWs(ws);
+      }
+    } finally {
+      await app.close();
     }
   });
 });

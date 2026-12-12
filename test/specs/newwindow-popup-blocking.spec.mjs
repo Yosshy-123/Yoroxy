@@ -45,7 +45,7 @@ describe('new-window: pop-up blocking', () => {
         assert.equal(await frame.evaluate(() => window.__r), null);
 
         const toastText = await page.textContent('#toasts');
-        assert.match(toastText, /Pop-up blocked: 127\.0\.0\.1 tried to open a new tab\./);
+        assert.match(toastText, /Pop-up blocked: 127\.0\.0\.1 tried to open 127\.0\.0\.1\./);
         assert.match(toastText, /Open/);
 
         await page.click('.toast-action');

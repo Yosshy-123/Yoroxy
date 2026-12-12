@@ -370,6 +370,8 @@ body {
 }
 
 .btn-primary:hover {
+  background: var(--color-accent-solid);
+  color: #fff;
   filter: brightness(1.15);
 }
 
@@ -385,6 +387,7 @@ body {
 
 .btn-danger:hover {
   background: color-mix(in srgb, var(--color-danger) 10%, transparent);
+  color: var(--color-danger);
 }
 
 /* The fill itself comes from tokens.css (.btn.btn-danger-solid). */
@@ -395,6 +398,8 @@ body {
 }
 
 .btn-danger-solid:hover {
+  background: var(--color-danger-solid);
+  color: #fff;
   filter: brightness(1.08);
 }
 
@@ -425,9 +430,19 @@ body {
   }
 
   .pill-default,
+  .btn,
   .btn-primary,
-  .btn-danger-solid {
+  .btn-danger-solid,
+  .dialog,
+  .engine-list,
+  .permission-list,
+  .add-form {
     border: 1px solid ButtonText;
+  }
+
+  .btn:disabled {
+    color: GrayText;
+    border-color: GrayText;
   }
 }
 
@@ -493,4 +508,74 @@ body {
 
 .btn:disabled:hover {
   background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  filter: none;
+}
+
+.btn-primary:disabled:hover,
+.btn-danger-solid:disabled:hover {
+  color: var(--color-text-primary);
+}
+
+/* ---- permission list extras ---- */
+
+.permission-cap {
+  margin: 0 0 12px;
+}
+
+.permission-warning {
+  color: var(--color-warning);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
+/* ---- narrow viewports ---- */
+
+@media (max-width: 560px) {
+  .row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .segmented {
+    display: flex;
+  }
+
+  .seg {
+    flex: 1;
+    text-align: center;
+  }
+
+  .engine {
+    flex-wrap: wrap;
+  }
+
+  .engine-main {
+    flex-basis: 100%;
+  }
+
+  .engine-actions {
+    margin-left: auto;
+  }
+
+  .permission-row {
+    flex-wrap: wrap;
+  }
+
+  .permission-remove {
+    margin-left: auto;
+    min-height: 36px;
+  }
+
+  .btn {
+    min-height: 40px;
+  }
+
+  .btn-small {
+    min-height: 36px;
+  }
+
+  .discord-btn {
+    justify-content: center;
+  }
 }

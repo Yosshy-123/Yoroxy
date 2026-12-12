@@ -67,10 +67,64 @@ function measure() {
   return files;
 }
 
+/*
+ * The recorded baseline, or null when there is none. A record that
+ * exists but cannot be read or parsed is an error with a message,
+ * not a stack trace: verify fails on it, and --update reports it
+ * before replacing it (replacing a corrupt baseline is what
+ * --update is for, but never silently).
+ */
+function readRecord() {
+  let text;
+  try {
+    text = fs.readFileSync(RECORD, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw new Error(`cannot read vendor/scramjet/checksums.json (${err.code || err.message})`);
+  }
+  let record;
+  try {
+    record = JSON.parse(text);
+  } catch {
+    throw new Error('vendor/scramjet/checksums.json is not valid JSON');
+  }
+  if (!record || typeof record.files !== 'object' || record.files === null) {
+    throw new Error('vendor/scramjet/checksums.json has no files map');
+  }
+  return record;
+}
+
+function diffRecord(record, files) {
+  const changes = [];
+  for (const [name, hash] of Object.entries(record?.files ?? {})) {
+    if (!(name in files)) changes.push(`removed: ${name}`);
+    else if (files[name] !== hash) changes.push(`changed: ${name}`);
+  }
+  for (const name of Object.keys(files)) {
+    if (!(name in (record?.files ?? {}))) changes.push(`added: ${name}`);
+  }
+  return changes;
+}
+
 function update() {
+  const files = measure();
+  let previous = null;
+  try {
+    previous = readRecord();
+  } catch (err) {
+    console.error(`warning: ${err.message}; recording a fresh baseline`);
+  }
+  // What is about to become the baseline is shown before it is
+  // written, so --update cannot quietly bless a change nobody saw.
+  const changes = diffRecord(previous, files);
+  if (changes.length === 0) {
+    console.log('vendor/scramjet/checksums.json already matches; nothing to update');
+    return;
+  }
+  for (const change of changes) console.log(change);
   const record = {
     note: 'Baseline of the vendored Scramjet / Wisp files (see vendor/scramjet/UPSTREAM.md). Regenerate with: node scripts/verify-vendor.mjs --update',
-    files: measure(),
+    files,
   };
   fs.mkdirSync(path.dirname(RECORD), { recursive: true });
   // Written beside the record and renamed over it, so an interrupted
@@ -87,16 +141,28 @@ function update() {
 }
 
 function verify() {
-  const record = JSON.parse(fs.readFileSync(RECORD, 'utf8'));
+  let record;
+  try {
+    record = readRecord();
+  } catch (err) {
+    console.error('FAIL: ' + err.message);
+    process.exit(1);
+  }
+  if (record === null) {
+    console.error('FAIL: vendor/scramjet/checksums.json is missing');
+    process.exit(1);
+  }
   const files = measure();
-  const problems = [];
-  for (const [name, hash] of Object.entries(record.files)) {
-    if (!(name in files)) problems.push(`${name} is recorded but missing`);
-    else if (files[name] !== hash) problems.push(`${name} differs from the recorded checksum`);
-  }
-  for (const name of Object.keys(files)) {
-    if (!(name in record.files)) problems.push(`${name} is not recorded in vendor/scramjet/checksums.json`);
-  }
+  const problems = diffRecord(record, files).map((change) =>
+    change
+      .replace(/^removed: /, '')
+      .replace(/^changed: /, '')
+      .replace(/^added: /, '') +
+    (change.startsWith('removed:')
+      ? ' is recorded but missing'
+      : change.startsWith('changed:')
+        ? ' differs from the recorded checksum'
+        : ' is not recorded in vendor/scramjet/checksums.json'));
   if (problems.length) {
     for (const p of problems) console.error('FAIL: ' + p);
     process.exit(1);

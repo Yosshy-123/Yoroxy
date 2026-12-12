@@ -11,7 +11,7 @@ import { withSettings, withStorageDisabled } from './settings.mjs';
 /*
  * The shell is two documents: the container (the page itself: tab manager,
  * window.Yoroxy in test mode, the tab frames) and the browser interface, a
- * sandboxed iframe named "ui" (tab bar, address bar, toolbar, toasts, menus).
+ * sandboxed iframe (tab bar, address bar, toolbar, toasts, menus).
  * The tests were written against one document, so the Page returned by
  * openShell() is wrapped: Page methods that take a selector for something on
  * screen (click, fill, textContent, locator, waitForSelector, ...) act on the
@@ -76,7 +76,11 @@ const INPUT_METHODS = new Set(['press', 'type', 'down', 'up', 'insertText', 'cli
 
 export function uiFrameOf(page) {
   const main = page.mainFrame();
-  return page.frames().find((f) => f !== main && f.name() === 'ui' && f.parentFrame() === main) || null;
+  // The interface frame carries no name (a named frame is a navigation
+  // target); it is identified by the document it shows.
+  return page.frames().find(
+    (f) => f !== main && f.parentFrame() === main && f.url().includes('/shell-ui.html')
+  ) || null;
 }
 
 export function wrapShellPage(page) {
@@ -311,6 +315,7 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  *                               popup or cloak navigation and is the shape
  *                               the remaining specs are written against.
  *   launcherPath       string   launcher path for injected mode ('/' default)
+ *   browserArgs        string[] extra Chromium launch arguments
  *   beforeShell        async (context, env) => void   e.g. add init scripts/routes
  *   loadPath           string   load fixtureBase + loadPath in the first tab
  *   extraTabs          number   click "new tab" this many times afterwards
@@ -333,10 +338,11 @@ export async function withShellTest(opts, fn) {
     blockExternalNetwork = false,
     injected = false,
     launcherPath = '/',
+    browserArgs,
   } = opts || {};
   const { appBase, fixtureBase } = await ensureServers();
   const launch = strictCsp ? launchBrowserStrictCsp : launchBrowser;
-  const browser = await launch({ blockExternalNetwork: blockExternalNetwork || injected });
+  const browser = await launch({ blockExternalNetwork: blockExternalNetwork || injected, args: browserArgs });
   try {
     const context = await browser.newContext(contextOptions);
     if (disableStorage) await withStorageDisabled(context);

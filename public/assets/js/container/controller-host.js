@@ -29,8 +29,11 @@
  * A failed wasm load poisons this document: the libcurl module starts
  * loading with its script and cannot be retried in place, and neither
  * library offers a teardown that would make a second attempt in the same
- * document sound. ensure() then rejects, and the shell discards the whole
- * host iframe and builds a fresh one (container-scramjet.js).
+ * document sound. ensure() then rejects - as it does when the caller's
+ * budget runs out mid-start, which poisons the document the same way -
+ * and the shell discards the whole host iframe and, while its attempts
+ * and budget remain, retries the same call on a fresh host document
+ * (container-scramjet.js). Nothing in this document is retried in place.
  */
 (function (global) {
   'use strict';

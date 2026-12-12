@@ -5,8 +5,9 @@
  * The sources under public/assets/js/ and public/assets/css/ are the
  * editable originals: classic scripts that register on window.Yoroxy in
  * load order, and plain stylesheets. A page's JS bundle is its sources
- * in that order, each wrapped in its own try/catch, minified with
- * esbuild: a source that throws while loading is reported with
+ * in that order, each wrapped in its own IIFE with a try/catch inside
+ * it, minified with esbuild: declarations cannot escape the IIFE into
+ * the bundle scope, and a source that throws while loading is reported with
  * console.error (naming the source file) and does not stop the sources
  * after it, so the last source of every bundle, common/boot-seal.js,
  * runs even when an earlier source failed. A CSS bundle is its sources
@@ -26,10 +27,10 @@
  * bundle (or its source list), the page's vendored scripts and an
  * inline data: favicon; a prefetch that is not a manifest page; an
  * empty stylesheet list on a page that links a stylesheet; a reference
- * out of a stylesheet (url(), @import, image-set(), image(),
- * cross-fade()); a script source with a top-level var or function
- * declaration, which would escape its try/catch into the bundle scope
- * instead of staying inside its IIFE; a script source, or the
+ * out of a stylesheet (url() to anything but a data: URL, @import,
+ * image-set(), image(), cross-fade()); a load vector in the page
+ * itself (a <base href>, a meta refresh, a form action, an external
+ * subresource, an @import in a <style> element); a script source, or the
  * generated bundle, that does not parse as a classic script
  * (import/export included); or any esbuild warning. Every page is
  * generated and checked in memory first, and outputs are staged to
@@ -49,19 +50,22 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { transformSync } from 'esbuild';
-import { VERSION_HASH_LENGTH, versionHashOf } from '../src/server/static-dirs.js';
+import { randomUUID } from 'node:crypto';
+import { versionHashOf } from '../src/server/static-dirs.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = path.join(ROOT, 'public');
 const DIST = path.join(PUBLIC, 'assets', 'dist');
 const BOOT_SEAL = 'assets/js/common/boot-seal.js';
 
-/* Browser floor for the generated code. The stylesheets use color-mix()
- * and :has(), so the CSS target is the first releases that support
- * both; esbuild prefixes or rewrites newer syntax for them (for
- * example -webkit-backdrop-filter for Safari 16.2). */
-const JS_TARGET = 'es2022';
-const CSS_TARGET = ['chrome111', 'firefox121', 'safari16.2'];
+/* Browser floor for the generated code, the same for JS and CSS:
+ * the stylesheets use color-mix() and :has(), so the floor is the
+ * first releases that support both, and the scripts are compiled
+ * for exactly those browsers rather than a language level that
+ * would let newer syntax through to a browser at the floor.
+ * esbuild prefixes or rewrites newer syntax for them (for example
+ * -webkit-backdrop-filter for Safari 16.2). */
+const BROWSER_TARGET = ['chrome111', 'firefox121', 'safari16.2'];
 
 /* Page composition: the sources each page loads, in load order. Paths are
  * relative to public/. Vendored scripts (public/scramjet/) are not part
@@ -232,140 +236,19 @@ function assertNoWarnings(result, label) {
   throw new Error(`${label}: esbuild warnings:\n${lines.join('\n')}`);
 }
 
-/*
- * A source's declarations stay inside its IIFE: a top-level var or
- * function declaration would hoist out of the try/catch wrapper into
- * the bundle scope, where it can collide with another source's. This
- * scans the source with strings, comments, template text and regex
- * literals blanked by the lexer below, tracking brace depth; var at
- * depth 0 (a for-loop's included) and a function declaration at
- * depth 0 are refused. let/const/class at depth 0 stay inside the
- * try block and are fine.
- */
-function assertNoTopLevelDeclarations(code, label) {
-  const isWordChar = (ch) => /[A-Za-z0-9_$]/.test(ch);
-  let braceDepth = 0;
-  // Template literal nesting: each entry is the brace depth at which
-  // the matching } returns to template text (null while in the text).
-  const templates = [];
-  let prev = ''; // previous significant token: a word, or one punctuator
-  let prevPrev = '';
-  const note = (token) => {
-    prevPrev = prev;
-    prev = token;
-  };
-  let i = 0;
-  while (i < code.length) {
-    const ch = code[i];
-    const next = code[i + 1] ?? '';
-    if (templates.length > 0 && templates[templates.length - 1] === null) {
-      // Template text: only an escape, the closing backtick or a ${
-      // substitution is significant.
-      if (ch === '\\') { i += 2; continue; }
-      if (ch === '`') { templates.pop(); note('`'); i += 1; continue; }
-      if (ch === '$' && next === '{') {
-        templates[templates.length - 1] = braceDepth;
-        braceDepth += 1;
-        note('{');
-        i += 2;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      while (i < code.length && code[i] !== '\n') i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      const end = code.indexOf('*/', i + 2);
-      i = end === -1 ? code.length : end + 2;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      i += 1;
-      while (i < code.length && code[i] !== ch && code[i] !== '\n') {
-        if (code[i] === '\\') i += 1;
-        i += 1;
-      }
-      i += 1;
-      note(ch);
-      continue;
-    }
-    if (ch === '`') { templates.push(null); i += 1; continue; }
-    if (ch === '/') {
-      // A regex literal where a value cannot precede it; division
-      // after a value (identifier, number, string, ) ] }).
-      const regexAllowed = prev === '' ||
-        (!isWordChar(prev[prev.length - 1]) && ![')', ']', '}', "'", '"', '`'].includes(prev)) ||
-        ['return', 'typeof', 'case', 'in', 'of', 'new', 'delete', 'void', 'instanceof', 'yield', 'await', 'do', 'else'].includes(prev);
-      if (regexAllowed) {
-        i += 1;
-        let inClass = false;
-        while (i < code.length && code[i] !== '\n') {
-          if (code[i] === '\\') { i += 2; continue; }
-          if (code[i] === '[') inClass = true;
-          else if (code[i] === ']') inClass = false;
-          else if (code[i] === '/' && !inClass) break;
-          i += 1;
-        }
-        i += 1; // closing slash
-        while (i < code.length && /[a-z]/i.test(code[i])) i += 1; // flags
-        note('/');
-        continue;
-      }
-      note('/');
-      i += 1;
-      continue;
-    }
-    if (/[A-Za-z_$]/.test(ch)) {
-      let j = i;
-      while (j < code.length && isWordChar(code[j])) j += 1;
-      const word = code.slice(i, j);
-      if (braceDepth === 0 && prev !== '.') {
-        if (word === 'var') {
-          throw new Error(
-            `${label}: top-level var declaration escapes the bundle try/catch; ` +
-            'keep declarations inside the IIFE',
-          );
-        }
-        if (word === 'function' &&
-            (prev === '' || prev === ';' || prev === '}' ||
-             (prev === 'async' && (prevPrev === '' || prevPrev === ';' || prevPrev === '}')))) {
-          throw new Error(
-            `${label}: top-level function declaration escapes the bundle try/catch; ` +
-            'keep declarations inside the IIFE',
-          );
-        }
-      }
-      note(word);
-      i = j;
-      continue;
-    }
-    if (/\s/.test(ch)) { i += 1; continue; }
-    if (ch === '{') braceDepth += 1;
-    if (ch === '}') {
-      braceDepth -= 1;
-      if (templates.length > 0 && templates[templates.length - 1] === braceDepth) {
-        templates[templates.length - 1] = null;
-      }
-    }
-    note(ch);
-    i += 1;
-  }
-}
-
 export function bundleJs(files) {
   const joined = readSources(files).map(([rel, code]) => {
     assertClassicScript(code, rel);
-    assertNoTopLevelDeclarations(code, rel);
     const label = JSON.stringify(`[yoroxy] ${rel} failed to load`);
-    return `try {\n${code}\n} catch (error) {\n  console.error(${label}, error);\n}`;
+    // The IIFE is the isolation: var and function declarations at a
+    // source's top level hoist to the IIFE, never to the bundle
+    // scope, so no source can collide with or leak into another.
+    return `(() => {\ntry {\n${code}\n} catch (error) {\n  console.error(${label}, error);\n}\n})();`;
   }).join('\n');
   const result = transformSync(joined, {
     loader: 'js',
     minify: true,
-    target: JS_TARGET,
+    target: BROWSER_TARGET,
     charset: 'utf8',
     legalComments: 'none',
     banner: '/* eslint-disable */',
@@ -375,20 +258,56 @@ export function bundleJs(files) {
   return Buffer.from(result.code, 'utf8');
 }
 
-/* A reference out of the stylesheet: url(), @import, and the image
+/*
+ * A reference out of the stylesheet: url() to anything but a data:
+ * URL (a data: URL is self-contained by construction, so it is the
+ * one reference a bundle may carry), @import, and the image
  * functions that take a URL without url() (image-set(), image(),
- * cross-fade()). Strings and comments are blanked first so that
- * mentioning one in either is not a reference; the function name
- * itself sits outside the string it wraps, so blanking cannot hide
- * image-set("...") or @import "...". */
-const CSS_REFERENCE =
-  /(?<![\w-])url\s*\(|@import\b|(?<![\w-])(?:-webkit-)?image-set\s*\(|(?<![\w-])image\s*\(|(?<![\w-])cross-fade\s*\(/i;
-
+ * cross-fade()). The scan is a small tokenizer: comments and strings
+ * are skipped as the CSS parser skips them - an unterminated
+ * comment runs to the end of the file, an unterminated string to
+ * the end of its line - so mentioning a reference in either is not
+ * a reference, and neither can hide one after it. An escaped
+ * spelling (@\69mport) is not decoded here; the transformed CSS
+ * is checked again below, where esbuild has normalized it.
+ */
 function cssReference(code) {
-  const bare = code.replace(
-    /\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '',
-  );
-  return bare.match(CSS_REFERENCE);
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1] ?? '';
+    if (ch === '/' && next === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? code.length : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i += 1;
+      while (i < code.length && code[i] !== ch && code[i] !== '\n') {
+        if (code[i] === '\\') i += 1;
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+    const reference = /^(?:@import\b|(?:-webkit-)?image-set\s*\(|image\s*\(|cross-fade\s*\(|url\s*\()/i
+      .exec(code.slice(i));
+    // A reference name must not be the tail of a longer identifier.
+    if (reference && !/[\w-]/.test(code[i - 1] ?? '')) {
+      if (/^url/i.test(reference[0])) {
+        let j = i + reference[0].length;
+        while (/\s/.test(code[j] ?? '')) j += 1;
+        if (code[j] === '"' || code[j] === "'") j += 1;
+        if (/^data:/i.test(code.slice(j, j + 5))) {
+          i = j + 5;
+          continue;
+        }
+      }
+      return reference;
+    }
+    i += 1;
+  }
+  return null;
 }
 
 export function bundleCss(files) {
@@ -407,7 +326,7 @@ export function bundleCss(files) {
   const result = transformSync(joined, {
     loader: 'css',
     minify: true,
-    target: CSS_TARGET,
+    target: BROWSER_TARGET,
     charset: 'utf8',
     legalComments: 'none',
   });
@@ -432,45 +351,135 @@ export function hashOf(body) {
 }
 
 /*
- * The page with comments and <template> content blanked to spaces
- * (length and newlines preserved, so offsets still address the
- * original): tags in either are inert text, not loads, and must not
- * be counted as the page's script/link tags. Nested templates are
- * blanked with their parent.
+ * The live tags of a page, from a small HTML tokenizer rather than
+ * regexes over masked text. Comments (including the abrupt
+ * <!--> and <!---> forms and bogus comments), <template> content
+ * and the raw text of <script>/<style>/<textarea>/<title> are inert
+ * or text, never tags; attribute values are read with their quotes,
+ * so a ">" inside a quoted value does not end the tag and a tag
+ * spelled inside a value is not a tag. Each tag carries its
+ * lower-cased name, its attributes (first spelling wins, as in
+ * HTML), its raw text and its offsets in the original page, and
+ * raw-text elements carry their content.
  */
-function maskInertHtml(html) {
-  const chars = html.split(''); // UTF-16 units: offsets match html's
-  const blank = (from, to) => {
-    for (let i = from; i < to && i < chars.length; i += 1) {
-      if (chars[i] !== '\n') chars[i] = ' ';
-    }
-  };
+function parseLiveTags(html) {
+  const tags = [];
+  const RAW_TEXT = new Set(['script', 'style', 'textarea', 'title']);
+  let templateDepth = 0;
   let i = 0;
-  while (i < html.length) {
-    if (html.startsWith('<!--', i)) {
-      const end = html.indexOf('-->', i + 4);
-      const stop = end === -1 ? html.length : end + 3;
-      blank(i, stop);
-      i = stop;
-      continue;
-    }
-    const open = /^<template\b[^>]*>/i.exec(html.slice(i));
-    if (open) {
-      let depth = 1;
-      let j = i + open[0].length;
-      while (j < html.length && depth > 0) {
-        const tag = /<\/?template\b[^>]*>/i.exec(html.slice(j));
-        if (!tag) { j = html.length; break; }
-        depth += tag[0].startsWith('</') ? -1 : 1;
-        j += tag.index + tag[0].length;
+  const parseTag = (start) => {
+    // html[start] is '<' and html[start + 1] is a letter.
+    let j = start + 1;
+    while (j < html.length && /[a-zA-Z0-9-]/.test(html[j])) j += 1;
+    const name = html.slice(start + 1, j).toLowerCase();
+    const attrs = new Map();
+    let selfClosing = false;
+    while (j < html.length) {
+      while (j < html.length && /\s/.test(html[j])) j += 1;
+      if (html.startsWith('/>', j)) {
+        selfClosing = true;
+        j += 2;
+        break;
       }
-      blank(i, j);
-      i = j;
+      if (html[j] === '>') {
+        j += 1;
+        break;
+      }
+      if (j >= html.length) break;
+      const nameStart = j;
+      while (j < html.length && !/[\s=/>]/.test(html[j])) j += 1;
+      const attrName = html.slice(nameStart, j).toLowerCase();
+      let value = null;
+      let k = j;
+      while (k < html.length && /\s/.test(html[k])) k += 1;
+      if (html[k] === '=') {
+        k += 1;
+        while (k < html.length && /\s/.test(html[k])) k += 1;
+        const quote = html[k];
+        if (quote === '"' || quote === "'") {
+          const end = html.indexOf(quote, k + 1);
+          value = html.slice(k + 1, end === -1 ? html.length : end);
+          j = end === -1 ? html.length : end + 1;
+        } else {
+          const valueStart = k;
+          while (k < html.length && !/[\s>]/.test(html[k])) k += 1;
+          value = html.slice(valueStart, k);
+          j = k;
+        }
+      }
+      if (attrName && !attrs.has(attrName)) attrs.set(attrName, value);
+      if (j === nameStart) j += 1; // a stray character: never stall
+    }
+    return { name, attrs, selfClosing, index: start, end: j, raw: html.slice(start, j) };
+  };
+
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+    i = lt;
+    if (html.startsWith('<!--', i)) {
+      // Abruptly closed comments are complete comments in HTML.
+      if (html.startsWith('<!-->', i)) { i += 5; continue; }
+      if (html.startsWith('<!--->', i)) { i += 6; continue; }
+      const end = html.indexOf('-->', i + 4);
+      i = end === -1 ? html.length : end + 3;
       continue;
     }
-    i += 1;
+    if (html.startsWith('<!', i) || html.startsWith('<?', i)) {
+      // Bogus comment (doctype included): runs to the next '>'.
+      const end = html.indexOf('>', i + 2);
+      i = end === -1 ? html.length : end + 1;
+      continue;
+    }
+    if (html.startsWith('</', i)) {
+      const close = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>/.exec(html.slice(i));
+      if (close) {
+        if (close[1].toLowerCase() === 'template' && templateDepth > 0) templateDepth -= 1;
+        i += close[0].length;
+        continue;
+      }
+      // '</' not followed by a name is a bogus comment too.
+      const end = html.indexOf('>', i + 2);
+      i = end === -1 ? html.length : end + 1;
+      continue;
+    }
+    if (!/[a-zA-Z]/.test(html[i + 1] ?? '')) {
+      i += 1; // a lone '<' in text
+      continue;
+    }
+    const tag = parseTag(i);
+    i = tag.end;
+    if (templateDepth > 0) {
+      // Template content is inert; only nesting is tracked. A
+      // comment inside a template was handled above and cannot
+      // close it.
+      if (tag.name === 'template') templateDepth += 1;
+      continue;
+    }
+    if (tag.name === 'template') {
+      templateDepth = 1;
+      tags.push(tag);
+      continue;
+    }
+    if (RAW_TEXT.has(tag.name)) {
+      const closeRe = new RegExp(`</${tag.name}(?=[\\s/>])`, 'gi');
+      closeRe.lastIndex = i;
+      const close = closeRe.exec(html);
+      tag.content = close ? html.slice(i, close.index) : html.slice(i);
+      if (close) {
+        const gt = html.indexOf('>', close.index);
+        tag.end = gt === -1 ? html.length : gt + 1;
+        tag.raw = html.slice(tag.index, tag.end);
+        i = tag.end;
+      } else {
+        tag.end = html.length;
+        tag.raw = html.slice(tag.index);
+        i = html.length;
+      }
+    }
+    tags.push(tag);
   }
-  return chars.join('');
+  return tags;
 }
 
 /*
@@ -478,15 +487,28 @@ function maskInertHtml(html) {
  * with the single bundle tag. The tags found must be exactly the source
  * list above or the one bundle tag, so a page edited by hand to load
  * something else fails the build instead of silently dropping it.
+ * The run must be contiguous in the page as written - whitespace
+ * only between its tags - so nothing between them (a comment, a
+ * template, another element) is silently deleted by the splice.
  */
 function rewriteTags(html, page, kind, bundleUrl) {
   const isJs = kind === 'js';
-  const tagRe = isJs
-    ? /<script src="(\/assets\/(?:js|dist)\/[^"]+)"><\/script>/g
-    : /<link rel="stylesheet" href="(\/assets\/(?:css|dist)\/[^"]+)" \/>/g;
-  const found = [...maskInertHtml(html).matchAll(tagRe)];
+  const prefix = isJs ? '/assets/js/' : '/assets/css/';
+  const distPrefix = '/assets/dist/';
+  const found = parseLiveTags(html).filter((tag) => {
+    if (isJs) {
+      const src = tag.name === 'script' ? tag.attrs.get('src') : null;
+      return typeof src === 'string' &&
+        (src.startsWith(prefix) || src.startsWith(distPrefix));
+    }
+    const href = tag.name === 'link' && tag.attrs.get('rel') === 'stylesheet'
+      ? tag.attrs.get('href')
+      : null;
+    return typeof href === 'string' &&
+      (href.startsWith(prefix) || href.startsWith(distPrefix));
+  });
+  const urls = found.map((tag) => (isJs ? tag.attrs.get('src') : tag.attrs.get('href')).split('?')[0]);
   const expected = (isJs ? page.js : page.css).map((rel) => '/' + rel);
-  const urls = found.map((m) => m[1].split('?')[0]);
   const isSourceRun = urls.length === expected.length && urls.every((u, i) => u === expected[i]);
   const isBundleTag = urls.length === 1 && urls[0] === bundleUrl.split('?')[0];
   if (!isSourceRun && !isBundleTag) {
@@ -495,18 +517,18 @@ function rewriteTags(html, page, kind, bundleUrl) {
       `[${expected.join(', ')}] nor the bundle ${bundleUrl.split('?')[0]}`,
     );
   }
+  for (let n = 1; n < found.length; n += 1) {
+    const between = html.slice(found[n - 1].end, found[n].index);
+    if (!/^\s*$/.test(between)) {
+      throw new Error(`${page.html}: ${kind} tags are not a contiguous run`);
+    }
+  }
   const tag = isJs
     ? `<script src="${bundleUrl}"></script>`
     : `<link rel="stylesheet" href="${bundleUrl}" />`;
-  /* The run is contiguous in every page; splice by offsets so the
-   * indentation of the first tag and everything around it stays. */
   const first = found[0];
   const last = found[found.length - 1];
-  const between = maskInertHtml(html).slice(first.index, last.index + last[0].length);
-  if (between.replace(tagRe, '').trim() !== '') {
-    throw new Error(`${page.html}: ${kind} tags are not a contiguous run`);
-  }
-  return html.slice(0, first.index) + tag + html.slice(last.index + last[0].length);
+  return html.slice(0, first.index) + tag + html.slice(last.end);
 }
 
 function walkFiles(dir) {
@@ -615,36 +637,76 @@ function assertAllSourcesUsed() {
  * before the rewrite, its source list); stylesheet links are its CSS
  * bundle (or source list), and none at all when the CSS list is empty;
  * prefetch links are exactly the page's `prefetch` list, and the only
- * other link allowed is one inline data: favicon. Tags must be
- * in the exact forms below, so an inline script, a module script, extra
- * attributes or an external reference fail the build instead of shipping
- * unchecked. `expected` holds the acceptable URL sequences per kind,
- * each entry a string or a RegExp (the bundle reference before the
- * rewrite, whose ?v= hash is whatever the last build wrote).
+ * other link allowed is one inline data: favicon. Tags must carry
+ * exactly the attributes of those forms, so an inline script, a module
+ * script, extra attributes or an external reference fail the build
+ * instead of shipping unchecked. `expected` holds the acceptable URL
+ * sequences per kind, each entry a string or a RegExp (the bundle
+ * reference before the rewrite, whose ?v= hash is whatever the last
+ * build wrote, at whatever length it wrote it).
+ *
+ * The page's other load vectors are refused outright, not left to
+ * the CSP: a <base href> (it would retarget every relative URL), a
+ * meta refresh, a form action, an external subresource (img, iframe,
+ * embed, object, media and their sources; data: and same-origin
+ * references are the page's own), and a reference out of a <style>
+ * element, judged by the same rule as a stylesheet's. The CSP is
+ * the second line for anything a future element adds; these are
+ * the vectors that exist, checked where the page is authored.
  */
 function assertKnownTags(html, page, expected) {
-  const masked = maskInertHtml(html);
-  const tags = [...masked.matchAll(/<script\b[^>]*>[\s\S]*?<\/script\s*>|<link\b[^>]*>/gi)];
-  const openings = (masked.match(/<(?:script|link)\b/gi) ?? []).length;
-  if (tags.length !== openings) {
-    throw new Error(`${page.html}: a <script> or <link> tag is malformed or unclosed`);
+  const tags = parseLiveTags(html);
+  const isExternal = (value) =>
+    typeof value === 'string' && /^\s*(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(value) &&
+    !/^\s*(?:data|blob):/i.test(value);
+  for (const tag of tags) {
+    if (tag.name === 'base' && tag.attrs.has('href')) {
+      throw new Error(`${page.html}: <base href> is not allowed in a shell page`);
+    }
+    if (
+      tag.name === 'meta' &&
+      (tag.attrs.get('http-equiv') ?? '').trim().toLowerCase() === 'refresh'
+    ) {
+      throw new Error(`${page.html}: meta refresh is not allowed in a shell page`);
+    }
+    if (tag.name === 'form' && tag.attrs.has('action')) {
+      throw new Error(`${page.html}: <form action> is not allowed in a shell page`);
+    }
+    if (tag.name === 'style' && cssReference(tag.content ?? '')) {
+      throw new Error(`${page.html}: <style> references a file outside the page`);
+    }
+    const subresource =
+      (['img', 'iframe', 'embed', 'video', 'audio', 'source', 'track', 'input'].includes(tag.name) &&
+        tag.attrs.get('src')) ||
+      (tag.name === 'object' && tag.attrs.get('data')) ||
+      (tag.name === 'img' && tag.attrs.get('srcset'));
+    if (subresource && (isExternal(subresource) || /(?:^|,)\s*(?:https?:)?\/\//i.test(subresource))) {
+      throw new Error(`${page.html}: external subresource in <${tag.name}> is not allowed`);
+    }
   }
   const scripts = [];
   const stylesheets = [];
   const prefetches = [];
   let icons = 0;
-  for (const [tag] of tags) {
-    let match;
-    if ((match = tag.match(/^<script src="([^"]+)"><\/script>$/))) {
-      scripts.push(match[1]);
-    } else if ((match = tag.match(/^<link rel="stylesheet" href="([^"]+)" \/>$/))) {
-      stylesheets.push(match[1]);
-    } else if ((match = tag.match(/^<link rel="prefetch" href="([^"]+)" \/>$/))) {
-      prefetches.push(match[1]);
-    } else if (/^<link rel="icon" href="data:[^"]*" \/>$/.test(tag)) {
-      icons += 1;
+  for (const tag of tags) {
+    if (tag.name !== 'script' && tag.name !== 'link') continue;
+    const keys = [...tag.attrs.keys()];
+    if (tag.name === 'script') {
+      const src = tag.attrs.get('src');
+      if (keys.length !== 1 || typeof src !== 'string' || (tag.content ?? '').trim() !== '') {
+        throw new Error(`${page.html}: script tag is not in an allowed form: ${tag.raw.slice(0, 80)}`);
+      }
+      scripts.push(src);
     } else {
-      throw new Error(`${page.html}: script/link tag is not in an allowed form: ${tag}`);
+      const rel = tag.attrs.get('rel');
+      const href = tag.attrs.get('href');
+      if (keys.length !== 2 || typeof href !== 'string') {
+        throw new Error(`${page.html}: link tag is not in an allowed form: ${tag.raw.slice(0, 80)}`);
+      }
+      if (rel === 'stylesheet') stylesheets.push(href);
+      else if (rel === 'prefetch') prefetches.push(href);
+      else if (rel === 'icon' && href.startsWith('data:')) icons += 1;
+      else throw new Error(`${page.html}: link tag is not in an allowed form: ${tag.raw.slice(0, 80)}`);
     }
   }
   if (icons > 1) throw new Error(`${page.html}: more than one favicon link`);
@@ -673,7 +735,7 @@ function expectedTags(page, bundles, phase, bundlesByName = {}) {
     if (files.length === 0) return [[]];
     if (phase === 'output') return [[bundles[kind].url]];
     const previous = new RegExp(
-      `^/assets/dist/${page.name}\\.${kind}(\\?v=[0-9a-f]{${VERSION_HASH_LENGTH}})?$`,
+      `^/assets/dist/${page.name}\\.${kind}(\\?v=[0-9a-f]+)?$`,
     );
     return [files.map((rel) => `/${rel}`), [previous]];
   };
@@ -685,7 +747,7 @@ function expectedTags(page, bundles, phase, bundlesByName = {}) {
       if (!match) return url;
       if (phase === 'output') return bundlesByName[match[1]][match[2]].url;
       return new RegExp(
-        `^/assets/dist/${match[1]}\\.${match[2]}(\\?v=[0-9a-f]{${VERSION_HASH_LENGTH}})?$`,
+        `^/assets/dist/${match[1]}\\.${match[2]}(\\?v=[0-9a-f]+)?$`,
       );
     })],
   };
@@ -763,8 +825,10 @@ function main() {
   const staged = [];
   try {
     for (const output of outputs) {
-      const temp = `${output.dest}.yoroxy-build-${process.pid}.tmp`;
-      fs.writeFileSync(temp, output.body);
+      // A random name opened with wx: a leftover or planted file at
+      // a predictable temp path is never followed or overwritten.
+      const temp = `${output.dest}.yoroxy-build-${process.pid}-${randomUUID()}.tmp`;
+      fs.writeFileSync(temp, output.body, { flag: 'wx' });
       staged.push({ ...output, temp, renamed: false });
     }
     for (const output of staged) {
@@ -772,13 +836,18 @@ function main() {
       output.renamed = true;
     }
   } catch (err) {
+    // Staged temps go first, before any destination is restored:
+    // a temp left beside its destination could be mistaken for
+    // build output by a later run.
+    for (const output of staged) {
+      if (output.renamed) continue;
+      try { fs.rmSync(output.temp, { force: true }); } catch { /* reported below */ }
+    }
     for (const output of staged) {
       try {
         if (output.renamed) {
           if (output.previous) fs.writeFileSync(output.dest, output.previous);
           else fs.rmSync(output.dest, { force: true });
-        } else {
-          fs.rmSync(output.temp, { force: true });
         }
       } catch { /* the original failure is the one to report */ }
     }

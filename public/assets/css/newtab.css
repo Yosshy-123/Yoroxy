@@ -221,6 +221,36 @@ body {
   }
 }
 
+/* Narrow screens: the footer follows the card instead of floating over
+ * the space the card needs. */
+@media (max-width: 560px) {
+  body {
+    height: auto;
+    min-height: 100dvh;
+  }
+
+  .app-root {
+    height: auto;
+    min-height: 100dvh;
+    flex-direction: column;
+  }
+
+  .layout {
+    height: auto;
+    flex: 1;
+    padding: 16px 0;
+  }
+
+  .page-footer {
+    position: static;
+    padding-bottom: 4px;
+  }
+
+  .searchbar {
+    border-radius: 20px;
+  }
+}
+
 @media (forced-colors: active) {
   .card,
   .searchbar {

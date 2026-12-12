@@ -9,13 +9,13 @@
     "public/scramjet/scramjet.js": "318a68c33bb0ada9b35f89c965fdecb499e29bc43947ede6a8383225a64eb1b9",
     "public/scramjet/scramjet.wasm.b64": "9e24d139d0ae33b199d26658053315e5300062d7195cfbbe1d878c5f4c88a4a0",
     "public/scramjet/sw.js": "8ed2204298d49bcfdd81a327dbd70506330792405e5cbbdd5f06964bb80e11f9",
-    "src/server/wisp/logging.js": "de6d9d65bedc97d366a06eae7ca93494f8d8ffe8b7bf3934bc475eba6310f37d",
-    "src/server/wisp/packet.js": "aeee94c5b3aa007bf614fd4fb355558634bd8268ade159b938d4d7e7b9ace454",
-    "src/server/wisp/server/connection.js": "536862bb571cee0596dae56e211afed3ddc0357d6e6d2ee590953404d06f2fa5",
-    "src/server/wisp/server/filter.js": "f9b02bd672a1998f36904e9896115906cbe81d21cf5acfb99b072d92a0a9fb23",
+    "src/server/wisp/logging.js": "fbc57e797d5191a9a0374ea9b33e0df3879b74e8145d7e1c39fd0cdd7097fd8a",
+    "src/server/wisp/packet.js": "dadb84af1d0d7d3e658f72bdffa96f3fedd9d8e578fc926591222a2ef3bc3b83",
+    "src/server/wisp/server/connection.js": "eeb288f407f2c8466829570559b22eb2862b1bf247a9274cc8b610e54178137b",
+    "src/server/wisp/server/filter.js": "d8a6bce99518ec5f30ce67240d8e42d5d7465ad39db6e48072bdf8d0f9bd4db1",
     "src/server/wisp/server/http.js": "16f235d835974c01f0f56a74ff331c0f73309085c615e1a8232c280e902de9ce",
-    "src/server/wisp/server/net.js": "4a798ebceb95689ac52555df14395060dc82a743c23adc901096c635217320a6",
-    "src/server/wisp/server/options.js": "84a1bbcc948c36f2d4e70245f76248535e01a195536f4c8360424db2380ae4e7",
-    "src/server/wisp/websocket.js": "798b8c8a013f690612214c07d7fc5a3be189a60f5d6a6ad2d51deb6fcbff81fe"
+    "src/server/wisp/server/net.js": "b1b5b2f06fce1c885ca064b67cf0894ae61f16341ec749811498c4e08a27604b",
+    "src/server/wisp/server/options.js": "305c1de6b681bb635103956513368ef9fcc5d40b910fbe8cf021c0e695484625",
+    "src/server/wisp/websocket.js": "753d9c9eb54436aef87f9c883fd34a82eeefba16f92eb5e4476ef6efba01a467"
   }
 }

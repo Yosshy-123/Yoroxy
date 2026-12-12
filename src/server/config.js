@@ -65,9 +65,17 @@ export function readConfig(env, { local = false } = {}) {
   if (local && !isLoopbackHost(host)) {
     throw new Error(`HOST must be a loopback address in local mode (got ${JSON.stringify(host)})`);
   }
+  const trustedProxy = env.TRUSTED_PROXY === undefined ? 0 : integerIn('TRUSTED_PROXY', env.TRUSTED_PROXY, 0, MAX_PROXY_HOPS);
+  // Local mode trusts whoever connects with this machine's own
+  // addresses; a reverse proxy in front would make every visitor
+  // that person. The combination is a configuration error, not a
+  // mode.
+  if (local && trustedProxy > 0) {
+    throw new Error('TRUSTED_PROXY must not be set in local mode');
+  }
   return {
     port: env.PORT === undefined ? DEFAULT_PORT : integerIn('PORT', env.PORT, 0, 65535),
-    trustedProxy: env.TRUSTED_PROXY === undefined ? 0 : integerIn('TRUSTED_PROXY', env.TRUSTED_PROXY, 0, MAX_PROXY_HOPS),
+    trustedProxy,
     host,
     local,
   };

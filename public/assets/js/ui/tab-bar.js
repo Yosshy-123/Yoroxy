@@ -68,6 +68,10 @@
       var hit = document.createElement('div');
       hit.className = 'tab-hit';
       hit.setAttribute('role', 'tab');
+      hit.id = tab.id + '-hit';
+      /* Every tab controls the one content slot, which is the tabpanel;
+       * the slot names the active tab back (shell-ui.js). */
+      hit.setAttribute('aria-controls', 'content');
       hit.setAttribute('aria-haspopup', 'menu');
       hit.setAttribute('aria-expanded', 'false');
       hit.setAttribute('aria-keyshortcuts', moveKeys());
@@ -168,6 +172,7 @@
       if (tab.favicon) {
         var img = document.createElement('img');
         img.alt = '';
+        img.decoding = 'async';
         img.src = tab.favicon;
         img.addEventListener('error', function () {
           img.replaceWith(globeNode());
@@ -196,6 +201,13 @@
       hit.setAttribute('aria-selected', active ? 'true' : 'false');
       hit.tabIndex = active ? 0 : -1;
       var name = tab.title && tab.title.trim() ? tab.title : 'Untitled';
+      /* The accessible name is stated outright on every update, not read
+       * off the visible title: the title is truncated, may be replaced by
+       * the loading spinner's tab, and says nothing about loading. */
+      var label = name + (tab.loading ? ' (loading)' : '');
+      if (hit.getAttribute('aria-label') !== label) {
+        hit.setAttribute('aria-label', label);
+      }
       var tip = name + (tab.url && tab.url !== 'yoroxy://newtab' ? '\n' + tab.url : '');
       if (el.title !== tip) el.title = tip;
       if (el.tabTitle.textContent !== name) el.tabTitle.textContent = name;

@@ -91,14 +91,35 @@ describe('server: security headers by response kind', () => {
       ]) {
         assert.equal(directives.get(feature), '(self)', `${feature} is delegated on the container`);
       }
-      // The sensor/topics features have no request API to prompt on
-      // and stay denied for everyone, including this origin.
+      // The features with no intercepted request API to prompt on stay
+      // denied for everyone, including this origin: every feature the
+      // tab frame delegation denies outright, plus the header-only
+      // features no frame delegation names.
       for (const feature of [
         'accelerometer',
-        'gyroscope',
-        'magnetometer',
+        'ambient-light-sensor',
+        'attribution-reporting',
+        'battery',
         'browsing-topics',
+        'compute-pressure',
+        'document-domain',
+        'gamepad',
+        'gyroscope',
+        'identity-credentials-get',
         'interest-cohort',
+        'join-ad-interest-group',
+        'keyboard-map',
+        'magnetometer',
+        'navigation-override',
+        'otp-credentials',
+        'run-ad-auction',
+        'shared-autofill',
+        'shared-storage',
+        'shared-storage-select-url',
+        'sync-xhr',
+        'unload',
+        'vertical-scroll',
+        'web-share',
       ]) {
         assert.equal(directives.get(feature), '()', `${feature} is denied`);
       }
@@ -416,7 +437,7 @@ describe('server: lazy compression', () => {
 });
 
 describe('server: methods and versioned pages', () => {
-  it('HTTP-T12: anything but GET and HEAD is a 404 JSON error, on pages, assets and unknown paths', async () => {
+  it('HTTP-T12: anything but GET and HEAD is a JSON error: 405 on known resources, 404 elsewhere', async () => {
     covers('HTTP-T12', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
@@ -424,9 +445,15 @@ describe('server: methods and versioned pages', () => {
         for (const requestPath of ['/container.html', ASSET, '/nope', '/wisp/']) {
           const res = await rawRequest(app.port, method, requestPath);
           const label = `${method} ${requestPath}`;
-          assert.equal(res.status, 404, label);
+          const known = requestPath === '/container.html' || requestPath === ASSET;
+          assert.equal(res.status, known ? 405 : 404, label);
+          if (known) assert.equal(res.headers.allow, 'GET, HEAD', label);
           assert.equal(res.headers['content-type'], 'application/json', label);
-          assert.deepEqual(JSON.parse(res.body.toString('utf8')), { error: 'not found' }, label);
+          assert.deepEqual(
+            JSON.parse(res.body.toString('utf8')),
+            { error: known ? 'method not allowed' : 'not found' },
+            label,
+          );
           assert.equal(res.headers['x-content-type-options'], 'nosniff', label);
           assert.equal(
             res.headers['access-control-allow-origin'],

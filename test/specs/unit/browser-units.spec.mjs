@@ -7,6 +7,7 @@
  * R-UNIT-03  tab-view.js    the view of a tab given to the interface
  * R-UNIT-04  toast-registry.js
  * R-UNIT-05  settings/engines.js  ids of custom search engines
+ * R-UNIT-08  url-utils.js         credential-shaped input never reaches search
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,7 +20,7 @@ const JS = new URL('../../../public/assets/js/', import.meta.url);
 
 /* Loads the scripts, in order, into one context; returns the Yoroxy namespace. */
 function load(...files) {
-  const win = { crypto: webcrypto }; // what a page's window has
+  const win = { crypto: webcrypto, addEventListener: () => {} }; // what a page's window has
   const context = vm.createContext({ window: win, console, URL });
   for (const f of files) vm.runInContext(fs.readFileSync(new URL(f, JS), 'utf8'), context, { filename: f });
   return win.Yoroxy;
@@ -180,5 +181,52 @@ describe('browser units', () => {
       assert.equal(engines.addEngine({ name: 'One too many', template: 'https://x.example.com/?q=%s' }).ok, false, 'the limit still holds');
     }
     assert.equal(seen.size, 1000, 'no repeats across 1000 generated ids');
+  });
+
+  it('R-UNIT-08: credential-shaped input with whitespace and handler schemes never reach search', () => {
+    covers('R-UNIT-08', ['BROWSER-UNITS', 'URL-CREDENTIALS']);
+    const Y = load(
+      'common/config.js',
+      'common/settings/schema.js',
+      'common/settings/persistence.js',
+      'common/settings/engines.js',
+      'common/settings/store.js',
+      'common/url-utils.js',
+    );
+    const settings = plain(Y.settingsSchema.defaults());
+    const resolve = (input) => plain(Y.url.resolve(input, settings));
+
+    // A password in the first token, whatever follows it: the whole
+    // input is the credentials error, never a search carrying it.
+    for (const input of [
+      'alice:s3cret@example.com some words',
+      'alice:s3cret@example.com\tsome',
+      'alice:s3cret@example.com\nsome',
+      'https://alice:s3cret@example.com/path words',
+      'alice:s3cret@',
+    ]) {
+      assert.deepEqual(resolve(input), { kind: 'error', type: 'credentials' }, JSON.stringify(input));
+    }
+
+    // Handler and socket schemes name an address, not search words:
+    // searching for them would hand the address to the search engine.
+    for (const [input, scheme] of [
+      ['mailto:alice@example.com', 'mailto'],
+      ['tel:+81-90-0000-0000', 'tel'],
+      ['ws://example.com/socket', 'ws'],
+    ]) {
+      assert.deepEqual(
+        resolve(input),
+        { kind: 'error', type: 'unsupported-scheme', scheme },
+        JSON.stringify(input),
+      );
+    }
+
+    // Controls: phrases without a password stay searches.
+    for (const input of ['email: foo@example.com', 'git@github.com:user/repo', 'example.com hello']) {
+      const out = resolve(input);
+      assert.equal(out.kind, 'web', JSON.stringify(input));
+      assert.equal(out.via, 'search', JSON.stringify(input));
+    }
   });
 });

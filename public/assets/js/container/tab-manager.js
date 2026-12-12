@@ -73,9 +73,34 @@
      * Closed tabs' iframe elements, kept for reuse. A Scramjet frame is bound
      * to its element and the controller offers no way to drop one, so a fresh
      * element per tab would accumulate frames without bound; reusing the
-     * element reuses its frame, and the pool caps the total at MAX_TABS.
+     * element reuses its frame. The total number of elements in existence -
+     * live, pooled, and closed-but-not-yet-pooled while a navigation chain
+     * settles - is capped at MAX_IFRAME_ELEMENTS: past it no new element is
+     * made, and a tab that cannot be given one is not created, rather than
+     * the element (and frame) count growing with tab churn.
      */
     var iframePool = [];
+    var iframeElements = 0;
+    var MAX_IFRAME_ELEMENTS = C.MAX_TABS * 2;
+
+    /* The frame's browsing-context name: unique to this use of the element
+     * and not guessable from the tab id, because a name is a navigation
+     * target - a page that could name another tab's frame could navigate
+     * it. The shell reads the name back from the element where it needs it
+     * (a form target), so nothing else has to know it. */
+    function frameName(id) {
+      var suffix;
+      try {
+        var bytes = new Uint8Array(6);
+        global.crypto.getRandomValues(bytes);
+        suffix = Array.prototype.map.call(bytes, function (b) {
+          return ('0' + b.toString(16)).slice(-2);
+        }).join('');
+      } catch (err) {
+        suffix = Math.floor(Math.random() * 0xffffffff).toString(16);
+      }
+      return 'yoroxy-' + id + '-' + suffix;
+    }
 
     /*
      * The tab frame's Permissions-Policy delegation. A proxied page is a
@@ -103,30 +128,45 @@
      * alone. Fullscreen, clipboard-write, picture-in-picture and
      * autoplay are ordinary page behaviour and are delegated without a
      * prompt (the browser's own gesture and autoplay rules still apply).
-     * Everything else named here - the sensor readings and topics
-     * features, which have no intercepted request API to prompt on - is
-     * denied outright.
+     * Everything else named here - the sensor readings, topics, ads,
+     * identity, sharing and similar features, which have no intercepted
+     * request API to prompt on - is denied outright, spelled out feature
+     * by feature: a feature left unnamed keeps its default delegation,
+     * which for a same-origin document is 'self'.
      */
     var TAB_ALLOW = [
-      "accelerometer 'none'", "autoplay 'self'", "bluetooth 'self'",
-      "browsing-topics 'none'", "camera 'self'", "clipboard-read 'self'",
-      "clipboard-write 'self'", "display-capture 'self'",
-      "encrypted-media 'self'", "fullscreen 'self'", "geolocation 'self'",
-      "gyroscope 'none'", "hid 'self'", "idle-detection 'self'",
-      "interest-cohort 'none'", "local-fonts 'self'",
-      "magnetometer 'none'", "microphone 'self'", "midi 'self'",
+      "accelerometer 'none'", "ambient-light-sensor 'none'",
+      "attribution-reporting 'none'", "autoplay 'self'",
+      "bluetooth 'self'", "browsing-topics 'none'", "camera 'self'",
+      "clipboard-read 'self'", "clipboard-write 'self'",
+      "compute-pressure 'none'", "display-capture 'self'",
+      "encrypted-media 'self'", "fullscreen 'self'",
+      "gamepad 'none'", "geolocation 'self'", "gyroscope 'none'",
+      "hid 'self'", "identity-credentials-get 'none'",
+      "idle-detection 'self'", "interest-cohort 'none'",
+      "join-ad-interest-group 'none'", "keyboard-map 'none'",
+      "local-fonts 'self'", "magnetometer 'none'",
+      "microphone 'self'", "midi 'self'", "otp-credentials 'none'",
       "payment 'self'", "picture-in-picture 'self'",
       "publickey-credentials-create 'self'",
-      "publickey-credentials-get 'self'", "screen-wake-lock 'self'",
-      "serial 'self'", "speaker-selection 'self'",
-      "storage-access 'self'", "usb 'self'", "window-management 'self'",
+      "publickey-credentials-get 'self'", "run-ad-auction 'none'",
+      "screen-wake-lock 'self'", "serial 'self'",
+      "shared-storage 'none'", "shared-storage-select-url 'none'",
+      "speaker-selection 'self'", "storage-access 'self'",
+      "usb 'self'", "web-share 'none'", "window-management 'self'",
       "xr-spatial-tracking 'self'"
     ].join('; ');
 
     function obtainIframe(id) {
-      var iframe = iframePool.pop() || document.createElement('iframe');
+      var iframe = iframePool.pop();
+      if (!iframe) {
+        if (iframeElements >= MAX_IFRAME_ELEMENTS) return null;
+        iframe = document.createElement('iframe');
+        iframeElements++;
+      }
+      iframe.__yoroxyReleased = false;
       iframe.className = 'tab-frame';
-      iframe.name = 'yoroxy-' + id;
+      iframe.name = frameName(id);
       /* Named after the page once it is known (tab-sync-poller.js). */
       iframe.title = 'Tab content';
       /* Deliberately not sandboxed: same-origin access is required. */
@@ -145,6 +185,8 @@
 
     function releaseIframe(tab) {
       var iframe = tab.iframe;
+      if (iframe.__yoroxyReleased) return; // one release per use of the element
+      iframe.__yoroxyReleased = true;
       iframe.__yoroxyTab = null;
       iframe.classList.remove('is-active');
       iframe.removeAttribute('name');
@@ -153,6 +195,7 @@
       try { iframe.src = 'about:blank'; } catch (err) { /* ignore */ }
       if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
       if (iframePool.length < C.MAX_TABS) iframePool.push(iframe);
+      else iframeElements--; // discarded: it no longer counts against the cap
     }
 
     /*
@@ -196,7 +239,11 @@
       } else if (typeof target.url === 'string' && target.url.length <= C.MAX_BRIDGE_URL) {
         try {
           var url = new URL(target.url);
-          if (url.protocol === 'http:' || url.protocol === 'https:') desc.url = url.href;
+          /* The error page shows this address and offers it as a retry:
+           * a password in it is neither shown nor carried there. */
+          if (url.protocol === 'http:' || url.protocol === 'https:') {
+            desc.url = Y.url.stripPassword(url.href);
+          }
         } catch (err) { /* no retry address */ }
       }
       return desc;
@@ -253,6 +300,13 @@
       }
       var id = 'tab-' + (++seq);
       var iframe = obtainIframe(id);
+      if (!iframe) {
+        /* The element cap above: every element is live or still settling
+         * out of a closed tab. Reported like the tab limit, because
+         * closing (or letting a closing tab settle) is what frees one. */
+        emit('limit');
+        return null;
+      }
 
       var tab = Model.createTabRecord({ id: id, iframe: iframe, openerId: o.openerId, origin: o.origin, name: o.name });
       if (o.history) tab.history = Y.tabHistory.create(o.history); // a duplicate starts with its source's entries

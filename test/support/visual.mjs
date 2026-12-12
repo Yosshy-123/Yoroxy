@@ -1,6 +1,13 @@
 /*
  * Pixel-level screenshot regression checks, built on pixelmatch.
  *
+ * Fonts are pinned before every screenshot: the bundled DejaVu subsets
+ * under test/fonts/ (base64 woff2; the repository holds text only) are
+ * injected as @font-face into every frame and the shell's --font-ui /
+ * --font-mono variables are pointed at them, so glyph shapes and metrics
+ * do not depend on the host's installed fonts. That is what keeps the
+ * 1% diff allowance meaningful across machines and CI.
+ *
  * Every screenshot must match a committed baseline under
  * test/visual/baselines/<name>.png within `maxDiffRatio` of pixels. A
  * missing baseline, a size change, or a larger difference fails the check
@@ -23,6 +30,49 @@ import { slug } from './failure-artifacts.mjs';
 
 const baselineDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../visual/baselines');
 const diffDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../reports/visual-diffs');
+const fontsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../fonts');
+
+function fontFaceCss() {
+  const face = (family, file, weight) => {
+    const b64 = fs.readFileSync(path.join(fontsDir, file), 'utf8').replace(/\s+/g, '');
+    return `@font-face { font-family: '${family}'; font-weight: ${weight}; src: url(data:font/woff2;base64,${b64}) format('woff2'); }`;
+  };
+  return [
+    face('YoroxyTestSans', 'dejavu-sans.woff2.b64', 400),
+    face('YoroxyTestSans', 'dejavu-sans-bold.woff2.b64', 700),
+    face('YoroxyTestMono', 'dejavu-sans-mono.woff2.b64', 400),
+    `:root { --font-ui: 'YoroxyTestSans', sans-serif; --font-mono: 'YoroxyTestMono', monospace; }`,
+    `body, input, button, select, textarea { font-family: var(--font-ui); }`,
+  ].join('\n');
+}
+
+let cachedFontCss = null;
+
+/**
+ * Injects the pinned fonts into every frame of the page and waits until
+ * they are loaded, so the screenshot that follows renders the same glyphs
+ * on every host. Frames that refuse evaluation (detached, cross-origin
+ * embeds) are skipped; the shell, UI, and internal-page frames are the
+ * ones carrying text in these screenshots.
+ */
+export async function pinFonts(page) {
+  cachedFontCss ??= fontFaceCss();
+  for (const frame of page.frames()) {
+    try {
+      await frame.addStyleTag({ content: cachedFontCss });
+      await frame.evaluate(async () => {
+        await Promise.all([
+          document.fonts.load('16px YoroxyTestSans'),
+          document.fonts.load('bold 16px YoroxyTestSans'),
+          document.fonts.load('16px YoroxyTestMono'),
+        ]);
+        await document.fonts.ready;
+      });
+    } catch {
+      /* frame went away or cannot be evaluated: nothing to pin there */
+    }
+  }
+}
 
 const updatingBaselines = () => process.env.YOROXY_UPDATE_BASELINES === '1';
 const updateHint =
@@ -46,6 +96,7 @@ function writeActual(safeName, buffer) {
 export async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}) {
   const safeName = slug(name);
   const baselinePath = path.join(baselineDir, `${safeName}.png`);
+  await pinFonts(page);
   const buffer = await page.screenshot();
 
   if (updatingBaselines()) {

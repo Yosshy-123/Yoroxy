@@ -83,6 +83,9 @@ const MAX_CONNECTIONS = 1024;
 const PREWARM_DELAY_MS = 1_000;
 
 export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0, local = false, testOnly = {} } = {}) {
+  if (local && trustedProxy > 0) {
+    throw new Error('local mode and trustedProxy cannot be combined');
+  }
   const {
     allowLocalTargets = false,
     disableRateLimit = false,
@@ -92,7 +95,7 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
 
   const root = path.resolve(publicDir);
   const pages = buildShellPages({ publicDir: root, exposeTestHooks });
-  const handleRequest = createRequestHandler({ publicDir: root, pages });
+  const handleRequest = createRequestHandler({ publicDir: root, pages, trustedProxy });
   // Wisp carries the proxied traffic over one WebSocket per shell. Who may
   // reach loopback / private destinations through it is decided per
   // connection in wisp-gateway.js; local mode and tests may allow it for
@@ -136,13 +139,29 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
   });
 
   server.on('upgrade', (req, socket, head) => {
-    socket.on('error', (err) => {
+    // Covers the socket until the gateway takes it over; the gateway
+    // and the WebSocket install their own error handling, so this
+    // one is removed on a successful handover instead of logging
+    // every later socket error a second time.
+    const onSocketError = (err) => {
       // Code/name only, rate-limited: a client can produce these at
       // will, and the error object can carry request details.
       if (!isIgnorableNetworkError(err)) {
         warnLimited('upgrade-socket', 'Socket error during upgrade:', err.code || err.name);
       }
-    });
+    };
+    socket.on('error', onSocketError);
+    const handOver = (loaded) => {
+      try {
+        if (loaded.handleUpgrade(req, socket, head)) {
+          socket.removeListener('error', onSocketError);
+        } else {
+          socket.destroy();
+        }
+      } catch (err) {
+        handleUpgradeError(err, socket);
+      }
+    };
 
     const url = typeof req.url === 'string' ? req.url : '';
     if (url.split('?')[0] !== WISP_PATH) {
@@ -150,11 +169,7 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
       return;
     }
     if (gateway) {
-      try {
-        if (!gateway.handleUpgrade(req, socket, head)) socket.destroy();
-      } catch (err) {
-        handleUpgradeError(err, socket);
-      }
+      handOver(gateway);
       return;
     }
     if (closed) {
@@ -167,11 +182,7 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
           socket.destroy();
           return;
         }
-        try {
-          if (!loaded.handleUpgrade(req, socket, head)) socket.destroy();
-        } catch (err) {
-          handleUpgradeError(err, socket);
-        }
+        handOver(loaded);
       },
       (err) => handleUpgradeError(err, socket),
     );
@@ -197,12 +208,20 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
 
   let closePromise = null;
   /*
-   * Shutdown: Wisp first (its sockets are upgraded connections the HTTP
-   * server would otherwise wait on, and its streams should stop before
-   * the pages they belong to go away), then stop accepting and drop
-   * idle HTTP connections. A gateway still loading is closed as soon
-   * as it arrives; upgrades after close are refused above.
+   * Shutdown: stop accepting first, so no new connection or upgrade
+   * can arrive while the rest is being torn down; then close Wisp
+   * (its sockets are upgraded connections the HTTP server would
+   * otherwise wait on) and drop idle HTTP connections. A gateway
+   * still loading is closed as soon as it arrives; upgrades after
+   * close are refused above. A closed server cannot listen again:
+   * its gateway, limiter and pages are gone, so a second listen
+   * would serve a shell whose proxy is dead.
    */
+  const listen = server.listen.bind(server);
+  server.listen = (...args) => {
+    if (closed) throw new Error('server is closed and cannot listen again');
+    return listen(...args);
+  };
   function close() {
     if (closePromise) return closePromise;
     closed = true;
@@ -211,17 +230,17 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
       prewarmTimer = null;
     }
     closePromise = (async () => {
+      const httpClosed = server.listening
+        ? new Promise((resolve) => server.close(() => resolve()))
+        : Promise.resolve();
       if (!gateway && gatewayLoading) await gatewayLoading.catch(() => {});
       // The gateway owns the limiter and disposes it on close; when
       // the gateway never arrived (its import failed), disposal is
       // still owed here.
       if (gateway) gateway.close();
       else if (limiter) limiter.dispose();
-      if (!server.listening) return;
-      await new Promise((resolve) => {
-        server.close(() => resolve());
-        server.closeIdleConnections();
-      });
+      server.closeIdleConnections();
+      await httpClosed;
     })();
     return closePromise;
   }

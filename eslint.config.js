@@ -6,7 +6,7 @@
  * Three kinds of source live in this repo, each with different globals:
  *   - public/assets/js/**  classic browser <script>s (not modules); the
  *                          bundles under public/assets/dist/ are generated
- *                          from them and carry their own eslint-disable
+ *                          from them and are not linted
  *   - index.js, src/**, scripts/**
  *                          Node ES modules (the HTTP server, maintenance scripts)
  *   - test/**              Node ES modules that also embed browser code inside
@@ -19,7 +19,7 @@ import globals from 'globals';
 
 export default [
   {
-    ignores: ['node_modules/**', 'public/scramjet/**', 'src/server/wisp/**', 'test/reports/**'],
+    ignores: ['node_modules/**', 'public/scramjet/**', 'public/assets/dist/**', 'src/server/wisp/**', 'test/reports/**'],
   },
   js.configs.recommended,
   {

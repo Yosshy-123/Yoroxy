@@ -43,18 +43,45 @@
  * features the tab delegation names (tab-manager.js spells the same
  * list out on each frame), and whether a given site may use one is
  * decided per request by the shell's permission prompt, which the
- * Scramjet patch asks before the page's API runs. The sensor readings
- * and topics features have no intercepted request API to prompt on
- * and stay denied on the container too. On the launcher route the
+ * Scramjet patch asks before the page's API runs. Features with no
+ * intercepted request API to prompt on stay denied on the container
+ * too. On the launcher route the
  * shell document is injected and carries no header; the frame
  * delegation alone governs there, and it names the same features.
  */
+/*
+ * Denied on every document, container included. The sensor and
+ * topics features have no intercepted request API to prompt on.
+ * The rest are features a page could otherwise reach without any
+ * prompt of ours: none of them is used by the shell or needed by a
+ * proxied page to render, and a feature left unlisted defaults to
+ * this origin, so the inventory is spelled out rather than assumed.
+ */
 const DENIED_FEATURES = [
   'accelerometer',
+  'ambient-light-sensor',
+  'attribution-reporting',
+  'battery',
   'browsing-topics',
+  'compute-pressure',
+  'document-domain',
+  'gamepad',
   'gyroscope',
+  'identity-credentials-get',
   'interest-cohort',
+  'join-ad-interest-group',
+  'keyboard-map',
   'magnetometer',
+  'navigation-override',
+  'otp-credentials',
+  'run-ad-auction',
+  'shared-autofill',
+  'shared-storage',
+  'shared-storage-select-url',
+  'sync-xhr',
+  'unload',
+  'vertical-scroll',
+  'web-share',
 ];
 
 /* Features a tab frame may be delegated, for the container document. */
@@ -100,8 +127,19 @@ const PAGE_PERMISSIONS_POLICY = [
   .concat(['clipboard-write=(self)', 'fullscreen=(self)', 'picture-in-picture=(self)'])
   .sort().join(', ');
 
-/** The full set, for an HTML document response. */
-export function applyPageHeaders(res, { container = false } = {}) {
+/*
+ * The full set, for an HTML document response. HSTS is added only
+ * when the request arrived over HTTPS (directly, or through a
+ * trusted proxy that says so): this server itself speaks plain
+ * HTTP, browsers ignore the header there, and pinning a host that
+ * was only ever reached over HTTP would be a promise the deployment
+ * may not keep. No includeSubDomains: this origin does not speak
+ * for its subdomains.
+ */
+export function applyPageHeaders(res, { container = false, secure = false } = {}) {
+  if (secure) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  }
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader(

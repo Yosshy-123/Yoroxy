@@ -13,6 +13,10 @@
  *     read, payment, notifications, devices, credentials, ...) ask the
  *     shell through the bridge on every call and only reach the native
  *     API when the shell allows that request;
+ *   - shell shortcuts pressed inside the page (Alt+T/W/L, Alt+1..9, the
+ *     mouse back / forward buttons) are forwarded to the shell;
+ *   - window.opener, when the bridge supplies an opener handle, is a
+ *     facade exposing postMessage and closed and nothing else;
  *   - Reflect / Object descriptor routes to top / parent / frameElement
  *     answer with the page itself (or null), never the shell.
  *
@@ -38,9 +42,11 @@
 
   /*
    * Runs inside the proxied document. `boot` is
-   *   { shell, framePrefix, tabTop, isTopLevel, nativeSetAttribute,
-   *     nativeGetAttribute, getLocation, getParent,
-   *     nativeAssign, setHash }
+   *   { shell, framePrefix, tabTop, isTopLevel, permissionFeatures,
+   *     nativeSetAttribute, nativeGetAttribute, getLocation,
+   *     getParent, nativeAssign, setHash }
+   * permissionFeatures is the shell's permission feature list
+   * (common/config.js PERMISSION_FEATURES) as plain data.
    * shell may be null (no shell: everything navigates the current frame and
    * a real browser window is never opened). This function must not reference
    * anything from the shell realm: it is serialised and evaluated in the page.
@@ -338,13 +344,15 @@
       setAttr.call(el, attr, neutral);
       function restore(force) {
         if (done) return;
-        done = true;
         /* Only undo our own change: if the page set the attribute in the
          * meantime, its value stands. `force` is for values we set
-         * ourselves after neutralizing (a POST frame name). */
+         * ourselves after neutralizing (a POST frame name), and the
+         * timer below firing while such a value stands must not spend
+         * the restore before the forced call runs. */
         try {
           if (!force && getAttr.call(el, attr) !== neutral) return;
         } catch (err) { return; }
+        done = true;
         if (had) setAttr.call(el, attr, old);
         else removeAttr.call(el, attr);
       }
@@ -731,6 +739,22 @@
     }
 
     /* ---- forms ---------------------------------------------------------- */
+    /* True when the submission URL attribute stands in an unproxied
+     * form, so a native submission would resolve it against the
+     * shell origin. Such a submission is planned even for a self
+     * target, to re-point the attribute at this tab's frame prefix
+     * before it runs. */
+    function submissionAttrLiteral(form, submitter) {
+      if (!nativeGetAttr) return false;
+      var holder = submitter && hasAttr.call(submitter, 'formaction')
+        ? submitter : form;
+      var attr = holder === submitter ? 'formaction' : 'action';
+      if (!hasAttr.call(holder, attr)) return false;
+      var underlying = nativeGetAttr(holder, attr);
+      if (!underlying) return false;
+      return !framePrefix || underlying.indexOf(framePrefix) === -1;
+    }
+
     function planForm(form, submitter, trusted) {
       var holder = form;
       var attr = 'target';
@@ -759,13 +783,16 @@
           source: trusted ? 'link' : 'script'
         };
       }
-      if (t.kind === 'self') return null;
+      if (t.kind === 'self' &&
+          !(submissionAttrLiteral(form, submitter) && submissionUrl(form, submitter))) {
+        return null;
+      }
       return {
         form: form,
         submitter: submitter || null,
         holder: holder,
         attr: attr,
-        mode: resolveMode(t, flags.noopener),
+        mode: t.kind === 'self' ? 'self' : resolveMode(t, flags.noopener),
         name: t.name,
         method: method,
         noopener: flags.noopener,
@@ -790,11 +817,28 @@
       }
     }, true);
 
+    /* The real http(s) submission URL, or null. form.action is hooked
+     * to report the real URL; a submitter's formAction is not — it
+     * reports the proxied URL, which must not be proxied again. The
+     * formaction attribute itself reads back unrewritten, so resolve
+     * that against the real base instead. An empty formaction submits
+     * to the document's own URL. */
+    function submissionUrl(form, submitter) {
+      if (submitter && hasAttr.call(submitter, 'formaction')) {
+        var raw = getAttr.call(submitter, 'formaction');
+        if (!raw) {
+          var cur = currentRealUrl();
+          return cur ? cur.href : toAbsolute(o.document.baseURI);
+        }
+        return toAbsolute(raw);
+      }
+      return toAbsolute(form.action);
+    }
+
     function buildGetUrl(form, submitter) {
-      var raw = submitter && hasAttr.call(submitter, 'formaction')
-        ? submitter.formAction
-        : form.action;
-      var u = new URL(String(raw), o.document.baseURI);
+      var real = submissionUrl(form, submitter);
+      if (!real) return null;
+      var u = new URL(real);
       var fd;
       try {
         fd = submitter ? new o.FormData(form, submitter) : new o.FormData(form);
@@ -827,7 +871,48 @@
         plan.restore();
         return 'handled';
       }
-      if (plan.mode === 'self' || !shell) return 'native';
+      /* Re-points the submission URL attribute at a frame prefix for
+       * a native submission: the submitter's formaction when present,
+       * since that is the URL the browser uses, otherwise the form's
+       * action. The attribute is restored after the submission has
+       * been taken, and only while it still holds the value set
+       * here. The comparison reads the underlying attribute, since
+       * getAttribute unrewrites the proxied path and never equals
+       * it; restoring goes through the hooked setter, which puts
+       * the original value back in its proxied form. */
+      function repointSubmission(prefix, action) {
+        if (!prefix || !action) return;
+        var holder = plan.submitter && hasAttr.call(plan.submitter, 'formaction')
+          ? plan.submitter : plan.form;
+        var attr = holder === plan.submitter ? 'formaction' : 'action';
+        var proxiedAction = proxiedTarget(action, prefix);
+        // The hooked setAttribute would rewrite the proxied path again
+        // as a path on the target origin; set it natively.
+        var hadAction = hasAttr.call(holder, attr);
+        var oldAction = hadAction ? getAttr.call(holder, attr) : null;
+        if (nativeSetAttr) nativeSetAttr(holder, attr, proxiedAction);
+        else setAttr.call(holder, attr, proxiedAction);
+        nativeSetTimeout.call(o, function () {
+          try {
+            var current = nativeGetAttr
+              ? nativeGetAttr(holder, attr)
+              : getAttr.call(holder, attr);
+            if (current !== proxiedAction) return;
+            if (hadAction) setAttr.call(holder, attr, oldAction);
+            else removeAttr.call(holder, attr);
+          } catch (err) { /* ignore */ }
+        }, 0);
+      }
+      if (plan.mode === 'self' || !shell) {
+        /* A native submission in this frame. The attribute may stand
+         * in an unproxied form, so re-point it at this
+         * tab's prefix first; a non-http(s) action keeps its native
+         * behaviour. The target stays neutralized until the timers
+         * run, after the submission has been taken. */
+        repointSubmission(framePrefix, submissionUrl(plan.form, plan.submitter));
+        nativeSetTimeout.call(o, function () { plan.restore(true); }, 0);
+        return 'native';
+      }
 
       if (plan.method !== 'post') {
         var url = null;
@@ -921,32 +1006,21 @@
         plan.restore();
         return 'handled';
       }
-      if (targetPrefix) {
-        var rawAction = plan.submitter && hasAttr.call(plan.submitter, 'formaction')
-          ? plan.submitter.formAction
-          : plan.form.action;
-        var action = toAbsolute(rawAction);
-        if (action) {
-          var proxiedAction = proxiedTarget(action, targetPrefix);
-          // The hooked setAttribute would rewrite the proxied path again as
-          // a path on the target origin; set it natively.
-          var hadAction = hasAttr.call(plan.form, 'action');
-          var oldAction = hadAction ? getAttr.call(plan.form, 'action') : null;
-          if (nativeSetAttr) nativeSetAttr(plan.form, 'action', proxiedAction);
-          else setAttr.call(plan.form, 'action', proxiedAction);
-          nativeSetTimeout.call(o, function () {
-            try {
-              if (getAttr.call(plan.form, 'action') !== proxiedAction) return;
-              if (hadAction) {
-                if (nativeSetAttr) nativeSetAttr(plan.form, 'action', oldAction);
-                else setAttr.call(plan.form, 'action', oldAction);
-              } else {
-                removeAttr.call(plan.form, 'action');
-              }
-            } catch (err) { /* ignore */ }
-          }, 0);
-        }
+      /* Re-point at the receiving tab's prefix for a new tab, so the
+       * request is owned by that tab, and at this tab's prefix for a
+       * frame of this tab, whose attribute may stand in an
+       * unproxied form. A non-http(s) submission URL has no proxied
+       * form: into a new tab the submission stops rather than leaving
+       * the proxy; into a frame of this tab it keeps its native
+       * behaviour. */
+      var action = submissionUrl(plan.form, plan.submitter);
+      if (!action && targetPrefix) {
+        restoreTempName();
+        if (ev) ev.preventDefault();
+        plan.restore();
+        return 'handled';
       }
+      repointSubmission(targetPrefix || framePrefix, action);
       if (plan.noreferrer && !relFlags(plan.form).noreferrer) {
         var oldRel = getAttr.call(plan.form, 'rel');
         setAttr.call(plan.form, 'rel', oldRel ? oldRel + ' noreferrer' : 'noreferrer');
@@ -986,6 +1060,117 @@
       return { form: form, submitter: submitter };
     }
 
+    /* Submits the form natively without firing the submit event again
+     * (the page's handlers have already run for this submission). A
+     * named submitter contributes its entry through a temporary hidden
+     * input, since form.submit() itself adds no submitter entry; an
+     * image submitter contributes its coordinates the same way. */
+    function selfSubmitNative(form, submitter) {
+      var added = [];
+      var overrides = [];
+      try {
+        /* form.submit() reads the form's own attributes, so the
+         * submitter's formaction / formmethod / formtarget /
+         * formenctype are applied to the form for this submission
+         * and restored after it. The action is copied as the
+         * underlying attribute, verbatim and natively: that is the
+         * proxied path the browser would have submitted to, under
+         * this tab's prefix or the receiving tab's when the plan
+         * already re-pointed it. The form's own underlying action
+         * is likewise captured and restored verbatim; the
+         * unrewritten values getAttribute reports would submit to
+         * the shell origin if set natively. */
+        if (submitter) {
+          [['formaction', 'action'], ['formmethod', 'method'],
+           ['formtarget', 'target'], ['formenctype', 'enctype']
+          ].forEach(function (pair) {
+            if (!hasAttr.call(submitter, pair[0])) return;
+            var had = hasAttr.call(form, pair[1]);
+            var native = pair[1] === 'action' && !!nativeGetAttr && !!nativeSetAttr;
+            var oldValue = had
+              ? (native ? nativeGetAttr(form, pair[1]) : getAttr.call(form, pair[1]))
+              : null;
+            if (native && had && oldValue === null) {
+              native = false;
+              oldValue = getAttr.call(form, pair[1]);
+            }
+            overrides.push({
+              attr: pair[1], had: had, value: oldValue, native: native
+            });
+            var value = native ? nativeGetAttr(submitter, pair[0]) : null;
+            if (value !== null && value !== undefined) {
+              nativeSetAttr(form, pair[1], value);
+            } else {
+              setAttr.call(form, pair[1], getAttr.call(submitter, pair[0]));
+            }
+          });
+        }
+        if (submitter) {
+          var name = getAttr.call(submitter, 'name');
+          var type = String(getAttr.call(submitter, 'type') || '').toLowerCase();
+          var entries = [];
+          if (submitter.localName === 'input' && type === 'image') {
+            var coords = imageCoords.get(submitter) || { x: 0, y: 0 };
+            entries.push([name ? name + '.x' : 'x', String(coords.x)]);
+            entries.push([name ? name + '.y' : 'y', String(coords.y)]);
+          } else if (name) {
+            entries.push([name, getAttr.call(submitter, 'value') || '']);
+          }
+          entries.forEach(function (entry) {
+            var input = o.document.createElement('input');
+            input.type = 'hidden';
+            input.name = entry[0];
+            input.value = entry[1];
+            form.appendChild(input);
+            added.push(input);
+          });
+        }
+        nativeFormSubmit.call(form);
+      } catch (err) { /* a disconnected form submits nowhere */ }
+      overrides.forEach(function (override) {
+        try {
+          if (override.had) {
+            if (override.native) {
+              nativeSetAttr(form, override.attr, override.value);
+            } else {
+              setAttr.call(form, override.attr, override.value);
+            }
+          } else {
+            removeAttr.call(form, override.attr);
+          }
+        } catch (err) { /* ignore */ }
+      });
+      added.forEach(function (input) {
+        try { input.remove(); } catch (err) { /* ignore */ }
+      });
+    }
+
+    /* Settles a submission whose dispatch never reached the bubble
+     * listener (a handler stopped propagation): the native default
+     * action ran against the neutralized action and went nowhere, so
+     * the submission is performed here, re-planned from the form as
+     * the page's handlers left it. A submission the page cancelled is
+     * not performed. */
+    function settleSubmitTimer(ev, plan) {
+      if (pending.get(ev) !== plan) return;
+      pending.delete(ev);
+      if (plan.removeCancelCheck) plan.removeCancelCheck();
+      plan.restore();
+      if (plan.pagePrevented || ev.defaultPrevented) return;
+      var fresh = null;
+      try {
+        fresh = planForm(plan.form, plan.submitter, ev.isTrusted);
+      } catch (err) { /* ignore */ }
+      if (!fresh) {
+        selfSubmitNative(plan.form, plan.submitter);
+        return;
+      }
+      fresh.restore = neutralize(fresh.holder, fresh.attr);
+      if (handleFormPlan(fresh, null) === 'native') {
+        selfSubmitNative(fresh.form, fresh.submitter);
+      }
+    }
+
     function onSubmitCapture(ev) {
       if (ev.defaultPrevented) return;
       var parts = submitParts(ev);
@@ -997,30 +1182,60 @@
         return;
       }
       if (!plan) return;
-      plan.restore = neutralize(plan.holder, plan.attr);
+      /* The page's own cancellation is tracked, as for links: the
+       * wrapper sees preventDefault calls, and a check on the form
+       * itself sees an inline handler's `return false`, which never
+       * calls it. The check does not prevent the default itself; the
+       * neutralized action below is what keeps the native submission
+       * harmless until the bubble listener or the settle timer runs. */
+      var nativePreventDefault = ev.preventDefault;
+      try {
+        ev.preventDefault = function () {
+          plan.pagePrevented = true;
+          return nativePreventDefault.call(ev);
+        };
+      } catch (err) { /* a frozen event: cancellation cannot be tracked */ }
+      try {
+        var cancelCheck = function (ev2) {
+          if (ev2 === ev && ev.defaultPrevented) plan.pagePrevented = true;
+        };
+        nativeAddEventListener.call(parts.form, 'submit', cancelCheck);
+        plan.removeCancelCheck = function () {
+          try { nativeRemoveEventListener.call(parts.form, 'submit', cancelCheck); } catch (err) { /* ignore */ }
+        };
+      } catch (err) { /* ignore */ }
+      /* Target and submission URL are both neutralized for the rest of
+       * the dispatch: if propagation stops before the bubble listener,
+       * the native default action submits to javascript:void(0) in
+       * this frame instead of navigating it, and the settle timer
+       * performs the real submission. Handlers reading the action or
+       * formaction during the dispatch see the neutral value. */
+      var restoreTarget = neutralize(plan.holder, plan.attr);
+      var restoreAction = neutralize(plan.form, 'action', NEUTRAL_HREF);
+      var restoreFormAction = plan.submitter && hasAttr.call(plan.submitter, 'formaction')
+        ? neutralize(plan.submitter, 'formaction', NEUTRAL_HREF)
+        : null;
+      plan.restore = function (force) {
+        if (restoreFormAction) restoreFormAction(force);
+        restoreAction(force);
+        restoreTarget(force);
+      };
       pending.set(ev, plan);
-      /* If a handler stops propagation, the bubble listener never runs
-       * and the native submission proceeds in this frame under the
-       * neutralized target; the timer then only restores the attribute. */
-      nativeSetTimeout.call(o, function () {
-        var left = pending.get(ev);
-        if (left) {
-          pending.delete(ev);
-          left.restore();
-        }
-      }, 0);
+      nativeSetTimeout.call(o, function () { settleSubmitTimer(ev, plan); }, 0);
     }
 
     function onSubmitBubble(ev) {
       var plan = pending.get(ev);
       if (!plan) return;
       pending.delete(ev);
+      if (plan.removeCancelCheck) plan.removeCancelCheck();
       if (ev.defaultPrevented) {
         plan.restore();
         return;
       }
       /* Re-plan from the form as the page's handlers left it, with the
-       * neutralized target restored first so it reads the real one. */
+       * neutralized attributes restored first so it reads the real
+       * ones. */
       plan.restore();
       var parts = submitParts(ev);
       var fresh = null;
@@ -1499,13 +1714,19 @@
     // Followed here instead of natively so the refresh replaces the current
     // history entry rather than adding one. The patch installs before the
     // document is parsed, and a page may also insert the meta from script
-    // after load, change its attributes, or place it in the body, so the
-    // whole document is watched and only added or changed meta nodes are
-    // examined. The first valid refresh wins, as in a browser.
+    // after load or change its attributes. Watching is scoped to where a
+    // refresh meta is placed: the head subtree (child list and the two
+    // attributes), direct children of the body, and attribute changes
+    // anywhere in the body. A full-document scan at DOMContentLoaded
+    // covers a meta the parser placed deeper in the body; a meta script
+    // inserts deeper than a direct body child after that is outside the
+    // watched scope. The first valid refresh wins, as in a browser.
     (function metaRefresh() {
       if (!isTabTop()) return;
       var done = false;
-      var observer = null;
+      var observers = [];
+      var ATTRS = ['http-equiv', 'content',
+        'scramjet-attr-http-equiv', 'scramjet-attr-content'];
 
       function attr(el, name) {
         if (nativeGetAttr) {
@@ -1514,8 +1735,15 @@
         return el.getAttribute(name);
       }
 
-      /* True when this meta is the refresh that was taken over. */
+      function disconnect() {
+        observers.forEach(function (observer) { observer.disconnect(); });
+      }
+
+      /* True when this meta is the refresh that was taken over. A meta
+       * that is not connected to the document schedules nothing: one
+       * inserted and removed before the observer ran was withdrawn. */
       function take(meta) {
+        if (!meta.isConnected) return false;
         var equiv = attr(meta, 'http-equiv');
         if (!equiv || equiv.toLowerCase() !== 'refresh') return false;
         var content = attr(meta, 'content') || '';
@@ -1541,9 +1769,14 @@
           var cur = currentRealUrl();
           target = cur ? cur.href : toAbsolute(o.document.baseURI);
         }
+        /* The element is removed so no native or Scramjet refresh
+         * also fires: a refresh meta left in the document keeps its
+         * native timer even with its content emptied or the element
+         * later removed. The isConnected check above is what makes a
+         * meta withdrawn before the observer ran schedule nothing. */
         try { meta.remove(); } catch (err) { /* ignore */ }
         done = true;
-        if (observer) observer.disconnect();
+        disconnect();
         if (!target) return true;
         o.setTimeout(function () {
           if (shell) {
@@ -1571,29 +1804,58 @@
         for (var i = 0; i < metas.length && !done; i++) take(metas[i]);
       }
 
+      function onRecords(records) {
+        for (var i = 0; i < records.length && !done; i++) {
+          var record = records[i];
+          if (record.type === 'attributes') {
+            scanNode(record.target);
+          } else {
+            for (var j = 0; j < record.addedNodes.length && !done; j++) {
+              scanNode(record.addedNodes[j]);
+            }
+          }
+        }
+        /* The head or body may have appeared since observing began. */
+        if (!done) observe();
+      }
+
+      function observe() {
+        if (done || !observers.length) return;
+        disconnect();
+        var doc = o.document;
+        try {
+          if (doc.head) {
+            observers[0].observe(doc.head, {
+              childList: true, subtree: true,
+              attributes: true, attributeFilter: ATTRS
+            });
+          }
+          if (doc.body) {
+            observers[0].observe(doc.body, { childList: true });
+            observers[1].observe(doc.body, {
+              attributes: true, subtree: true, attributeFilter: ATTRS
+            });
+          }
+          if ((!doc.head || !doc.body) && doc.documentElement) {
+            observers[0].observe(doc.documentElement, { childList: true });
+          }
+        } catch (err) { /* ignore */ }
+      }
+
       scanDocument();
       if (done) return;
       try {
-        observer = new o.MutationObserver(function (records) {
-          for (var i = 0; i < records.length && !done; i++) {
-            var record = records[i];
-            if (record.type === 'attributes') {
-              scanNode(record.target);
-            } else {
-              for (var j = 0; j < record.addedNodes.length && !done; j++) {
-                scanNode(record.addedNodes[j]);
-              }
-            }
-          }
-        });
-        observer.observe(o.document.documentElement, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ['http-equiv', 'content',
-            'scramjet-attr-http-equiv', 'scramjet-attr-content']
-        });
+        observers = [new o.MutationObserver(onRecords),
+          new o.MutationObserver(onRecords)];
+        observe();
       } catch (err) { /* ignore */ }
+      if (o.document.readyState === 'loading') {
+        o.document.addEventListener('DOMContentLoaded', function () {
+          if (done) return;
+          scanDocument();
+          if (!done) observe();
+        });
+      }
     })();
 
     /* ---- powerful-feature permission requests --------------------------- */
@@ -1608,27 +1870,191 @@
      * denial (NotAllowedError, a geolocation error with code 1, a
      * 'denied' permission state, a device picker's NotFoundError, ...).
      * With no shell, or in an opaque-origin document, every request is
-     * denied here and the native API is never called.
+     * denied here and the native API is never called. A request from a
+     * srcdoc, about:blank or blob: child document is likewise always
+     * denied: the bridge derives the requesting site origin from the
+     * document's proxied location, and such a document has none, so no
+     * site can be named in a prompt for it.
+     *
+     * Arguments are snapshotted before the shell is asked and the
+     * snapshot is what the native API receives: plain objects and
+     * arrays are deep-copied with each getter evaluated once, buffers
+     * are copied, and host objects (an AbortSignal, a Blob, a
+     * credential instance, a callback) pass by reference. Mutating the
+     * original arguments while the prompt is up therefore cannot widen
+     * the request beyond what was confirmed; after an allow the
+     * feature set is also re-derived from the snapshot and must be a
+     * subset of the confirmed set.
+     *
+     * Some requests carry a detail object beside the feature list
+     * (MIDI sysex, XR session features, the origin a storage-access
+     * request names, ...), so the shell can show and store the
+     * decision at that granularity. The feature list alone decides
+     * what is asked when no detail is understood.
      *
      * Not intercepted: fullscreen, pointer lock, picture-in-picture,
      * clipboard write, share, print and the file / contact pickers.
      * Their browser UI is the confirmation and they need the page's
      * transient activation, which an asynchronous shell prompt would
-     * spend. Read-only queries (permissions.query, enumerateDevices,
-     * battery, gamepads, sensor readings) ask for nothing and are left
-     * to the browser and the tab frame's allow delegation, as are the
-     * features with no request API here (accelerometer, gyroscope,
-     * magnetometer), which that delegation denies.
+     * spend. Read-only queries ask for nothing: permissions.query is
+     * answered 'prompt' for every gated feature (below), and
+     * enumerateDevices is left to the browser, whose labels appear
+     * only once a media permission exists for the proxy origin - the
+     * label exposure that follows from another site's grant is
+     * accepted, since gating the list would prompt on every device
+     * picker a page builds before asking for a device. Battery,
+     * gamepads and sensor readings are likewise left to the browser
+     * and the tab frame's allow delegation, as are the features with
+     * no request API here (accelerometer, gyroscope, magnetometer),
+     * which that delegation denies.
+     *
+     * Worker scopes are outside this confirmation: a dedicated or
+     * shared worker has no Notification constructor and none of the
+     * device or credential request APIs, and a service worker's
+     * showNotification runs in the service worker's own scope, which
+     * this patch does not reach. Push subscription and
+     * ServiceWorkerRegistration.showNotification from the page are
+     * gated below; a notification a service worker shows on its own
+     * is governed by the browser permission for the proxy origin.
+     * Worker construction itself is left unchanged, since rewriting
+     * the worker script URL to inject a prelude would change the
+     * worker's base URL and break relative importScripts.
      */
-    function confirmPermission(features) {
+
+    /* Deep snapshot of an argument list, as described above. Throws a
+     * TypeError for a structure too deep or too large to snapshot,
+     * which the wrappers shape as the API's own rejection. */
+    function snapshotValue(value, memo, depth, budget) {
+      if (value === null || typeof value !== 'object') return value;
+      if (memo.has(value)) return memo.get(value);
+      if (depth > 64 || --budget.count < 0) {
+        throw new o.TypeError('The argument is too large to confirm.');
+      }
+      var copy;
+      if (o.ArrayBuffer && value instanceof o.ArrayBuffer) {
+        copy = value.slice(0);
+        memo.set(value, copy);
+        return copy;
+      }
+      if (typeof o.ArrayBuffer !== 'undefined' && o.ArrayBuffer.isView &&
+          o.ArrayBuffer.isView(value)) {
+        if (o.DataView && value instanceof o.DataView) {
+          copy = new o.DataView(value.buffer.slice(
+            value.byteOffset, value.byteOffset + value.byteLength));
+        } else {
+          copy = value.slice();
+        }
+        memo.set(value, copy);
+        return copy;
+      }
+      if (o.Date && value instanceof o.Date) {
+        copy = new o.Date(value.getTime());
+        memo.set(value, copy);
+        return copy;
+      }
+      if (o.RegExp && value instanceof o.RegExp) {
+        copy = new o.RegExp(value.source, value.flags);
+        memo.set(value, copy);
+        return copy;
+      }
+      if (o.Map && value instanceof o.Map) {
+        copy = new o.Map();
+        memo.set(value, copy);
+        value.forEach(function (v, k) {
+          copy.set(snapshotValue(k, memo, depth + 1, budget),
+            snapshotValue(v, memo, depth + 1, budget));
+        });
+        return copy;
+      }
+      if (o.Set && value instanceof o.Set) {
+        copy = new o.Set();
+        memo.set(value, copy);
+        value.forEach(function (v) {
+          copy.add(snapshotValue(v, memo, depth + 1, budget));
+        });
+        return copy;
+      }
+      var proto = Object.getPrototypeOf(value);
+      var plain = proto === null || Object.getPrototypeOf(proto) === null;
+      if (!plain && !Array.isArray(value)) return value; // host object
+      copy = Array.isArray(value) ? [] : {};
+      memo.set(value, copy);
+      if (Array.isArray(value)) copy.length = value.length;
+      /* Own keys plus inherited enumerable keys: a dictionary member
+       * may live on the prototype, and reading it here evaluates its
+       * getter exactly once. */
+      var keys = Object.keys(value);
+      for (var inherited in value) {
+        if (keys.indexOf(inherited) === -1) keys.push(inherited);
+      }
+      if (typeof Object.getOwnPropertySymbols === 'function') {
+        Object.getOwnPropertySymbols(value).forEach(function (sym) {
+          var desc = Object.getOwnPropertyDescriptor(value, sym);
+          if (desc && desc.enumerable) keys.push(sym);
+        });
+      }
+      keys.forEach(function (key) {
+        if (Array.isArray(value) && key === 'length') return;
+        Object.defineProperty(copy, key, {
+          value: snapshotValue(value[key], memo, depth + 1, budget),
+          writable: true, enumerable: true, configurable: true
+        });
+      });
+      return copy;
+    }
+    function snapshotArgs(args) {
+      var memo = new WeakMap();
+      var budget = { count: 50000 };
+      return args.map(function (arg) {
+        return snapshotValue(arg, memo, 0, budget);
+      });
+    }
+    function snapshotArg(arg) {
+      return snapshotArgs([arg])[0];
+    }
+
+    /* The detail object sent with a request: only strings, booleans
+     * and short string lists, capped, so the bridge can validate and
+     * display it without trusting the page. The keys and their exact
+     * shapes are the shell's one definition (common/config.js
+     * Y.permissionDetail, validated in container/bridge-proxy.js);
+     * this function runs in the page realm and cannot read it, so the
+     * detail objects built below name only those keys, within these
+     * caps. */
+    function cleanDetail(detail) {
+      if (!detail || typeof detail !== 'object') return null;
+      var out = {};
+      var any = false;
+      Object.keys(detail).slice(0, 8).forEach(function (key) {
+        var value = detail[key];
+        if (typeof value === 'boolean') {
+          out[key] = value;
+          any = true;
+        } else if (typeof value === 'string') {
+          out[key] = value.slice(0, 256);
+          any = true;
+        } else if (Array.isArray(value)) {
+          out[key] = value.filter(function (item) {
+            return typeof item === 'string';
+          }).slice(0, 32).map(function (item) { return item.slice(0, 100); });
+          any = true;
+        }
+      });
+      return any ? out : null;
+    }
+
+    function confirmPermission(features, detail) {
       return new o.Promise(function (resolve) {
         if (!shell || isOpaque()) {
           resolve(false);
           return;
         }
         try {
+          var req = { opener: o, features: features.slice() };
+          var cleaned = cleanDetail(detail);
+          if (cleaned) req.detail = cleaned;
           callShell('requestPermission', [
-            { opener: o, features: features.slice() },
+            req,
             function (allowed) { resolve(allowed === true); }
           ]);
         } catch (err) {
@@ -1651,13 +2077,35 @@
         'The request to use ' + feature + ' was denied.');
     }
 
+    /* A feature request as featuresFor returns it: a feature list, an
+     * object { features, detail }, or null for no confirmation. */
+    function normalizeRequest(result) {
+      if (!result) return null;
+      if (Array.isArray(result)) return { features: result, detail: null };
+      return result;
+    }
+    function isSubset(features, confirmed) {
+      return features.every(function (feature) {
+        return confirmed.indexOf(feature) !== -1;
+      });
+    }
+
     /* Runs the native call only when the shell allows the request.
      * onDeny either throws the API's denial error or returns its
-     * denial value ('denied', false, an empty device list, null). */
-    function gated(thisArg, nativeFn, args, features, onDeny) {
-      return confirmPermission(features).then(function (allowed) {
-        if (!allowed) return onDeny();
-        return nativeFn.apply(thisArg, args);
+     * denial value ('denied', false, an empty device list, null).
+     * verify, when given, re-derives the request from the snapshot
+     * after an allow and must still be within the confirmed set. */
+    function gated(thisArg, nativeFn, args, features, onDeny, detail, verify) {
+      var snapshot;
+      try {
+        snapshot = snapshotArgs(args);
+      } catch (err) {
+        return o.Promise.reject(err);
+      }
+      return confirmPermission(features, detail).then(function (allowed) {
+        if (!allowed) return onDeny(snapshot);
+        if (verify && !verify(snapshot)) return onDeny(snapshot);
+        return nativeFn.apply(thisArg, snapshot);
       });
     }
 
@@ -1665,54 +2113,123 @@
       try { return !!ctor && value instanceof ctor; } catch (err) { return false; }
     }
 
+    /* Installs one gated API; a failure installing it (a throwing
+     * getter on the prototype chain, a missing interface) must not
+     * take the APIs after it down with it. */
+    function install(fn) {
+      try { fn(); } catch (err) { /* this API stays ungated */ }
+    }
+
     /* Replaces obj[key] with wrapper, keeping the native name and
      * length so page scripts inspecting the method see the usual
-     * shape. Returns the native function, or null when there is none
-     * or the replacement did not take. */
-    function installWrapper(obj, key, wrapper) {
+     * shape. Assignment is tried first, then defineProperty, for a
+     * property that is configurable but not writable. When the
+     * wrapper cannot be installed, denyStub is installed the same
+     * way, so the native API does not stay reachable ungated through
+     * obj[key]; only a property that is neither writable nor
+     * configurable defeats both. Returns the native function, or
+     * null when there is none or nothing could be installed. */
+    function installWrapper(obj, key, wrapper, denyStub) {
       if (!obj) return null;
-      var nativeFn = obj[key];
-      if (typeof nativeFn !== 'function') return null;
+      var nativeFn;
       try {
-        Object.defineProperty(wrapper, 'name', { value: nativeFn.name, configurable: true });
-        Object.defineProperty(wrapper, 'length', { value: nativeFn.length, configurable: true });
-        obj[key] = wrapper;
-        return obj[key] === wrapper ? nativeFn : null;
+        nativeFn = obj[key];
       } catch (err) {
         return null;
       }
+      if (typeof nativeFn !== 'function') return null;
+      [wrapper, denyStub].forEach(function (fn) {
+        if (typeof fn !== 'function') return;
+        try {
+          Object.defineProperty(fn, 'name', { value: nativeFn.name, configurable: true });
+          Object.defineProperty(fn, 'length', { value: nativeFn.length, configurable: true });
+        } catch (err) { /* the shape is cosmetic */ }
+      });
+      function attempt(fn) {
+        if (typeof fn !== 'function') return false;
+        try {
+          obj[key] = fn;
+          if (obj[key] === fn) return true;
+        } catch (err) { /* fall through to defineProperty */ }
+        try {
+          Object.defineProperty(obj, key, {
+            value: fn, writable: true, configurable: true
+          });
+          return obj[key] === fn;
+        } catch (err) {
+          return false;
+        }
+      }
+      if (attempt(wrapper)) return nativeFn;
+      if (attempt(denyStub)) return nativeFn;
+      return null;
     }
 
     /*
      * Wraps a promise-returning method. featuresFor(args) gives the
-     * feature list to ask about, null for a call that needs no
+     * feature request to ask about, null for a call that needs no
      * confirmation (an inline XR session), or throws the TypeError
-     * the native call would reject with. onDeny(args) shapes the
-     * denial; the default is NotAllowedError.
+     * the native call would reject with. It receives the snapshot,
+     * and the snapshot is what the native call receives. onDeny(args)
+     * shapes the denial; the default is NotAllowedError.
      */
     function wrapPromiseMethod(obj, key, ctor, featuresFor, onDeny) {
-      if (!obj || typeof obj[key] !== 'function') return;
-      var nativeFn = obj[key];
-      installWrapper(obj, key, function () {
-        var args = Array.prototype.slice.call(arguments);
-        if (ctor && !isInstance(this, ctor)) {
-          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+      install(function () {
+        if (!obj || typeof obj[key] !== 'function') return;
+        var nativeFn = obj[key];
+        function denyFor(request, args) {
+          var deny = onDeny || function () {
+            throw notAllowed(request.features.join(' and '));
+          };
+          return deny(args);
         }
-        var features;
-        try {
-          features = featuresFor(args);
-        } catch (err) {
-          return o.Promise.reject(err);
-        }
-        if (!features) {
+        function run(that, args, stubOnly) {
+          if (ctor && !isInstance(that, ctor)) {
+            return o.Promise.reject(new o.TypeError('Illegal invocation'));
+          }
+          var snapshot;
+          var request;
           try {
-            return o.Promise.resolve(nativeFn.apply(this, args));
+            snapshot = snapshotArgs(args);
+            request = normalizeRequest(featuresFor(snapshot));
           } catch (err) {
             return o.Promise.reject(err);
           }
+          if (!request) {
+            if (stubOnly) {
+              return o.Promise.reject(notAllowed('this feature'));
+            }
+            try {
+              return o.Promise.resolve(nativeFn.apply(that, snapshot));
+            } catch (err) {
+              return o.Promise.reject(err);
+            }
+          }
+          if (stubOnly) {
+            return o.Promise.resolve().then(function () {
+              return denyFor(request, snapshot);
+            });
+          }
+          return confirmPermission(request.features, request.detail)
+            .then(function (allowed) {
+              if (!allowed) return denyFor(request, snapshot);
+              /* Re-derive from the snapshot: the confirmed set must
+               * still cover the request that reaches the native API. */
+              var again;
+              try {
+                again = normalizeRequest(featuresFor(snapshot));
+              } catch (err) {
+                return denyFor(request, snapshot);
+              }
+              if (again && !isSubset(again.features, request.features)) {
+                return denyFor(request, snapshot);
+              }
+              return nativeFn.apply(that, snapshot);
+            });
         }
-        var deny = onDeny || function () { throw notAllowed(features.join(' and ')); };
-        return gated(this, nativeFn, args, features, function () { return deny(args); });
+        installWrapper(obj, key,
+          function () { return run(this, Array.prototype.slice.call(arguments), false); },
+          function () { return run(this, Array.prototype.slice.call(arguments), true); });
       });
     }
 
@@ -1740,47 +2257,96 @@
       return features;
     }
 
-    try {
-      var mediaDevicesProto = o.MediaDevices && o.MediaDevices.prototype;
-      wrapPromiseMethod(mediaDevicesProto, 'getUserMedia', o.MediaDevices, mediaFeatures);
-      wrapPromiseMethod(mediaDevicesProto, 'getDisplayMedia', o.MediaDevices,
-        fixedFeatures(['display-capture']));
-      wrapPromiseMethod(mediaDevicesProto, 'getViewportMedia', o.MediaDevices,
-        fixedFeatures(['display-capture']));
-      wrapPromiseMethod(mediaDevicesProto, 'selectAudioOutput', o.MediaDevices,
-        fixedFeatures(['speaker-selection']));
-      /* Legacy callback form, where a browser still has it. */
-      ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia'].forEach(function (key) {
+    install(function () {
+      wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
+        'getUserMedia', o.MediaDevices, mediaFeatures);
+    });
+    install(function () {
+      wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
+        'getDisplayMedia', o.MediaDevices, fixedFeatures(['display-capture']));
+    });
+    install(function () {
+      wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
+        'getViewportMedia', o.MediaDevices, fixedFeatures(['display-capture']));
+    });
+    install(function () {
+      wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
+        'selectAudioOutput', o.MediaDevices, fixedFeatures(['speaker-selection']));
+    });
+    /* Choosing an output device directly is the same speaker-selection
+     * request as the picker above, on both elements that offer it. */
+    install(function () {
+      wrapPromiseMethod(o.HTMLMediaElement && o.HTMLMediaElement.prototype,
+        'setSinkId', o.HTMLMediaElement, fixedFeatures(['speaker-selection']));
+    });
+    install(function () {
+      wrapPromiseMethod(o.AudioContext && o.AudioContext.prototype,
+        'setSinkId', o.AudioContext, fixedFeatures(['speaker-selection']));
+    });
+    /* enumerateDevices is not gated: see the label-exposure decision
+     * in the section comment above. */
+    /* Legacy callback form, where a browser still has it. The
+     * constraints are snapshotted before the shell is asked, and the
+     * snapshot is what the native call receives. */
+    ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia'].forEach(function (key) {
+      install(function () {
         var navProto = o.Navigator && o.Navigator.prototype;
         if (!navProto || typeof navProto[key] !== 'function') return;
         var nativeLegacy = navProto[key];
-        installWrapper(navProto, key, function (constraints, success, error) {
+        function legacyRun(that, constraints, success, error, stubOnly) {
+          var snapshot;
           var features;
           try {
-            features = mediaFeatures([constraints]);
+            snapshot = snapshotArg(constraints);
+            features = mediaFeatures([snapshot]);
           } catch (err) {
             if (typeof error === 'function') {
               nativeSetTimeout.call(o, function () { error(err); }, 0);
             }
             return;
           }
-          var self = this;
+          if (stubOnly) {
+            if (typeof error === 'function') {
+              nativeSetTimeout.call(o, function () {
+                error(notAllowed(features.join(' and ')));
+              }, 0);
+            }
+            return;
+          }
           confirmPermission(features).then(function (allowed) {
             if (!allowed) {
               if (typeof error === 'function') error(notAllowed(features.join(' and ')));
               return;
             }
-            nativeLegacy.call(self, constraints, success, error);
+            var again;
+            try {
+              again = mediaFeatures([snapshot]);
+            } catch (err) {
+              if (typeof error === 'function') error(notAllowed(features.join(' and ')));
+              return;
+            }
+            if (!isSubset(again, features)) {
+              if (typeof error === 'function') error(notAllowed(features.join(' and ')));
+              return;
+            }
+            nativeLegacy.call(that, snapshot, success, error);
           });
-        });
+        }
+        installWrapper(navProto, key,
+          function (constraints, success, error) {
+            legacyRun(this, constraints, success, error, false);
+          },
+          function (constraints, success, error) {
+            legacyRun(this, constraints, success, error, true);
+          });
       });
-    } catch (err) { /* ignore */ }
+    });
 
     /* Geolocation: callback-shaped, with a watch id that must be
      * returned before the shell answers. The id handed out is this
      * patch's own; clearWatch maps it to the native watch once the
      * shell has allowed it, and cancels a watch still waiting. */
-    try {
+    install(function () {
       var geoProto = o.Geolocation && o.Geolocation.prototype;
       if (geoProto) {
         var nativeGetPosition = geoProto.getCurrentPosition;
@@ -1808,17 +2374,18 @@
               throw new o.TypeError('getCurrentPosition requires a success callback.');
             }
             var self = this;
+            var snapshot = snapshotArg(options);
             var settled = false;
             var timer = null;
             /* The caller's timeout covers the wait for the shell too:
              * a prompt nobody answers is a timeout, not a hang. */
-            if (options && typeof options.timeout === 'number' &&
-                isFinite(options.timeout) && options.timeout >= 0) {
+            if (snapshot && typeof snapshot.timeout === 'number' &&
+                isFinite(snapshot.timeout) && snapshot.timeout >= 0) {
               timer = nativeSetTimeout.call(o, function () {
                 if (settled) return;
                 settled = true;
                 if (typeof error === 'function') error(geoError(3, 'Timeout expired.'));
-              }, options.timeout);
+              }, snapshot.timeout);
             }
             confirmPermission(['geolocation']).then(function (allowed) {
               if (settled) return;
@@ -1831,11 +2398,21 @@
                 return;
               }
               try {
-                nativeGetPosition.call(self, success, error, options);
+                nativeGetPosition.call(self, success, error, snapshot);
               } catch (err) {
                 if (typeof error === 'function') error(geoError(2, 'Position unavailable.'));
               }
             });
+          }, function (success, error) {
+            if (!isInstance(this, o.Geolocation)) throw new o.TypeError('Illegal invocation');
+            if (typeof success !== 'function') {
+              throw new o.TypeError('getCurrentPosition requires a success callback.');
+            }
+            if (typeof error === 'function') {
+              nativeSetTimeout.call(o, function () {
+                error(geoError(1, 'The request to use geolocation was denied.'));
+              }, 0);
+            }
           });
         }
         if (typeof nativeWatch === 'function' && typeof nativeClearWatch === 'function') {
@@ -1847,6 +2424,7 @@
               throw new o.TypeError('watchPosition requires a success callback.');
             }
             var self = this;
+            var snapshot = snapshotArg(options);
             var id = ++watchSeq;
             var entry = { realId: null, cancelled: false };
             watches[id] = entry;
@@ -1860,12 +2438,25 @@
                 return;
               }
               try {
-                entry.realId = nativeWatch.call(self, success, error, options);
+                entry.realId = nativeWatch.call(self, success, error, snapshot);
               } catch (err) {
                 delete watches[id];
                 if (typeof error === 'function') error(geoError(2, 'Position unavailable.'));
               }
             });
+            return id;
+          }, function (success, error) {
+            if (!isInstance(this, o.Geolocation)) throw new o.TypeError('Illegal invocation');
+            if (typeof success !== 'function') {
+              throw new o.TypeError('watchPosition requires a success callback.');
+            }
+            var id = ++watchSeq;
+            watches[id] = { realId: null, cancelled: true };
+            if (typeof error === 'function') {
+              nativeSetTimeout.call(o, function () {
+                error(geoError(1, 'The request to use geolocation was denied.'));
+              }, 0);
+            }
             return id;
           });
           installWrapper(geoProto, 'clearWatch', function (id) {
@@ -1880,43 +2471,49 @@
           });
         }
       }
-    } catch (err) { /* ignore */ }
+    });
 
-    try {
-      /* Clipboard read only: write is left to the browser's focus and
-       * gesture rules, as ordinary page behaviour. */
-      var clipboardProto = o.Clipboard && o.Clipboard.prototype;
-      wrapPromiseMethod(clipboardProto, 'read', o.Clipboard, fixedFeatures(['clipboard-read']));
-      wrapPromiseMethod(clipboardProto, 'readText', o.Clipboard, fixedFeatures(['clipboard-read']));
-    } catch (err) { /* ignore */ }
+    /* Clipboard read only: write is left to the browser's focus and
+     * gesture rules, as ordinary page behaviour. */
+    install(function () {
+      wrapPromiseMethod(o.Clipboard && o.Clipboard.prototype, 'read',
+        o.Clipboard, fixedFeatures(['clipboard-read']));
+    });
+    install(function () {
+      wrapPromiseMethod(o.Clipboard && o.Clipboard.prototype, 'readText',
+        o.Clipboard, fixedFeatures(['clipboard-read']));
+    });
 
-    try {
-      /* PaymentRequest.show is the request; canMakePayment and
-       * hasEnrolledInstrument only report, and are left alone. */
+    /* PaymentRequest.show is the request; canMakePayment and
+     * hasEnrolledInstrument only report, and are left alone. */
+    install(function () {
       wrapPromiseMethod(o.PaymentRequest && o.PaymentRequest.prototype, 'show',
         o.PaymentRequest, fixedFeatures(['payment']));
-    } catch (err) { /* ignore */ }
+    });
 
-    try {
-      /* Credential Management and WebAuthn: a publicKey option is a
-       * WebAuthn ceremony, anything else (password, federated, otp,
-       * digital) is credential access for this origin. A denied
-       * non-publicKey get resolves null, as a declined credential
-       * picker does; the rest reject NotAllowedError. */
-      var credentialsProto = o.CredentialsContainer && o.CredentialsContainer.prototype;
-      var credentialFeatures = function (kind) {
-        return function (args) {
-          var options = args[0];
-          if (options && typeof options === 'object' && options.publicKey) {
-            return [kind === 'get'
-              ? 'publickey-credentials-get'
-              : 'publickey-credentials-create'];
-          }
-          return ['credential-management'];
-        };
+    /* Credential Management and WebAuthn: a publicKey option is a
+     * WebAuthn ceremony, anything else (password, federated, otp,
+     * digital) is credential access for this origin. A denied
+     * non-publicKey get resolves null, as a declined credential
+     * picker does; the rest reject NotAllowedError. The options are
+     * snapshotted, so a publicKey member added while the prompt is
+     * up cannot turn a credential-management confirmation into a
+     * WebAuthn ceremony. */
+    var credentialFeatures = function (kind) {
+      return function (args) {
+        var options = args[0];
+        if (options && typeof options === 'object' && options.publicKey) {
+          return [kind === 'get'
+            ? 'publickey-credentials-get'
+            : 'publickey-credentials-create'];
+        }
+        return ['credential-management'];
       };
-      wrapPromiseMethod(credentialsProto, 'get', o.CredentialsContainer,
-        credentialFeatures('get'),
+    };
+    install(function () {
+      wrapPromiseMethod(
+        o.CredentialsContainer && o.CredentialsContainer.prototype, 'get',
+        o.CredentialsContainer, credentialFeatures('get'),
         function (args) {
           var options = args[0];
           if (options && typeof options === 'object' && options.publicKey) {
@@ -1924,120 +2521,274 @@
           }
           return null;
         });
-      wrapPromiseMethod(credentialsProto, 'create', o.CredentialsContainer,
-        credentialFeatures('create'));
-      wrapPromiseMethod(credentialsProto, 'store', o.CredentialsContainer,
-        credentialFeatures('store'));
-    } catch (err) { /* ignore */ }
+    });
+    install(function () {
+      wrapPromiseMethod(
+        o.CredentialsContainer && o.CredentialsContainer.prototype, 'create',
+        o.CredentialsContainer, credentialFeatures('create'));
+    });
+    install(function () {
+      wrapPromiseMethod(
+        o.CredentialsContainer && o.CredentialsContainer.prototype, 'store',
+        o.CredentialsContainer, credentialFeatures('store'));
+    });
+    /* The WebAuthn signal methods report credential state to the
+     * authenticator; they are confirmed as credential creation, the
+     * ceremony whose stored credentials they describe. */
+    ['signalAllAcceptedCredentials', 'signalCurrentUserDetails',
+     'signalUnknownCredential'].forEach(function (key) {
+      install(function () {
+        wrapPromiseMethod(o.PublicKeyCredential, key, null,
+          fixedFeatures(['publickey-credentials-create']));
+      });
+    });
+    /* navigator.login.setStatus only declares the site's login state
+     * for federated credential prompts; the credential access itself
+     * is confirmed at credentials.get, so declaring a state asks for
+     * nothing here. */
 
-    try {
-      var navProto2 = o.Navigator && o.Navigator.prototype;
-      wrapPromiseMethod(navProto2, 'requestMIDIAccess', o.Navigator, fixedFeatures(['midi']));
-      wrapPromiseMethod(navProto2, 'requestMediaKeySystemAccess', o.Navigator,
+    /* MIDI access, with sysex named in the detail: sysex is the
+     * wider grant, and the shell can show and store it separately
+     * from plain MIDI access. */
+    install(function () {
+      wrapPromiseMethod(o.Navigator && o.Navigator.prototype,
+        'requestMIDIAccess', o.Navigator, function (args) {
+          var options = args[0];
+          return {
+            features: ['midi'],
+            detail: { sysex: !!(options && typeof options === 'object' && options.sysex) }
+          };
+        });
+    });
+    install(function () {
+      wrapPromiseMethod(o.Navigator && o.Navigator.prototype,
+        'requestMediaKeySystemAccess', o.Navigator,
         fixedFeatures(['encrypted-media']));
-    } catch (err) { /* ignore */ }
+    });
 
-    try {
-      /* Device pickers: a shell denial is the picker being cancelled
-       * (NotFoundError). The getDevices / getPorts lists are gated
-       * too: they hand back usable devices a previous grant made
-       * available to this origin, so an ungated list would bypass the
-       * prompt for the device itself. A denial there is an empty
-       * list, as if nothing had been granted. */
+    /* Device pickers: a shell denial is the picker being cancelled
+     * (NotFoundError). The getDevices / getPorts lists are gated
+     * too: they hand back usable devices a previous grant made
+     * available to this origin, so an ungated list would bypass the
+     * prompt for the device itself. A denial there is an empty
+     * list, as if nothing had been granted. */
+    install(function () {
       wrapPromiseMethod(o.USB && o.USB.prototype, 'requestDevice', o.USB,
         fixedFeatures(['usb']), devicePickerDenied);
+    });
+    install(function () {
       wrapPromiseMethod(o.USB && o.USB.prototype, 'getDevices', o.USB,
         fixedFeatures(['usb']), emptyDeviceList);
+    });
+    install(function () {
       wrapPromiseMethod(o.Serial && o.Serial.prototype, 'requestPort', o.Serial,
         fixedFeatures(['serial']), devicePickerDenied);
+    });
+    install(function () {
       wrapPromiseMethod(o.Serial && o.Serial.prototype, 'getPorts', o.Serial,
         fixedFeatures(['serial']), emptyDeviceList);
+    });
+    install(function () {
       wrapPromiseMethod(o.HID && o.HID.prototype, 'requestDevice', o.HID,
         fixedFeatures(['hid']), devicePickerDenied);
+    });
+    install(function () {
       wrapPromiseMethod(o.HID && o.HID.prototype, 'getDevices', o.HID,
         fixedFeatures(['hid']), emptyDeviceList);
-      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'requestDevice', o.Bluetooth,
-        fixedFeatures(['bluetooth']), devicePickerDenied);
-      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'getDevices', o.Bluetooth,
-        fixedFeatures(['bluetooth']), emptyDeviceList);
-      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'requestLEScan', o.Bluetooth,
-        fixedFeatures(['bluetooth']));
-    } catch (err) { /* ignore */ }
+    });
+    install(function () {
+      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'requestDevice',
+        o.Bluetooth, fixedFeatures(['bluetooth']), devicePickerDenied);
+    });
+    install(function () {
+      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'getDevices',
+        o.Bluetooth, fixedFeatures(['bluetooth']), emptyDeviceList);
+    });
+    install(function () {
+      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'requestLEScan',
+        o.Bluetooth, fixedFeatures(['bluetooth']));
+    });
 
-    try {
-      /* Idle detection: asking for the permission and starting the
-       * detector are both requests; either alone would bypass the
-       * other once the browser permission exists for this origin. */
+    /* Idle detection: asking for the permission and starting the
+     * detector are both requests; either alone would bypass the
+     * other once the browser permission exists for this origin. */
+    install(function () {
       if (o.IdleDetector) {
         wrapPromiseMethod(o.IdleDetector, 'requestPermission', null,
           fixedFeatures(['idle-detection']), function () { return 'denied'; });
+      }
+    });
+    install(function () {
+      if (o.IdleDetector) {
         wrapPromiseMethod(o.IdleDetector.prototype, 'start', o.IdleDetector,
           fixedFeatures(['idle-detection']));
       }
-      /* Device motion / orientation permission (the iOS request API):
-       * a denial resolves 'denied', as the native call does. */
+    });
+    /* Device motion / orientation permission (the iOS request API):
+     * a denial resolves 'denied', as the native call does. */
+    install(function () {
       if (o.DeviceMotionEvent) {
         wrapPromiseMethod(o.DeviceMotionEvent, 'requestPermission', null,
           fixedFeatures(['device-motion']), function () { return 'denied'; });
       }
+    });
+    install(function () {
       if (o.DeviceOrientationEvent) {
         wrapPromiseMethod(o.DeviceOrientationEvent, 'requestPermission', null,
           fixedFeatures(['device-orientation']), function () { return 'denied'; });
       }
-    } catch (err) { /* ignore */ }
+    });
 
-    try {
+    install(function () {
       wrapPromiseMethod(o.WakeLock && o.WakeLock.prototype, 'request', o.WakeLock,
         fixedFeatures(['screen-wake-lock']));
-      /* Persistent storage: a denial is false, not a rejection. */
+    });
+    /* Persistent storage: a denial is false, not a rejection. */
+    install(function () {
       wrapPromiseMethod(o.StorageManager && o.StorageManager.prototype, 'persist',
         o.StorageManager, fixedFeatures(['persistent-storage']),
         function () { return false; });
+    });
+    install(function () {
       wrapPromiseMethod(o.PushManager && o.PushManager.prototype, 'subscribe',
         o.PushManager, fixedFeatures(['notifications']));
+    });
+    install(function () {
       wrapPromiseMethod(
         o.ServiceWorkerRegistration && o.ServiceWorkerRegistration.prototype,
         'showNotification', o.ServiceWorkerRegistration,
         fixedFeatures(['notifications']));
-      /* Immersive XR sessions only: an inline session asks for no
-       * sensor and needs no confirmation. */
-      wrapPromiseMethod(o.XRSystem && o.XRSystem.prototype, 'requestSession', o.XRSystem,
-        function (args) {
-          return args[0] === 'immersive-vr' || args[0] === 'immersive-ar'
-            ? ['xr-spatial-tracking']
-            : null;
+    });
+    /* Immersive XR sessions only: an inline session asks for no
+     * sensor and needs no confirmation. The required and optional
+     * session features are named in the detail, since an optional
+     * feature such as camera access is a wider grant than the
+     * session alone. */
+    install(function () {
+      wrapPromiseMethod(o.XRSystem && o.XRSystem.prototype, 'requestSession',
+        o.XRSystem, function (args) {
+          if (args[0] !== 'immersive-vr' && args[0] !== 'immersive-ar') return null;
+          var options = args[1] && typeof args[1] === 'object' ? args[1] : {};
+          return {
+            features: ['xr-spatial-tracking'],
+            detail: {
+              xrMode: args[0],
+              xrRequiredFeatures: Array.isArray(options.requiredFeatures)
+                ? options.requiredFeatures : [],
+              xrOptionalFeatures: Array.isArray(options.optionalFeatures)
+                ? options.optionalFeatures : []
+            }
+          };
         });
-    } catch (err) { /* ignore */ }
+    });
 
-    try {
-      /* Window-level request APIs, wrapped on the window itself. */
-      if (typeof o.queryLocalFonts === 'function') {
-        var nativeQueryLocalFonts = o.queryLocalFonts;
-        installWrapper(o, 'queryLocalFonts', function () {
-          return gated(this, nativeQueryLocalFonts,
-            Array.prototype.slice.call(arguments), ['local-fonts'],
-            function () { throw notAllowed('local-fonts'); });
+    /* Window-level request APIs, wrapped on the window itself. */
+    install(function () {
+      if (typeof o.queryLocalFonts !== 'function') return;
+      var nativeQueryLocalFonts = o.queryLocalFonts;
+      installWrapper(o, 'queryLocalFonts', function () {
+        return gated(this, nativeQueryLocalFonts,
+          Array.prototype.slice.call(arguments), ['local-fonts'],
+          function () { throw notAllowed('local-fonts'); });
+      }, function () {
+        return o.Promise.reject(notAllowed('local-fonts'));
+      });
+    });
+    install(function () {
+      if (typeof o.getScreenDetails !== 'function') return;
+      var nativeGetScreenDetails = o.getScreenDetails;
+      installWrapper(o, 'getScreenDetails', function () {
+        return gated(this, nativeGetScreenDetails,
+          Array.prototype.slice.call(arguments), ['window-management'],
+          function () { throw notAllowed('window-management'); });
+      }, function () {
+        return o.Promise.reject(notAllowed('window-management'));
+      });
+    });
+    install(function () {
+      wrapPromiseMethod(o.Document && o.Document.prototype,
+        'requestStorageAccess', o.Document, function (args) {
+          var options = args[0];
+          return {
+            features: ['storage-access'],
+            detail: { all: !!(options && typeof options === 'object' && options.all) }
+          };
         });
-      }
-      if (typeof o.getScreenDetails === 'function') {
-        var nativeGetScreenDetails = o.getScreenDetails;
-        installWrapper(o, 'getScreenDetails', function () {
-          return gated(this, nativeGetScreenDetails,
-            Array.prototype.slice.call(arguments), ['window-management'],
-            function () { throw notAllowed('window-management'); });
+    });
+    /* The origin whose storage access is requested is named in the
+     * detail, so the prompt can show which site's storage the page
+     * is asking to reach. */
+    install(function () {
+      wrapPromiseMethod(o.Document && o.Document.prototype,
+        'requestStorageAccessFor', o.Document, function (args) {
+          var target = typeof args[0] === 'string' ? originOf(args[0]) : null;
+          return {
+            features: ['storage-access'],
+            detail: { storageAccessFor: target || '' }
+          };
         });
-      }
-      var documentProto = o.Document && o.Document.prototype;
-      wrapPromiseMethod(documentProto, 'requestStorageAccess', o.Document,
-        fixedFeatures(['storage-access']));
-      wrapPromiseMethod(documentProto, 'requestStorageAccessFor', o.Document,
-        fixedFeatures(['storage-access']));
-    } catch (err) { /* ignore */ }
+    });
+
+    /* Keyboard lock captures system keys for the page; it is
+     * confirmed as window management, with the lock named in the
+     * detail. Unlocking asks for nothing. */
+    install(function () {
+      wrapPromiseMethod(o.Keyboard && o.Keyboard.prototype, 'lock', o.Keyboard,
+        function () {
+          return {
+            features: ['window-management'],
+            detail: { keyboardLock: true }
+          };
+        });
+    });
+
+    /* A file system handle's permission request is confirmed as
+     * persistent storage, with the access mode in the detail; a
+     * denial resolves 'denied'. queryPermission answers 'prompt'
+     * for the same reason permissions.query does below: the shell,
+     * not the browser grant for the proxy origin, decides. */
+    install(function () {
+      wrapPromiseMethod(o.FileSystemHandle && o.FileSystemHandle.prototype,
+        'requestPermission', o.FileSystemHandle, function (args) {
+          var descriptor = args[0];
+          var mode = descriptor && typeof descriptor === 'object'
+            ? descriptor.mode : undefined;
+          return {
+            features: ['persistent-storage'],
+            detail: {
+              fileSystemAccess: mode === 'readwrite' ? 'readwrite' : 'read'
+            }
+          };
+        }, function () { return 'denied'; });
+    });
+    install(function () {
+      var proto = o.FileSystemHandle && o.FileSystemHandle.prototype;
+      if (!proto || typeof proto.queryPermission !== 'function') return;
+      installWrapper(proto, 'queryPermission', function (descriptor) {
+        if (!isInstance(this, o.FileSystemHandle)) {
+          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+        }
+        var snapshot;
+        try {
+          snapshot = snapshotArg(descriptor);
+        } catch (err) {
+          return o.Promise.reject(err);
+        }
+        var mode = snapshot && typeof snapshot === 'object'
+          ? snapshot.mode : undefined;
+        if (mode !== undefined && mode !== 'read' && mode !== 'readwrite') {
+          return o.Promise.reject(new o.TypeError(
+            "The provided value '" + String(mode) +
+            "' is not a valid enum value of type FileSystemPermissionMode."));
+        }
+        return o.Promise.resolve('prompt');
+      }, function () { return o.Promise.resolve('prompt'); });
+    });
 
     /* Speech recognition is microphone access with a start/stop shape:
      * start asks, a denial is the not-allowed error event, and a
      * stop / abort while the prompt is up cancels the pending start. */
-    try {
+    install(function () {
       var speechCtors = [];
       [o.SpeechRecognition, o.webkitSpeechRecognition].forEach(function (ctor) {
         if (typeof ctor === 'function' && speechCtors.indexOf(ctor) === -1) {
@@ -2045,84 +2796,311 @@
         }
       });
       speechCtors.forEach(function (ctor) {
-        var proto = ctor.prototype;
-        if (!proto || typeof proto.start !== 'function') return;
-        var nativeStart = proto.start;
-        var nativeStop = proto.stop;
-        var nativeAbort = proto.abort;
-        var pendingStarts = new WeakMap(); // instance -> { cancelled }
-        var fireSpeech = function (instance, type, errorName) {
-          var ev;
-          if (type === 'error') {
-            try {
-              ev = new o.SpeechRecognitionErrorEvent('error',
-                { error: errorName, message: 'The request to use microphone was denied.' });
-            } catch (err) {
-              ev = new o.Event('error');
-              Object.defineProperty(ev, 'error', { value: errorName });
-              Object.defineProperty(ev, 'message',
-                { value: 'The request to use microphone was denied.' });
+        install(function () {
+          var proto = ctor.prototype;
+          if (!proto || typeof proto.start !== 'function') return;
+          var nativeStart = proto.start;
+          var nativeStop = proto.stop;
+          var nativeAbort = proto.abort;
+          var pendingStarts = new WeakMap(); // instance -> { cancelled }
+          var fireSpeech = function (instance, type, errorName) {
+            var ev;
+            if (type === 'error') {
+              try {
+                ev = new o.SpeechRecognitionErrorEvent('error',
+                  { error: errorName, message: 'The request to use microphone was denied.' });
+              } catch (err) {
+                ev = new o.Event('error');
+                Object.defineProperty(ev, 'error', { value: errorName });
+                Object.defineProperty(ev, 'message',
+                  { value: 'The request to use microphone was denied.' });
+              }
+            } else {
+              ev = new o.Event(type);
             }
-          } else {
-            ev = new o.Event(type);
-          }
-          try { instance.dispatchEvent(ev); } catch (err) { /* ignore */ }
-        };
-        installWrapper(proto, 'start', function () {
-          if (!isInstance(this, ctor)) throw new o.TypeError('Illegal invocation');
-          if (pendingStarts.has(this)) {
-            throw deniedError('InvalidStateError', 'Speech recognition has already started.');
-          }
-          var self = this;
-          var state = { cancelled: false };
-          pendingStarts.set(this, state);
-          confirmPermission(['microphone']).then(function (allowed) {
-            if (pendingStarts.get(self) === state) pendingStarts.delete(self);
-            if (state.cancelled) return;
-            if (!allowed) {
+            try { instance.dispatchEvent(ev); } catch (err) { /* ignore */ }
+          };
+          installWrapper(proto, 'start', function () {
+            if (!isInstance(this, ctor)) throw new o.TypeError('Illegal invocation');
+            if (pendingStarts.has(this)) {
+              throw deniedError('InvalidStateError', 'Speech recognition has already started.');
+            }
+            var self = this;
+            var state = { cancelled: false };
+            pendingStarts.set(this, state);
+            confirmPermission(['microphone']).then(function (allowed) {
+              if (pendingStarts.get(self) === state) pendingStarts.delete(self);
+              if (state.cancelled) return;
+              if (!allowed) {
+                fireSpeech(self, 'error', 'not-allowed');
+                fireSpeech(self, 'end');
+                return;
+              }
+              try {
+                nativeStart.call(self);
+              } catch (err) {
+                fireSpeech(self, 'error', 'service-not-allowed');
+                fireSpeech(self, 'end');
+              }
+            });
+          }, function () {
+            if (!isInstance(this, ctor)) throw new o.TypeError('Illegal invocation');
+            var self = this;
+            nativeSetTimeout.call(o, function () {
               fireSpeech(self, 'error', 'not-allowed');
               fireSpeech(self, 'end');
-              return;
-            }
-            try {
-              nativeStart.call(self);
-            } catch (err) {
-              fireSpeech(self, 'error', 'service-not-allowed');
-              fireSpeech(self, 'end');
-            }
+            }, 0);
           });
+          if (typeof nativeStop === 'function') {
+            installWrapper(proto, 'stop', function () {
+              var state = pendingStarts.get(this);
+              if (state) {
+                state.cancelled = true;
+                pendingStarts.delete(this);
+                var self = this;
+                nativeSetTimeout.call(o, function () { fireSpeech(self, 'end'); }, 0);
+                return;
+              }
+              return nativeStop.apply(this, arguments);
+            });
+          }
+          if (typeof nativeAbort === 'function') {
+            installWrapper(proto, 'abort', function () {
+              var state = pendingStarts.get(this);
+              if (state) {
+                state.cancelled = true;
+                pendingStarts.delete(this);
+                var self = this;
+                nativeSetTimeout.call(o, function () {
+                  fireSpeech(self, 'error', 'aborted');
+                  fireSpeech(self, 'end');
+                }, 0);
+                return;
+              }
+              return nativeAbort.apply(this, arguments);
+            });
+          }
         });
-        if (typeof nativeStop === 'function') {
-          installWrapper(proto, 'stop', function () {
-            var state = pendingStarts.get(this);
-            if (state) {
-              state.cancelled = true;
-              pendingStarts.delete(this);
-              var self = this;
-              nativeSetTimeout.call(o, function () { fireSpeech(self, 'end'); }, 0);
-              return;
-            }
-            return nativeStop.apply(this, arguments);
-          });
-        }
-        if (typeof nativeAbort === 'function') {
-          installWrapper(proto, 'abort', function () {
-            var state = pendingStarts.get(this);
-            if (state) {
-              state.cancelled = true;
-              pendingStarts.delete(this);
-              var self = this;
-              nativeSetTimeout.call(o, function () {
-                fireSpeech(self, 'error', 'aborted');
-                fireSpeech(self, 'end');
-              }, 0);
-              return;
-            }
-            return nativeAbort.apply(this, arguments);
-          });
-        }
       });
-    } catch (err) { /* ignore */ }
+    });
+
+    /*
+     * permissions.query answers 'prompt' for every feature the shell
+     * confirms, whatever the browser holds for the proxy origin: a
+     * grant made for one site must not read as this site's grant, and
+     * a site that checks first is led to the request API, where the
+     * shell asks. The returned status keeps that state through
+     * change events - the event fires, the state stays 'prompt'.
+     * Features outside the confirmed set answer natively.
+     */
+    install(function () {
+      var proto = o.Permissions && o.Permissions.prototype;
+      if (!proto || typeof proto.query !== 'function') return;
+      var nativeQuery = proto.query;
+      var GATED = Object.create(null);
+      /* The feature names are the shell's one definition
+       * (common/config.js PERMISSION_FEATURES), handed over in boot:
+       * this function runs in the page realm and cannot read the
+       * shell's config. 'payment-handler' is the permissions.query
+       * name beside 'payment' and is gated with it. */
+      (boot.permissionFeatures || []).concat('payment-handler')
+        .forEach(function (name) { GATED[name] = true; });
+      var facades = new WeakMap(); // native status -> facade
+      function wrapStatus(nativeStatus, name) {
+        var existing = facades.get(nativeStatus);
+        if (existing) return existing;
+        var target = new o.EventTarget();
+        var onchange = null;
+        var facade = {};
+        if (o.PermissionStatus && o.PermissionStatus.prototype) {
+          try { Object.setPrototypeOf(facade, o.PermissionStatus.prototype); }
+          catch (err) { /* a plain object still carries the shape */ }
+        }
+        Object.defineProperties(facade, {
+          name: { value: name, enumerable: true },
+          state: { value: 'prompt', enumerable: true },
+          onchange: {
+            get: function () { return onchange; },
+            set: function (value) {
+              onchange = typeof value === 'function' ? value : null;
+            },
+            enumerable: true
+          },
+          addEventListener: {
+            value: function () {
+              return target.addEventListener.apply(target, arguments);
+            }
+          },
+          removeEventListener: {
+            value: function () {
+              return target.removeEventListener.apply(target, arguments);
+            }
+          },
+          dispatchEvent: {
+            value: function () {
+              return target.dispatchEvent.apply(target, arguments);
+            }
+          }
+        });
+        try {
+          nativeStatus.addEventListener('change', function () {
+            var ev = new o.Event('change');
+            try { target.dispatchEvent(ev); } catch (err) { /* ignore */ }
+            if (onchange) {
+              try { onchange.call(facade, ev); } catch (err) { /* ignore */ }
+            }
+          });
+        } catch (err) { /* no change events to forward */ }
+        facades.set(nativeStatus, facade);
+        return facade;
+      }
+      installWrapper(proto, 'query', function (descriptor) {
+        if (!isInstance(this, o.Permissions)) {
+          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+        }
+        var snapshot;
+        try {
+          snapshot = snapshotArg(descriptor);
+        } catch (err) {
+          return o.Promise.reject(err);
+        }
+        var name = snapshot && typeof snapshot === 'object'
+          ? snapshot.name : undefined;
+        var self = this;
+        var result;
+        try {
+          result = nativeQuery.call(self, snapshot);
+        } catch (err) {
+          return o.Promise.reject(err);
+        }
+        return o.Promise.resolve(result).then(function (status) {
+          return typeof name === 'string' && GATED[name]
+            ? wrapStatus(status, name)
+            : status;
+        });
+      }, function (descriptor) {
+        /* The wrapper could not be installed and this stub stands in
+         * its place: gated features still answer 'prompt', anything
+         * else is denied the query rather than answered natively. */
+        if (!isInstance(this, o.Permissions)) {
+          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+        }
+        var snapshot;
+        try {
+          snapshot = snapshotArg(descriptor);
+        } catch (err) {
+          return o.Promise.reject(err);
+        }
+        var name = snapshot && typeof snapshot === 'object'
+          ? snapshot.name : undefined;
+        if (typeof name === 'string' && GATED[name]) {
+          return o.Promise.resolve(wrapStatus(new o.EventTarget(), name));
+        }
+        return o.Promise.reject(new o.TypeError(
+          'The provided value is not a valid permission name.'));
+      });
+    });
+
+    /*
+     * Apple Pay: constructing a session shows nothing, so the native
+     * session is constructed at once (its validation stays
+     * synchronous) and begin() is the confirmed request, as
+     * PaymentRequest.show is. The facade delegates the session's
+     * events and completion methods to the native session held in
+     * the closure. A denial fires the cancel event. The shell prompt
+     * is asynchronous, so the transient activation Apple Pay expects
+     * at begin() may have expired by the time it is allowed; the
+     * native session then cancels, as it does for a stale gesture.
+     */
+    install(function () {
+      var NativeApplePay = o.ApplePaySession;
+      if (typeof NativeApplePay !== 'function') return;
+      var HANDLERS = ['onvalidatemerchant', 'onpaymentmethodselected',
+        'onshippingmethodselected', 'onshippingcontactselected',
+        'onpaymentauthorized', 'oncancel'];
+      function ApplePaySession(version, paymentRequest) {
+        if (!(this instanceof ApplePaySession)) {
+          throw new o.TypeError(
+            "Failed to construct 'ApplePaySession': Please use the 'new' operator.");
+        }
+        var snapshot = snapshotArg(paymentRequest);
+        var real = new NativeApplePay(version, snapshot);
+        var facade = this;
+        var handlers = Object.create(null);
+        var begun = false;
+        var aborted = false;
+        HANDLERS.forEach(function (key) {
+          Object.defineProperty(facade, key, {
+            get: function () { return handlers[key] || null; },
+            set: function (value) { handlers[key] = value; },
+            enumerable: true,
+            configurable: true
+          });
+          try {
+            real[key] = function (ev) {
+              var handler = handlers[key];
+              if (typeof handler === 'function') handler.call(facade, ev);
+            };
+          } catch (err) { /* the native session keeps its own handler */ }
+        });
+        facade.begin = function () {
+          if (begun) {
+            throw deniedError('InvalidStateError',
+              'The Apple Pay session has already begun.');
+          }
+          begun = true;
+          confirmPermission(['payment'], { applePay: true })
+            .then(function (allowed) {
+              if (aborted) return;
+              if (!allowed) {
+                var handler = handlers.oncancel;
+                if (typeof handler === 'function') {
+                  try { handler.call(facade, new o.Event('cancel')); }
+                  catch (err) { /* ignore */ }
+                }
+                return;
+              }
+              try { real.begin(); } catch (err) { /* the session cancels */ }
+            });
+        };
+        facade.abort = function () {
+          aborted = true;
+          try { return real.abort(); } catch (err) { return undefined; }
+        };
+        ['completeMerchantValidation', 'completePaymentMethodSelection',
+         'completeShippingMethodSelection', 'completeShippingContactSelection',
+         'completePayment', 'completeCouponCodeChange'
+        ].forEach(function (key) {
+          facade[key] = function () {
+            var args = snapshotArgs(Array.prototype.slice.call(arguments));
+            return real[key].apply(real, args);
+          };
+        });
+      }
+      ApplePaySession.prototype = Object.create(NativeApplePay.prototype);
+      Object.defineProperty(ApplePaySession.prototype, 'constructor',
+        { value: ApplePaySession, writable: true, configurable: true });
+      /* Statics and status constants carry over as they are. */
+      Object.getOwnPropertyNames(NativeApplePay).forEach(function (key) {
+        if (key === 'prototype' || key === 'length' || key === 'name') return;
+        try {
+          Object.defineProperty(ApplePaySession, key,
+            Object.getOwnPropertyDescriptor(NativeApplePay, key));
+        } catch (err) { /* ignore */ }
+      });
+      var installed = false;
+      try {
+        o.ApplePaySession = ApplePaySession;
+        installed = o.ApplePaySession === ApplePaySession;
+      } catch (err) { /* fall through to defineProperty */ }
+      if (!installed) {
+        try {
+          Object.defineProperty(o, 'ApplePaySession', {
+            value: ApplePaySession, writable: true, configurable: true
+          });
+        } catch (err) { /* neither writable nor configurable */ }
+      }
+    });
 
     /*
      * Notifications: requestPermission asks the shell first and only
@@ -2137,7 +3115,7 @@
      * checks it asks through requestPermission instead of assuming a
      * grant made for another site.
      */
-    try {
+    install(function () {
       var NativeNotification = o.Notification;
       if (typeof NativeNotification === 'function' &&
           typeof NativeNotification.requestPermission === 'function') {
@@ -2165,13 +3143,19 @@
             throw new o.TypeError(
               "Failed to construct 'Notification': Please use the 'new' operator.");
           }
-          var opts = options && typeof options === 'object' ? options : {};
+          /* Title and options are snapshotted before the shell is
+           * asked; the snapshot is what the native constructor
+           * receives, so mutating the original while the prompt is
+           * up cannot change the notification that was confirmed. */
+          var titleText = String(title);
+          var opts = options && typeof options === 'object'
+            ? snapshotArg(options) : {};
           var facade = this;
           var target = new o.EventTarget();
           var handlers = Object.create(null);
           var real = null;
           var closed = false;
-          facade.title = String(title);
+          facade.title = titleText;
           facade.dir = opts.dir || 'auto';
           facade.lang = opts.lang || '';
           facade.body = opts.body || '';
@@ -2183,7 +3167,7 @@
           facade.renotify = !!opts.renotify;
           facade.requireInteraction = !!opts.requireInteraction;
           facade.silent = opts.silent === undefined ? null : !!opts.silent;
-          facade.vibrate = opts.vibrate || [];
+          facade.vibrate = Array.isArray(opts.vibrate) ? opts.vibrate.slice() : [];
           facade.timestamp = Date.now();
           facade.actions = [];
           var fire = function (type) {
@@ -2234,7 +3218,7 @@
                 return;
               }
               try {
-                real = new NativeNotification(title, options);
+                real = new NativeNotification(titleText, opts);
               } catch (err) {
                 fire('error');
                 return;
@@ -2276,9 +3260,197 @@
             });
           });
         };
-        try { o.Notification = Notification; } catch (err) { /* ignore */ }
+        var installedNotification = false;
+        try {
+          o.Notification = Notification;
+          installedNotification = o.Notification === Notification;
+        } catch (err) { /* fall through to defineProperty */ }
+        if (!installedNotification) {
+          try {
+            Object.defineProperty(o, 'Notification', {
+              value: Notification, writable: true, configurable: true
+            });
+          } catch (err) { /* neither writable nor configurable */ }
+        }
       }
-    } catch (err) { /* ignore */ }
+    });
+
+    /* ---- shell shortcuts ------------------------------------------------- */
+    /*
+     * The shell's shortcuts, pressed with focus inside the page:
+     * Alt+T new tab, Alt+W close tab, Alt+L address bar, Alt+1..9 tab
+     * by position (9 is the last tab), and the mouse back / forward
+     * buttons. Only trusted events are forwarded, so a page cannot
+     * drive the shell by dispatching its own. A key the page claims
+     * with an accesskey is left to the page: Alt+key is the accesskey
+     * chord, and the page's own shortcut wins over the shell's.
+     *
+     * Forwarding goes through the bridge's shortcut method:
+     *   shortcut({ opener, action, index }) -> boolean handled
+     * with action one of newTab / closeActive / focusAddress /
+     * activateAt / back / forward and index the digit for activateAt,
+     * null otherwise. Without it, the actions the rest of the bridge
+     * already covers are performed through it (a new tab, closing
+     * this tab where the bridge allows it, history traversal), and
+     * the rest are left to the page.
+     */
+    install(function () {
+      if (!shell) return;
+      function hasAccesskey(key) {
+        try {
+          var els = o.document.querySelectorAll('[accesskey]');
+          for (var i = 0; i < els.length; i++) {
+            var tokens = String(getAttr.call(els[i], 'accesskey') || '')
+              .toLowerCase().split(/\s+/);
+            if (tokens.indexOf(key) !== -1) return true;
+          }
+        } catch (err) { /* no readable accesskeys */ }
+        return false;
+      }
+      function forward(action, index) {
+        if (typeof shell.shortcut === 'function') {
+          try {
+            return callShell('shortcut', [{
+              opener: o, action: action, index: index == null ? null : index
+            }]) === true;
+          } catch (err) {
+            return false;
+          }
+        }
+        try {
+          switch (action) {
+            case 'newTab': {
+              var opened = callShell('openTab', [{
+                url: 'about:blank', active: true, name: null, opener: o,
+                noopener: false, noreferrer: false, userActivated: true,
+                source: 'link'
+              }]);
+              return !!opened && !opened.blocked;
+            }
+            case 'closeActive':
+              return callShell('closeTabOf', [tabTop]) === true;
+            case 'back':
+              return callShell('traverse', [tabTop, -1]) === true;
+            case 'forward':
+              return callShell('traverse', [tabTop, 1]) === true;
+            default:
+              return false;
+          }
+        } catch (err) {
+          return false;
+        }
+      }
+      o.addEventListener('keydown', function (ev) {
+        if (!ev.isTrusted || ev.repeat || ev.isComposing || ev.keyCode === 229) return;
+        if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+        var action = null;
+        var index = null;
+        var key = null;
+        if (ev.code === 'KeyT') { action = 'newTab'; key = 't'; }
+        else if (ev.code === 'KeyW') { action = 'closeActive'; key = 'w'; }
+        else if (ev.code === 'KeyL') { action = 'focusAddress'; key = 'l'; }
+        else if (/^Digit[1-9]$/.test(ev.code || '')) {
+          action = 'activateAt';
+          index = Number(ev.code.slice(5));
+          key = String(index);
+        }
+        if (!action || hasAccesskey(key)) return;
+        if (forward(action, index)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      }, true);
+      /* The mouse back / forward buttons: their default action would
+       * traverse this frame's own history, so it is always stopped,
+       * and the traversal is the shell's. Acting on auxclick matches
+       * the interface's own handling of the same buttons. */
+      o.addEventListener('mousedown', function (ev) {
+        if (ev.isTrusted && (ev.button === 3 || ev.button === 4)) {
+          ev.preventDefault();
+        }
+      }, true);
+      o.addEventListener('mouseup', function (ev) {
+        if (ev.isTrusted && (ev.button === 3 || ev.button === 4)) {
+          ev.preventDefault();
+        }
+      }, true);
+      o.addEventListener('auxclick', function (ev) {
+        if (!ev.isTrusted || (ev.button !== 3 && ev.button !== 4)) return;
+        ev.preventDefault();
+        if (forward(ev.button === 3 ? 'back' : 'forward', null)) {
+          ev.stopPropagation();
+        }
+      }, true);
+    });
+
+    /* ---- window.opener --------------------------------------------------- */
+    /*
+     * When the bridge supplies an opener handle for this tab
+     * (openerHandle(win) -> { postMessage, closed } | null), window.opener is a facade
+     * over it exposing postMessage and closed and nothing else: the
+     * opener tab's location, document and name stay unreachable, and
+     * delivery - including the targetOrigin check against the
+     * opener document actually present - is the bridge's, as it is
+     * for a window.open handle. That is the part of the opener
+     * relationship an OAuth-style popup needs to report back.
+     * Without a handle, window.opener stays null.
+     */
+    install(function () {
+      if (!shell || !isTabTop() || typeof shell.openerHandle !== 'function') return;
+      var handle = null;
+      try {
+        handle = callShell('openerHandle', [o]);
+      } catch (err) {
+        return;
+      }
+      if (!handle || typeof handle.postMessage !== 'function') return;
+      var facade = {};
+      Object.defineProperties(facade, {
+        postMessage: {
+          value: function (message, targetOrigin, transfer) {
+            if (targetOrigin !== undefined &&
+                typeof targetOrigin !== 'string' &&
+                !(targetOrigin && typeof targetOrigin === 'object')) {
+              throw pageError(new o.TypeError('targetOrigin must be a string'));
+            }
+            callHost(handle.postMessage, handle,
+              [message, targetOrigin, transfer]);
+          }
+        },
+        closed: {
+          get: function () {
+            try {
+              return !!callHost(function () { return handle.closed; }, null, []);
+            } catch (err) {
+              return true;
+            }
+          },
+          enumerable: true
+        },
+        opener: { get: function () { return null; } },
+        self: { get: function () { return facade; } },
+        window: { get: function () { return facade; } }
+      });
+      try { Object.preventExtensions(facade); } catch (err) { /* ignore */ }
+      /* The native opener is replaceable: a page assigning
+       * window.opener (an OAuth page clearing it, say) reads its own
+       * value back. The Scramjet property name answers the same. */
+      var replaced = false;
+      var replacement = null;
+      ['opener', '$scramjet__opener'].forEach(function (key) {
+        try {
+          Object.defineProperty(o, key, {
+            get: function () { return replaced ? replacement : facade; },
+            set: function (value) {
+              replaced = true;
+              replacement = value;
+            },
+            enumerable: true,
+            configurable: true
+          });
+        } catch (err) { /* this name stays as it was */ }
+      });
+    });
 
     /* ---- listeners ------------------------------------------------------ */
     o.addEventListener('click', onLinkCapture, true);
@@ -2308,6 +3480,10 @@
           win.__yoroxyPatchBoot = {
             shell: getShell(),
             framePrefix: frame.prefix,
+            /* A copy: the patch holds it in a closure in the page
+             * realm, and the shell's list must not be reachable or
+             * mutable through it. */
+            permissionFeatures: Y.config.PERMISSION_FEATURES.slice(),
             tabTop: frame.element ? frame.element.contentWindow : win,
             getLocation: function (obj) { return obj.location; },
             getParent: function (obj) { return obj.parent; },

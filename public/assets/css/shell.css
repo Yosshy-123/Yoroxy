@@ -304,8 +304,9 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 
 .tab-close {
   flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
+  /* At least 24px in both directions: the smallest target size. */
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -529,6 +530,61 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   min-height: 0;
 }
 
+/* Read by assistive technology, never shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/*
+ * Boot fallback: present in the markup, invisible while the interface
+ * starts normally (shell-ui.js hides it), and revealed by this delayed
+ * animation alone when the bundle never runs, so a failed start offers
+ * a reload instead of a blank interface.
+ */
+.boot-fallback {
+  position: fixed;
+  inset: auto 16px 16px 16px;
+  z-index: 90;
+  padding: 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  box-shadow: var(--shadow-pop);
+  text-align: center;
+  visibility: hidden;
+  opacity: 0;
+  animation: boot-fallback-in 0.2s ease 4s forwards;
+}
+
+.boot-fallback[hidden] {
+  display: none;
+}
+
+.boot-fallback p {
+  margin: 0 0 8px;
+}
+
+.boot-fallback a {
+  color: var(--color-accent-strong);
+  font-weight: 600;
+}
+
+@keyframes boot-fallback-in {
+  to {
+    visibility: visible;
+    opacity: 1;
+  }
+}
+
 /* =========================
    Toasts and context menu
 ========================= */
@@ -706,6 +762,35 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
     z-index: 20;
     background: rgba(0, 0, 0, 0.35);
   }
+
+  .permission-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .permission-btn {
+    min-height: 44px;
+  }
+
+  .toast {
+    flex-wrap: wrap;
+    padding-left: 12px;
+  }
+}
+
+/* Very narrow: the address bar keeps the room; Home gives way first. */
+@media (max-width: 420px) {
+  #home-btn {
+    display: none;
+  }
+
+  .tool-btn {
+    width: 32px;
+  }
+
+  .address {
+    padding: 0 12px;
+  }
 }
 
 /* =========================
@@ -734,6 +819,25 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 
   .drawer-backdrop {
     background: Canvas;
+  }
+
+  .tab:hover,
+  .new-tab-btn:hover,
+  .tool-btn:hover:not(:disabled) {
+    outline: 1px solid ButtonText;
+    outline-offset: -1px;
+  }
+
+  .tool-btn:disabled {
+    color: GrayText;
+  }
+
+  .toast {
+    border-top: 1px solid CanvasText;
+  }
+
+  .boot-fallback {
+    border: 1px solid CanvasText;
   }
 }
 
@@ -821,7 +925,19 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 
 .permission-btn-primary:hover {
   background: var(--color-accent-solid);
+  color: #fff;
   filter: brightness(1.15);
+}
+
+/* Allow / Always allow during the guard interval after the prompt
+ * appears: visibly not yet available, still focusable. */
+.permission-btn-guarded {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.permission-btn-guarded:hover {
+  filter: none;
 }
 
 @media (forced-colors: active) {
@@ -832,5 +948,10 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   .permission-dialog,
   .permission-btn {
     border: 1px solid ButtonText;
+  }
+
+  .permission-btn-guarded {
+    color: GrayText;
+    border-color: GrayText;
   }
 }

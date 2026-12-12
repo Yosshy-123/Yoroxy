@@ -18,7 +18,7 @@
  * same identities as their canonical forms, for rate limits and for the
  * loopback decision alike.
  */
-import { isLoopbackAddress, normalizeIp } from './ip-address.js';
+import { isLoopbackAddress, normalizeIp, normalizeIpExact } from './ip-address.js';
 
 
 /*
@@ -46,10 +46,13 @@ function expectedHost(req, trustedProxy) {
   if (trustedProxy > 0) {
     const forwarded = req.headers['x-forwarded-host'];
     if (typeof forwarded === 'string' && forwarded) {
-      // Same position rule as X-Forwarded-For: the entry the outermost
-      // trusted proxy appended. Entries further left are client-supplied.
+      // The first entry is the host the outermost trusted proxy
+      // received the request for; proxies that append their own
+      // view of the host add it to the right. (X-Forwarded-For is
+      // the opposite shape: each proxy appends the address it saw,
+      // so the trusted entry is counted from the right there.)
       const chain = forwarded.split(',').map((s) => s.trim()).filter(Boolean);
-      if (chain.length >= trustedProxy) return chain[chain.length - trustedProxy];
+      if (chain.length > 0) return chain[0];
     }
   }
   const host = req.headers.host;
@@ -112,8 +115,10 @@ export function isSameSiteRequest(req, trustedProxy = 0) {
   const originName = url.hostname.replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
   const expectedName = expected.hostname.replace(/\.$/, '');
   if (originName === expectedName) return true;
-  // Same address, different spelling (mapped / expanded / leading zeros).
-  return normalizeIp(originName) === normalizeIp(expectedName) &&
+  // Same address, different spelling (mapped / expanded / leading
+  // zeros), compared exactly: a neighbouring address in the same
+  // IPv6 /64 is a different host.
+  return normalizeIpExact(originName) === normalizeIpExact(expectedName) &&
     (isLoopbackAddress(originName) || originName.includes(':') || /^\d/.test(originName));
 }
 

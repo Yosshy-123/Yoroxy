@@ -17,7 +17,11 @@ import * as logging from "../logging.js";
 import { AsyncQueue } from "../websocket.js";
 import { options } from "./options.js";
 
-const MAX_CONCURRENT_LOOKUPS = 32;
+// Resolver concurrency is small: lookups coalesce per name and
+// answers cache, so a handful of slots serves page loads, and a
+// flood of distinct names queues (bounded, with its own deadline)
+// instead of fanning out into the resolver.
+const MAX_CONCURRENT_LOOKUPS = 6;
 const CONNECT_TIMEOUT_MS = 10_000;
 const CONNECT_STAGGER_MS = 250;
 const KEEP_ALIVE_MS = 30_000;
@@ -51,17 +55,20 @@ export function normalize_hostname(hostname) {
   return domainToASCII(name) || name;
 }
 
-// A failure caused by this process (the wait queue is full, or the
-// lookup deadline passed) says nothing about the name, so it is marked
-// and lookup_ip does not cache it: the next caller retries at once
-// instead of inheriting a local overload for the failure TTL.
+// A failure caused by this process (the wait queue is full, or a
+// deadline passed) says nothing about the name, so it is marked and
+// lookup_ip caches it only very briefly: long enough that a flood
+// of callers for one name does not each retry at once, short enough
+// that a local overload is not inherited for the failure TTL.
+const LOCAL_FAILURE_CACHE_MS = 1_000;
 function local_lookup_failure(message) {
   const error = new Error(message);
   error.local_failure = true;
   return error;
 }
 
-function acquire_lookup_slot(deadline) {
+function acquire_lookup_slot() {
+  const deadline = performance.now() + options.dns_queue_timeout_ms;
   if (lookups_running < MAX_CONCURRENT_LOOKUPS) {
     lookups_running += 1;
     return Promise.resolve(true);
@@ -100,10 +107,12 @@ function sweep_dns_cache(now) {
 }
 
 async function perform_lookup(hostname) {
-  const deadline = performance.now() + options.dns_lookup_timeout_ms;
-  if (!(await acquire_lookup_slot(deadline))) {
+  if (!(await acquire_lookup_slot())) {
     throw local_lookup_failure("DNS lookup queue full or timed out");
   }
+  // The lookup deadline starts when the lookup does, not when it
+  // queued: time spent waiting for a slot is not resolver time.
+  const deadline = performance.now() + options.dns_lookup_timeout_ms;
   // The slot is held until the resolver actually answers, even when the
   // caller has already timed out: releasing it early would let timed-out
   // lookups pile up past the concurrency bound inside the resolver.
@@ -154,9 +163,10 @@ export async function lookup_ip(hostname) {
         store_dns(key, { expires: performance.now() + options.dns_ttl * 1000, addresses });
         return addresses;
       } catch (error) {
-        if (!error.local_failure) {
-          store_dns(key, { expires: performance.now() + options.dns_failure_ttl * 1000, error });
-        }
+        const ttl = error.local_failure
+          ? LOCAL_FAILURE_CACHE_MS
+          : options.dns_failure_ttl * 1000;
+        store_dns(key, { expires: performance.now() + ttl, error });
         throw error;
       } finally {
         dns_inflight.delete(key);
@@ -165,6 +175,16 @@ export async function lookup_ip(hostname) {
     dns_inflight.set(key, inflight);
   }
   return inflight;
+}
+
+/*
+ * Drops a cached answer. Called when every connection attempt to the
+ * cached addresses failed: the answer may be stale (the host moved),
+ * and keeping it for the full TTL would blackhole the name while a
+ * fresh lookup could succeed.
+ */
+export function evict_dns_cache(hostname) {
+  dns_cache.delete(normalize_hostname(hostname));
 }
 
 function store_dns(key, entry) {
@@ -199,16 +219,16 @@ function select_addresses(addresses) {
 }
 
 export class NodeTCPSocket {
-  constructor(hostname, port) {
-    this.hostname = hostname;
+  constructor(port) {
     this.port = port;
     this.socket = null;
     this.connected = false;
     this.destroyed = false;
     this.data_queue = new AsyncQueue();
-    // Set by the owning stream: () => true when the connection's byte
-    // budget says stop reading. Checked after every chunk and on recv.
-    this.over_byte_budget = null;
+    // Set by the owning stream: () => true while the connection's
+    // byte budget pause is active (hysteresis included). Checked
+    // after every chunk and on recv.
+    this.budget_pause_active = null;
     // Set by the owning stream: signed queue-byte changes, for the
     // connection's O(1) byte-budget total. Applied to every attempt's
     // queue, so bytes received before an attempt wins already count.
@@ -336,7 +356,7 @@ export class NodeTCPSocket {
       socket.on("data", (data) => {
         data_queue.put(data);
         if (data_queue.bytes >= RECV_QUEUE_LIMIT_BYTES) attempt.queue_paused = true;
-        if (this.over_byte_budget && this.over_byte_budget()) attempt.budget_paused = true;
+        if (this.budget_pause_active && this.budget_pause_active()) attempt.budget_paused = true;
         if (attempt.queue_paused || attempt.budget_paused) socket.pause();
       });
       socket.on("error", (error) => {
@@ -372,9 +392,10 @@ export class NodeTCPSocket {
     const attempt = this.current_attempt;
     if (attempt && this.data_queue.bytes < RECV_QUEUE_LIMIT_BYTES / 2) {
       attempt.queue_paused = false;
-      // The budget may have cleared while this stream was parked in
-      // recv() with an empty queue and no data event to re-check it.
-      if (!(this.over_byte_budget && this.over_byte_budget())) attempt.budget_paused = false;
+      // The budget pause may have cleared while this stream was
+      // parked in recv() with an empty queue and no data event to
+      // re-check it.
+      if (!(this.budget_pause_active && this.budget_pause_active())) attempt.budget_paused = false;
       this.maybe_resume(attempt);
     }
     return data;
@@ -384,6 +405,14 @@ export class NodeTCPSocket {
   // paused for the budget alone reads again, without waiting for a
   // recv() that may never come because the client is waiting for the
   // very bytes this socket stopped reading.
+  // Whether any attempt is paused for the byte budget: the
+  // connection notifies only those sockets when the pause clears.
+  has_budget_paused() {
+    if (this.current_attempt?.budget_paused) return true;
+    for (const attempt of this.attempts) if (attempt.budget_paused) return true;
+    return false;
+  }
+
   budget_cleared() {
     for (const attempt of this.attempts) {
       attempt.budget_paused = false;

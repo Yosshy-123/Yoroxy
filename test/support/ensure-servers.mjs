@@ -1,11 +1,15 @@
 /*
- * Lets every spec file be run either:
- *   (a) standalone — `node --test test/specs/foo.spec.mjs` — in which case
- *       this module starts its own app+fixture servers on first use and
- *       stops them when the file's tests are done; or
- *   (b) orchestrated — via test/run-all.mjs, which starts one pair of
- *       servers up front and exports their base URLs through environment
- *       variables so every spec file just reuses them.
+ * Every spec file runs against its own app+fixture server pair: this
+ * module starts the pair on free ports on first use and stops it when
+ * the file's tests are done. That holds standalone
+ * (`node --test test/specs/foo.spec.mjs`) and under test/run-all.mjs,
+ * where each spec file runs in its own worker process — per-worker
+ * pairs are what let files run in parallel without sharing server
+ * state (rate limits, caches, connection budgets).
+ *
+ * The YOROXY_SERVERS_ALREADY_RUNNING environment markers remain as an
+ * explicit opt-in for pointing a run at a pair started elsewhere; the
+ * orchestrator does not set them.
  *
  * Either way, spec files only ever call `await ensureServers()` and get
  * back { appBase, fixtureBase } without needing to know which mode is

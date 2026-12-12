@@ -56,7 +56,15 @@ button.primary {
   color: #fff;
   font-weight: 600;
 }
-button:hover { filter: brightness(1.05); }
+button:hover {
+  background: var(--color-hover);
+  color: var(--color-text-primary);
+}
+button.primary:hover {
+  background: var(--color-accent-solid);
+  color: #fff;
+  filter: brightness(1.12);
+}
 .action-error {
   color: var(--color-danger);
   font-size: 0.875rem;

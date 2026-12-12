@@ -93,11 +93,13 @@
       return tabs.length;
     }
 
-    /* Claims the scoped name mapping for a live tab when it is free, or
-     * when the tab it points at is gone or closed. A name already taken
-     * by a live tab in the group keeps pointing at that first tab. */
+    /* Claims the scoped name mapping for a live tab in the registry
+     * when it is free, or when the tab it points at is gone or closed.
+     * A name already taken by a live tab in the group keeps pointing at
+     * that first tab; the later bearer takes over only when the first
+     * gives the name up (promoteName). */
     function claimName(tab) {
-      if (!tab.name || !tab.groupId || tab.closed) return;
+      if (!tab.name || !tab.groupId || tab.closed || find(tab.id) !== tab) return;
       var holderId = names[nameKey(tab.name, tab.groupId)];
       var holder = holderId ? find(holderId) : null;
       if (!holder || holder.closed || holder === tab) {
@@ -128,8 +130,9 @@
 
     /* The tab's window name changed (w.name = ...): keep the scoped
      * mapping in step. A name already taken in the group keeps pointing
-     * at its first tab. Names are capped at 200 characters, the same cap
-     * the bridge applies to window.open / target names. A tab that is
+     * at its first tab. Names are capped at config MAX_WINDOW_NAME, the
+     * same cap the bridge applies to window.open / target names (the
+     * fallback repeats it for a load without config.js). A tab that is
      * closed or no longer in the registry cannot rename: claiming a
      * name for it would leave the mapping pointing at a dead tab. */
     function rename(tab, name) {
@@ -139,7 +142,8 @@
       if (oldName && groupId && names[nameKey(oldName, groupId)] === tab.id) {
         delete names[nameKey(oldName, groupId)];
       }
-      tab.name = name ? String(name).slice(0, 200) : null;
+      var cap = (Y.config && Y.config.MAX_WINDOW_NAME) || 200;
+      tab.name = name ? String(name).slice(0, cap) : null;
       claimName(tab);
       if (oldName && oldName !== tab.name) promoteName(oldName, groupId);
     }

@@ -32,6 +32,8 @@ function engine() {
 
 /*
  * Options:
+ *   args                  string[] extra Chromium launch arguments (e.g.
+ *                                  fake media devices for permission tests)
  *   blockExternalNetwork  boolean  make every host except localhost/127.0.0.1
  *                                  unreachable, so a test that lets the app
  *                                  navigate to an external site (the
@@ -39,10 +41,10 @@ function engine() {
  *                                  the real network. Observe such a
  *                                  navigation with page.on('request').
  */
-function launchOptions({ blockExternalNetwork = false } = {}) {
+function launchOptions({ blockExternalNetwork = false, args: extraArgs = [] } = {}) {
   const { name } = engine();
   if (name === 'chromium') {
-    const args = ['--no-sandbox'];
+    const args = ['--no-sandbox', ...extraArgs];
     if (blockExternalNetwork) {
       args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1');
     }

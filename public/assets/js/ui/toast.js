@@ -16,7 +16,10 @@
  *
  *   Y.ui.toast({ message, actionLabel?, onAction?, onClose?, timeout? }) -> { dismiss, element } | null
  *
- * onClose is called exactly once, however the toast went away.
+ * onClose is called exactly once, however the toast went away. A toast
+ * identical to one already shown (same message and action) is not shown
+ * again: the one on screen gets its full time back, and the duplicate's
+ * onClose runs at once so its sender can forget it.
  */
 (function (global) {
   'use strict';
@@ -30,6 +33,16 @@
   function toast(opts) {
     var host = document.getElementById('toasts');
     if (!host) return null;
+    for (var i = 0; i < host.children.length; i++) {
+      var shown = host.children[i];
+      if (shown.__toastMessage === opts.message &&
+          shown.__toastAction === (opts.actionLabel || null) &&
+          shown.__refresh) {
+        shown.__refresh(opts.timeout || DEFAULT_TIMEOUT);
+        if (opts.onClose) opts.onClose();
+        return { dismiss: shown.__dismiss, element: shown };
+      }
+    }
     var el = document.createElement('div');
     el.className = 'toast';
     var returnFocus = document.activeElement;
@@ -135,6 +148,14 @@
       else host.removeChild(oldest);
     }
     el.__dismiss = dismiss;
+    el.__toastMessage = opts.message;
+    el.__toastAction = opts.actionLabel || null;
+    /* A duplicate of this toast restarts its clock instead of stacking. */
+    el.__refresh = function (timeout) {
+      if (closed) return;
+      remaining = timeout;
+      if (timer !== null) startTimer();
+    };
     host.appendChild(el);
     startTimer();
     return { dismiss: dismiss, element: el };
