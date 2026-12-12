@@ -21,6 +21,11 @@
  *   yoroxy:settingsChanged     from any internal page; the shell only re-reads
  *                              the saved settings
  *
+ * A source window may send at most MAX_MESSAGES_PER_SECOND messages (counted
+ * before validation, so malformed floods are dropped as cheaply as valid
+ * ones), and settingsChanged reports are coalesced: at most one re-read per
+ * SETTINGS_COALESCE_MS, with a trailing one if more arrived meanwhile.
+ *
  * deps: { tabs, submitText(text, tab), newTab(), settingsChanged() }
  */
 (function (global) {
@@ -43,9 +48,43 @@
     'yoroxy:settingsChanged': {}
   };
 
+  var MAX_MESSAGES_PER_SECOND = 30;
+  var SETTINGS_COALESCE_MS = 100;
+
   function createBridgeInternal(deps) {
     var tabs = deps.tabs;
     var appOrigin = Y.url.appOrigin();
+    var buckets = new WeakMap(); // source window -> { start, count }
+    var settingsTimer = null;
+    var settingsDirty = false;
+
+    /* True when this source is within its message budget. Every message
+     * from the source counts, valid or not. */
+    function withinBudget(source) {
+      var now = Date.now();
+      var bucket = buckets.get(source);
+      if (!bucket || now - bucket.start >= 1000) {
+        buckets.set(source, { start: now, count: 1 });
+        return true;
+      }
+      bucket.count++;
+      return bucket.count <= MAX_MESSAGES_PER_SECOND;
+    }
+
+    function settingsChanged() {
+      if (settingsTimer !== null) {
+        settingsDirty = true;
+        return;
+      }
+      deps.settingsChanged();
+      settingsTimer = setTimeout(function () {
+        settingsTimer = null;
+        if (settingsDirty) {
+          settingsDirty = false;
+          settingsChanged();
+        }
+      }, SETTINGS_COALESCE_MS);
+    }
 
     /* The tab whose top frame is `source`, or null. */
     function tabOfSource(source) {
@@ -69,11 +108,12 @@
     }
 
     function onMessage(ev) {
-      if (ev.origin !== appOrigin) return;
+      if (ev.origin !== appOrigin || !ev.source) return;
+      if (!withinBudget(ev.source)) return;
       var msg = Y.validators.validate(SHAPES, ev.data);
       if (!msg) return;
 
-      var tab = ev.source ? tabOfSource(ev.source) : null;
+      var tab = tabOfSource(ev.source);
       if (!tab || tab.closed) return;
       var page = internalPageOf(ev.source);
       var from = FROM[msg.type];
@@ -87,7 +127,7 @@
           deps.newTab();
           break;
         case 'yoroxy:settingsChanged':
-          deps.settingsChanged();
+          settingsChanged();
           break;
       }
     }

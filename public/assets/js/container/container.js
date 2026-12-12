@@ -38,7 +38,8 @@
   var scramjet = Y.containerScramjet.create({
     getShell: function () { return shellBridge; }
   });
-  var tabs = Y.createTabManager({ content: $('content'), scramjet: scramjet });
+  var contentEl = $('content');
+  var tabs = Y.createTabManager({ content: contentEl, scramjet: scramjet });
   var uiFrame = $('ui');
 
   /* ---- to the interface: views of tabs (what the tab bar and toolbar need) ---- */
@@ -50,8 +51,26 @@
     return active ? active.id : null;
   }
 
+  /*
+   * Tab-list sends are batched: creating, navigating and activating a tab
+   * each ask for one within the same task, and the interface only needs the
+   * final list. Requests in one microtask become a single send, of the
+   * strongest type asked for ('ui:active' also re-syncs the toolbar).
+   */
+  var pendingTabsType = null;
+  var tabsSendScheduled = false;
   function sendTabs(type) {
-    channel.send({ type: type, tabs: tabs.getTabs().map(viewOf), activeId: activeId() });
+    if (type === 'ui:active' || pendingTabsType === null) pendingTabsType = type;
+    if (tabsSendScheduled) return;
+    tabsSendScheduled = true;
+    var flush = function () {
+      tabsSendScheduled = false;
+      var sendType = pendingTabsType;
+      pendingTabsType = null;
+      channel.send({ type: sendType, tabs: tabs.getTabs().map(viewOf), activeId: activeId() });
+    };
+    if (typeof queueMicrotask === 'function') queueMicrotask(flush);
+    else setTimeout(flush, 0);
   }
 
   /* ---- toasts: shown by the interface; an action comes back as a message ---- */
@@ -66,11 +85,34 @@
     try { tab.iframe.focus(); } catch (err) { /* ignore */ }
   }
 
+  /* Set while submitText creates a tab, so the generic limit toast does not
+   * repeat the specific one below. The limit event fires synchronously. */
+  var suppressLimitToast = false;
+
   function submitText(text, tab, newTab) {
     var desc = Y.url.resolve(text, Y.settings.load());
     if (desc.kind === 'none') return;
     if (newTab) {
-      tabs.createTab({ target: desc, active: true, origin: 'user', index: tabs.indexOf(tab.id) + 1 });
+      suppressLimitToast = true;
+      var created = tabs.createTab({ target: desc, active: true, origin: 'user', index: tabs.indexOf(tab.id) + 1 });
+      suppressLimitToast = false;
+      if (!created) {
+        /* At the tab limit the typed address must not just vanish: it stays
+         * in the address bar, and the toast can open it in this tab. */
+        toast({
+          message: 'Tab limit reached (' + C.MAX_TABS + '). The address was not opened.',
+          actionLabel: 'Open here',
+          timeout: 10000,
+          onAction: function () {
+            if (!tab.closed) {
+              tabs.navigate(tab, desc);
+              focusContent(tab);
+            }
+          }
+        });
+        focusAddress();
+        return;
+      }
     } else {
       tabs.navigate(tab, desc);
     }
@@ -124,11 +166,10 @@
   function applyGeometry(geometry) {
     var c = geometry.content;
 
-    var content = $('content');
-    content.style.left = px(c.x);
-    content.style.top = px(c.y);
-    content.style.width = px(c.w);
-    content.style.height = px(c.h);
+    contentEl.style.left = px(c.x);
+    contentEl.style.top = px(c.y);
+    contentEl.style.width = px(c.w);
+    contentEl.style.height = px(c.h);
 
     uiFrame.classList.toggle('is-modal', !!geometry.modal);
     if (firstGeometry) {
@@ -187,8 +228,10 @@
     channel.send({ type: 'ui:update', tab: viewOf(tab), activeId: activeId() });
   });
   tabs.on('limit', function () {
+    if (suppressLimitToast) return;
     toast({ message: 'Tab limit reached (' + C.MAX_TABS + '). Close a tab to open a new one.' });
   });
+  tabs.on('focusAddress', focusAddress);
 
   /* --------------------------------------------------------------- bridge */
 
@@ -225,7 +268,9 @@
   function initialTarget() {
     try {
       var goto = new URLSearchParams(global.location.search).get('goto');
-      if (goto && /^https?:\/\//i.test(goto)) return { kind: 'web', url: new URL(goto).href, via: 'url' };
+      if (goto && goto.length <= C.MAX_BRIDGE_URL && /^https?:\/\//i.test(goto)) {
+        return { kind: 'web', url: new URL(goto).href, via: 'url' };
+      }
     } catch (err) { /* ignore */ }
     return { kind: 'internal', name: 'newtab' };
   }

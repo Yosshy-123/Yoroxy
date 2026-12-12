@@ -28,6 +28,8 @@
 import http from 'node:http';
 import { clientKey, isLocalUser, isSameSiteRequest } from './request-guard.js';
 import { routeRequest } from './wisp/server/http.js';
+import { securityHeaderLines } from './security-headers.js';
+import { options as wispOptions } from './wisp/server/options.js';
 import * as wispLogging from './wisp/logging.js';
 
 // The vendored wisp server logs every connection and destination at info
@@ -58,6 +60,28 @@ function isWispPath(req) {
   return url.split('?')[0] === WISP_PATH;
 }
 
+/*
+ * The upgrade must actually be a WebSocket handshake (RFC 6455 4.2.1)
+ * before it may spend rate-limit budget: a malformed request is refused
+ * for free instead of charging the client it claims to be.
+ */
+function isWebSocketUpgrade(req) {
+  const h = req.headers;
+  const hasToken = (value, token) =>
+    typeof value === 'string' && value.toLowerCase().split(',').map((t) => t.trim()).includes(token);
+  if (!hasToken(h.connection, 'upgrade')) return false;
+  if (!hasToken(h.upgrade, 'websocket')) return false;
+  if (h['sec-websocket-version'] !== '13') return false;
+  const key = h['sec-websocket-key'];
+  if (typeof key !== 'string') return false;
+  // The key is a base64-encoded 16-byte nonce.
+  try {
+    return Buffer.from(key, 'base64').length === 16;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * @param {{ limiter: object|null, trustedProxy?: number,
  *           allowLocalTargets?: boolean }} deps
@@ -74,6 +98,30 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
   const connections = new Map(); // client key -> Set<socket>
   let total = 0;
   let closed = false;
+  // Aggregate stream budgets, shared by every connection this gateway
+  // admits: per-connection limits alone let a client with the maximum
+  // connections multiply them, and many clients multiply that again.
+  let totalStreams = 0;
+  const streamsByClient = new Map(); // client key -> open streams
+
+  function streamBudgetFor(key) {
+    return {
+      tryAcquire() {
+        if (totalStreams >= wispOptions.stream_limit_global) return false;
+        const mine = streamsByClient.get(key) || 0;
+        if (mine >= wispOptions.stream_limit_per_client) return false;
+        totalStreams += 1;
+        streamsByClient.set(key, mine + 1);
+        return true;
+      },
+      release() {
+        totalStreams = Math.max(0, totalStreams - 1);
+        const mine = (streamsByClient.get(key) || 1) - 1;
+        if (mine <= 0) streamsByClient.delete(key);
+        else streamsByClient.set(key, mine);
+      },
+    };
+  }
 
   function track(key, socket) {
     let set = connections.get(key);
@@ -99,9 +147,12 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
     if (!isWispPath(req)) return false;
     const reject = (status, headers = {}) => {
       const extra = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('');
+      const security = securityHeaderLines().join('\r\n');
       socket.end(
-        `HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n${extra}\r\n`,
+        `HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n${security}\r\n${extra}\r\n`,
       );
+      // A peer that never reads must not hold the socket open.
+      setTimeout(() => socket.destroy(), 1000).unref();
     };
     if (closed) {
       reject(503);
@@ -121,6 +172,10 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       reject(429);
       return true;
     }
+    if (!isWebSocketUpgrade(req)) {
+      reject(400);
+      return true;
+    }
     if (limiter && !limiter.take(key)) {
       reject(429, { 'Retry-After': String(limiter.retryAfterSeconds(key)) });
       return true;
@@ -130,6 +185,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
     routeRequest(req, socket, head, {
       allowPrivateIps: allowLocal,
       allowLoopbackIps: allowLocal,
+      streamBudget: streamBudgetFor(key),
     });
     return true;
   }

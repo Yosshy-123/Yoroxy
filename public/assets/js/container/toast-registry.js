@@ -8,7 +8,10 @@
  *   toasts.onDismiss(id)   forgets the action (the toast is gone: closed, expired)
  *
  * Only the most recent MAX_ACTIONS actions are kept, so toasts that nobody
- * answers cannot pile up.
+ * answers cannot pile up. The same toast (message and action label) shown
+ * again within DEDUPE_MS is dropped, so a repeated cause - holding a key
+ * down against the tab limit, say - does not stack identical toasts. A toast
+ * with an action is never dropped this way: its action may differ.
  */
 (function (global) {
   'use strict';
@@ -17,25 +20,39 @@
   var truncate = Y.text.truncate;
 
   var MAX_ACTIONS = 8;
+  var DEDUPE_MS = 4000;
+  var MAX_TIMEOUT_MS = 60000; // the interface protocol's cap (ui-messages.js)
 
   function create(send) {
     var seq = 0;
-    var actions = {}; // "toast-N" -> function
+    var actions = Object.create(null); // "toast-N" -> function
     var order = [];
+    var lastKey = null;
+    var lastAt = 0;
 
     function toast(opts) {
+      if (!opts || typeof opts.message !== 'string') return;
+      var message = truncate(opts.message, 300);
+      var actionLabel = opts.actionLabel ? truncate(opts.actionLabel, 60) : null;
+      var key = message + '\n' + (actionLabel || '');
+      var now = Date.now();
+      if (typeof opts.onAction !== 'function' && key === lastKey && now - lastAt < DEDUPE_MS) return;
+      lastKey = key;
+      lastAt = now;
       var id = 'toast-' + (++seq);
       if (typeof opts.onAction === 'function') {
         actions[id] = opts.onAction;
         order.push(id);
         while (order.length > MAX_ACTIONS) delete actions[order.shift()];
       }
+      var timeout = typeof opts.timeout === 'number' && isFinite(opts.timeout)
+        ? Math.max(0, Math.min(MAX_TIMEOUT_MS, Math.floor(opts.timeout))) : 0;
       send({
         type: 'ui:toast',
         id: id,
-        message: truncate(opts.message, 300),
-        actionLabel: opts.actionLabel ? truncate(opts.actionLabel, 60) : null,
-        timeout: opts.timeout || 0
+        message: message,
+        actionLabel: actionLabel,
+        timeout: timeout
       });
     }
 

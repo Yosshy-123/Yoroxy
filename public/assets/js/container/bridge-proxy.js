@@ -27,7 +27,8 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
   var C = Y.config;
 
-  var RESERVED_NAMES = { '': 1, '_blank': 1, '_self': 1, '_top': 1, '_parent': 1 };
+  var RESERVED_NAMES = Object.create(null);
+  ['', '_blank', '_self', '_top', '_parent'].forEach(function (n) { RESERVED_NAMES[n] = 1; });
 
   /* What the browser says about user activation in the shell window itself:
    * true / false, or null when navigator.userActivation does not exist. */
@@ -47,7 +48,19 @@
     var guard = Y.createPostMessageGuard({ tabs: tabs });
     var makeHandle = Y.createWindowHandleFactory({ tabs: tabs, guard: guard });
     var isValidUrl = Y.windowHandle.isValidUrl;
-    var orphanTimes = []; // rate-limit bucket for callers without a known tab
+    var groupSeq = 0;
+
+    /* The opener group a tab belongs to, minting one for a tab that has
+     * none yet. Named tabs only resolve inside their group, so a site can
+     * only reuse names its own opener chain created. */
+    function groupOf(tab) {
+      if (!tab.groupId) tab.groupId = 'group-' + (++groupSeq);
+      return tab.groupId;
+    }
+
+    function isActiveTab(tab) {
+      return typeof tabs.getActive !== 'function' || tabs.getActive() === tab;
+    }
 
     /* Names are exact: link / form targets are trimmed by the patch (as
      * browsers trim the target attribute), window.open names are not. */
@@ -79,7 +92,7 @@
       if (active === true) return true;
       if (active === false) return false;
       /* navigator.userActivation unavailable: rate limit instead */
-      var bucket = openerTab ? openerTab.popupTimes : orphanTimes;
+      var bucket = openerTab.popupTimes;
       var now = Date.now();
       while (bucket.length && now - bucket[0] > C.POPUP_RATE_WINDOW_MS) bucket.shift();
       if (bucket.length >= C.POPUP_RATE_LIMIT) return false;
@@ -93,6 +106,7 @@
     function showBlocked(openerTab, url, name) {
       var target = String(url);
       var tabName = name;
+      var groupId = openerTab ? groupOf(openerTab) : null;
       var openerId = openerTab ? openerTab.id : null;
       var host = openerTab ? Y.url.hostOf(openerTab.url) : '';
       toast({
@@ -100,12 +114,19 @@
         actionLabel: 'Open',
         timeout: 10000,
         onAction: function () {
+          var existing = tabName ? tabs.findByName(tabName, groupId) : null;
+          if (existing) {
+            if (target !== 'about:blank') tabs.navigate(existing, target);
+            tabs.activate(existing.id);
+            return;
+          }
           tabs.createTab({
             target: target,
             active: true,
             openerId: openerTab && !openerTab.closed ? openerId : null,
             origin: 'script',
-            name: tabName
+            name: tabName,
+            groupId: groupId
           });
         }
       });
@@ -116,6 +137,8 @@
       if (!isValidUrl(req.url)) return { blocked: false, window: null };
 
       var openerTab = req.opener ? tabs.tabForWindow(req.opener) : null;
+      /* Fail closed: a caller the shell cannot place in a tab gets no tab. */
+      if (!openerTab || openerTab.closed) return { blocked: true, window: null };
       var source = req.source === 'script' ? 'script' : 'link';
       /* noopener (noreferrer implies it): no opener link, and the tab is
        * not script/link-opened for close purposes either. */
@@ -123,25 +146,31 @@
       var name = noopener ? null : normalizeName(req.name);
       var url = String(req.url);
 
+      /* A background tab does not pop tabs into the foreground. */
+      if (source === 'script' && !isActiveTab(openerTab)) {
+        return { blocked: true, window: null };
+      }
       if (source === 'script' && !allowScriptOpen(openerTab, req.userActivated)) {
         showBlocked(openerTab, url, name);
         return { blocked: true, window: null };
       }
 
-      /* A named tab is reused, like a named browsing context */
-      var existing = name ? tabs.findByName(name) : null;
+      /* A named tab is reused, like a named browsing context, but only
+       * inside the opener's group. */
+      var existing = name ? tabs.findByName(name, groupOf(openerTab)) : null;
       if (existing) {
         if (url !== 'about:blank') tabs.navigate(existing, url);
         if (req.active !== false) tabs.activate(existing.id);
-        return { blocked: false, window: makeHandle(existing, openerTab, url) };
+        return { blocked: false, window: makeHandle(existing, openerTab, url, { reused: true }) };
       }
 
       var tab = tabs.createTab({
         target: url,
         active: req.active !== false,
-        openerId: noopener ? null : (openerTab ? openerTab.id : null),
+        openerId: noopener ? null : openerTab.id,
         origin: noopener ? 'user' : source,
-        name: name
+        name: name,
+        groupId: groupOf(openerTab)
       });
       if (!tab) return { blocked: true, window: null }; /* MAX_TABS (toast shown by the shell) */
       return { blocked: false, window: noopener ? null : makeHandle(tab, openerTab, url) };
@@ -182,6 +211,7 @@
     }
 
     function noteHistory(win, type) {
+      if (type !== 'push' && type !== 'replace') return false;
       var tab = topTabOf(win);
       if (!tab) return false;
       tabs.noteHistory(tab, type);
@@ -191,15 +221,24 @@
     function prepareFormTarget(options) {
       options = options || {};
       var openerTab = options.opener ? tabs.tabForWindow(options.opener) : null;
+      if (!openerTab || openerTab.closed) return null;
       var source = options.source === 'script' ? 'script' : 'link';
       var noopener = !!(options.noopener || options.noreferrer);
       var name = noopener ? null : normalizeName(options.name);
 
-      if (!allowScriptOpen(openerTab, options.userActivated)) {
-        showBlocked(openerTab, 'about:blank', name);
+      /* Reusing a named tab and a user-submitted form are not pop-ups;
+       * only a script creating a fresh tab passes the gate. A blocked
+       * form gets a notice without an action: opening the action URL as
+       * a plain navigation would not submit anything. */
+      var existing = name ? tabs.findByName(name, groupOf(openerTab)) : null;
+      if (!existing && source === 'script' &&
+          (!isActiveTab(openerTab) || !allowScriptOpen(openerTab, options.userActivated))) {
+        toast({
+          message: 'Pop-up blocked: a form submission to a new tab was blocked.',
+          timeout: 10000
+        });
         return null;
       }
-      var existing = name ? tabs.findByName(name) : null;
       if (existing) {
         tabs.activate(existing.id);
         return { frameName: existing.iframe.name, tabId: existing.id, framePrefix: tabs.framePrefix(existing) };
@@ -207,9 +246,10 @@
       var tab = tabs.createTab({
         target: 'about:blank',
         active: true,
-        openerId: noopener ? null : (openerTab ? openerTab.id : null),
+        openerId: noopener ? null : openerTab.id,
         origin: noopener ? 'user' : source,
-        name: name
+        name: name,
+        groupId: groupOf(openerTab)
       });
       if (!tab) return null;
       /* The receiving tab needs its Scramjet frame before the form posts

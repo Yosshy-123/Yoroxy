@@ -50,8 +50,9 @@
 
   var addForm = $('add-form');
   var addName = $('add-name');
-  addName.maxLength = C.MAX_ENGINE_NAME; /* same limit the schema enforces */
+  addName.maxLength = C.MAX_ENGINE_NAME; /* same limits the schema enforces */
   var addUrl = $('add-url');
+  addUrl.maxLength = C.MAX_ENGINE_TEMPLATE;
 
   addForm.addEventListener('submit', function (ev) {
     ev.preventDefault();
@@ -69,6 +70,8 @@
       addName.focus();
     } else if (res.errors.template) {
       addUrl.focus();
+    } else if (res.errors.general) {
+      $('add-general-error').focus();
     }
   });
 
@@ -103,7 +106,10 @@
     var id = global.location.hash.replace(/^#/, '');
     if (id !== 'appearance' && id !== 'search' && id !== 'about') return;
     var target = document.getElementById(id);
-    if (target) target.scrollIntoView({ block: 'start' });
+    if (!target) return;
+    target.scrollIntoView({ block: 'start' });
+    /* Keyboard and assistive-technology focus follows the jump. */
+    target.focus({ preventScroll: true });
   }
 
   Y.pages.initDiscordLink($('discord-link'));

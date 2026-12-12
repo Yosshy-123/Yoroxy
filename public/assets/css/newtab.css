@@ -3,10 +3,7 @@
 ========================= */
 
 body {
-  /* height:100dvh alone fully determines this page's size (it's designed
-     to always fit one screen, never scroll); min-height:100% would be
-     ineffective anyway - see the comment on the equivalent rule in
-     settings.css - so it's omitted rather than left in as dead weight. */
+  /* Designed to fit one screen without scrolling. */
   height: 100dvh;
   background: linear-gradient(
     180deg,
@@ -135,7 +132,8 @@ body {
   outline: none;
 
   font: inherit;
-  font-size: clamp(15px, 2.5vw, 20px);
+  /* at least 16px: smaller text makes iOS zoom in on focus */
+  font-size: clamp(16px, 2.5vw, 20px);
   color: var(--color-text-primary);
   min-width: 0;
 }

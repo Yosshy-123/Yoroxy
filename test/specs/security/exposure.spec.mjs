@@ -20,7 +20,8 @@ import { startProdApp } from '../../support/prod-app.mjs';
 import { launchBrowserStrictCsp } from '../../support/browser.mjs';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { covers } from '../../support/traceability.mjs';
-import { openShell, sleep } from '../../support/shell.mjs';
+import { openShell } from '../../support/shell.mjs';
+import { assertStable } from '../../support/stable.mjs';
 
 let app;
 let fixtureBase;
@@ -103,7 +104,10 @@ describe('security: what is exposed', () => {
         await go(page, fixtureBase + '/', 'Target Home');
         const frame = await activeFrame(page);
         await frame.click('#open-ret'); // real click: window.open(), the handle is kept in window.__w
-        await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2).catch(() => {});
+        // The click must open the second tab; if it never appears that is
+        // the failure to report, not something to swallow before reading
+        // the handle.
+        await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2, null, { timeout: 15000 });
         const report = await frame.evaluate(() => {
           const w = window.__w;
           // A DOM node, a window or a document found anywhere reachable from the handle.
@@ -153,14 +157,19 @@ describe('security: pop-up gate', () => {
             window.__gate = { shellActive: top.navigator.userActivation.isActive, blocked: result.blocked, window: result.window };
           }, 6500);
         });
-        await sleep(7500);
+        // Condition wait for the timer's attempt to have run, however
+        // long the activation expiry actually takes.
+        await frame.waitForFunction(() => window.__gate, null, { timeout: 15000 });
         const gate = await frame.evaluate(() => window.__gate);
         assert.ok(gate, 'the attempt ran');
         assert.equal(gate.shellActive, false, 'precondition: the shell has no user activation at that moment');
         assert.equal(gate.blocked, true, 'the shell asks the browser, not the page');
         assert.equal(gate.window, null);
-        await sleep(300);
-        assert.equal(await tabCount(page), before, 'no tab was opened');
+        await assertStable(() => tabCount(page), {
+          windowMs: 300,
+          expected: before,
+          message: 'no tab was opened by the blocked attempt',
+        });
       });
     });
   });
@@ -205,7 +214,12 @@ describe('security: messages from internal pages (SEC-T11)', () => {
         await page.click('#new-tab-btn'); // a second tab: the probe runs in it, the first (New Tab) is a bystander
         await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2);
         await go(page, fixtureBase + '/msg-probe', 'Msg Probe Done');
-        await sleep(800); // a delivered message would act within this time
+        // A delivered message would act within this window; poll the tab
+        // titles unchanged throughout it.
+        await assertStable(() => tabSnapshot(page), {
+          windowMs: 800,
+          message: 'forged internal messages must not change any tab',
+        });
         const tabs = await tabSnapshot(page);
         assert.equal(tabs.length, 2, 'no tab was opened by the forged newTab messages');
         assert.equal(tabs.some((t) => t.includes('/p3')), false, 'nothing navigated to the forged submit target');
@@ -243,7 +257,12 @@ describe('security: messages from internal pages (SEC-T11)', () => {
         // a valid message from the wrong internal page (newtab may not ask for a new tab)
         await newtab.evaluate(() => window.parent.postMessage({ type: 'yoroxy:newTab' }, location.origin));
 
-        await sleep(800);
+        // As above: any of these messages acting would change a tab
+        // title or add a tab within the window.
+        await assertStable(() => tabSnapshot(page), {
+          windowMs: 800,
+          message: 'dropped internal messages must not change any tab',
+        });
         const tabs = await tabSnapshot(page);
         assert.equal(tabs.length, 2, 'no tab was opened');
         assert.equal(tabs.some((t) => t.includes('/p3')), false, 'no tab navigated to the target');

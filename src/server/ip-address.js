@@ -1,0 +1,109 @@
+/*
+ * IP address spelling normalization.
+ *
+ * The same address has many spellings - 127.0.0.1, 127.000.0.1,
+ * 0177.0.0.1, 2130706433, ::ffff:127.0.0.1, ::ffff:0:7f00:1,
+ * 0:0:0:0:0:0:0:1 - and resolvers and sockets accept most of them.
+ * Anything that keys rate limits or decides "is this loopback" must
+ * compare the address, not the spelling, or the alternate spellings
+ * become separate identities.
+ */
+import net from 'node:net';
+
+/*
+ * inet_aton forms: 1-4 dot-separated parts, each decimal, octal (leading
+ * 0) or hex (0x). The last part fills the remaining bytes. Returns the
+ * four bytes, or null when the text is not such an address.
+ */
+export function parseIpv4Loose(text) {
+  if (typeof text !== 'string' || text === '') return null;
+  const parts = text.split('.');
+  if (parts.length > 4) return null;
+  const values = [];
+  for (const part of parts) {
+    if (!/^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)$/.test(part)) return null;
+    values.push(/^0[xX]/.test(part) ? parseInt(part, 16) : part.length > 1 && part.startsWith('0') ? parseInt(part, 8) : Number(part));
+  }
+  const last = values[values.length - 1];
+  const tailBytes = 4 - (values.length - 1);
+  if (last >= 256 ** tailBytes) return null;
+  if (values.slice(0, -1).some((v) => v > 255)) return null;
+  const bytes = values.slice(0, -1);
+  for (let i = tailBytes - 1; i >= 0; i -= 1) bytes.push(Math.floor(last / 256 ** i) % 256);
+  return bytes;
+}
+
+/** The eight 16-bit groups of an IPv6 address, or null. */
+export function expandIpv6(text) {
+  if (typeof text !== 'string' || !net.isIPv6(text)) return null;
+  let name = text.toLowerCase();
+  const zone = name.indexOf('%');
+  if (zone !== -1) name = name.slice(0, zone);
+  // An embedded IPv4 tail counts as two groups.
+  const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(name);
+  let tailGroups = [];
+  if (v4) {
+    const bytes = v4[1].split('.').map(Number);
+    tailGroups = [(bytes[0] << 8) | bytes[1], (bytes[2] << 8) | bytes[3]];
+    name = name.slice(0, name.length - v4[1].length).replace(/:$/, '');
+    if (name === '') name = '::';
+  }
+  const halves = name.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
+  const groups = halves.length > 1
+    ? [...head, ...Array(8 - tailGroups.length - head.length - tail.length).fill('0'), ...tail]
+    : head;
+  const values = [...groups.map((g) => parseInt(g, 16)), ...tailGroups];
+  return values.length === 8 && values.every((v) => Number.isInteger(v) && v >= 0 && v <= 0xffff)
+    ? values
+    : null;
+}
+
+/** The IPv4 bytes of an IPv4-mapped IPv6 address (::ffff:a.b.c.d and the
+ * ::ffff:0:xxxx:xxxx spelling), or null. */
+export function ipv4MappedBytes(groups) {
+  if (!groups) return null;
+  const [a, b, c, d, e, f, g, h] = groups;
+  if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0xffff) {
+    return [g >> 8, g & 0xff, h >> 8, h & 0xff];
+  }
+  // ::ffff:0:a.b.c.d is the SIIT form; its last 32 bits are the IPv4
+  // address too, and a socket peer reported that way is that address.
+  if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0xffff && f === 0) {
+    return [g >> 8, g & 0xff, h >> 8, h & 0xff];
+  }
+  return null;
+}
+
+/** True for 127.0.0.0/8 and ::1 in any spelling, mapped forms included. */
+export function isLoopbackAddress(text) {
+  if (typeof text !== 'string') return false;
+  const name = text.trim().replace(/^\[(.*)\]$/, '$1');
+  const v4 = parseIpv4Loose(name);
+  if (v4) return v4[0] === 127;
+  const groups = expandIpv6(name);
+  if (!groups) return false;
+  const mapped = ipv4MappedBytes(groups);
+  if (mapped) return mapped[0] === 127;
+  return groups.slice(0, 7).every((v) => v === 0) && groups[7] === 1;
+}
+
+/*
+ * Rate-limit key for an IP. Every spelling of one address collapses to
+ * one key; an IPv6 client is keyed by its /64, because one subscriber
+ * normally owns a whole /64 and could otherwise rotate through
+ * addresses to dodge the limit.
+ */
+export function normalizeIp(address) {
+  if (!address) return 'unknown';
+  const ip = String(address).trim();
+  const v4 = parseIpv4Loose(ip.replace(/%.*$/, ''));
+  if (v4) return v4.join('.');
+  const groups = expandIpv6(ip);
+  if (!groups) return ip.toLowerCase();
+  const mapped = ipv4MappedBytes(groups);
+  if (mapped) return mapped.join('.');
+  return groups.slice(0, 4).map((g) => g.toString(16)).join(':') + '::/64';
+}

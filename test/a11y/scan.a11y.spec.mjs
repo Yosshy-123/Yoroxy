@@ -2,8 +2,11 @@
  * Automated accessibility scanning (A-01..A-03).
  *
  * A-01 uses axe-core against the shell chrome (both tab layouts) and each
- * standalone internal page. Internal pages are scanned via direct
- * navigation rather than through the proxy iframe: axe needs to inject its
+ * standalone internal page. Critical and serious violations must be zero;
+ * moderate violations are capped per scan (MAX_MODERATE_VIOLATIONS) rather
+ * than required to be zero, so a new one cannot slip in unnoticed.
+ * Internal pages are scanned via direct navigation rather than through
+ * the proxy iframe: axe needs to inject its
  * runtime into the document under test, and doing that reliably across a
  * same-origin-but-dynamically-created iframe adds real flakiness for no
  * extra coverage, since these pages' accessibility doesn't depend on
@@ -18,48 +21,73 @@ import { covers } from '../support/traceability.mjs';
 import { tabsInfo, withShellTest } from '../support/shell.mjs';
 import AxeBuilder from '@axe-core/playwright';
 
+// Per-scan cap on moderate-impact axe violations (counted by rule, as
+// axe reports them). Critical/serious stay at zero; the cap keeps the
+// moderate count from growing silently while it is worked down.
+const MAX_MODERATE_VIOLATIONS = 10;
+
 function seriousViolations(results) {
   return results.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious');
+}
+
+function moderateViolations(results) {
+  return results.violations.filter((v) => v.impact === 'moderate');
 }
 
 function describeViolations(violations) {
   return violations.map((v) => `${v.id} (${v.impact}): ${v.help} — ${v.nodes.length} node(s)`).join('\n');
 }
 
+function assertAxeResults(results, label) {
+  const bad = seriousViolations(results);
+  assert.equal(bad.length, 0, `${label} has serious a11y violations:\n${describeViolations(bad)}`);
+  const moderate = moderateViolations(results);
+  assert.ok(
+    moderate.length <= MAX_MODERATE_VIOLATIONS,
+    `${label} has ${moderate.length} moderate a11y violations (cap ${MAX_MODERATE_VIOLATIONS}):\n${describeViolations(moderate)}`
+  );
+}
+
 describe('accessibility scan', () => {
-  it('A-01: shell chrome has no critical/serious axe violations, horizontal and vertical', async () => {
+  it('A-01: shell chrome has no critical/serious axe violations and a capped number of moderate ones, horizontal and vertical', async () => {
     covers('A-01', ['A11Y-SCAN']);
     for (const layout of ['horizontal', 'vertical']) {
       await withShellTest({ contextOptions: { viewport: { width: 1200, height: 800 } }, settingsOverrides: { tabLayout: layout } }, async (page) => {
         await withFailureArtifacts(`A-01-shell-${layout}`, page, async () => {
           await page.ui.waitForFunction((l) => document.documentElement.getAttribute('data-tab-layout') === l, layout);
           const results = await new AxeBuilder({ page }).exclude('#content').analyze();
-          const bad = seriousViolations(results);
-          assert.equal(bad.length, 0, `shell chrome (${layout}) has serious a11y violations:\n${describeViolations(bad)}`);
+          assertAxeResults(results, `shell chrome (${layout})`);
         });
       });
     }
   });
 
-  it('A-01b: each internal page (New Tab, Settings, Error) has no critical/serious axe violations', async () => {
+  it('A-01b: each internal page (New Tab, Settings, Error) has no critical/serious axe violations and a capped number of moderate ones', async () => {
     covers('A-01b', ['A11Y-SCAN']);
     const { appBase } = await ensureServers();
     const browser = await launchBrowser();
     try {
       const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+      // Each page is scanned once its rendered content is present (the
+      // search box, the rendered engine list, the filled-in heading):
+      // the condition ties the scan to what axe must see, where waiting
+      // for network quiescence would not.
       const pages = [
-        ['/internal/newtab.html', 'newtab'],
-        ['/internal/settings.html', 'settings'],
-        ['/internal/error.html?type=not-found&name=foo', 'error'],
+        ['/internal/newtab.html', 'newtab', (page) => page.waitForSelector('#search-input')],
+        ['/internal/settings.html', 'settings', (page) => page.waitForSelector('#engine-list > *')],
+        [
+          '/internal/error.html?type=not-found&name=foo',
+          'error',
+          (page) => page.waitForFunction(() => document.getElementById('heading').textContent.length > 0),
+        ],
       ];
-      for (const [path, label] of pages) {
+      for (const [path, label, waitForContent] of pages) {
         const page = await context.newPage();
         await withFailureArtifacts(`A-01b-${label}`, page, async () => {
           await page.goto(appBase + path);
-          await page.waitForLoadState('networkidle');
+          await waitForContent(page);
           const results = await new AxeBuilder({ page }).analyze();
-          const bad = seriousViolations(results);
-          assert.equal(bad.length, 0, `${label} page has serious a11y violations:\n${describeViolations(bad)}`);
+          assertAxeResults(results, `${label} page`);
         });
         await page.close();
       }

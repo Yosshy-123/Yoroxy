@@ -1,36 +1,38 @@
 // Async wrapper around one server-side WebSocket, plus the FIFO queue the
 // stream tasks read from.
 //
-// Yoroxy patch: the send buffer is capped in bytes (a slow client pauses
-// the upstream socket instead of growing memory), send() returns as soon
-// as the socket is no longer open instead of polling a dead socket
-// forever, and the queue is a head-index FIFO with byte accounting.
+// Yoroxy patch: the send buffer is capped in bytes and space is reserved
+// before a frame is handed over, so concurrent senders cannot each pass
+// the check and overshoot the cap together; waiting is event-driven
+// (send callbacks and close), never polled. Inbound frames count against
+// the connection's byte budget. send() returns as soon as the socket is
+// no longer open, and the queue is a head-index FIFO with byte
+// accounting.
 
 import { randomUUID } from "node:crypto";
 import { WispPacket } from "./packet.js";
+import { options } from "./server/options.js";
 
 export function get_conn_id() {
   return randomUUID().split("-")[0];
 }
-
-// Pause sending while more than this is queued in the WebSocket; resume
-// once it drains to half. One shell's traffic is far below this; the cap
-// exists so a client that stops reading cannot make the server buffer an
-// unbounded download.
-const SEND_BUFFER_LIMIT = 2 * 1024 * 1024;
-
-// Inbound frames buffered while the run loop is busy. The loop only routes
-// packets, so a queue anywhere near this size is a misbehaving client.
-const RECV_QUEUE_LIMIT_BYTES = 16 * 1024 * 1024;
 
 export class AsyncWebSocket {
   constructor(ws) {
     this.ws = ws;
     this.closed = false;
     this.data_queue = new AsyncQueue();
+    // Bytes handed to ws.send whose callback has not fired yet. Reserved
+    // before sending, released by the callback: bufferedAmount alone is
+    // only visible after the fact, which is too late to cap in aggregate.
+    this.reserved_bytes = 0;
+    this.send_waiters = []; // FIFO of { bytes, resolve }
+    // Set by the connection: returns true when accepting `extra` more
+    // inbound bytes would break the connection's byte budget.
+    this.over_byte_budget = null;
     this.ws.binaryType = "arraybuffer";
     this.ws.on("message", (data) => {
-      if (this.data_queue.bytes + data.byteLength > RECV_QUEUE_LIMIT_BYTES) {
+      if (this.over_byte_budget && this.over_byte_budget(data.byteLength)) {
         this.terminate();
         return;
       }
@@ -39,6 +41,7 @@ export class AsyncWebSocket {
     this.ws.on("close", () => {
       this.closed = true;
       this.data_queue.close();
+      this.wake_send_waiters();
     });
     // An error event with no listener would end the process; the close
     // event that follows carries everything the cleanup needs.
@@ -49,23 +52,57 @@ export class AsyncWebSocket {
     return !this.closed && this.ws.readyState === this.ws.OPEN;
   }
 
+  /** Bytes queued toward the client and not yet flushed. */
+  get send_queued_bytes() {
+    return Math.max(this.reserved_bytes, this.ws.bufferedAmount || 0);
+  }
+
   async recv() {
     return this.data_queue.get();
   }
 
-  // Resolves true once the frame is handed to the socket and the send
-  // buffer is back under the limit; false when the socket is gone.
-  async send(data) {
+  wake_send_waiters() {
+    // Grant waiters in order while their reservation fits. A frame
+    // larger than the whole limit goes when nothing else is in flight,
+    // so one oversized chunk cannot deadlock the connection.
+    while (this.send_waiters.length > 0) {
+      const next = this.send_waiters[0];
+      const fits = this.reserved_bytes + next.bytes <= options.send_buffer_limit_bytes;
+      const alone = this.reserved_bytes === 0;
+      if (this.is_open && !fits && !alone) break;
+      this.send_waiters.shift();
+      if (this.is_open) this.reserved_bytes += next.bytes;
+      next.resolve(this.is_open);
+    }
+  }
+
+  reserve(bytes) {
+    return new Promise((resolve) => {
+      this.send_waiters.push({ bytes, resolve });
+      this.wake_send_waiters();
+    });
+  }
+
+  // Resolves true once the frame is handed to the socket; false when the
+  // socket is gone. Data frames wait for send-buffer space first, which
+  // is what parks the upstream reader of a slow client. Control frames
+  // (close, continue, info) pass { control: true } and go immediately:
+  // they are tiny, and a close must not queue behind a stalled download.
+  async send(data, { control = false } = {}) {
     if (data instanceof WispPacket) data = data.serialize();
     if (!this.is_open) return false;
-    this.ws.send(data);
-    while (this.is_open && this.ws.bufferedAmount > SEND_BUFFER_LIMIT / 2) {
-      // Above the limit the caller (an upstream socket task) stays parked
-      // here, which is what stops it reading more from the destination.
-      if (this.ws.bufferedAmount <= SEND_BUFFER_LIMIT) break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    const bytes = data.byteLength ?? data.length ?? 0;
+    if (!control && !(await this.reserve(bytes))) return false;
+    if (!this.is_open) {
+      if (!control) this.reserved_bytes = Math.max(0, this.reserved_bytes - bytes);
+      return false;
     }
-    return this.is_open;
+    if (control) this.reserved_bytes += bytes;
+    this.ws.send(data, () => {
+      this.reserved_bytes = Math.max(0, this.reserved_bytes - bytes);
+      this.wake_send_waiters();
+    });
+    return true;
   }
 
   ping() {
@@ -79,6 +116,7 @@ export class AsyncWebSocket {
   close(code, reason) {
     this.closed = true;
     this.data_queue.close();
+    this.wake_send_waiters();
     if (this.ws.readyState === this.ws.OPEN || this.ws.readyState === this.ws.CONNECTING) {
       this.ws.close(code, reason);
     }
@@ -87,6 +125,7 @@ export class AsyncWebSocket {
   terminate() {
     this.closed = true;
     this.data_queue.close();
+    this.wake_send_waiters();
     this.ws.terminate();
   }
 }

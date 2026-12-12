@@ -2,81 +2,120 @@
 //
 // Yoroxy patch: lookup returns every answer (all: true) so the caller can
 // filter them through the SSRF guard and fall back across addresses;
-// identical lookups coalesce, resolver concurrency is bounded, and the
-// cache is keyed by the normalized hostname. The socket connects with a
-// deadline, keeps the connection alive, and pauses when its receive
-// queue holds too much.
+// identical lookups coalesce, resolver concurrency and the wait queue
+// are bounded, each lookup has a deadline, and failures are cached for
+// far less time than answers. Connection attempts to the surviving
+// addresses start staggered (Happy Eyeballs style) instead of waiting
+// for each to fail in turn. The socket keeps the connection alive and
+// pauses when the connection's byte budget says so.
 
 import dns from "node:dns/promises";
 import net from "node:net";
+import { domainToASCII } from "node:url";
 import * as logging from "../logging.js";
 import { AsyncQueue } from "../websocket.js";
 import { options } from "./options.js";
 
 const MAX_CONCURRENT_LOOKUPS = 32;
 const CONNECT_TIMEOUT_MS = 10_000;
+const CONNECT_STAGGER_MS = 250;
 const KEEP_ALIVE_MS = 30_000;
 // Pause reading from the destination while this much is queued for the
-// client; resume at half. The WebSocket send cap parks the consumer
-// first, so this bounds what a slow client can make the server hold.
+// client on this stream; the connection-wide byte budget can pause it
+// sooner. Resume at half.
 const RECV_QUEUE_LIMIT_BYTES = 1024 * 1024;
 
-const dns_cache = new Map(); // normalized hostname -> { time, addresses } | { time, error }
+const dns_cache = new Map(); // normalized hostname -> { expires, addresses } | { expires, error }
 const dns_inflight = new Map(); // normalized hostname -> Promise<string[]>
 let lookups_running = 0;
 const lookup_waiters = [];
 
+/*
+ * Canonical form for cache keys, per-host limits and dialing: trimmed,
+ * lower-cased, one trailing dot removed, and IDN names converted to
+ * punycode so the Unicode and ASCII spellings of one name are one
+ * identity. A name domainToASCII rejects is returned lower-cased as-is;
+ * validation (filter.js) refuses it before it gets here.
+ */
 export function normalize_hostname(hostname) {
-  const name = String(hostname).trim().toLowerCase();
-  return name.endsWith(".") ? name.slice(0, -1) : name;
+  const name = String(hostname).trim().toLowerCase().replace(/\.$/, "");
+  if (/^[\x00-\x7f]*$/.test(name)) return name;
+  return domainToASCII(name) || name;
 }
 
-function acquire_lookup_slot() {
+function acquire_lookup_slot(deadline) {
   if (lookups_running < MAX_CONCURRENT_LOOKUPS) {
     lookups_running += 1;
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
-  return new Promise((resolve) => lookup_waiters.push(resolve));
+  if (lookup_waiters.length >= options.dns_max_waiters) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const waiter = { resolve, timer: null };
+    waiter.timer = setTimeout(() => {
+      const index = lookup_waiters.indexOf(waiter);
+      if (index !== -1) lookup_waiters.splice(index, 1);
+      resolve(false);
+    }, Math.max(0, deadline - performance.now()));
+    waiter.timer.unref();
+    lookup_waiters.push(waiter);
+  });
 }
 
 function release_lookup_slot() {
   const next = lookup_waiters.shift();
-  if (next) next(); // the slot passes straight to the waiter
-  else lookups_running -= 1;
+  if (next) {
+    clearTimeout(next.timer);
+    next.resolve(true); // the slot passes straight to the waiter
+  } else {
+    lookups_running -= 1;
+  }
 }
 
-// Entries are inserted in time order, so expired ones sit at the front;
-// sweeping stops at the first fresh entry. An entry read after its TTL
-// is still caught by the per-access check in lookup_ip.
 function sweep_dns_cache(now) {
-  const ttl_ms = options.dns_ttl * 1000;
   for (const [key, entry] of dns_cache) {
-    if (now - entry.time <= ttl_ms) break;
-    dns_cache.delete(key);
+    if (now > entry.expires) dns_cache.delete(key);
   }
 }
 
 async function perform_lookup(hostname) {
-  await acquire_lookup_slot();
+  const deadline = performance.now() + options.dns_lookup_timeout_ms;
+  if (!(await acquire_lookup_slot(deadline))) {
+    throw new Error("DNS lookup queue full or timed out");
+  }
+  // The slot is held until the resolver actually answers, even when the
+  // caller has already timed out: releasing it early would let timed-out
+  // lookups pile up past the concurrency bound inside the resolver.
+  const lookup = dns.lookup(hostname, { all: true, order: "verbatim" });
+  lookup.then(release_lookup_slot, release_lookup_slot);
+  let timer = null;
   try {
-    const answers = await dns.lookup(hostname, { all: true, order: "verbatim" });
+    const answers = await Promise.race([
+      lookup,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`DNS lookup for ${hostname} timed out`)),
+          Math.max(0, deadline - performance.now()),
+        );
+        timer.unref();
+      }),
+    ]);
     const addresses = [...new Set(answers.map((answer) => answer.address))];
     if (addresses.length === 0) throw new Error("address not resolved");
     return addresses;
   } finally {
-    release_lookup_slot();
+    clearTimeout(timer);
   }
 }
 
 // Every address the hostname resolves to, in resolver order. A literal IP
-// answers itself. Throws when resolution fails (the failure is cached
-// for the same TTL as an answer).
+// answers itself. Throws when resolution fails; failures are cached
+// briefly (dns_failure_ttl), answers for dns_ttl.
 export async function lookup_ip(hostname) {
   if (net.isIP(hostname)) return [hostname];
   const key = normalize_hostname(hostname);
-  const now = Date.now();
+  const now = performance.now();
   const cached = dns_cache.get(key);
-  if (cached && now - cached.time <= options.dns_ttl * 1000) {
+  if (cached && now <= cached.expires) {
     if (cached.error) throw cached.error;
     return cached.addresses;
   }
@@ -88,10 +127,10 @@ export async function lookup_ip(hostname) {
       try {
         const addresses = await perform_lookup(key);
         logging.debug(`Domain resolved: ${key} -> ${addresses.join(", ")}`);
-        store_dns(key, { time: Date.now(), addresses });
+        store_dns(key, { expires: performance.now() + options.dns_ttl * 1000, addresses });
         return addresses;
       } catch (error) {
-        store_dns(key, { time: Date.now(), error });
+        store_dns(key, { expires: performance.now() + options.dns_failure_ttl * 1000, error });
         throw error;
       } finally {
         dns_inflight.delete(key);
@@ -103,7 +142,7 @@ export async function lookup_ip(hostname) {
 }
 
 function store_dns(key, entry) {
-  sweep_dns_cache(entry.time);
+  sweep_dns_cache(performance.now());
   if (!dns_cache.has(key)) {
     while (dns_cache.size >= options.dns_cache_size) {
       dns_cache.delete(dns_cache.keys().next().value);
@@ -120,29 +159,104 @@ export class NodeTCPSocket {
     this.connected = false;
     this.destroyed = false;
     this.data_queue = new AsyncQueue();
+    // Set by the owning stream: () => true when the connection's byte
+    // budget says stop reading. Checked after every chunk and on recv.
+    this.over_byte_budget = null;
+    this.attempts = new Set();
   }
 
-  // Tries each address in order until one connects. The addresses are
-  // already filtered by the SSRF guard; the hostname is never dialed
-  // directly, so DNS cannot answer differently between check and dial.
-  async connect(addresses) {
-    let last_error = null;
-    for (const address of addresses) {
-      if (this.destroyed) throw new Error("stream closed while connecting");
-      try {
-        await this.connect_one(address);
-        return;
-      } catch (error) {
-        last_error = error;
-      }
-    }
-    throw last_error ?? new Error("address not resolved");
+  /*
+   * Connects to one of the addresses (already filtered by the SSRF
+   * guard; the hostname is never dialed directly, so DNS cannot answer
+   * differently between check and dial). Attempts start staggered: the
+   * next address begins CONNECT_STAGGER_MS after the previous, or at
+   * once when one fails, and the first to connect wins. Losers are
+   * destroyed. Data a winning attempt received before the win is kept
+   * in its queue and becomes the stream's queue.
+   */
+  connect(addresses) {
+    if (addresses.length === 0) return Promise.reject(new Error("address not resolved"));
+    return new Promise((resolve, reject) => {
+      let next_index = 0;
+      let failures = 0;
+      let last_error = null;
+      let settled = false;
+      let stagger_timer = null;
+
+      const start_next = () => {
+        if (settled || next_index >= addresses.length) return;
+        const address = addresses[next_index];
+        next_index += 1;
+        const attempt = this.connect_one(address);
+        this.attempts.add(attempt);
+        attempt.promise.then(
+          () => {
+            if (settled) {
+              attempt.socket.destroy();
+              return;
+            }
+            if (this.destroyed) {
+              settled = true;
+              clearTimeout(stagger_timer);
+              attempt.socket.destroy();
+              reject(new Error("stream closed while connecting"));
+              return;
+            }
+            settled = true;
+            clearTimeout(stagger_timer);
+            this.socket = attempt.socket;
+            this.data_queue = attempt.data_queue;
+            this.connected = true;
+            for (const other of this.attempts) {
+              if (other !== attempt) other.socket.destroy();
+            }
+            this.attempts.clear();
+            resolve();
+          },
+          (error) => {
+            this.attempts.delete(attempt);
+            failures += 1;
+            last_error = error;
+            if (settled) return;
+            if (this.destroyed) {
+              settled = true;
+              clearTimeout(stagger_timer);
+              reject(new Error("stream closed while connecting"));
+              return;
+            }
+            if (next_index < addresses.length) {
+              clearTimeout(stagger_timer);
+              start_next();
+              schedule_stagger();
+            } else if (failures >= addresses.length) {
+              settled = true;
+              clearTimeout(stagger_timer);
+              reject(last_error ?? new Error("address not resolved"));
+            }
+          },
+        );
+      };
+      const schedule_stagger = () => {
+        clearTimeout(stagger_timer);
+        if (next_index >= addresses.length) return;
+        stagger_timer = setTimeout(() => {
+          start_next();
+          schedule_stagger();
+        }, CONNECT_STAGGER_MS);
+        stagger_timer.unref();
+      };
+
+      start_next();
+      schedule_stagger();
+    });
   }
 
   connect_one(address) {
-    return new Promise((resolve, reject) => {
-      const socket = new net.Socket();
-      this.socket = socket;
+    const socket = new net.Socket();
+    const data_queue = new AsyncQueue();
+    const attempt = { socket, data_queue, promise: null };
+    attempt.promise = new Promise((resolve, reject) => {
+      let connected = false;
       socket.setNoDelay(true);
       socket.setKeepAlive(true, KEEP_ALIVE_MS);
       const timer = setTimeout(() => {
@@ -151,34 +265,51 @@ export class NodeTCPSocket {
       timer.unref();
       socket.once("connect", () => {
         clearTimeout(timer);
-        this.connected = true;
+        connected = true;
         resolve();
       });
       socket.on("data", (data) => {
-        this.data_queue.put(data);
-        if (this.data_queue.bytes >= RECV_QUEUE_LIMIT_BYTES) socket.pause();
+        data_queue.put(data);
+        if (
+          data_queue.bytes >= RECV_QUEUE_LIMIT_BYTES ||
+          (this.over_byte_budget && this.over_byte_budget())
+        ) {
+          socket.pause();
+        }
       });
       socket.on("error", (error) => {
         clearTimeout(timer);
-        if (!this.connected) reject(error);
-        else logging.warn(`tcp stream to ${this.hostname} ended with error - ${error.message}`);
+        if (!connected) reject(error);
+        else if (this.socket === socket) {
+          logging.warn_limited(
+            "upstream-tcp",
+            `tcp stream to ${this.hostname} ended with error - ${error.message}`,
+          );
+        }
       });
       socket.on("close", () => {
         clearTimeout(timer);
-        const was_connected = this.connected;
-        if (this.socket === socket) this.socket = null;
-        this.connected = false;
-        // A failed attempt leaves the queue open for the next address.
-        if (was_connected || this.destroyed) this.data_queue.close();
-        if (!was_connected) reject(new Error(`connect to ${this.hostname} closed`));
+        if (this.socket === socket) {
+          this.socket = null;
+          this.connected = false;
+          data_queue.close();
+        } else if (this.destroyed) {
+          data_queue.close();
+        }
+        if (!connected) reject(new Error(`connect to ${this.hostname} closed`));
       });
       socket.connect({ host: address, port: this.port });
     });
+    return attempt;
   }
 
   async recv() {
     const data = await this.data_queue.get();
-    if (this.socket && this.data_queue.bytes < RECV_QUEUE_LIMIT_BYTES / 2) {
+    if (
+      this.socket &&
+      this.data_queue.bytes < RECV_QUEUE_LIMIT_BYTES / 2 &&
+      !(this.over_byte_budget && this.over_byte_budget())
+    ) {
       this.socket.resume();
     }
     return data;
@@ -208,6 +339,8 @@ export class NodeTCPSocket {
   close() {
     this.destroyed = true;
     this.data_queue.close();
+    for (const attempt of this.attempts) attempt.socket.destroy();
+    this.attempts.clear();
     if (this.socket) {
       this.socket.destroy();
       this.socket = null;

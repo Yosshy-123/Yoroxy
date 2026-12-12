@@ -12,9 +12,9 @@ import {
   activeFrame,
   waitForTabCount,
   waitForTabTitle,
-  sleep,
   withShellTest,
 } from '../support/shell.mjs';
+import { assertStable } from '../support/stable.mjs';
 
 describe('new-window: window.open', () => {
   it('T-22: window.open(url, "_blank", features) opens a tab, ignores features, and returns a usable handle', async () => {
@@ -76,12 +76,15 @@ describe('new-window: window.open', () => {
         await waitForTabCount(page, 1);
 
         // No positive DOM signal exists for "the close call was correctly
-        // ignored" (the desired outcome is that *nothing* happens): a short
-        // fixed wait, then asserting the count never changed, is the
-        // straightforward way to check for an absence of an effect.
+        // ignored" (the desired outcome is that *nothing* happens), so
+        // poll the tab count unchanged over the window.
         const userFrame = await activeFrame(page);
         await userFrame.evaluate(() => window.close()).catch(() => {});
-        await sleep(300);
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 300,
+          expected: 1,
+          message: 'a user-opened tab must not be closed by script',
+        });
         assert.equal((await tabsInfo(page)).length, 1, 'a user-opened tab must not be closed by script');
       });
     });
@@ -129,9 +132,14 @@ describe('new-window: window.open', () => {
             return { id: 'fake', closed: false, kind: 'web', url: A, pending: null, loading: false, name: '', origin: 'script', iframe: { contentWindow: win }, win };
           };
           const setup = (tab) => {
+            // The bridge only opens tabs for a caller it can place in a tab,
+            // so the fake manager knows one opener tab.
+            const openerWin = { location: { href: site(A) }, postMessage: () => {} };
+            const openerTab = { id: 'opener', closed: false, kind: 'web', url: A, pending: null, loading: false, name: '', origin: 'user', popupTimes: [], iframe: { contentWindow: openerWin }, win: openerWin };
             const tabs = {
               on: (type, fn) => { if (type === 'update') listeners.push(fn); },
-              tabForWindow: () => null,
+              tabForWindow: (w) => (w === openerWin ? openerTab : null),
+              getActive: () => openerTab,
               findByName: () => null,
               createTab: () => tab,
               navigate: () => {},
@@ -140,7 +148,7 @@ describe('new-window: window.open', () => {
               close: () => {},
             };
             const bridge = Y.createBridgeProxy({ tabs, activation: () => true });
-            return bridge.openTab({ url: A, userActivated: true, source: 'script' }).window;
+            return bridge.openTab({ url: A, opener: openerWin, userActivated: true, source: 'script' }).window;
           };
           const loaded = (tab) => listeners.forEach((fn) => fn(tab)); // 'update' event after a load
           // returns how many messages reached the iframe
@@ -181,7 +189,7 @@ describe('new-window: window.open', () => {
           out.explicitTargetOnInternalPage = attempt(Y.url.abs(Y.url.internalPath({ kind: 'internal', name: 'settings' })), { args: [window.location.origin] });
           out.wildcardUntrustedOrigin = attempt(site('https://login.example/'), { args: ['*'] });
           out.omittedTargetUntrustedOrigin = attempt(site('https://login.example/'));
-          out.targetSlashWithoutOpener = attempt(site(A), { args: ['/'] });
+          out.targetSlashOpenerOrigin = attempt(site(A), { args: ['/'] });
           {
             // a first-load redirect (a -> b) is learned; the requested origin stays allowed; a third origin is not
             const tab = makeTab(site(A));
@@ -226,7 +234,7 @@ describe('new-window: window.open', () => {
           explicitTargetOnInternalPage: 0,
           wildcardUntrustedOrigin: 0,
           omittedTargetUntrustedOrigin: 0,
-          targetSlashWithoutOpener: 0,
+          targetSlashOpenerOrigin: 1, // '/' names the opener's origin, which the tab is on
           redirectTarget: 1,
           backToRequested: 1,
           laterThirdOrigin: 0,
@@ -248,9 +256,12 @@ describe('new-window: window.open', () => {
           window.top.__yoroxyShell.openTab({ url: longUrl, active: true, opener: window, source: 'script', userActivated: true });
         }, fixtureBase);
         // Asserting an absence (no tab created) has no positive condition
-        // to wait on; a short fixed delay then a direct count check is the
-        // straightforward way to verify a rejection had no effect.
-        await sleep(300);
+        // to wait on, so poll the tab count unchanged over the window.
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 300,
+          expected: before,
+          message: 'an over-long URL must be rejected, no tab created',
+        });
         assert.equal((await tabsInfo(page)).length, before, 'an over-long URL must be rejected, no tab created');
       });
     });
@@ -265,8 +276,13 @@ describe('new-window: window.open', () => {
         await frame.evaluate(() => {
           window.top.__yoroxyShell.openTab({ url: 'javascript:alert(1)', active: true, opener: window, source: 'script', userActivated: true });
         });
-        // Same reasoning as above: confirming a rejection produced no tab.
-        await sleep(300);
+        // Same reasoning as above: poll the count unchanged to confirm
+        // the rejection produced no tab.
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 300,
+          expected: before,
+          message: 'a javascript: URL must be rejected, no tab created',
+        });
         assert.equal((await tabsInfo(page)).length, before);
       });
     });

@@ -3,7 +3,7 @@
   "requirements": [
     {
       "id": "FR-TAB-05",
-      "description": "閉じた後の隣接タブ活性化",
+      "description": "Adjacent tab activation after closing a tab",
       "tests": [
         "T-09",
         "T-42"
@@ -11,7 +11,7 @@
     },
     {
       "id": "FR-TAB-07",
-      "description": "タブ上限30",
+      "description": "Tab limit of 30",
       "tests": [
         "T-10",
         "T-53",
@@ -21,7 +21,7 @@
     },
     {
       "id": "FR-TAB-09",
-      "description": "URL/タイトル同期のポーリング",
+      "description": "Polling for URL/title synchronization",
       "tests": [
         "T-56",
         "T-59"
@@ -29,7 +29,7 @@
     },
     {
       "id": "FR-TAB-10",
-      "description": "favicon取得",
+      "description": "Favicon retrieval",
       "tests": [
         "T-57",
         "T-58"
@@ -37,7 +37,7 @@
     },
     {
       "id": "FR-TAB-11",
-      "description": "favicon失敗時のフォールバック/スピナー",
+      "description": "Favicon fallback/spinner on failure",
       "tests": [
         "T-57",
         "T-58"
@@ -45,7 +45,7 @@
     },
     {
       "id": "FR-TAB-12",
-      "description": "ドラッグ&ドロップ並替え",
+      "description": "Drag-and-drop reordering",
       "tests": [
         "T-39",
         "T-40",
@@ -54,7 +54,7 @@
     },
     {
       "id": "FR-TAB-13",
-      "description": "右クリックメニュー",
+      "description": "Context menu",
       "tests": [
         "T-43",
         "T-44",
@@ -65,7 +65,7 @@
     },
     {
       "id": "FR-TAB-14",
-      "description": "ARIA・矢印キー操作",
+      "description": "ARIA and arrow-key operation",
       "tests": [
         "T-47",
         "T-48",
@@ -75,7 +75,7 @@
     },
     {
       "id": "FR-TAB-15",
-      "description": "タイトル/URLのtextContent描画（XSS耐性）",
+      "description": "Rendering title/URL with textContent (XSS resistance)",
       "tests": [
         "T-70",
         "T-71"
@@ -83,7 +83,7 @@
     },
     {
       "id": "FR-TAB-16",
-      "description": "ショートカット Alt+T/W/L/1-9",
+      "description": "Shortcuts Alt+T/W/L/1-9",
       "tests": [
         "T-51",
         "T-52"
@@ -91,7 +91,7 @@
     },
     {
       "id": "FR-URL-01",
-      "description": "表示は復元済み実URL",
+      "description": "Display shows the restored real URL",
       "tests": [
         "T-02",
         "T-61"
@@ -99,21 +99,21 @@
     },
     {
       "id": "FR-URL-02",
-      "description": "確定/Escapeでの編集破棄",
+      "description": "Edits are discarded on confirm/Escape",
       "tests": [
         "T-62"
       ]
     },
     {
       "id": "FR-URL-03",
-      "description": "同一URL再入力での再読込",
+      "description": "Reloading when the same URL is re-entered",
       "tests": [
         "T-60"
       ]
     },
     {
       "id": "FR-URL-06",
-      "description": "Reload⇄Stopトグル",
+      "description": "Reload/Stop toggle",
       "tests": [
         "T-06",
         "T-06b",
@@ -124,14 +124,14 @@
     },
     {
       "id": "FR-URL-08",
-      "description": "Alt+Enterで新規タブ",
+      "description": "Alt+Enter opens a new tab",
       "tests": [
         "T-64"
       ]
     },
     {
       "id": "URL-RULE-6",
-      "description": "対応外スキーム（data/file/blob/vbscript/view-source/chrome）",
+      "description": "Unsupported schemes (data/file/blob/vbscript/view-source/chrome)",
       "tests": [
         "T-04",
         "T-65"
@@ -139,7 +139,7 @@
     },
     {
       "id": "URL-RULE-8",
-      "description": "検索置換の安全性（split/join、複数%s）",
+      "description": "Search substitution safety (split/join, multiple %s)",
       "tests": [
         "T-03",
         "T-66",
@@ -148,7 +148,7 @@
     },
     {
       "id": "FR-SET-22",
-      "description": "エンジン名境界値",
+      "description": "Engine name boundary values",
       "tests": [
         "T-14",
         "T-15",
@@ -157,14 +157,14 @@
     },
     {
       "id": "FR-SET-42",
-      "description": "設定スキーマの欠落補完",
+      "description": "Filling in missing settings schema fields",
       "tests": [
         "T-69"
       ]
     },
     {
       "id": "FR-NEW-05",
-      "description": "window.open名前解決",
+      "description": "window.open name resolution",
       "tests": [
         "T-31",
         "T-72"
@@ -172,7 +172,7 @@
     },
     {
       "id": "FR-NEW-07",
-      "description": "window.openの戻り値",
+      "description": "window.open return value",
       "tests": [
         "T-22",
         "T-22b",
@@ -181,7 +181,7 @@
     },
     {
       "id": "BRIDGE-POSTMESSAGE",
-      "description": "ハンドル経由のpostMessage",
+      "description": "postMessage through the handle",
       "tests": [
         "T-73",
         "T-73b"
@@ -189,7 +189,7 @@
     },
     {
       "id": "BRIDGE-VALIDURL",
-      "description": "超長URL・不正スキームの拒否",
+      "description": "Rejection of overlong URLs and invalid schemes",
       "tests": [
         "T-74",
         "T-75"
@@ -197,21 +197,21 @@
     },
     {
       "id": "TABMANAGER-NAVTOKEN",
-      "description": "高速連続ナビゲーションのレース制御",
+      "description": "Race control for rapid consecutive navigation",
       "tests": [
         "T-76"
       ]
     },
     {
       "id": "SW-FAILURE",
-      "description": "SW登録失敗時のsw-failedページ遷移",
+      "description": "Navigation to the sw-failed page when SW registration fails",
       "tests": [
         "T-77"
       ]
     },
     {
       "id": "FR-EN-05",
-      "description": "日本語混入の継続的検知（動的文言含む）",
+      "description": "Continuous detection of Japanese text leaking in (including dynamic strings)",
       "tests": [
         "T-34",
         "T-78"
@@ -219,21 +219,21 @@
     },
     {
       "id": "I18N-CUSTOM-ENGINE",
-      "description": "絵文字・サロゲートペアを含む入力の往復",
+      "description": "Round-trip of input containing emoji and surrogate pairs",
       "tests": [
         "T-79"
       ]
     },
     {
       "id": "SECURITY-TOP-ISOLATION",
-      "description": "プロキシ先スクリプトからのシェル内部アクセス遮断",
+      "description": "Blocking shell-internal access from proxied scripts",
       "tests": [
         "T-80"
       ]
     },
     {
       "id": "VISUAL-REGRESSION",
-      "description": "レイアウト崩れの自動検知",
+      "description": "Automatic detection of layout breakage",
       "tests": [
         "V-01",
         "V-02",
@@ -245,7 +245,7 @@
     },
     {
       "id": "A11Y-SCAN",
-      "description": "axeによる自動アクセシビリティ検査",
+      "description": "Automated accessibility checks with axe",
       "tests": [
         "A-01",
         "A-01b",
@@ -255,35 +255,35 @@
     },
     {
       "id": "LAUNCHER-OPEN",
-      "description": "index.htmlが新しいタブにシェルを開く",
+      "description": "index.html opens the shell in a new tab",
       "tests": [
         "L-01"
       ]
     },
     {
       "id": "LAUNCHER-CLOAK",
-      "description": "元のタブが中立ページへ遷移する",
+      "description": "The original tab navigates to a neutral page",
       "tests": [
         "L-02"
       ]
     },
     {
       "id": "LAUNCHER-POPUP-BLOCKED",
-      "description": "ポップアップがブロックされた場合のページ内通知（alertなし）",
+      "description": "In-page notice when the popup is blocked (no alert)",
       "tests": [
         "L-03"
       ]
     },
     {
       "id": "LAUNCHER-SW",
-      "description": "ランチャー経由でService Workerが登録される",
+      "description": "Service Worker registration through the launcher",
       "tests": [
         "L-04"
       ]
     },
     {
-      "id": "SERVER-NO-LEGACY-ROUTE",
-      "description": "/proxy.htmlはルートではなく404",
+      "id": "SERVER-UNKNOWN-ROUTE-404",
+      "description": "/proxy.html is not a route and returns 404",
       "tests": [
         "S-01",
         "S-01b"
@@ -291,14 +291,14 @@
     },
     {
       "id": "SERVER-CWD-INDEPENDENT",
-      "description": "作業ディレクトリに依存せず静的ファイルを配信する",
+      "description": "Static files are served regardless of the working directory",
       "tests": [
         "S-03"
       ]
     },
     {
       "id": "SERVER-NETWORK-ERRORS",
-      "description": "切断系エラーの判定とステータス",
+      "description": "Classification and status of disconnect-type errors",
       "tests": [
         "N-01",
         "N-02",
@@ -309,7 +309,7 @@
     },
     {
       "id": "SECURITY-REACH-PATHS",
-      "description": "プロキシ先ページからシェルへの到達経路（13本中残余2本のみ）",
+      "description": "Reach paths from proxied pages to the shell (only 2 residual paths out of 13)",
       "tests": [
         "SEC-T1",
         "SEC-T1b"
@@ -317,14 +317,14 @@
     },
     {
       "id": "SECURITY-CSP",
-      "description": "シェルに到達されてもコードが実行できない（CSP）",
+      "description": "Code cannot run even if the shell is reached (CSP)",
       "tests": [
         "SEC-T2"
       ]
     },
     {
       "id": "SECURITY-HEADERS",
-      "description": "全HTMLにCSP・nosniff等。ランチャー注入シェルでもCSP有効",
+      "description": "CSP, nosniff, etc. on all HTML; CSP also applies to the launcher-injected shell",
       "tests": [
         "SEC-T7",
         "SEC-T7b"
@@ -332,7 +332,7 @@
     },
     {
       "id": "SECURITY-SRI",
-      "description": "全scriptにintegrity付与、改変で不実行",
+      "description": "integrity on all scripts; tampering prevents execution",
       "tests": [
         "SEC-T5",
         "SEC-T5b"
@@ -340,7 +340,7 @@
     },
     {
       "id": "SERVER-CREATE",
-      "description": "createServer: Wisp SSRFガード・/wisp/ upgradeのみ・listen/close",
+      "description": "createServer: Wisp SSRF guard, /wisp/ upgrade only, listen/close",
       "tests": [
         "SRV-T1",
         "SRV-T1b",
@@ -353,7 +353,7 @@
     },
     {
       "id": "SERVER-CONFIG",
-      "description": "PORT/TRUSTED_PROXYの検証とlocal引数（環境変数では有効化されない）",
+      "description": "PORT/TRUSTED_PROXY validation and the local argument (not enabled by environment variables)",
       "tests": [
         "SRV-T3",
         "SRV-T3b",
@@ -362,7 +362,7 @@
     },
     {
       "id": "SERVER-ROUTES",
-      "description": "404・ソース非公開・HTMLはCSP付きのみ",
+      "description": "404, sources not exposed, HTML only with CSP",
       "tests": [
         "SRV-T4",
         "SRV-T4b"
@@ -370,7 +370,7 @@
     },
     {
       "id": "SERVER-SHELL-ASSETS",
-      "description": "pages(html-transform/csp/page-registry): integrity/CSP生成とインライン検出",
+      "description": "pages (html-transform/csp/page-registry): integrity/CSP generation and inline detection",
       "tests": [
         "SRV-T6",
         "SRV-T6b",
@@ -379,7 +379,7 @@
     },
     {
       "id": "SECURITY-WISP-GUARD",
-      "description": "/wisp/ のレート制限・同時接続上限とOrigin検査",
+      "description": "/wisp/ rate limiting, simultaneous-connection cap, and Origin check",
       "tests": [
         "SEC-T6",
         "SEC-T6l",
@@ -397,7 +397,7 @@
     },
     {
       "id": "SECURITY-EXPOSURE",
-      "description": "公開面の縮小（Yoroxy非公開・ブリッジ最小・ハンドルにdocumentなし）",
+      "description": "Reduced exposed surface (no Yoroxy global exposed, minimal bridge, no document on handles)",
       "tests": [
         "SEC-T3",
         "SEC-T4",
@@ -406,7 +406,7 @@
     },
     {
       "id": "SECURITY-INTERNAL-MESSAGES",
-      "description": "内部ページ→シェルのpostMessage検証",
+      "description": "Validation of postMessage from internal pages to the shell",
       "tests": [
         "SEC-T11a",
         "SEC-T11b",
@@ -415,7 +415,7 @@
     },
     {
       "id": "SECURITY-FAVICON-LIMIT",
-      "description": "favicon 256KiB上限（Content-Length有無とも）",
+      "description": "Favicon 256 KiB limit (with and without Content-Length)",
       "tests": [
         "SEC-T8-ok-length",
         "SEC-T8-ok-chunked",
@@ -425,35 +425,35 @@
     },
     {
       "id": "TAB-TITLE-LIMIT",
-      "description": "タブタイトルを512文字で切る",
+      "description": "Tab titles are truncated at 512 characters",
       "tests": [
         "TAB-T2"
       ]
     },
     {
       "id": "SECURITY-ENGINE-TEMPLATE",
-      "description": "検索URLのホスト部の%sを拒否",
+      "description": "Reject %s in the host part of the search URL",
       "tests": [
         "SET-T3"
       ]
     },
     {
       "id": "SETTINGS-NAME-LIMIT",
-      "description": "検索エンジン名の上限40とmaxlengthの一致",
+      "description": "Search engine name limit of 40 matches maxlength",
       "tests": [
         "SET-T4"
       ]
     },
     {
       "id": "TAB-RECORD",
-      "description": "タブレコードの全フィールドを宣言（暗黙フィールドなし）",
+      "description": "All tab record fields are declared (no implicit fields)",
       "tests": [
         "TAB-T1"
       ]
     },
     {
       "id": "TEST-TRACEABILITY",
-      "description": "トレーサビリティはpass時のみ記録。launchBrowser/StrictCspの挙動差",
+      "description": "Traceability is recorded only on pass; launchBrowser/StrictCsp behavior differences",
       "tests": [
         "TST-T1",
         "TST-T2"
@@ -461,7 +461,7 @@
     },
     {
       "id": "STRUCTURE",
-      "description": "循環依存なし・削除済み機構の残存なし・boot-sealが最後",
+      "description": "No circular dependencies, no remnants of removed mechanisms, boot-seal last",
       "tests": [
         "STRUCT-T1",
         "STRUCT-T1b",
@@ -471,7 +471,7 @@
     },
     {
       "id": "SECURITY-UI-ISOLATION",
-      "description": "UI（sandbox iframe・opaque origin）へのスクリプト到達が全経路で不可",
+      "description": "No script reach path can access the UI (sandbox iframe, opaque origin)",
       "tests": [
         "SEC-T10",
         "SEC-T10b",
@@ -483,7 +483,7 @@
     },
     {
       "id": "LAUNCHER-NO-MANUAL-LINK",
-      "description": "ランチャーは /container.html を手動で開く導線を出さない（失敗時は再試行のみ）",
+      "description": "The launcher offers no way to open /container.html manually (retry only on failure)",
       "tests": [
         "L-03",
         "L-05"
@@ -491,7 +491,7 @@
     },
     {
       "id": "SHELL-SCROLL",
-      "description": "縦タブ・横タブでホイールスクロールが効く（トースト表示中・メニューを閉じた後も）",
+      "description": "Wheel scrolling works in vertical and horizontal tab layouts (while a toast is shown and after closing a menu)",
       "tests": [
         "SCR-T3",
         "SCR-T1-horizontal",
@@ -502,7 +502,7 @@
     },
     {
       "id": "TOAST-DISMISS",
-      "description": "トーストは×ボタン・Escで手動で消せる。ホバー中は消えない",
+      "description": "Toasts can be dismissed manually with the close button or Esc, and do not disappear while hovered",
       "tests": [
         "TOAST-T1",
         "TOAST-T1b"
@@ -510,7 +510,7 @@
     },
     {
       "id": "TOAST-BACKGROUND",
-      "description": "UIがページ領域に重ならない（切り抜きなし・透明背景・トーストはレイアウト内の帯）",
+      "description": "The UI does not overlap the page area (no clipping, transparent background, toast as an in-layout band)",
       "tests": [
         "TOAST-T2-horizontal",
         "TOAST-T2-vertical"
@@ -518,7 +518,7 @@
     },
     {
       "id": "SHELL-MODAL",
-      "description": "コンテキストメニュー/ドロワー表示中だけUIがページを覆う",
+      "description": "The UI covers the page only while a context menu/drawer is shown",
       "tests": [
         "MODAL-T1",
         "MODAL-T2"
@@ -526,7 +526,7 @@
     },
     {
       "id": "TAB-HISTORY",
-      "description": "戻る/進む（連打・ページのhistory.*・同一ドキュメント・リダイレクト・複製）",
+      "description": "Back/forward (rapid repeats, page history.*, same-document, redirects, duplication)",
       "tests": [
         "HIST-T1",
         "HIST-T2",
@@ -539,14 +539,14 @@
     },
     {
       "id": "NEWWINDOW-HANDLE-LOCATION",
-      "description": "window.open()のハンドルに対するw.locationがページのスクリプトで使える",
+      "description": "w.location on a window.open() handle is usable from page scripts",
       "tests": [
         "OPEN-T1"
       ]
     },
     {
       "id": "REFACTOR-STRUCTURE",
-      "description": "スクリプト読込順とディレクトリ依存規則",
+      "description": "Script load order and directory dependency rules",
       "tests": [
         "R-STR-01",
         "R-STR-02"
@@ -554,28 +554,28 @@
     },
     {
       "id": "REFACTOR-DOCS",
-      "description": "コード中の *.md 参照が実在する",
+      "description": "*.md references in code exist",
       "tests": [
         "R-DOC-01"
       ]
     },
     {
       "id": "REFACTOR-VENDOR",
-      "description": "同梱Scramjet/Wispがチェックサムと一致する",
+      "description": "Vendored Scramjet/Wisp match their checksums",
       "tests": [
         "R-SUP-01"
       ]
     },
     {
       "id": "REFACTOR-SSRF-DEFAULT",
-      "description": "本番入口はテスト専用スイッチを渡さず、既定でローカル宛を拒否する",
+      "description": "Production entry points pass no test-only switches and reject local destinations by default",
       "tests": [
         "R-SEC-04"
       ]
     },
     {
       "id": "REFACTOR-STATIC-ALLOWLIST",
-      "description": "静的配信は /assets と /scramjet のみ(allow-list、/sw.js含む)",
+      "description": "Static serving is limited to /assets and /scramjet (allow-list, including /sw.js)",
       "tests": [
         "R-SEC-01",
         "R-SEC-01b"
@@ -583,35 +583,35 @@
     },
     {
       "id": "REFACTOR-CSP-STYLE",
-      "description": "CSPに style 'unsafe-inline' がなく、ヘッダーとmetaが一致する",
+      "description": "CSP has no style 'unsafe-inline', and header and meta match",
       "tests": [
         "R-SEC-02"
       ]
     },
     {
       "id": "REFACTOR-ERROR-FORMAT",
-      "description": "ルーティング例外はJSONの500で応答する",
+      "description": "Routing exceptions are answered with a JSON 500",
       "tests": [
         "R-ERR-01"
       ]
     },
     {
       "id": "REFACTOR-LOG-SECRETS",
-      "description": "不正リクエストの生バイトをログに出さない",
+      "description": "Raw bytes of invalid requests are not logged",
       "tests": [
         "R-LOG-01"
       ]
     },
     {
       "id": "REFACTOR-CONFIG-VALIDATION",
-      "description": "PORT・TRUSTED_PROXY・HOSTの境界値検証",
+      "description": "Boundary-value validation of PORT, TRUSTED_PROXY, and HOST",
       "tests": [
         "R-VAL-01"
       ]
     },
     {
       "id": "REFACTOR-UNITS",
-      "description": "ブラウザ側の純ロジック(truncate/validators/tab-view/toast/engine id/tab-registry/tab-traversal)",
+      "description": "Browser-side pure logic (truncate/validators/tab-view/toast/engine id/tab-registry/tab-traversal)",
       "tests": [
         "R-UNIT-01",
         "R-UNIT-02",
@@ -628,35 +628,35 @@
     },
     {
       "id": "REFACTOR-HANDLE-ORIGIN",
-      "description": "window.openハンドルのpostMessageが注入シェルでも届く",
+      "description": "postMessage on a window.open handle is delivered even in the injected shell",
       "tests": [
         "R-INT-01"
       ]
     },
     {
       "id": "BRIDGE-HANDLE-FACADE",
-      "description": "window.openハンドルfacade（top/parent/self・realm漏洩なし）",
+      "description": "window.open handle facade (top/parent/self, no realm leakage)",
       "tests": [
         "NEW-T4"
       ]
     },
     {
       "id": "FR-COM-01",
-      "description": "Settings AboutのDiscordリンク",
+      "description": "Discord link in Settings About",
       "tests": [
         "T-38"
       ]
     },
     {
       "id": "FR-COM-02",
-      "description": "New TabフッターのDiscordリンク",
+      "description": "Discord link in the New Tab footer",
       "tests": [
         "T-37"
       ]
     },
     {
       "id": "FR-COM-04",
-      "description": "Discordリンクは実タブで開きシェルのタブ数は不変",
+      "description": "Discord links open in a real tab and the shell tab count is unchanged",
       "tests": [
         "T-37",
         "T-38"
@@ -664,28 +664,28 @@
     },
     {
       "id": "FR-INT-01",
-      "description": "起動時はNew Tab 1つ・アドレス欄空",
+      "description": "One New Tab at startup with an empty address bar",
       "tests": [
         "T-01"
       ]
     },
     {
       "id": "FR-INT-02",
-      "description": "歯車アイコンでSettingsを開く",
+      "description": "Opening Settings with the gear icon",
       "tests": [
         "T-11"
       ]
     },
     {
       "id": "FR-INT-03",
-      "description": "Settingsタブの再利用",
+      "description": "Reuse of the Settings tab",
       "tests": [
         "T-11"
       ]
     },
     {
       "id": "FR-NEW-02",
-      "description": "target=_blankのリンク/フォームは前景シェルタブで開く",
+      "description": "target=_blank links/forms open in a foreground shell tab",
       "tests": [
         "T-28",
         "T-29",
@@ -696,28 +696,28 @@
     },
     {
       "id": "FR-NEW-03",
-      "description": "動的生成リンクも捕捉",
+      "description": "Dynamically created links are also captured",
       "tests": [
         "T-30"
       ]
     },
     {
       "id": "FR-NEW-08",
-      "description": "programmatic form.submit()も新規タブ",
+      "description": "Programmatic form.submit() also opens a new tab",
       "tests": [
         "T-28"
       ]
     },
     {
       "id": "FR-NEW-20",
-      "description": "単独New Tabから?goto=でシェルへ引き渡し",
+      "description": "Handoff from a standalone New Tab to the shell via ?goto=",
       "tests": [
         "T-33"
       ]
     },
     {
       "id": "FR-NEW-21",
-      "description": "1ジェスチャ1タブ（ポップアップ抑制）",
+      "description": "One tab per gesture (popup suppression)",
       "tests": [
         "T-23",
         "T-24",
@@ -727,84 +727,84 @@
     },
     {
       "id": "FR-NEW-22",
-      "description": "ブロック時の復旧トースト",
+      "description": "Recovery toast when blocked",
       "tests": [
         "T-23"
       ]
     },
     {
       "id": "FR-NEW-23",
-      "description": "30タブ上限はスクリプト経由でも有効",
+      "description": "The 30-tab limit also applies through scripts",
       "tests": [
         "T-53"
       ]
     },
     {
       "id": "FR-SET-10",
-      "description": "縦レイアウト切替の即時反映",
+      "description": "Vertical layout switching takes effect immediately",
       "tests": [
         "T-12"
       ]
     },
     {
       "id": "FR-SET-21",
-      "description": "既定エンジン変更の反映",
+      "description": "Changing the default engine takes effect",
       "tests": [
         "T-13"
       ]
     },
     {
       "id": "FR-SET-23",
-      "description": "既定カスタムエンジン削除時のフォールバック",
+      "description": "Fallback when the default custom engine is deleted",
       "tests": [
         "T-16"
       ]
     },
     {
       "id": "FR-SET-30",
-      "description": "既定値リセット",
+      "description": "Reset to defaults",
       "tests": [
         "RESET-DEFAULTS"
       ]
     },
     {
       "id": "FR-SET-40",
-      "description": "設定のlocalStorage永続化",
+      "description": "Settings persist in localStorage",
       "tests": [
         "T-17"
       ]
     },
     {
       "id": "FR-SET-41",
-      "description": "storage例外時の警告とメモリ内適用",
+      "description": "Warning and in-memory application when storage throws",
       "tests": [
         "T-18"
       ]
     },
     {
       "id": "FR-SET-43",
-      "description": "レイアウト設定の他シェル同期",
+      "description": "Layout setting syncs to other shells",
       "tests": [
         "T-12"
       ]
     },
     {
       "id": "FR-TAB-02",
-      "description": "+で新規タブ追加・フォーカス",
+      "description": "The + button adds and focuses a new tab",
       "tests": [
         "T-07"
       ]
     },
     {
       "id": "FR-TAB-04",
-      "description": "背景タブの状態保持（再読込なし）",
+      "description": "Background tab state is kept (no reload)",
       "tests": [
         "T-08"
       ]
     },
     {
       "id": "FR-UI-04",
-      "description": "縦レイアウトの表示文言・同期",
+      "description": "Vertical layout labels and sync",
       "tests": [
         "T-12",
         "T-46b"
@@ -812,14 +812,14 @@
     },
     {
       "id": "FR-UI-05",
-      "description": "レイアウト切替でタブを再読込しない",
+      "description": "Layout switching does not reload tabs",
       "tests": [
         "T-12"
       ]
     },
     {
       "id": "FR-URL-05",
-      "description": "戻る/進むと履歴記録",
+      "description": "Back/forward and history recording",
       "tests": [
         "T-06",
         "T-06b",
@@ -847,7 +847,7 @@
     },
     {
       "id": "PROXY-FRAGMENT-NAV",
-      "description": "fragment付き遷移とBack・target=_blank+fragment",
+      "description": "Fragment navigation and Back; target=_blank with a fragment",
       "tests": [
         "NEW-T2",
         "NEW-T3"
@@ -855,7 +855,7 @@
     },
     {
       "id": "PROXY-LINK-INPUT",
-      "description": "右クリック/SVGリンク/rel=noopener",
+      "description": "Right-click/SVG links/rel=noopener",
       "tests": [
         "NEW-T6",
         "NEW-T7",
@@ -864,28 +864,28 @@
     },
     {
       "id": "PROXY-META-REFRESH-DELAYED",
-      "description": "遅延meta refreshのreplace遷移",
+      "description": "Delayed meta refresh replace navigation",
       "tests": [
         "NEW-T1"
       ]
     },
     {
       "id": "PROXY-NESTED-CLOSE",
-      "description": "入れ子iframeのwindow.closeでタブが閉じない",
+      "description": "window.close() in a nested iframe does not close the tab",
       "tests": [
         "NEW-T9"
       ]
     },
     {
       "id": "PROXY-WINDOW-OPEN-TARGETS",
-      "description": "window.openの_parent等の対象解決",
+      "description": "Resolution of window.open targets such as _parent",
       "tests": [
         "NEW-T5"
       ]
     },
     {
       "id": "SECURITY-CSP-PAGES",
-      "description": "全ページ（controller-host含む）のCSP/SRI。wasm許可はcontroller-hostのみ",
+      "description": "CSP/SRI on all pages (including controller-host); wasm allowed only on controller-host",
       "tests": [
         "SEC-T7",
         "SEC-T5"
@@ -893,14 +893,14 @@
     },
     {
       "id": "SECURITY-SSRF-ALLOWLIST",
-      "description": "SSRF許可リスト方式（unicastのみ許可）",
+      "description": "SSRF allow-list approach (only unicast allowed)",
       "tests": [
         "SEC-T6g"
       ]
     },
     {
       "id": "SECURITY-STREAM-LIMITS",
-      "description": "Wispストリーム上限（接続あたり総数256/ホスト32）",
+      "description": "Wisp stream limits (256 total per connection, 32 per host)",
       "tests": [
         "SEC-T6j",
         "SEC-T6k"
@@ -908,7 +908,7 @@
     },
     {
       "id": "SERVER-START-LOCAL",
-      "description": "start:local本体（loopbackバインド・ローカル宛到達・SIGTERM終了）とLOCAL環境変数の無効性",
+      "description": "start:local itself (loopback bind, local destinations reachable, SIGTERM shutdown) and the LOCAL environment variable having no effect",
       "tests": [
         "SRV-T7",
         "SRV-T7b"
@@ -916,7 +916,7 @@
     },
     {
       "id": "SERVER-WASM-DELIVERY",
-      "description": "scramjet.wasm配信（型・マジック・チェックサム・圧縮・.b64非配信）",
+      "description": "scramjet.wasm delivery (type, magic, checksum, compression, .b64 not served)",
       "tests": [
         "WASM-T1",
         "WASM-T2",
@@ -925,14 +925,14 @@
     },
     {
       "id": "SHELL-FRAME-POOL",
-      "description": "閉じたタブのframe再利用（frameが増え続けない）",
+      "description": "Reuse of closed tabs' frames (frames do not keep growing)",
       "tests": [
         "NEW-T11"
       ]
     },
     {
       "id": "TAB-HISTORY-PUSHSTATE",
-      "description": "pushState連続呼び出しの履歴",
+      "description": "History of consecutive pushState calls",
       "tests": [
         "NEW-T10"
       ]

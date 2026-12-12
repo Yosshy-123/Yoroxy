@@ -1,7 +1,8 @@
 /*
  * `npm run start:local` (scripts/start-local.mjs) itself, spawned as a
  * real process: it binds loopback only, proxied connections may reach
- * local addresses, and SIGTERM stops it. Local mode is an argument the
+ * local addresses, and SIGTERM stops it; the public entry point stops
+ * cleanly on SIGINT. Local mode is an argument the
  * entry point passes, so the public entry point stays in normal mode
  * even with LOCAL set in its environment.
  */
@@ -97,6 +98,32 @@ describe('server: start:local', () => {
     } finally {
       if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
       await new Promise((resolve) => target.close(resolve));
+    }
+  });
+
+  it('the public entry point stops cleanly on SIGINT', async () => {
+    // Bound to loopback only so the test itself stays local; the signal
+    // handling under test is the lifecycle both entry points install.
+    const { child, ready, output } = spawnEntry('index.js', { HOST: '127.0.0.1' });
+    try {
+      const port = await ready;
+      assert.equal(await httpStatus('127.0.0.1', port), 200, 'the server runs');
+
+      const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+      child.kill('SIGINT');
+      const { code, signal } = await Promise.race([
+        exited,
+        new Promise((resolve) => setTimeout(() => resolve({ code: 'timeout', signal: null }), 10000)),
+      ]);
+      assert.notEqual(code, 'timeout', `SIGINT stops the process; output:\n${output()}`);
+      // Exit code 0 with no signal: the lifecycle handler shut the
+      // server down. The default SIGINT disposition would report the
+      // signal itself and no code.
+      assert.equal(signal, null, 'the process exited itself, it was not killed by SIGINT');
+      assert.equal(code, 0, 'a clean shutdown exit code');
+      assert.equal(await httpStatus('127.0.0.1', port), null, 'the port is closed after SIGINT');
+    } finally {
+      if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
     }
   });
 

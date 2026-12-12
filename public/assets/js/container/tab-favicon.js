@@ -4,6 +4,11 @@
  * no third-party favicon service is ever contacted.
  *
  * `onChange(tab)` is called whenever tab.favicon changes.
+ *
+ * A fetch in flight belongs to the icon source it started for. Anything that
+ * makes that source stale - the tab leaving the web, a different icon, an
+ * icon that needs no fetch - aborts it and advances tab.faviconToken, so a
+ * late response can never overwrite the current icon.
  */
 (function (global) {
   'use strict';
@@ -12,6 +17,11 @@
   var C = Y.config;
 
   var RETRY_DELAY_MS = 1500;
+  var MAX_ATTEMPTS = 2; // per icon source: the first fetch and one retry
+
+  function ignore(promise) {
+    if (promise && typeof promise.catch === 'function') promise.catch(function () {});
+  }
 
   /*
    * The icon URL comes from the page and the response from its server, so
@@ -24,7 +34,7 @@
     var max = C.MAX_FAVICON_BYTES;
     var declared = parseInt(res.headers.get('content-length'), 10);
     if (declared > max) {
-      if (res.body) res.body.cancel();
+      if (res.body) ignore(res.body.cancel());
       return Promise.resolve(null);
     }
     if (!res.body) return Promise.resolve(null); // an empty response: no icon
@@ -36,7 +46,7 @@
         if (step.done) return new Blob(chunks, { type: res.headers.get('content-type') || '' });
         total += step.value.length;
         if (total > max) {
-          reader.cancel();
+          ignore(reader.cancel());
           return null;
         }
         chunks.push(step.value);
@@ -47,9 +57,40 @@
   }
 
   function setFavicon(tab, src, onChange) {
-    if (tab.favicon === src) return;
+    if (tab.closed || tab.favicon === src) return;
     tab.favicon = src;
     onChange(tab);
+  }
+
+  /* Aborts any fetch in flight and makes its result stale. */
+  function invalidate(tab) {
+    tab.faviconToken = (tab.faviconToken || 0) + 1;
+    if (tab.faviconAbort) {
+      try { tab.faviconAbort.abort(); } catch (err) { /* ignore */ }
+      tab.faviconAbort = null;
+    }
+  }
+
+  function clearRetry(tab) {
+    if (tab.faviconRetryTimer != null) {
+      clearTimeout(tab.faviconRetryTimer);
+      tab.faviconRetryTimer = null;
+    }
+  }
+
+  /* One pending retry at most, however often it is asked for. */
+  function scheduleRetry(tab, onChange) {
+    clearRetry(tab);
+    tab.faviconRetryTimer = setTimeout(function () {
+      tab.faviconRetryTimer = null;
+      if (!tab.closed) updateFavicon(tab, onChange);
+    }, RETRY_DELAY_MS);
+  }
+
+  /* The tab is gone or no longer shows a web page: nothing may land later. */
+  function cancelFavicon(tab) {
+    clearRetry(tab);
+    invalidate(tab);
   }
 
   /*
@@ -67,8 +108,12 @@
   }
 
   function updateFavicon(tab, onChange) {
-    if (tab.closed) return;
+    if (tab.closed) {
+      cancelFavicon(tab);
+      return;
+    }
     if (tab.kind !== 'web') {
+      cancelFavicon(tab);
       tab.faviconSource = null;
       setFavicon(tab, null, onChange);
       return;
@@ -78,6 +123,7 @@
       win = tab.iframe.contentWindow;
       doc = win.document;
     } catch (err) {
+      invalidate(tab); // the frame moved on; its icon fetch is stale
       return;
     }
     var iconUrl = null;
@@ -86,25 +132,62 @@
       if (link && link.href) iconUrl = link.href;
     } catch (err) { /* ignore */ }
     if (!iconUrl) {
-      try { iconUrl = new URL('/favicon.ico', tab.url).href; } catch (err) { return; }
+      try { iconUrl = new URL('/favicon.ico', tab.url).href; } catch (err) {
+        invalidate(tab);
+        tab.faviconSource = null;
+        setFavicon(tab, null, onChange);
+        return;
+      }
     }
+    /* The source already current: its fetch is in flight, or its result -
+     * including a definite "no icon" - is showing. Nothing to redo. */
     if (iconUrl === tab.faviconSource) return;
-    tab.faviconSource = iconUrl;
 
     if (/^data:image\//i.test(iconUrl)) {
+      invalidate(tab);
+      /* An oversized data: URL is not kept as the source: it would pin the
+       * whole string on the tab. The retry re-checks its length instead. */
+      tab.faviconSource = iconUrl.length <= C.MAX_FAVICON_BYTES ? iconUrl : null;
       setFavicon(tab, iconUrl.length <= C.MAX_FAVICON_BYTES ? iconUrl : null, onChange);
       return;
     }
-    if (!/^https?:/i.test(iconUrl) || typeof win.fetch !== 'function') {
+    if (!/^https?:/i.test(iconUrl) || iconUrl.length > C.MAX_BRIDGE_URL ||
+        typeof win.fetch !== 'function') {
+      invalidate(tab);
+      tab.faviconSource = null;
       setFavicon(tab, null, onChange);
       return;
     }
-    var token = ++tab.faviconToken;
-    win.fetch(iconUrl).then(function (res) {
+    tab.faviconSource = iconUrl;
+    if (tab.faviconAttemptSource !== iconUrl) {
+      tab.faviconAttemptSource = iconUrl;
+      tab.faviconAttempts = 0;
+    }
+    tab.faviconAttempts = (tab.faviconAttempts || 0) + 1;
+
+    invalidate(tab); // abort the previous source's fetch, if any
+    var token = tab.faviconToken;
+    var controller = null;
+    try {
+      var AbortCtor = win.AbortController || global.AbortController;
+      if (AbortCtor) controller = new AbortCtor();
+    } catch (err) { /* fetch without a signal; the token still guards */ }
+    tab.faviconAbort = controller;
+
+    var fetched;
+    try {
+      fetched = controller ? win.fetch(iconUrl, { signal: controller.signal }) : win.fetch(iconUrl);
+    } catch (err) {
+      /* A signal from another realm can be refused; the token guard alone
+       * still keeps a stale response from landing. */
+      try { fetched = win.fetch(iconUrl); } catch (err2) { fetched = Promise.reject(err2); }
+    }
+    Promise.resolve(fetched).then(function (res) {
       if (!res.ok) throw new Error('favicon ' + res.status);
       return readLimited(res);
     }).then(function (blob) {
       if (tab.closed || token !== tab.faviconToken) return;
+      if (tab.faviconAbort === controller) tab.faviconAbort = null;
       if (!blob) { setFavicon(tab, null, onChange); return; }
       var type = (blob.type || '').toLowerCase();
       var ok = blob.size > 0 && (type.indexOf('image/') === 0 || type === '' || type === 'application/octet-stream');
@@ -117,7 +200,14 @@
       });
     }).catch(function () {
       if (tab.closed || token !== tab.faviconToken) return;
+      if (tab.faviconAbort === controller) tab.faviconAbort = null;
       setFavicon(tab, null, onChange);
+      /* A failed fetch is not a definite "no icon": forget the source so
+       * the retry fetches again instead of matching it and returning, and
+       * make sure a retry is pending even if the scheduled one already ran
+       * while this fetch was in flight. Bounded by MAX_ATTEMPTS. */
+      if (tab.faviconSource === iconUrl) tab.faviconSource = null;
+      if (tab.faviconAttempts < MAX_ATTEMPTS) scheduleRetry(tab, onChange);
     });
   }
 
@@ -127,11 +217,10 @@
    * so the first lookup can miss it. Do not "deduplicate" the second call.
    */
   function updateFaviconWithRetry(tab, onChange) {
+    if (tab.closed) return;
     updateFavicon(tab, onChange);
-    setTimeout(function () {
-      if (!tab.closed) updateFavicon(tab, onChange);
-    }, RETRY_DELAY_MS);
+    if (!tab.closed) scheduleRetry(tab, onChange);
   }
 
-  Y.tabFavicon = { updateFaviconWithRetry: updateFaviconWithRetry };
+  Y.tabFavicon = { updateFaviconWithRetry: updateFaviconWithRetry, cancelFavicon: cancelFavicon };
 })(window);

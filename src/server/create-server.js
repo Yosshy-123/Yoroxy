@@ -14,7 +14,8 @@
  *                  loopback / private addresses and there is no rate
  *                  limit. The caller binds the listen address.
  *   testOnly       switches that exist for the test suite and must never be
- *                  set by the real entry point (index.js):
+ *                  set by the real entry points (index.js and
+ *                  scripts/start-local.mjs, through start.js):
  *     allowLocalTargets  true: proxied connections may reach loopback /
  *                        private addresses for everyone. Off, only the
  *                        person on this machine may (see

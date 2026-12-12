@@ -7,6 +7,10 @@
  * A toast goes away when it expires (it waits while the pointer or the focus is
  * on it), when its close button is pressed, on Escape while it has the focus,
  * when its action button is pressed, or when a newer toast pushes it out.
+ * The #toasts host is the live region; a toast itself carries no live role,
+ * so each message is announced once. A toast never takes focus on its own;
+ * if it goes away while it has the focus, focus returns to the element that
+ * had it when the toast appeared.
  *
  *   Y.ui.toast({ message, actionLabel?, onAction?, onClose?, timeout? }) -> { dismiss, element } | null
  *
@@ -26,7 +30,7 @@
     if (!host) return null;
     var el = document.createElement('div');
     el.className = 'toast';
-    el.setAttribute('role', 'status');
+    var returnFocus = document.activeElement;
 
     var text = document.createElement('span');
     text.className = 'toast-text';
@@ -62,7 +66,11 @@
       if (closed) return;
       closed = true;
       stopTimer();
+      var hadFocus = el.contains(document.activeElement);
       if (el.parentNode) el.parentNode.removeChild(el);
+      if (hadFocus && returnFocus && returnFocus !== document.body && returnFocus.isConnected) {
+        try { returnFocus.focus(); } catch (err) { /* ignore */ }
+      }
       if (opts.onClose) opts.onClose();
     }
 
@@ -90,6 +98,7 @@
     el.addEventListener('keydown', function (ev) {
       if (ev.key === 'Escape') {
         ev.preventDefault();
+        ev.stopPropagation();
         dismiss();
       }
     });

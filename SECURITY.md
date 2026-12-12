@@ -6,7 +6,7 @@ Yoroxy's threat model and defenses. There are three adversaries: arbitrary proxi
 
 - The UI (`shell-ui.html`) runs in a `sandbox="allow-scripts"` iframe (no `allow-same-origin`) with an opaque origin. No same-origin page can touch the UI's DOM, and the UI cannot touch theirs. Communication is `postMessage` only: both ends check the sender window and origin, accept only messages matching the allow-listed types, fields, types, and length limits, and hand handlers a copy rebuilt from the validated fields. Anything else is silently dropped.
 - Messages from internal pages (new tab, error, settings) are checked on four points: origin, the sender being the tab's top frame, that tab currently showing that internal page, and message shape.
-- Every proxied page is served from this app's origin, so the browser cannot tell sites apart. Delivery of a `window.open` handle's `postMessage` is decided by the shell and happens only when the receiving document can be positively identified in place (fail-closed). At most 8 trusted origins per tab.
+- Every proxied page is served from this app's origin, so the browser cannot tell sites apart. Delivery of a `window.open` handle's `postMessage` is decided by the shell and happens only when the receiving document can be positively identified (fail-closed). At most 8 trusted origins per tab.
 
 ## Keeping proxied pages out of the shell
 
@@ -44,7 +44,7 @@ Every HTML page the server serves carries a CSP (both as an HTTP header and a `<
 - `'wasm-unsafe-eval'` and `connect-src 'self' data:` are granted to the controller-host page only. `worker-src 'self'` goes only to pages that register the service worker; everywhere else it is `'none'`. `frame-src 'self'` goes only to the launcher and the container.
 - The UI page has `default-src 'none'` and no network, frames, or forms.
 - `frame-ancestors` is `'self'` for the UI and internal pages and `'none'` for the launcher and container (clickjacking protection for the shell). `X-Frame-Options` is sent alongside.
-- Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a minimized `Permissions-Policy` (camera, microphone, geolocation, payment, and the like are denied). No CORS headers are sent.
+- Pages and static files are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a minimized `Permissions-Policy` (camera, microphone, geolocation, payment, and the like are denied). No CORS headers are sent.
 - Static serving is an allow-list of exactly two directories, `/assets` and `/scramjet`. Dotfiles and the base64-encoded wasm source (`.b64`) are not served. HTML cannot live in the static directories; putting it there fails startup.
 
 ## Wisp gateway
@@ -58,14 +58,14 @@ Connection admission:
 
 Destination restrictions (SSRF guard):
 
-- Destination IPs are judged by allow-list. Globally routable unicast is allowed for everyone; loopback / unspecified only for connections with loopback permission, and private / uniqueLocal / linkLocal / carrierGradeNat only for connections with private permission. Reserved, multicast, broadcast, 6to4, Teredo, NAT64/SIIT-embedded, every other range, and unparseable addresses are denied for everyone. IPv4-mapped IPv6 is unwrapped before judging.
+- Destination IPs are checked against an allow-list. Globally routable unicast is allowed for everyone; loopback / unspecified only for connections with loopback permission, and private / uniqueLocal / linkLocal / carrierGradeNat only for connections with private permission. Reserved, multicast, broadcast, 6to4, Teredo, NAT64/SIIT-embedded, every other range, and unparseable addresses are denied for everyone. IPv4-mapped IPv6 is unwrapped before judging.
 - All DNS answers are fetched, filtered through the allow-list, and connected to directly by IP (no re-resolution by hostname, so answers cannot be swapped).
 - UDP streams are disabled. Destination ports 25 and 587 are denied.
 - Streams are capped at 256 per connection and 32 per host. WebSocket frames are at most 1 MiB and permessage-deflate is disabled. Send buffers and receive queues are capped in bytes, so a slow client cannot make the server use unbounded memory. TCP connects have a 10-second deadline, and clients that do not answer pings are disconnected.
 
 The local-destination exception is decided per connection. Loopback / private destinations are allowed for a connection when either of these holds:
 
-- The server was started in local mode (`npm run start:local`). Local mode is an argument the entry point passes, not an environment variable, so it cannot be enabled by a stray variable in a deployment environment. This applies to every connection, and rate limiting is also disabled. Listening is restricted to loopback addresses; specifying anything else refuses startup.
+- The server was started in local mode (`npm run start:local`). This applies to every connection, and rate limiting is also disabled. Listening is restricted to loopback addresses; specifying anything else refuses startup.
 - The client is the person on this machine: the source address is loopback, the Host is a loopback name, there are no forwarding headers, and `TRUSTED_PROXY` is unset. Visitors arriving through a reverse proxy do not meet this condition.
 
 ## TLS and logging
@@ -76,4 +76,4 @@ The local-destination exception is decided per connection. Loopback / private de
 
 ## Test-only switches
 
-The `testOnly` options of `createServer` (`allowLocalTargets`, `disableRateLimit`, `rateLimit`, `exposeTestHooks`) exist for tests only and cannot be set from the production entry point `index.js`. They are not reachable from environment variables either.
+The `testOnly` options of `createServer` (`allowLocalTargets`, `disableRateLimit`, `rateLimit`, `exposeTestHooks`) exist for tests only. The production entry points (`index.js` and `scripts/start-local.mjs`) call `startServer`, which does not accept or pass `testOnly`, and the options cannot be set from environment variables either.

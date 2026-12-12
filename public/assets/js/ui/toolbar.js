@@ -13,12 +13,15 @@
   /*
    * els: { back, forward, reload, home, settings, tabs, form, input, tabCount, main }
    * handlers: { onBack, onForward, onReload, onStop, onHome, onSettings,
-   *             onTabsToggle, onSubmit(text, { newTab }) }
+   *             onTabsToggle, onSubmit(text, { newTab }), maxLength? }
+   * onSubmit may return false to reject the text (for example when it is too
+   * long); the typed text and the editing state are then kept.
    */
   function createToolbar(els, handlers) {
     var currentUrl = '';
     var editing = false;
     var loading = false;
+    var maxLength = handlers.maxLength || 0;
 
     var reloadIcon = els.reload.querySelector('[data-icon]');
 
@@ -33,23 +36,49 @@
     els.tabs.addEventListener('click', function () { handlers.onTabsToggle(); });
 
     /* --- address bar --- */
+    var downX = null;
     els.input.addEventListener('focus', function () {
       els.input.select();
     });
-    /* keep the select-all from focus when the focusing click is released */
+    /* Keep the select-all from focus when the focusing click is released,
+     * unless the pointer moved enough to be a drag selection of part of
+     * the text, which the user then keeps. */
     els.input.addEventListener('mouseup', function (ev) {
       if (els.input.getAttribute('data-just-focused') === '1') {
-        ev.preventDefault();
         els.input.removeAttribute('data-just-focused');
+        if (downX === null || Math.abs(ev.clientX - downX) <= 4) ev.preventDefault();
       }
+      downX = null;
     });
-    els.input.addEventListener('mousedown', function () {
+    els.input.addEventListener('mousedown', function (ev) {
+      downX = ev.clientX;
       if (document.activeElement !== els.input) els.input.setAttribute('data-just-focused', '1');
     });
 
-    els.input.addEventListener('input', function () { editing = true; });
+    function markValidity() {
+      if (maxLength && els.input.value.length > maxLength) {
+        els.input.setAttribute('aria-invalid', 'true');
+      } else {
+        els.input.removeAttribute('aria-invalid');
+      }
+    }
+
+    els.input.addEventListener('input', function () {
+      editing = true;
+      markValidity();
+    });
+
+    function submit(newTab) {
+      var accepted = handlers.onSubmit(els.input.value, { newTab: newTab });
+      editing = accepted === false;
+      markValidity();
+    }
 
     els.input.addEventListener('keydown', function (ev) {
+      /* Keys that confirm or cancel an IME composition belong to the
+       * composition: Enter must not navigate and Escape must not revert
+       * while text is being composed. */
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         revert();
@@ -61,13 +90,13 @@
          * would otherwise silently do nothing. Plain Enter is handled here
          * too, for one consistent code path. */
         ev.preventDefault();
-        var newTab = ev.altKey;
-        editing = false;
-        handlers.onSubmit(els.input.value, { newTab: newTab });
+        submit(ev.altKey);
       }
     });
 
     els.input.addEventListener('blur', function () {
+      els.input.removeAttribute('data-just-focused');
+      downX = null;
       if (editing) revert();
     });
 
@@ -77,21 +106,36 @@
      * available on this path, so it's always treated as a plain Enter. */
     els.form.addEventListener('submit', function (ev) {
       ev.preventDefault();
-      var text = els.input.value;
-      editing = false;
-      handlers.onSubmit(text, { newTab: false });
+      submit(false);
     });
 
     function revert() {
       editing = false;
-      els.input.value = currentUrl;
+      setValue(currentUrl);
+    }
+
+    /* Write a value without losing the selection: a full selection stays a
+     * full selection, any other range is kept, clamped to the new length. */
+    function setValue(value) {
+      if (els.input.value === value) return;
+      var focused = document.activeElement === els.input;
+      var start = focused ? els.input.selectionStart : null;
+      var end = focused ? els.input.selectionEnd : null;
+      var all = start === 0 && end === els.input.value.length && end > 0;
+      els.input.value = value;
+      markValidity();
+      if (!focused || start === null) return;
+      try {
+        if (all) els.input.select();
+        else els.input.setSelectionRange(Math.min(start, value.length), Math.min(end, value.length));
+      } catch (err) { /* ignore */ }
     }
 
     /* --- state setters --- */
     function setUrl(url, force) {
       currentUrl = url || '';
       if (force) editing = false;
-      if (!editing && els.input.value !== currentUrl) els.input.value = currentUrl;
+      if (!editing) setValue(currentUrl);
     }
 
     function setNav(state) {
@@ -116,6 +160,10 @@
     function setTabCount(n) {
       var text = String(n);
       if (els.tabCount.textContent !== text) els.tabCount.textContent = text;
+      /* The badge itself is decorative; the count is part of the button's
+       * name so it is announced with the control. */
+      var label = 'Tabs, ' + n + (n === 1 ? ' tab open' : ' tabs open');
+      if (els.tabs.getAttribute('aria-label') !== label) els.tabs.setAttribute('aria-label', label);
     }
 
     function focusAddress() {

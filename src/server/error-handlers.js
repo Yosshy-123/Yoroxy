@@ -5,6 +5,8 @@
  * and never logged. Anything else is a bug and is logged.
  */
 import { isIgnorableNetworkError, statusForIgnorableError } from './network-errors.js';
+import { warnLimited, errorLimited } from './log-limit.js';
+import { securityHeaderLines } from './security-headers.js';
 
 /** Express: 404 for anything no route handled. */
 export function notFound(_req, res) {
@@ -20,7 +22,7 @@ export function expressErrorHandler(err, _req, res, _next) {
   if (res.headersSent) {
     // A partial response cannot be replaced by an error body; cutting the
     // connection is the only honest signal left.
-    if (!isIgnorableNetworkError(err)) console.error('Express error:', err);
+    if (!isIgnorableNetworkError(err)) errorLimited('express', 'Express error:', err);
     res.destroy();
     return;
   }
@@ -28,17 +30,17 @@ export function expressErrorHandler(err, _req, res, _next) {
     const status = statusForIgnorableError(err);
     return res.status(status).json({ error: status === 504 ? 'timeout' : 'client closed request' });
   }
-  console.error('Express error:', err);
+  errorLimited('express', 'Express error:', err);
   res.status(500).json({ error: 'internal error' });
 }
 
 /** Per-request stream errors (a request/response whose peer went away). */
 export function watchStreams(req, res) {
   req.on('error', (err) => {
-    if (!isIgnorableNetworkError(err)) console.warn('Request stream error:', err);
+    if (!isIgnorableNetworkError(err)) warnLimited('request-stream', 'Request stream error:', err);
   });
   res.on('error', (err) => {
-    if (!isIgnorableNetworkError(err)) console.warn('Response stream error:', err);
+    if (!isIgnorableNetworkError(err)) warnLimited('response-stream', 'Response stream error:', err);
   });
 }
 
@@ -49,7 +51,7 @@ export function handleRoutingError(err, res) {
     return;
   }
 
-  console.error('Request routing error:', err);
+  errorLimited('routing', 'Request routing error:', err);
 
   if (!res.headersSent) {
     res.statusCode = 500;
@@ -62,7 +64,7 @@ export function handleRoutingError(err, res) {
 
 /** Last-resort handler for an error thrown while routing an upgrade. */
 export function handleUpgradeError(err, socket) {
-  if (!isIgnorableNetworkError(err)) console.error('Upgrade routing error:', err);
+  if (!isIgnorableNetworkError(err)) errorLimited('upgrade-routing', 'Upgrade routing error:', err);
   socket.destroy();
 }
 
@@ -76,17 +78,21 @@ export function installServerErrorHandlers(server) {
 
     // Not the error object: for a malformed request Node attaches the raw
     // bytes it received (`rawPacket`), which can hold cookies or credentials.
-    console.warn('clientError:', err.code || err.name, err.message);
+    // Rate-limited: a client can produce these at line rate.
+    warnLimited('client-error', 'clientError:', err.code || err.name, err.message);
 
     if (socket.writable && !socket.destroyed) {
-      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      const headers = securityHeaderLines().join('\r\n');
+      socket.end(`HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n${headers}\r\n\r\n`);
+      // A peer that never reads must not hold the socket open.
+      setTimeout(() => socket.destroy(), 1000).unref();
     } else {
       socket.destroy();
     }
   });
 
   server.on('error', (err) => {
-    // Before a successful listen the caller owns the failure (index.js
+    // Before a successful listen the caller owns the failure (start.js
     // treats it as fatal); afterwards an error is logged and the server
     // carries on.
     if (server.listening) console.error('HTTP server error:', err);

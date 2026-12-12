@@ -14,9 +14,9 @@ import {
   waitForTabCount,
   waitForTabTitle,
   loadFixturePath,
-  sleep,
   withShellTest,
 } from '../support/shell.mjs';
+import { assertStable } from '../support/stable.mjs';
 
 describe('new-window: links', () => {
   it('T-19: target=_blank opens a real link in a foreground shell tab, right after the opener', async () => {
@@ -122,9 +122,14 @@ describe('new-window: links', () => {
         assert.equal((await tabsInfo(page)).length, 1);
 
         // Confirming "no tab" for an unhandled scheme has no positive DOM
-        // condition to wait on.
+        // condition to wait on, so poll the tab count: it must stay at 1
+        // for the whole window in which a tab would have appeared.
         await frame.click('#mailto').catch(() => {});
-        await sleep(300);
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 300,
+          expected: 1,
+          message: 'a mailto link must not open a tab',
+        });
         assert.equal((await tabsInfo(page)).length, 1);
       });
     });
@@ -162,8 +167,12 @@ describe('new-window: links', () => {
         frame = await activeFrame(page);
         await frame.click('#named'); // same name -> reuse, not a 3rd tab
         // Confirming the count *stays* at 2 (no 3rd tab) has no positive
-        // condition to wait on.
-        await sleep(400);
+        // condition to wait on, so poll it unchanged over the window.
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 400,
+          expected: 2,
+          message: 'a named target must reuse its tab, not open another',
+        });
         let tabs = await tabsInfo(page);
         assert.equal(tabs.length, 2);
         assert.ok(tabs[1].active);

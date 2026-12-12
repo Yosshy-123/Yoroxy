@@ -5,12 +5,13 @@
  * `refillPerSecond`. take(key) spends one token and returns true, or
  * returns false when the bucket is empty. Buckets that have been idle long
  * enough to be full again are dropped by a timer that does not keep the
- * process alive.
+ * process alive. Time is monotonic (performance.now): a wall-clock step
+ * must not refill every bucket at once or freeze them.
  */
 export function createRateLimiter({
   capacity,
   refillPerSecond,
-  now = Date.now,
+  now = () => performance.now(),
   sweepIntervalMs = 60_000,
   maxClients = 50_000,
 }) {

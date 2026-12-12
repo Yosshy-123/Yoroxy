@@ -4,6 +4,7 @@
  *
  *   var traversal = Y.tabTraversal.create({ navigate, refresh, emitUpdate });
  *   traversal.traverse(tab, delta)  -> false when there is no such entry
+ *   traversal.cancel(tab)           -> give up a step still waiting to settle
  *   Y.tabTraversal.describeUrl(url) -> navigation descriptor that reopens a
  *                                      URL as shown in the address bar
  *
@@ -18,6 +19,11 @@
  * hash link) is first tried through the browser's own history, so the page
  * keeps its state; if that does not take (see nativeTraverse), or the step
  * leaves the document, the entry's URL is loaded.
+ *
+ * Each step carries the tab's traversal generation (tab.traversalToken). A
+ * newer step, a navigation, Stop or a close advances it, and a waiting
+ * step's timer or refusal then does nothing: it must not clear the newer
+ * step's native-traversal mark or load its own entry over the newer state.
  */
 (function (global) {
   'use strict';
@@ -38,7 +44,7 @@
    * pushState are traversable: in the launcher's about:blank window they are
    * not), `fallback` loads the entry's URL instead.
    */
-  function nativeTraverse(tab, step, fallback, markNativeTraverse, clearNativeTraverse) {
+  function nativeTraverse(tab, step, fallback, markNativeTraverse, clearNativeTraverse, generation) {
     var win = Y.tabRegistry.frameWindow(tab);
     if (!win) return false;
     var nav = null;
@@ -48,11 +54,14 @@
     if (!useNav && !useGo) return false;
 
     var settled = false;
+    function current() {
+      return generation === tab.traversalToken;
+    }
     function clearMark() {
       if (clearNativeTraverse) clearNativeTraverse(tab);
     }
     function runFallback() {
-      if (settled) return;
+      if (settled || !current()) return;
       settled = true;
       clearMark();
       fallback();
@@ -75,6 +84,7 @@
       return false;
     }
     setTimeout(function () {
+      if (!current()) return; // superseded: the mark, if any, is not this step's
       /* The wait is over either way: a mark nobody consumed must not let a
        * later, page-started traversal slip through natively. */
       clearMark();
@@ -84,24 +94,34 @@
   }
 
   function create(deps) {
+    function cancel(tab) {
+      if (!tab) return;
+      tab.traversalToken = (tab.traversalToken || 0) + 1;
+      if (tab.history) tab.history.cancelTraversal();
+      if (deps.clearNativeTraverse) deps.clearNativeTraverse(tab);
+    }
+
     function traverse(tab, delta) {
-      if (tab.closed) return false;
+      if (!tab || tab.closed) return false;
       var step = tab.history.beginTraversal(delta);
       if (!step) return false;
       var desc = describeUrl(step.url);
       if (desc.kind === 'none') {
-        tab.history.cancelTraversal();
+        cancel(tab);
         return false;
       }
+      var generation = tab.traversalToken = (tab.traversalToken || 0) + 1;
       function load() {
-        if (tab.closed) return;
+        if (tab.closed || generation !== tab.traversalToken) return;
         // A native step may have landed without an event the shell saw yet
         // (no Navigation API in proxied documents); check before loading.
         if (deps.settle) deps.settle(tab, step.url);
         if (tab.history.pendingIndex() !== step.index) return; // settled or superseded
+        if (deps.clearNativeTraverse) deps.clearNativeTraverse(tab);
         deps.navigate(tab, desc);
       }
-      if (step.sameDocument && nativeTraverse(tab, step, load, deps.markNativeTraverse, deps.clearNativeTraverse)) {
+      if (step.sameDocument &&
+          nativeTraverse(tab, step, load, deps.markNativeTraverse, deps.clearNativeTraverse, generation)) {
         deps.refresh(tab);
         deps.emitUpdate(tab);
         return true;
@@ -110,7 +130,7 @@
       return true;
     }
 
-    return { traverse: traverse };
+    return { traverse: traverse, cancel: cancel };
   }
 
   Y.tabTraversal = { create: create, describeUrl: describeUrl };

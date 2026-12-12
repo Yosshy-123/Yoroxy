@@ -49,18 +49,53 @@
     var shell = boot.shell || null;
     var framePrefix = boot.framePrefix || '';
     var tabTop = boot.tabTop || o;
-    var nativeSetAttr = boot.nativeSetAttribute || null;
-    var nativeGetAttr = boot.nativeGetAttribute || null;
+    var nativeSetAttr = boot.nativeSetAttribute
+      ? function (el, name, value) { return callHost(boot.nativeSetAttribute, null, [el, name, value]); }
+      : null;
+    var nativeGetAttr = boot.nativeGetAttribute
+      ? function (el, name) { return callHost(boot.nativeGetAttribute, null, [el, name]); }
+      : null;
     // Scramjet rewrites .location / .parent accesses in this source too
     // (computed ones included), so the real accesses arrive via boot.
-    var getLocation = boot.getLocation;
-    var getParent = boot.getParent;
-    var nativeAssign = boot.nativeAssign;
+    var getLocation = function (obj) { return callHost(boot.getLocation, null, [obj]); };
+    var getParent = function (obj) { return callHost(boot.getParent, null, [obj]); };
+    var nativeAssign = boot.nativeAssign
+      ? function (w, url) { return callHost(boot.nativeAssign, null, [w, url]); }
+      : null;
+    var bootSetHash = boot.setHash
+      ? function (w, hash) { return callHost(boot.setHash, null, [w, hash]); }
+      : null;
     var nativeSetTimeout = o.setTimeout;
     var getAttr = o.Element.prototype.getAttribute;
     var setAttr = o.Element.prototype.setAttribute;
     var removeAttr = o.Element.prototype.removeAttribute;
     var hasAttr = o.Element.prototype.hasAttribute;
+
+    /* Calls into the shell / host realm: an exception there must reach
+     * the page as a page-realm Error, never as a foreign-realm object
+     * whose constructor leads back to the shell. */
+    function pageError(err) {
+      var message = 'The operation failed.';
+      try {
+        if (err && typeof err.message === 'string' && err.message) message = err.message;
+      } catch (ignore) { /* keep the generic message */ }
+      var out = new o.Error(message);
+      try {
+        if (err && typeof err.name === 'string' && err.name) out.name = err.name;
+      } catch (ignore) { /* ignore */ }
+      return out;
+    }
+    function callHost(fn, thisArg, args) {
+      try {
+        return fn.apply(thisArg, args);
+      } catch (err) {
+        throw pageError(err);
+      }
+    }
+    function callShell(method, args) {
+      return callHost(shell[method], shell, args);
+    }
+
 
     /* ---- hardening: descriptor routes to the shell -------------------- */
     (function harden() {
@@ -85,15 +120,8 @@
       function safeDescriptor(target, k) {
         return { configurable: true, enumerable: true, get: function () { return safeValue(target, k); }, set: undefined };
       }
-      // top/parent are unforgeable and cannot be redefined; Scramjet's JS
-      // rewriting masks them in page scripts. frameElement is masked by
-      // Scramjet too, but define it anyway where the browser allows.
-      try {
-        Object.defineProperty(o, 'frameElement', {
-          configurable: true, enumerable: true,
-          get: function () { return null; }
-        });
-      } catch (err) { /* ignore */ }
+      // top/parent/frameElement are masked by Scramjet's JS rewriting in
+      // page scripts; the descriptor routes below cover the rest.
       try {
         var R = o.Reflect;
         var reflectGet = R.get;
@@ -122,6 +150,11 @@
             for (var name in all) {
               if (hasOwn.call(all, name)) copy[name] = all[name];
             }
+            if (typeof Object.getOwnPropertySymbols === 'function') {
+              Object.getOwnPropertySymbols(all).forEach(function (sym) {
+                copy[sym] = all[sym];
+              });
+            }
             for (var key in GUARDED) {
               if (hasOwn.call(copy, key)) copy[key] = safeDescriptor(target, key);
             }
@@ -149,7 +182,7 @@
     }
 
     /* ---- user-activation bookkeeping (pop-up blocking) ----------------- */
-    var gesture = { count: 0, used: -1 };
+    var gesture = { count: 0, used: 0 }; // activation from before this document does not count
     ['pointerdown', 'keydown'].forEach(function (type) {
       o.addEventListener(type, function (ev) {
         if (ev.isTrusted) gesture.count++;
@@ -221,7 +254,9 @@
 
     function elementTarget(el, attr) {
       var t = getAttr.call(el, attr);
-      if ((t === null || t === '') && attr === 'target') {
+      /* An empty target/formtarget is _self; only an absent one falls
+       * back to <base target>. */
+      if (t === null && attr === 'target') {
         var b = o.document.querySelector('base[target]');
         if (b) t = getAttr.call(b, 'target');
       }
@@ -239,7 +274,9 @@
         case 'top':
           if (isTabTop()) return 'self';
           return isOpaque() ? 'blocked' : 'top';
-        case 'parent': return isTabTop() ? 'self' : 'parent';
+        case 'parent':
+          if (isTabTop()) return 'self';
+          return isOpaque() ? 'blocked' : 'parent';
       }
       return 'self';
     }
@@ -263,9 +300,15 @@
       var old = had ? getAttr.call(el, attr) : null;
       var done = false;
       setAttr.call(el, attr, '_self');
-      function restore() {
+      function restore(force) {
         if (done) return;
         done = true;
+        /* Only undo our own change: if the page set the attribute in the
+         * meantime, its value stands. `force` is for values we set
+         * ourselves after neutralizing (a POST frame name). */
+        try {
+          if (!force && getAttr.call(el, attr) !== '_self') return;
+        } catch (err) { return; }
         if (had) setAttr.call(el, attr, old);
         else removeAttr.call(el, attr);
       }
@@ -281,7 +324,7 @@
       try {
         /* The shell navigates the new tab itself, so no Referer from this
          * page is sent; that is what noreferrer asks for. */
-        return shell.openTab({
+        return callShell('openTab', [{
           url: url,
           active: active,
           name: flags.noopener ? null : (name || null),
@@ -290,7 +333,7 @@
           noreferrer: !!flags.noreferrer,
           userActivated: userActivated,
           source: source
-        });
+        }]);
       } catch (err) {
         navigateWindow(o, url);
         return null;
@@ -338,12 +381,16 @@
 
     function linkHref(el) {
       if (hasAttr.call(el, 'href')) return getAttr.call(el, 'href');
-      if (el.namespaceURI === 'http://www.w3.org/2000/svg') {
+      if (el.namespaceURI === 'http://www.w3.org/2000/svg' ||
+          el.namespaceURI === 'http://www.w3.org/1998/Math/MathML') {
         return el.getAttributeNS ? el.getAttributeNS(XLINK, 'href') : null;
       }
       return null;
     }
 
+    /* A link inside a closed shadow tree is not on the composed path
+     * seen from outside it, so it cannot be planned here and its click
+     * proceeds natively. Open shadow trees are on the path. */
     function findLink(path) {
       for (var i = 0; i < path.length; i++) {
         var n = path[i];
@@ -351,7 +398,8 @@
         var tag = n.localName;
         var html = n.namespaceURI === 'http://www.w3.org/1999/xhtml';
         var svg = n.namespaceURI === 'http://www.w3.org/2000/svg';
-        if (((tag === 'a' || tag === 'area') && html || tag === 'a' && svg) &&
+        var mathml = n.namespaceURI === 'http://www.w3.org/1998/Math/MathML';
+        if (((tag === 'a' || tag === 'area') && html || tag === 'a' && (svg || mathml)) &&
             linkHref(n) !== null) return n;
       }
       return null;
@@ -381,19 +429,50 @@
       return null;
     }
 
-    function planLink(ev, isAux) {
+    var BLOCKED_HREF = /^\s*(data:|blob:|about:)/i;
+
+    /* ping targets are notified when the navigation is handled here,
+     * since the browser's own ping only fires with its default action. */
+    function sendPings(link) {
+      var ping = getAttr.call(link, 'ping');
+      if (!ping) return;
+      ping.split(/\s+/).forEach(function (raw) {
+        var url = raw && toAbsolute(raw);
+        if (!url) return;
+        try {
+          if (o.navigator && typeof o.navigator.sendBeacon === 'function') {
+            o.navigator.sendBeacon(url);
+          }
+        } catch (err) { /* ignore */ }
+      });
+    }
+
+    function planLink(ev, isAux, path) {
       /* Only the middle button is a link activation; right click and the
        * back / forward buttons must not produce a plan. */
       if (isAux && ev.button !== 1) return null;
-      var link = findLink(typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target]);
-      if (!link || hasAttr.call(link, 'download')) return null;
+      var link = findLink(path || (typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target]));
+      if (!link) return null;
       var rawHref = linkHref(link) || '';
+      /* data: / blob: / about: documents are not proxied pages; letting
+       * the native click run would put an unpatched document in the tab. */
+      if (BLOCKED_HREF.test(rawHref)) {
+        return { holder: link, attr: 'target', mode: 'blocked', url: null, source: 'link' };
+      }
       if (NON_HTTP_HREF.test(rawHref)) return null;
-      /* An HTML anchor's href property is resolved (and reported as the
-       * real URL); an SVG anchor's is an SVGAnimatedString, so use the
-       * attribute there. */
-      var url = toAbsolute(typeof link.href === 'string' ? link.href : rawHref);
+      /* Resolve the attribute against the real base: the href property
+       * is not hooked inside shadow trees. An absolute http(s) attribute
+       * is already the real URL. */
+      var url = toAbsolute(/^https?:\/\//i.test(rawHref.trim()) ? rawHref.trim() : rawHref);
       if (!url) return null;
+      /* download only takes effect same-origin (or blob:/data:, handled
+       * above); cross-origin it is ignored and the click navigates. */
+      if (hasAttr.call(link, 'download') && !modifierMode(ev, isAux)) {
+        var cur0 = currentRealUrl();
+        try {
+          if (cur0 && new URL(url).origin === cur0.origin) return null;
+        } catch (err) { /* ignore */ }
+      }
       var flags = relFlags(link);
       // A fragment-only change is a same-document navigation. It is handled
       // here because the native click would reload the proxied document.
@@ -405,7 +484,7 @@
             !modifierMode(ev, isAux)) {
           var t0 = parseTarget(elementTarget(link, 'target'));
           if (t0.kind === 'self') {
-            return { immediate: false, holder: link, attr: 'target', mode: 'fragment', hash: next.hash, url: url, source: ev.isTrusted ? 'link' : 'script' };
+            return { holder: link, attr: 'target', mode: 'fragment', hash: next.hash, url: url, source: ev.isTrusted ? 'link' : 'script' };
           }
         }
       } catch (err) { /* ignore */ }
@@ -413,7 +492,8 @@
       var mode = modifierMode(ev, isAux);
       if (mode) {
         return {
-          immediate: true,
+          holder: link,
+          attr: 'target',
           mode: !shell ? 'self' : (isOpaque() ? 'blocked' : mode),
           url: url,
           noopener: flags.noopener,
@@ -424,7 +504,6 @@
       var t = parseTarget(elementTarget(link, 'target'));
       if (t.kind === 'self') return null;
       return {
-        immediate: false,
         holder: link,
         attr: 'target',
         mode: resolveMode(t, flags.noopener),
@@ -436,49 +515,70 @@
       };
     }
 
-    function onLinkCapture(ev) {
-      if (ev.defaultPrevented) return;
-      var plan;
-      try {
-        plan = planLink(ev, ev.type === 'auxclick');
-      } catch (err) {
-        return;
-      }
-      if (!plan) return;
-      if (plan.immediate) {
-        ev.preventDefault();
-        runPlan(plan);
-        return;
-      }
-      plan.restore = neutralize(plan.holder, plan.attr);
-      pending.set(ev, plan);
-    }
-
-    // Runs after the page's own handlers, so a page that cancels the click
-    // itself is respected.
-    function onLinkBubble(ev) {
+    /* The capture plan only neutralizes the target so the browser cannot
+     * open a real window; the decision is re-planned at bubble time from
+     * the element as the page's handlers left it. If a handler stops
+     * propagation the bubble listener never runs, so a timer settles the
+     * plan the same way (the default action would otherwise navigate
+     * this frame under the neutralized target). */
+    function settleLink(ev) {
       var plan = pending.get(ev);
       if (!plan) return;
       pending.delete(ev);
-      if (ev.defaultPrevented) {
-        plan.restore();
+      /* Restore first so the re-plan reads the target as the page left
+       * it, not the neutralized _self. */
+      plan.restore();
+      var fresh = null;
+      try {
+        /* The path captured with the plan: by the time the timer settles
+         * an event whose propagation was stopped, composedPath() is empty. */
+        fresh = planLink(ev, ev.type === 'auxclick', plan.path);
+      } catch (err) { /* ignore */ }
+      if (!fresh) return; // the page changed the link into a plain one
+      if (fresh.mode === 'self') {
+        if (fresh.url) navigateWindow(o, fresh.url);
         return;
       }
-      if (plan.mode === 'self') return; // default action navigates this frame
       ev.preventDefault();
-      if (plan.mode === 'blocked') { plan.restore(); return; }
-      plan.restore();
-      if (plan.mode === 'fragment') {
-        try { if (boot.setHash) boot.setHash(o, plan.hash); } catch (err) { /* ignore */ }
+      if (fresh.mode === 'blocked') return;
+      sendPings(fresh.holder);
+      if (fresh.mode === 'fragment') {
+        try { if (bootSetHash) bootSetHash(o, fresh.hash); } catch (err) { /* ignore */ }
         try {
-          var id = decodeURIComponent(plan.hash.slice(1));
+          var id = decodeURIComponent(fresh.hash.slice(1));
           var el = o.document.getElementById(id) ||
             o.document.querySelector('[name="' + id.replace(/"/g, '') + '"]');
           if (el) el.scrollIntoView();
         } catch (err) { /* ignore */ }
         return;
       }
-      runPlan(plan);
+      runPlan(fresh);
+    }
+
+    function onLinkCapture(ev) {
+      if (ev.defaultPrevented) return;
+      var plan;
+      var path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
+      try {
+        plan = planLink(ev, ev.type === 'auxclick', path);
+      } catch (err) {
+        return;
+      }
+      if (!plan) return;
+      plan.path = path;
+      /* The native default action must not run under the neutralized
+       * target if propagation is stopped before the bubble phase; the
+       * settle step performs the navigation itself. */
+      ev.preventDefault();
+      plan.restore = neutralize(plan.holder, plan.attr);
+      pending.set(ev, plan);
+      nativeSetTimeout.call(o, function () { settleLink(ev); }, 0);
+    }
+
+    // Runs after the page's own handlers, so a page that cancels the click
+    // itself is respected.
+    function onLinkBubble(ev) {
+      settleLink(ev);
     }
 
     /* ---- forms ---------------------------------------------------------- */
@@ -496,8 +596,21 @@
       /* method=dialog closes the dialog; it never navigates. */
       if (method === 'dialog') return null;
       var t = parseTarget(elementTarget(holder, attr));
-      if (t.kind === 'self') return null;
       var flags = relFlags(form);
+      /* A data: / blob: / about: action would put an unpatched document
+       * in the tab; block it whatever the target. */
+      var rawAction = submitter && hasAttr.call(submitter, 'formaction')
+        ? getAttr.call(submitter, 'formaction')
+        : getAttr.call(form, 'action');
+      if (rawAction && BLOCKED_HREF.test(rawAction)) {
+        return {
+          form: form, submitter: submitter || null, holder: holder, attr: attr,
+          mode: 'blocked', name: null, method: method,
+          noopener: flags.noopener, noreferrer: flags.noreferrer,
+          source: trusted ? 'link' : 'script'
+        };
+      }
+      if (t.kind === 'self') return null;
       return {
         form: form,
         submitter: submitter || null,
@@ -511,6 +624,22 @@
         source: trusted ? 'link' : 'script'
       };
     }
+
+    var imageCoords = new WeakMap();
+    o.addEventListener('click', function (ev) {
+      var path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
+      for (var i = 0; i < path.length; i++) {
+        var n = path[i];
+        if (n && n.localName === 'input' &&
+            String(getAttr.call(n, 'type') || '').toLowerCase() === 'image') {
+          var rect = n.getBoundingClientRect();
+          imageCoords.set(n, {
+            x: Math.max(0, Math.round(ev.clientX - rect.left)),
+            y: Math.max(0, Math.round(ev.clientY - rect.top))
+          });
+        }
+      }
+    }, true);
 
     function buildGetUrl(form, submitter) {
       var raw = submitter && hasAttr.call(submitter, 'formaction')
@@ -527,6 +656,16 @@
       fd.forEach(function (value, key) {
         params.append(key, typeof value === 'string' ? value : value.name);
       });
+      /* An image submitter contributes name.x / name.y (or x / y). */
+      if (submitter && submitter.localName === 'input' &&
+          String(getAttr.call(submitter, 'type') || '').toLowerCase() === 'image') {
+        var coords = imageCoords.get(submitter) || { x: 0, y: 0 };
+        var base = getAttr.call(submitter, 'name');
+        var xKey = base ? base + '.x' : 'x';
+        var yKey = base ? base + '.y' : 'y';
+        if (!params.has(xKey)) params.append(xKey, String(coords.x));
+        if (!params.has(yKey)) params.append(yKey, String(coords.y));
+      }
       u.search = params.toString();
       return toAbsolute(u.href);
     }
@@ -544,7 +683,11 @@
       if (plan.method !== 'post') {
         var url = null;
         try { url = buildGetUrl(plan.form, plan.submitter); } catch (err) { /* ignore */ }
-        if (!url) return 'native';
+        if (!url) {
+          if (ev) ev.preventDefault();
+          plan.restore();
+          return 'handled';
+        }
         if (ev) ev.preventDefault();
         plan.restore();
         plan.url = url;
@@ -557,10 +700,19 @@
       // frame prefix, so the request is owned by the receiving tab.
       var frameName = null;
       var targetPrefix = null;
-      if (plan.mode === 'top') {
-        frameName = tabTop.name;
-      } else if (plan.mode === 'parent') {
-        frameName = getParent(o).name;
+      var tempNameWindow = null;
+      var tempNameOld = null;
+      if (plan.mode === 'top' || plan.mode === 'parent') {
+        var destWindow = plan.mode === 'top' ? tabTop : getParent(o);
+        frameName = destWindow.name;
+        if (!frameName) {
+          /* Give the destination frame a temporary name to submit into,
+           * restored once the submission has been taken. */
+          tempNameWindow = destWindow;
+          tempNameOld = destWindow.name || '';
+          frameName = 'yoroxy-form-' + Math.random().toString(36).slice(2, 10);
+          try { destWindow.name = frameName; } catch (err) { frameName = null; }
+        }
       } else if (plan.mode === 'named') {
         var found = findFrameByName(plan.name);
         if (found && found.name) frameName = found.name;
@@ -568,14 +720,14 @@
       if (!frameName && (plan.mode === 'fg' || plan.mode === 'named')) {
         var prep = null;
         try {
-          prep = shell.prepareFormTarget({
+          prep = callShell('prepareFormTarget', [{
             opener: o,
             name: plan.mode === 'named' ? plan.name : null,
             noopener: plan.noopener,
             noreferrer: plan.noreferrer,
             source: plan.source,
-            userActivated: claimActivation()
-          });
+            userActivated: plan.source === 'script' ? claimActivation() : true
+          }]);
         } catch (err) { /* ignore */ }
         if (prep && prep.frameName) {
           /* Without the receiving tab's frame prefix the POST would be
@@ -591,6 +743,9 @@
         }
       }
       if (!frameName) {
+        if (tempNameWindow) {
+          try { tempNameWindow.name = tempNameOld; } catch (err) { /* ignore */ }
+        }
         if (o.console) o.console.warn('[Yoroxy] Could not open a new tab for a POST form; submitting in the current frame.');
         return 'native';
       }
@@ -606,8 +761,21 @@
           var proxiedAction = targetPrefix + encodeURIComponent(au.href) + ahash;
           // The hooked setAttribute would rewrite the proxied path again as
           // a path on the target origin; set it natively.
+          var hadAction = hasAttr.call(plan.form, 'action');
+          var oldAction = hadAction ? getAttr.call(plan.form, 'action') : null;
           if (nativeSetAttr) nativeSetAttr(plan.form, 'action', proxiedAction);
           else setAttr.call(plan.form, 'action', proxiedAction);
+          nativeSetTimeout.call(o, function () {
+            try {
+              if (getAttr.call(plan.form, 'action') !== proxiedAction) return;
+              if (hadAction) {
+                if (nativeSetAttr) nativeSetAttr(plan.form, 'action', oldAction);
+                else setAttr.call(plan.form, 'action', oldAction);
+              } else {
+                removeAttr.call(plan.form, 'action');
+              }
+            } catch (err) { /* ignore */ }
+          }, 0);
         }
       }
       if (plan.noreferrer && !relFlags(plan.form).noreferrer) {
@@ -619,22 +787,63 @@
         }, 0);
       }
       setAttr.call(plan.holder, plan.attr, frameName);
+      nativeSetTimeout.call(o, function () {
+        plan.restore(true);
+        if (tempNameWindow) {
+          try {
+            if (tempNameWindow.name === frameName) tempNameWindow.name = tempNameOld;
+          } catch (err) { /* ignore */ }
+        }
+      }, 0);
       return 'native';
+    }
+
+    /* The form and submitter as the event path sees them, so a form in
+     * a shadow tree is found even though ev.target is retargeted to the
+     * host. A closed shadow tree hides its form from the path; such a
+     * submission cannot be planned and proceeds natively. */
+    function submitParts(ev) {
+      var path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
+      var form = null;
+      var submitter = ev.submitter || null;
+      for (var i = 0; i < path.length; i++) {
+        var n = path[i];
+        if (!n || n.nodeType !== 1) continue;
+        if (!submitter && (n.localName === 'button' || n.localName === 'input')) {
+          var type = String(getAttr.call(n, 'type') || '').toLowerCase();
+          if (type === 'submit' || type === 'image' || (n.localName === 'button' && !type)) {
+            submitter = n;
+          }
+        }
+        if (n.localName === 'form') { form = n; break; }
+      }
+      if (!form && ev.target && ev.target.localName === 'form') form = ev.target;
+      return { form: form, submitter: submitter };
     }
 
     function onSubmitCapture(ev) {
       if (ev.defaultPrevented) return;
-      var form = ev.target;
-      if (!form || form.localName !== 'form') return;
+      var parts = submitParts(ev);
+      if (!parts.form) return;
       var plan;
       try {
-        plan = planForm(form, ev.submitter, ev.isTrusted);
+        plan = planForm(parts.form, parts.submitter, ev.isTrusted);
       } catch (err) {
         return;
       }
       if (!plan) return;
       plan.restore = neutralize(plan.holder, plan.attr);
       pending.set(ev, plan);
+      /* If a handler stops propagation, the bubble listener never runs
+       * and the native submission proceeds in this frame under the
+       * neutralized target; the timer then only restores the attribute. */
+      nativeSetTimeout.call(o, function () {
+        var left = pending.get(ev);
+        if (left) {
+          pending.delete(ev);
+          left.restore();
+        }
+      }, 0);
     }
 
     function onSubmitBubble(ev) {
@@ -645,7 +854,29 @@
         plan.restore();
         return;
       }
-      handleFormPlan(plan, ev);
+      /* Re-plan from the form as the page's handlers left it, with the
+       * neutralized target restored first so it reads the real one. */
+      plan.restore();
+      var parts = submitParts(ev);
+      var fresh = null;
+      try {
+        fresh = parts.form ? planForm(parts.form, parts.submitter, ev.isTrusted) : null;
+      } catch (err) { /* ignore */ }
+      if (!fresh) {
+        /* A plain submission proceeds natively; one whose target would
+         * still open a real window does not. */
+        try {
+          var holder = parts.submitter && hasAttr.call(parts.submitter, 'formtarget')
+            ? parts.submitter : parts.form;
+          var attr = holder === parts.submitter ? 'formtarget' : 'target';
+          if (holder && parseTarget(elementTarget(holder, attr)).kind !== 'self') {
+            ev.preventDefault();
+          }
+        } catch (err) { /* ignore */ }
+        return;
+      }
+      fresh.restore = neutralize(fresh.holder, fresh.attr);
+      handleFormPlan(fresh, ev);
     }
 
     var nativeFormSubmit = o.HTMLFormElement.prototype.submit;
@@ -682,16 +913,47 @@
       return w === o ? o.document.baseURI : 'about:blank';
     }
 
+    /* Whether this document may read another context's URL: same site
+     * origin as this document, or about:blank. Cross-origin reads throw,
+     * as they do for a real cross-origin Window. */
+    function canReadUrl(url) {
+      if (!url || url === 'about:blank') return true;
+      if (isOpaque()) return false;
+      try {
+        var cur = currentRealUrl();
+        return !!cur && new URL(url).origin === cur.origin;
+      } catch (err) {
+        return false;
+      }
+    }
+    function securityError() {
+      try {
+        return new o.DOMException('Blocked a frame with origin from accessing a cross-origin frame.', 'SecurityError');
+      } catch (err) {
+        var e = new o.Error('Blocked a frame with origin from accessing a cross-origin frame.');
+        e.name = 'SecurityError';
+        return e;
+      }
+    }
+
     /* A page-realm Location facade. `read` gives the current real URL,
      * `assign` / `replace` navigate, `reload` reloads, `setHash` sets the
-     * fragment of the same document. */
-    function makeLocation(read, assign, replace, reload, setHash) {
+     * fragment of the same document. Reading the URL is gated by
+     * `canRead` (cross-origin reads throw); navigating is not. */
+    function makeLocation(read, assign, replace, reload, setHash, canRead) {
       var loc = {};
+      function readChecked() {
+        if (canRead && !canRead()) throw securityError();
+        return read();
+      }
       function parsed() {
-        try { return new URL(read()); } catch (err) { return null; }
+        try { return new URL(readChecked()); } catch (err) {
+          if (err && err.name === 'SecurityError') throw err;
+          return null;
+        }
       }
       Object.defineProperty(loc, 'href', {
-        get: function () { return read(); },
+        get: readChecked,
         set: function (value) { assign(value); },
         enumerable: true
       });
@@ -710,8 +972,8 @@
       loc.assign = function (value) { assign(value); };
       loc.replace = function (value) { replace(value); };
       loc.reload = function () { reload(); };
-      loc.toString = function () { return read(); };
-      loc.valueOf = function () { return read(); };
+      loc.toString = function () { return readChecked(); };
+      loc.valueOf = function () { return readChecked(); };
       return loc;
     }
 
@@ -743,14 +1005,32 @@
       if (existing) return existing;
       var facade = {};
       function assign(value) {
+        if (String(value).toLowerCase() === 'about:blank') {
+          try { nativeAssign(w, 'about:blank'); } catch (err) { /* ignore */ }
+          return;
+        }
         var abs = toAbsolute(value);
-        if (abs) navigateWindow(w, abs);
+        if (!abs) return;
+        try {
+          var cur = new URL(realUrlOf(w));
+          var next = new URL(abs);
+          if (next.hash && cur.origin === next.origin &&
+              cur.pathname === next.pathname && cur.search === next.search) {
+            if (bootSetHash) bootSetHash(w, next.hash);
+            return;
+          }
+        } catch (err) { /* ignore */ }
+        navigateWindow(w, abs);
       }
       function replace(value) {
+        if (String(value).toLowerCase() === 'about:blank') {
+          assign(value);
+          return;
+        }
         var abs = toAbsolute(value);
         if (!abs) return;
         if (w === tabTop && shell && typeof shell.replaceNext === 'function') {
-          try { shell.replaceNext(w); } catch (err) { /* ignore */ }
+          try { callShell('replaceNext', [w]); } catch (err) { /* ignore */ }
         }
         navigateWindow(w, abs);
       }
@@ -762,8 +1042,9 @@
           try { var l = getLocation(w); l.reload(); } catch (err) { /* ignore */ }
         },
         function (hash) {
-          try { if (boot.setHash) boot.setHash(w, hash); } catch (err) { /* ignore */ }
-        }
+          try { if (bootSetHash) bootSetHash(w, hash); } catch (err) { /* ignore */ }
+        },
+        function () { return canReadUrl(realUrlOf(w)); }
       );
       defineFacade(facade, loc, assign,
         function () { try { return !!w.closed; } catch (err) { return true; } },
@@ -783,15 +1064,40 @@
       Object.defineProperty(facade, 'length', {
         get: function () { try { return w.frames.length; } catch (err) { return 0; } }
       });
+      Object.defineProperty(facade, 'frames', { get: function () { return facade; } });
       facade.focus = function () { try { w.focus(); } catch (err) { /* ignore */ } };
       facade.blur = function () { try { w.blur(); } catch (err) { /* ignore */ } };
       facade.close = function () {
         if (w === tabTop && shell) {
-          try { shell.closeTabOf(w); } catch (err) { /* ignore */ }
+          try { callShell('closeTabOf', [w]); } catch (err) { /* ignore */ }
         }
       };
       facade.postMessage = function (message, targetOrigin, transfer) {
-        try { w.postMessage(message, targetOrigin, transfer); } catch (err) { /* ignore */ }
+        /* The frame's document lives on this app's origin, so a
+         * targetOrigin naming the site origin is translated to it; one
+         * naming any other site is dropped, as a browser would drop it. */
+        var target = targetOrigin;
+        if (target && typeof target === 'object') {
+          if (transfer === undefined) transfer = target.transfer;
+          target = target.targetOrigin;
+        }
+        if (target !== undefined && typeof target !== 'string') {
+          throw pageError(new o.TypeError('targetOrigin must be a string'));
+        }
+        if (target && target !== '*') {
+          var real = realUrlOf(w);
+          var want = null;
+          try {
+            want = target === '/'
+              ? (currentRealUrl() && currentRealUrl().origin)
+              : new URL(target).origin;
+          } catch (err) { /* ignore */ }
+          var actual = null;
+          try { actual = real === 'about:blank' ? null : new URL(real).origin; } catch (err) { /* ignore */ }
+          if (!want || want !== actual) return;
+          try { target = getLocation(o).origin; } catch (err) { return; }
+        }
+        try { w.postMessage(message, target, transfer); } catch (err) { throw pageError(err); }
       };
       wrappedWindows.set(w, facade);
       return facade;
@@ -806,39 +1112,65 @@
       if (existing) return existing;
       var facade = {};
       function shellLocation() { return getLocation(handle); }
+      function shellHref() {
+        var loc = shellLocation();
+        return callHost(function () { return loc.href; }, null, []);
+      }
       function assign(value) {
+        if (String(value).toLowerCase() === 'about:blank') {
+          var blank = shellLocation();
+          callHost(blank.assign, blank, ['about:blank']);
+          return;
+        }
         var abs = toAbsolute(value);
-        if (abs) shellLocation().assign(abs);
+        if (abs) {
+          var loc = shellLocation();
+          callHost(loc.assign, loc, [abs]);
+        }
       }
       function replace(value) {
+        if (String(value).toLowerCase() === 'about:blank') {
+          var blank = shellLocation();
+          callHost(blank.replace, blank, ['about:blank']);
+          return;
+        }
         var abs = toAbsolute(value);
-        if (abs) shellLocation().replace(abs);
+        if (abs) {
+          var loc = shellLocation();
+          callHost(loc.replace, loc, [abs]);
+        }
       }
       var loc = makeLocation(
-        function () { return shellLocation().href; },
+        shellHref,
         assign,
         replace,
-        function () { shellLocation().reload(); },
+        function () {
+          var loc = shellLocation();
+          callHost(loc.reload, loc, []);
+        },
         function (hash) {
-          var cur = shellLocation().href;
+          var cur = shellHref();
           if (cur && cur !== 'about:blank') {
             var u = new URL(cur);
             u.hash = hash.charAt(0) === '#' ? hash : '#' + hash;
-            shellLocation().assign(u.href);
+            assign(u.href);
           }
-        }
+        },
+        function () { return canReadUrl(shellHref()); }
       );
       defineFacade(facade, loc, assign,
-        function () { return !!handle.closed; },
-        { get: function () { return handle.name || ''; } });
-      ['top', 'parent'].forEach(function (key) {
+        function () { return !!callHost(function () { return handle.closed; }, null, []); },
+        { get: function () { return callHost(function () { return handle.name; }, null, []) || ''; },
+          set: function (value) { callHost(function () { handle.name = String(value); }, null, []); } });
+      ['top', 'parent', 'frames'].forEach(function (key) {
         Object.defineProperty(facade, key, { get: function () { return facade; } });
       });
-      facade.focus = function () { handle.focus(); };
-      facade.blur = function () { handle.blur(); };
-      facade.close = function () { handle.close(); };
+      Object.defineProperty(facade, 'length', { get: function () { return 0; } });
+      facade.focus = function () { callHost(handle.focus, handle, []); };
+      facade.blur = function () { callHost(handle.blur, handle, []); };
+      facade.close = function () { callHost(handle.close, handle, []); };
       facade.postMessage = function (message, targetOrigin, transfer) {
-        handle.postMessage(message, targetOrigin, transfer);
+        callHost(handle.postMessage, handle, [message, targetOrigin, transfer]);
       };
       wrappedHandles.set(handle, facade);
       return facade;
@@ -877,7 +1209,7 @@
         var w = t.kind === 'top' ? tabTop
           : t.kind === 'parent' ? (isTabTop() ? o : getParent(o))
           : o;
-        if (t.kind === 'top' && !isTabTop() && isOpaque()) return null;
+        if (t.kind !== 'self' && !isTabTop() && isOpaque()) return null;
         if (!isBlank) navigateWindow(w, abs);
         return wrapWindow(w);
       }
@@ -904,7 +1236,7 @@
         /* Only the tab's top document may close the tab; a nested frame
          * closing itself does nothing. */
         if (shell && isTabTop()) {
-          try { shell.closeTabOf(o); } catch (err) { /* ignore */ }
+          try { callShell('closeTabOf', [o]); } catch (err) { /* ignore */ }
         }
         return undefined;
       }
@@ -918,18 +1250,21 @@
     function shellTraverse(that, delta) {
       if (that !== o.history || !isTabTop()) return false;
       if (!shell || typeof shell.traverse !== 'function') return false;
-      // A traversal the shell itself started runs natively.
+      // A traversal the shell itself started runs natively. Once the
+      // shell is involved the call never falls back to the native
+      // history, whose entries are not the tab's shown history.
       try {
-        if (typeof shell.consumeNativeTraverse === 'function' && shell.consumeNativeTraverse(o)) {
+        if (typeof shell.consumeNativeTraverse === 'function' &&
+            callShell('consumeNativeTraverse', [o])) {
           return false;
         }
-      } catch (err) { /* ignore */ }
-      try {
-        shell.traverse(o, delta);
-        return true;
       } catch (err) {
-        return false;
+        return true;
       }
+      try {
+        callShell('traverse', [o, delta]);
+      } catch (err) { /* the shell history stays authoritative */ }
+      return true;
     }
     if (o.History && o.History.prototype) {
       var nativeBack = o.History.prototype.back;
@@ -959,14 +1294,14 @@
       o.History.prototype.pushState = function () {
         var result = nativePushState.apply(this, arguments);
         if (this === o.history && isTabTop() && shell && typeof shell.noteHistory === 'function') {
-          try { shell.noteHistory(o, 'push'); } catch (err) { /* ignore */ }
+          try { callShell('noteHistory', [o, 'push']); } catch (err) { /* ignore */ }
         }
         return result;
       };
       o.History.prototype.replaceState = function () {
         var result = nativeReplaceState.apply(this, arguments);
         if (this === o.history && isTabTop() && shell && typeof shell.noteHistory === 'function') {
-          try { shell.noteHistory(o, 'replace'); } catch (err) { /* ignore */ }
+          try { callShell('noteHistory', [o, 'replace']); } catch (err) { /* ignore */ }
         }
         return result;
       };
@@ -979,9 +1314,9 @@
     // Followed here instead of natively so the refresh replaces the current
     // history entry rather than adding one. The patch installs before the
     // document is parsed, and a page may also insert the meta from script
-    // after load, so watch for it: the whole document until <head> exists,
-    // then only <head> (where refresh metas live), and only the added or
-    // changed nodes are examined.
+    // after load, change its attributes, or place it in the body, so the
+    // whole document is watched and only added or changed meta nodes are
+    // examined. The first valid refresh wins, as in a browser.
     (function metaRefresh() {
       if (!isTabTop()) return;
       var done = false;
@@ -1026,7 +1361,7 @@
         if (!target) return true;
         o.setTimeout(function () {
           if (shell && typeof shell.replaceNext === 'function') {
-            try { shell.replaceNext(o); } catch (err) { /* ignore */ }
+            try { callShell('replaceNext', [o]); } catch (err) { /* ignore */ }
           }
           navigateWindow(o, target);
         }, delay * 1000);
@@ -1052,7 +1387,6 @@
       scanDocument();
       if (done) return;
       try {
-        var watchingHead = false;
         observer = new o.MutationObserver(function (records) {
           for (var i = 0; i < records.length && !done; i++) {
             var record = records[i];
@@ -1064,22 +1398,14 @@
               }
             }
           }
-          /* Once <head> exists, narrow the watch to it: body mutations on
-           * a busy page no longer reach this observer. */
-          if (!done && !watchingHead && o.document.head) {
-            watchingHead = true;
-            observer.disconnect();
-            observer.observe(o.document.head, {
-              childList: true,
-              subtree: true,
-              attributes: true,
-              attributeFilter: ['http-equiv', 'content',
-                'scramjet-attr-http-equiv', 'scramjet-attr-content']
-            });
-            scanNode(o.document.head);
-          }
         });
-        observer.observe(o.document.documentElement, { childList: true, subtree: true });
+        observer.observe(o.document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['http-equiv', 'content',
+            'scramjet-attr-http-equiv', 'scramjet-attr-content']
+        });
       } catch (err) { /* ignore */ }
     })();
 
@@ -1087,6 +1413,7 @@
     o.addEventListener('click', onLinkCapture, true);
     o.addEventListener('auxclick', onLinkCapture, true);
     o.addEventListener('click', onLinkBubble, false);
+    o.addEventListener('auxclick', onLinkBubble, false);
     o.addEventListener('submit', onSubmitCapture, true);
     o.addEventListener('submit', onSubmitBubble, false);
   }
@@ -1100,11 +1427,12 @@
     plugin.install = function (frame) {
       plugin.tap(frame.hooks.init.post, function (context) {
         var win = context.window;
-        // The window proxy survives navigations; install once per document.
-        var doc = win.document;
-        if (installed.has(doc)) return;
-        installed.add(doc);
         try {
+          // The window proxy survives navigations; install once per
+          // document, and only remember documents that installed cleanly
+          // so a failed attempt can be retried.
+          var doc = win.document;
+          if (!doc || installed.has(doc)) return;
           var client = context.client;
           win.__yoroxyPatchBoot = {
             shell: getShell(),
@@ -1129,6 +1457,7 @@
           var evaluate = context.client && context.client.indirectEval;
           if (typeof evaluate === 'function') evaluate(PATCH_SOURCE);
           else win.eval(PATCH_SOURCE);
+          installed.add(doc);
         } catch (err) {
           if (global.console) global.console.warn('[Yoroxy] patch install failed', err);
         } finally {

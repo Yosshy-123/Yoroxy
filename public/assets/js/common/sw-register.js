@@ -3,7 +3,8 @@
  *
  * Idempotent and safe to call from several documents (the launcher, the
  * shell and the New Tab page all do): the registration itself is shared, and
- * every caller simply waits for the worker to become active.
+ * every caller simply waits for the worker to become active. Concurrent
+ * calls in one document share a single registration attempt.
  */
 (function (global) {
   'use strict';
@@ -17,32 +18,65 @@
     return C.SW_SCOPE;
   }
 
+  /*
+   * Resolves once the registration has an activated worker. An already
+   * active worker counts at once, even while a newer one is installing or
+   * waiting. A worker that becomes redundant is replaced by whichever
+   * worker the registration offers next (including one that appears through
+   * updatefound); only when none is left does the wait fail.
+   */
   function whenActivated(registration) {
     return new Promise(function (resolve, reject) {
-      var worker = registration.installing || registration.waiting || registration.active;
-      if (!worker) {
-        reject(new Error('No service worker instance'));
-        return;
-      }
-      if (worker.state === 'activated') {
-        resolve(registration);
-        return;
+      var worker = null;
+      var timer = null;
+
+      function cleanup() {
+        clearTimeout(timer);
+        if (worker) worker.removeEventListener('statechange', onStateChange);
+        registration.removeEventListener('updatefound', onUpdateFound);
       }
       function settle(fn, arg) {
-        clearTimeout(timer);
-        worker.removeEventListener('statechange', onStateChange);
+        cleanup();
         fn(arg);
+      }
+      function candidate() {
+        var next = registration.installing || registration.waiting || registration.active;
+        return next && next !== worker && next.state !== 'redundant' ? next : null;
+      }
+      function watch(next) {
+        if (worker) worker.removeEventListener('statechange', onStateChange);
+        worker = next;
+        if (!worker) {
+          settle(reject, new Error('Service worker became redundant'));
+          return;
+        }
+        if (worker.state === 'activated') {
+          settle(resolve, registration);
+          return;
+        }
+        worker.addEventListener('statechange', onStateChange);
       }
       function onStateChange() {
         if (worker.state === 'activated') settle(resolve, registration);
-        else if (worker.state === 'redundant') settle(reject, new Error('Service worker became redundant'));
+        else if (worker.state === 'redundant') watch(candidate());
       }
-      var timer = setTimeout(function () {
+      function onUpdateFound() {
+        if (!worker || worker.state === 'redundant') watch(candidate());
+      }
+
+      if (registration.active && registration.active.state === 'activated') {
+        resolve(registration);
+        return;
+      }
+      timer = setTimeout(function () {
         settle(reject, new Error('Service worker activation timed out'));
       }, TIMEOUT);
-      worker.addEventListener('statechange', onStateChange);
+      registration.addEventListener('updatefound', onUpdateFound);
+      watch(candidate());
     });
   }
+
+  var attempts = new WeakMap();
 
   /*
    * Resolves once an active worker controls the proxy scope. `win` is the
@@ -56,10 +90,18 @@
     if (!win.navigator || !win.navigator.serviceWorker) {
       return Promise.reject(new Error('Service workers are not available in this document'));
     }
+    var pending = attempts.get(win);
+    if (pending) return pending;
     var base = win.document.baseURI;
-    return win.navigator.serviceWorker
+    var attempt = win.navigator.serviceWorker
       .register(new URL(SCRIPT, base).href, { scope: new URL(scope(), base).href })
       .then(whenActivated);
+    attempts.set(win, attempt);
+    /* A failed attempt is not cached: the next caller may retry. */
+    attempt.catch(function () {
+      if (attempts.get(win) === attempt) attempts.delete(win);
+    });
+    return attempt;
   }
 
   Y.sw = { register: register };

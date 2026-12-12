@@ -16,6 +16,7 @@
   var V = Y.validators.V;
   var ok = Y.validators.ok;
   var NO = Y.validators.NO;
+  var entry = Y.validators.entry;
 
   var ID = function (v) { return typeof v === 'string' && /^tab-\d{1,9}$/.test(v) ? ok(v) : NO; };
   var TOAST_ID = function (v) { return typeof v === 'string' && /^toast-\d{1,9}$/.test(v) ? ok(v) : NO; };
@@ -25,17 +26,57 @@
     return typeof v === 'string' && v.length <= C.MAX_FAVICON_DATA_URL && /^data:image\//i.test(v) ? ok(v) : NO;
   });
 
+  /*
+   * An icon id is "<length in base 36>-<hash in base 36>" (see
+   * container/tab-view.js). The interface keeps icons in a plain object keyed
+   * by this id, so the shape is pinned down exactly: names such as
+   * "__proto__" or "constructor" must never be usable as a key.
+   */
+  var FAVICON_ID = V.nullable(function (v) {
+    return typeof v === 'string' && /^[a-z0-9]{1,12}-[a-z0-9]{1,12}$/.test(v) ? ok(v) : NO;
+  });
+
   var TAB_VIEW = V.obj({
     id: ID,
     url: V.str(C.MAX_BRIDGE_URL),
     title: V.str(C.MAX_TAB_TITLE),
     favicon: FAVICON,
-    faviconId: V.nullable(V.str(64)),
+    faviconId: FAVICON_ID,
     loading: V.bool,
     canGoBack: V.bool,
     canGoForward: V.bool,
     address: V.str(C.MAX_BRIDGE_URL)
+  }, function (tab) {
+    /* An icon sent without its id could not be cached or shown. */
+    return tab.favicon === null || tab.faviconId !== null;
   });
+
+  /* A tab list: ids are unique, and the active tab is one of them. */
+  function tabsCheck(msg) {
+    var seen = Object.create(null);
+    for (var i = 0; i < msg.tabs.length; i++) {
+      if (seen[msg.tabs[i].id]) return false;
+      seen[msg.tabs[i].id] = true;
+    }
+    return msg.activeId === null || seen[msg.activeId] === true;
+  }
+
+  var TABS = entry(
+    { tabs: V.list(TAB_VIEW, C.MAX_TABS), activeId: V.nullable(ID) },
+    tabsCheck
+  );
+
+  /*
+   * How long a toast stays, in milliseconds. null means the interface's
+   * default; 0 is accepted as the same thing and normalised to null, so the
+   * value on the wire never has to be read as "expire immediately".
+   */
+  var TIMEOUT = function (v) {
+    if (v === null || v === 0) return ok(null);
+    return typeof v === 'number' && isFinite(v) && Math.floor(v) === v && v >= 1 && v <= 60000
+      ? ok(v)
+      : NO;
+  };
 
   /* A rectangle in CSS pixels of the container window. */
   var RECT = V.obj({
@@ -53,7 +94,9 @@
     'ui:new': NONE,
     'ui:activate': { id: ID },
     'ui:close': { id: ID },
-    'ui:move': { id: ID, index: V.int(0, C.MAX_TABS) },
+    /* index is a position in the tab list, so its last valid value is
+     * MAX_TABS - 1, not MAX_TABS */
+    'ui:move': { id: ID, index: V.int(0, C.MAX_TABS - 1) },
     'ui:context': { id: ID, action: V.oneOf(['reload', 'duplicate', 'close', 'closeOthers', 'closeAfter']) },
     'ui:back': NONE,
     'ui:forward': NONE,
@@ -67,11 +110,11 @@
   };
 
   var FROM_CONTAINER = {
-    'ui:tabs': { tabs: V.list(TAB_VIEW, C.MAX_TABS), activeId: V.nullable(ID) },
-    'ui:active': { tabs: V.list(TAB_VIEW, C.MAX_TABS), activeId: V.nullable(ID) },
+    'ui:tabs': TABS,
+    'ui:active': TABS,
     'ui:update': { tab: TAB_VIEW, activeId: V.nullable(ID) },
     'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']) },
-    'ui:toast': { id: TOAST_ID, message: V.str(300), actionLabel: V.nullable(V.str(60)), timeout: V.int(0, 60000) },
+    'ui:toast': { id: TOAST_ID, message: V.str(300), actionLabel: V.nullable(V.str(60)), timeout: TIMEOUT },
     'ui:focusAddress': NONE,
     'ui:closeDrawer': NONE
   };

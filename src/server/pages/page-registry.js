@@ -76,12 +76,27 @@ const PAGE_NEEDS = Object.freeze({
 /* Directories served as plain static files, never as pages. */
 const STATIC_DIRS = /^(?:assets|scramjet)\//;
 
+/*
+ * Every .html page under public/. Dotfiles and dot-directories are not
+ * pages, and symlinks are never followed: a link could point outside
+ * public/ and turn a file the static allow-list would never serve into
+ * a page. A symlinked .html is a start-up error, not a silent skip, so
+ * the mistake is visible where it was made.
+ */
 function listHtml(dir, base = dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) continue;
     const full = path.join(dir, entry.name);
+    const rel = path.relative(base, full).split(path.sep).join('/');
+    if (entry.isSymbolicLink()) {
+      if (/\.html$/i.test(entry.name)) {
+        throw new Error(`${rel}: symlinked HTML pages are not allowed`);
+      }
+      continue;
+    }
     if (entry.isDirectory()) out.push(...listHtml(full, base));
-    else if (/\.html$/i.test(entry.name)) out.push(path.relative(base, full).split(path.sep).join('/'));
+    else if (entry.isFile() && /\.html$/i.test(entry.name)) out.push(rel);
   }
   return out.sort();
 }

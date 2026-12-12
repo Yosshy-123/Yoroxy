@@ -51,6 +51,8 @@
     });
   }
 
+  var ENSURE_TIMEOUT_MS = 15000;
+
   function ensure() {
     if (controller) return Promise.resolve();
     if (ensuring) return ensuring;
@@ -65,12 +67,19 @@
         transport: transport,
         config: {
           prefix: C.PROXY_PREFIX,
-          scramjetPath: '/scramjet/scramjet.js',
-          injectPath: '/scramjet/controller.inject.js',
-          wasmPath: '/scramjet/scramjet.wasm'
+          scramjetPath: new URL('/scramjet/scramjet.js', document.baseURI).pathname,
+          injectPath: new URL('/scramjet/controller.inject.js', document.baseURI).pathname,
+          wasmPath: new URL('/scramjet/scramjet.wasm', document.baseURI).pathname
         }
       });
-      return created.wait();
+      return Promise.race([
+        created.wait(),
+        new Promise(function (resolve, reject) {
+          setTimeout(function () {
+            reject(new Error('Controller start timed out'));
+          }, ENSURE_TIMEOUT_MS);
+        })
+      ]);
     }).then(function () {
       controller = created;
       ensuring = null;

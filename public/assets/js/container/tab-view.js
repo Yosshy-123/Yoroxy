@@ -11,7 +11,9 @@
  * The icon itself (a data URL, up to MAX_FAVICON_DATA_URL) is sent only when
  * it changed since the last view of this tab; every view carries faviconId,
  * a short hash the interface resolves against the icons it already holds.
- * resetFavicons(tabs) forgets what was sent (a fresh interface).
+ * The hash is computed once, when the icon changes, and kept on the tab
+ * (tab.faviconId, next to tab.faviconSent). resetFavicons(tabs) forgets what
+ * was sent (a fresh interface).
  */
 (function (global) {
   'use strict';
@@ -19,11 +21,6 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
   var C = Y.config;
   var truncate = Y.text.truncate;
-
-  function addressFor(tab) {
-    if (tab.kind === 'internal' && tab.internalName === 'newtab') return '';
-    return tab.url;
-  }
 
   /* Tab icons are data: URLs (see tab-favicon.js); anything else is not shown. */
   function iconFor(tab) {
@@ -44,22 +41,22 @@
 
   function viewOf(tab) {
     var icon = iconFor(tab);
-    var id = faviconId(icon);
     var sendIcon = icon !== tab.faviconSent;
     if (sendIcon) {
       tab.faviconSent = icon;
-      tab.faviconId = id;
+      tab.faviconId = faviconId(icon);
     }
+    var url = truncate(tab.url, C.MAX_BRIDGE_URL);
     return {
       id: tab.id,
-      url: truncate(tab.url, C.MAX_BRIDGE_URL),
+      url: url,
       title: truncate(tab.title, C.MAX_TAB_TITLE),
       favicon: sendIcon ? icon : null,
-      faviconId: id,
+      faviconId: tab.faviconId || null,
       loading: !!tab.loading,
       canGoBack: !!tab.canGoBack,
       canGoForward: !!tab.canGoForward,
-      address: truncate(addressFor(tab), C.MAX_BRIDGE_URL)
+      address: tab.kind === 'internal' && tab.internalName === 'newtab' ? '' : url
     };
   }
 

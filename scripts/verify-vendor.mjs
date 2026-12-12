@@ -24,6 +24,11 @@ const VENDORED_DIRS = ['public/scramjet', 'src/server/wisp'];
 
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 
+/*
+ * Every vendored file, symlinks included as themselves: a symlink is
+ * recorded by its target path text, never followed, so replacing a
+ * vendored file with a link to elsewhere cannot pass verification.
+ */
 function listFiles(dir, base = dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -34,12 +39,18 @@ function listFiles(dir, base = dir) {
   return out.sort();
 }
 
+function measureFile(full) {
+  const stat = fs.lstatSync(full);
+  if (stat.isSymbolicLink()) return sha256('symlink:' + fs.readlinkSync(full));
+  return sha256(fs.readFileSync(full));
+}
+
 /** Map of repo-relative path -> sha256 for every vendored file. */
 function measure() {
   const files = {};
   for (const dir of VENDORED_DIRS) {
     for (const rel of listFiles(path.join(ROOT, dir))) {
-      files[`${dir}/${rel}`] = sha256(fs.readFileSync(path.join(ROOT, dir, rel)));
+      files[`${dir}/${rel}`] = measureFile(path.join(ROOT, dir, rel));
     }
   }
   return files;
@@ -73,5 +84,10 @@ function verify() {
   console.log(`vendored Scramjet / Wisp files match vendor/scramjet/checksums.json (${Object.keys(files).length} files)`);
 }
 
-if (process.argv.includes('--update')) update();
-else verify();
+const args = process.argv.slice(2);
+if (args.length === 0) verify();
+else if (args.length === 1 && args[0] === '--update') update();
+else {
+  console.error(`usage: node scripts/verify-vendor.mjs [--update] (got: ${args.join(' ')})`);
+  process.exit(2);
+}

@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { covers } from '../../support/traceability.mjs';
+import { pollUntil } from '../../support/stable.mjs';
 
 const JS = new URL('../../../public/assets/js/', import.meta.url);
 
@@ -49,18 +50,19 @@ describe('tab registry', () => {
     assert.equal(reg2.find('b').id, 'b');
     assert.equal(reg2.find('nope'), null);
 
-    const named = { id: 'n1', name: 'w' };
+    const named = { id: 'n1', name: 'w', groupId: 'g1' };
     reg2.insert(named, {});
-    assert.equal(reg2.findByName('w'), named);
-    assert.equal(reg2.findByName('other'), null);
-    assert.equal(reg2.findByName('constructor'), null, 'names are not looked up in the prototype');
-    const newer = { id: 'n2', name: 'w' };
+    assert.equal(reg2.findByName('w', 'g1'), named);
+    assert.equal(reg2.findByName('w', 'g2'), null, 'a name only resolves inside its opener group');
+    assert.equal(reg2.findByName('w'), null, 'no group, no resolution');
+    assert.equal(reg2.findByName('other', 'g1'), null);
+    assert.equal(reg2.findByName('constructor', 'g1'), null, 'names are not looked up in the prototype');
+    const newer = { id: 'n2', name: 'w', groupId: 'g1' };
     reg2.insert(newer, {});
-    assert.equal(reg2.findByName('w'), newer, 'a reused name points at the newest tab');
+    assert.equal(reg2.findByName('w', 'g1'), named, 'a name already taken in the group keeps pointing at its first tab');
     reg2.remove('n1');
-    assert.equal(reg2.findByName('w'), newer, 'removing the older tab keeps the newer mapping');
+    assert.equal(reg2.findByName('w', 'g1'), null, 'removing the owner drops the name');
     reg2.remove('n2');
-    assert.equal(reg2.findByName('w'), null, 'removing the owner drops the name');
 
     reg2.insert({ id: 'i1', kind: 'internal', internalName: 'settings' }, {});
     reg2.insert({ id: 'w1', kind: 'web', internalName: 'settings' }, {});
@@ -140,6 +142,9 @@ describe('tab traversal', () => {
     assert.equal(first.traversal.traverse(first.tab, -1), true);
     assert.deepEqual(keys, ['k1'], 'the entry is traversed natively');
     assert.deepEqual([first.calls.refresh, first.calls.update, first.calls.navigate.length], [1, 1, 0], 'nothing is loaded yet');
+    // Fixed wait past the 400ms native-traversal deadline
+    // (NATIVE_TRAVERSAL_WAIT_MS in tab-traversal.js): the fallback is
+    // time-based, so only elapsed time can show that it fired.
     await sleep(500);
     assert.deepEqual(first.calls.navigate, [{ kind: 'web', url: 'https://a.test/', via: 'url' }], 'it did not settle: the URL is loaded');
 
@@ -148,6 +153,8 @@ describe('tab traversal', () => {
     settled.tab.history.observe('https://a.test/#x', { sameDocument: true, key: 'k2' });
     assert.equal(settled.traversal.traverse(settled.tab, -1), true);
     settled.tab.history.observe('https://a.test/', { type: 'traverse', sameDocument: true, key: 'k1' });
+    // Same fixed wait past the 400ms deadline as above: a traversal that
+    // settled in time must still not load the URL after it.
     await sleep(500);
     assert.equal(settled.calls.navigate.length, 0, 'it settled in time: nothing more to load');
 
@@ -155,7 +162,10 @@ describe('tab traversal', () => {
     rejected.tab.history.observe('https://a.test/', { key: 'k1' });
     rejected.tab.history.observe('https://a.test/#x', { sameDocument: true, key: 'k2' });
     rejected.traversal.traverse(rejected.tab, -1);
-    await sleep(50);
+    await pollUntil(() => rejected.calls.navigate.length, (n) => n === 1, {
+      timeoutMs: 1000,
+      message: 'a refused traversal loads the URL at once',
+    });
     assert.equal(rejected.calls.navigate.length, 1, 'a refused traversal loads the URL at once');
   });
 

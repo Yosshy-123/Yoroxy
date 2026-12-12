@@ -3,11 +3,6 @@
  * install the lifecycle handlers, listen. The entry points are index.js
  * (public server) and scripts/start-local.mjs (local mode); they differ
  * only in the `local` argument they pass here.
- *
- * Local mode is an argument, not an environment variable, so it can only
- * be turned on by an entry point that explicitly asks for it. A stray
- * variable in a deployment environment cannot switch a public server
- * into local mode.
  */
 import { readConfig } from './config.js';
 import { createServer } from './create-server.js';

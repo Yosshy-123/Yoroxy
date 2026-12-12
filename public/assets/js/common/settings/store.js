@@ -21,9 +21,12 @@
   var Schema = Y.settingsSchema;
   var Persistence = Y.settingsPersistence;
 
+  /* Stored settings are small; anything far larger is not parsed at all. */
+  var MAX_STORED_LENGTH = 256 * 1024;
+
   function load() {
     var text = Persistence.readRaw();
-    if (!text) return Schema.defaults();
+    if (!text || text.length > MAX_STORED_LENGTH) return Schema.defaults();
     try {
       return Schema.sanitize(JSON.parse(text));
     } catch (err) {

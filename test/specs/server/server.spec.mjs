@@ -87,7 +87,7 @@ describe('server: createServer', () => {
     }
   });
 
-  it('SRV-T1: behind a trusted reverse proxy nobody may reach local addresses', async () => {
+  it('SRV-T1b: behind a trusted reverse proxy nobody may reach local addresses', async () => {
     covers('SRV-T1b', ['SERVER-CREATE']);
     const target = await startTarget();
     const app = await start({ trustedProxy: 1 });
@@ -102,7 +102,7 @@ describe('server: createServer', () => {
     }
   });
 
-  it('SRV-T1: the test-only switch and local mode let everyone reach local addresses', async () => {
+  it('SRV-T1d-switch: the test-only switch and local mode let everyone reach local addresses', async () => {
     covers('SRV-T1d-switch', ['SERVER-CREATE']);
     const target = await startTarget();
     const open = await start({ testOnly: { allowLocalTargets: true } });
@@ -118,7 +118,7 @@ describe('server: createServer', () => {
     }
   });
 
-  it('SRV-T1: isLocalUser needs a loopback connection, a loopback Host and no sign of a reverse proxy', () => {
+  it('SRV-T1e: isLocalUser needs a loopback connection, a loopback Host and no sign of a reverse proxy', () => {
     covers('SRV-T1e', ['SERVER-CREATE']);
     const req = (address, host, headers = {}) => ({ socket: { remoteAddress: address }, headers: { ...(host === undefined ? {} : { host }), ...headers } });
     for (const address of ['127.0.0.1', '127.1.2.3', '::1', '::ffff:127.0.0.1', '::FFFF:127.0.0.1']) {
@@ -140,7 +140,7 @@ describe('server: createServer', () => {
     assert.equal(isLocalUser({ headers: { host: 'localhost' } }), false, 'no socket');
   });
 
-  it('SRV-T1: the proxy endpoint is the /wisp/ upgrade only; plain HTTP and /bare/ are 404', async () => {
+  it('SRV-T1c: the proxy endpoint is the /wisp/ upgrade only; plain HTTP and /bare/ are 404', async () => {
     covers('SRV-T1c', ['SERVER-CREATE']);
     const app = await start();
     try {
@@ -162,7 +162,7 @@ describe('server: createServer', () => {
     }
   });
 
-  it('SRV-T1: error responses do not carry server-side stack traces or file paths', async () => {
+  it('SRV-T1d: error responses do not carry server-side stack traces or file paths', async () => {
     covers('SRV-T1d', ['SERVER-CREATE']);
     const app = await start();
     try {
@@ -251,7 +251,7 @@ describe('server: configuration', () => {
 describe('server: routing', () => {
   it('SRV-T4: unknown paths are a JSON 404 and source files are not exposed', async () => {
     covers('SRV-T4', ['SERVER-ROUTES']);
-    covers('S-01b', ['SERVER-NO-LEGACY-ROUTE']);
+    covers('S-01b', ['SERVER-UNKNOWN-ROUTE-404']);
     const app = await start();
     try {
       for (const p of ['/nope', '/proxy.html', '/package.json', '/index.js', '/src/server/create-server.js', '/../index.js', '/%2e%2e/index.js', '/%2e%2e%2fpackage.json', '/..%2findex.js', '/internal/%2e%2e/%2e%2e/index.js']) {
@@ -268,12 +268,12 @@ describe('server: routing', () => {
     covers('SRV-T4b', ['SERVER-ROUTES']);
     const app = await start();
     try {
-      for (const p of ['/container.html', '/CONTAINER.HTML', '/internal/newtab.html', '/']) {
+      for (const p of ['/container.html', '/internal/newtab.html', '/']) {
         const res = await rawGet(app.port, p);
         assert.equal(res.status, 200, p);
         assert.ok(res.headers['content-security-policy'], `${p} must carry the CSP`);
       }
-      for (const p of ['/contain%65r.html', '/internal/newtab%2ehtml', '/internal/missing.html']) {
+      for (const p of ['/CONTAINER.HTML', '/contain%65r.html', '/internal/newtab%2ehtml', '/internal/missing.html']) {
         assert.equal((await rawGet(app.port, p)).status, 404, p);
       }
       assert.equal((await rawGet(app.port, '/assets/js/common/config.js')).status, 200);
@@ -405,7 +405,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: another site\'s Origin gets 403; the same site and no Origin are served', async () => {
+  it('SEC-T6b: another site\'s Origin gets 403; the same site and no Origin are served', async () => {
     covers('SEC-T6b', ['SECURITY-WISP-GUARD']);
     const app = await start();
     try {
@@ -428,7 +428,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: a refused upgrade does not spend a rate-limit token', async () => {
+  it('SEC-T6c: a refused upgrade does not spend a rate-limit token', async () => {
     covers('SEC-T6c', ['SECURITY-WISP-GUARD']);
     const app = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.1 } } });
     try {
@@ -443,7 +443,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: simultaneous connections per client are capped at 8', async () => {
+  it('SEC-T6f: simultaneous connections per client are capped at 8', async () => {
     covers('SEC-T6f', ['SECURITY-WISP-GUARD']);
     const app = await start();
     const open = [];
@@ -471,7 +471,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: X-Forwarded-For is believed only behind a trusted proxy', async () => {
+  it('SEC-T6d: X-Forwarded-For is believed only behind a trusted proxy', async () => {
     covers('SEC-T6d', ['SECURITY-WISP-GUARD']);
     const direct = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } } });
     const proxied = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } }, trustedProxy: 1 });
@@ -491,7 +491,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: limiter and address helpers', () => {
+  it('SEC-T6e: limiter and address helpers', () => {
     covers('SEC-T6e', ['SECURITY-WISP-GUARD']);
     let now = 0;
     const limiter = createRateLimiter({ capacity: 2, refillPerSecond: 1, now: () => now, sweepIntervalMs: 1e9 });

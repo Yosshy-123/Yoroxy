@@ -26,7 +26,6 @@ import { covers } from '../support/traceability.mjs';
 import {
   activeFrame,
   loadFixturePath,
-  sleep,
   tabsInfo,
   typeAddress,
   waitForActiveTab,
@@ -34,6 +33,7 @@ import {
   waitForTabTitle,
   withShellTest,
 } from '../support/shell.mjs';
+import { assertStable } from '../support/stable.mjs';
 
 const atUrl = (page, url) =>
   page.waitForFunction(
@@ -175,8 +175,19 @@ describe('proxied-page behaviour', () => {
       await withFailureArtifacts('NEW-T6', page, async () => {
         const frame = await activeFrame(page);
         await frame.click('#blank', { button: 'right' });
-        // Confirming that nothing opens has no positive condition to wait on.
-        await sleep(400);
+        // Confirming that nothing opens has no positive condition to
+        // wait on, so poll the tab state unchanged over the window.
+        await assertStable(
+          async () => {
+            const tabs = await tabsInfo(page);
+            return { count: tabs.length, url: tabs[0].url, title: tabs[0].title, realPageOpened };
+          },
+          {
+            windowMs: 400,
+            expected: { count: 1, url: fixtureBase + '/', title: 'Target Home', realPageOpened: false },
+            message: 'a right click must open nothing and navigate nowhere',
+          }
+        );
         const tabs = await tabsInfo(page);
         assert.equal(tabs.length, 1, 'a right click must not open a tab');
         assert.equal(tabs[0].url, fixtureBase + '/');
@@ -247,9 +258,13 @@ describe('proxied-page behaviour', () => {
         assert.ok(nested, 'the nested frame should exist');
         await nested.waitForSelector('#close-self');
         await nested.click('#close-self');
-        // Confirming that the tab stays open has no positive condition to
-        // wait on.
-        await sleep(400);
+        // Confirming that the tab stays open has no positive condition
+        // to wait on, so poll the tab count unchanged over the window.
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 400,
+          expected: 2,
+          message: 'a nested frame must not close the tab',
+        });
         let tabs = await tabsInfo(page);
         assert.equal(tabs.length, 2, 'a nested frame must not close the tab');
         assert.equal(tabs[1].url, fixtureBase + '/nested-close');

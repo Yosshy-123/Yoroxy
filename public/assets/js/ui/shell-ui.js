@@ -25,7 +25,9 @@
 
   var tabsView = []; // last list of tab views from the container
   var activeId = null;
-  var faviconCache = {}; // faviconId -> data URL, for icons already sent
+  /* Null-prototype maps: favicon ids are arbitrary strings, and a plain {}
+   * would answer lookups like "constructor" with inherited values. */
+  var faviconCache = Object.create(null); // faviconId -> data URL, for icons already sent
 
   /* The container sends an icon's data URL only when it changed; views carry
    * its id every time. Resolve to the data URL here, and drop cached icons
@@ -37,7 +39,7 @@
   }
 
   function pruneFaviconCache() {
-    var used = {};
+    var used = Object.create(null);
     tabsView.forEach(function (tab) { if (tab.faviconId) used[tab.faviconId] = true; });
     Object.keys(faviconCache).forEach(function (id) {
       if (!used[id]) delete faviconCache[id];
@@ -96,8 +98,12 @@
     onHome: function () { send('ui:home'); },
     onSettings: function () { closeDrawer(); send('ui:settings'); },
     onTabsToggle: function () { toggleDrawer(); },
+    maxLength: C.MAX_BRIDGE_URL,
     onSubmit: function (text, opts) {
-      if (text.length > C.MAX_BRIDGE_URL) return; // too long to be an address
+      if (text.length > C.MAX_BRIDGE_URL) {
+        Y.ui.toast({ message: 'That address is too long to open.' });
+        return false; // keep the typed text so it can be shortened
+      }
       send('ui:submit', { text: text, newTab: !!(opts && opts.newTab) });
     }
   });
@@ -108,19 +114,84 @@
   Y.installShortcuts({
     newTab: function () { closeDrawer(); send('ui:new'); },
     closeActive: function () { if (activeId) send('ui:close', { id: activeId }); },
-    focusAddress: function () { toolbar.focusAddress(); },
+    focusAddress: function () { closeDrawer(); toolbar.focusAddress(); },
     closeDrawer: closeDrawer,
     activateAt: function (n) {
       var target = n === 9 ? tabsView[tabsView.length - 1] : tabsView[n - 1];
-      if (target) send('ui:activate', { id: target.id });
+      if (target) {
+        send('ui:activate', { id: target.id });
+        closeDrawer();
+      }
     }
   });
 
   /* ------------------------------------------------------------ drawer */
 
+  /* The drawer exists only in the narrow vertical layout, where the tab
+   * bar overlays the page. While it is open it is modal: focus moves into
+   * it, the rest of the interface is inert, Tab cycles inside it, and
+   * closing returns focus to the control that opened it. */
+  var narrowQuery = global.matchMedia ? global.matchMedia('(max-width: 639px)') : null;
+  var drawerReturnFocus = null;
+
+  function drawerAvailable() {
+    return root.getAttribute('data-tab-layout') === 'vertical' &&
+      (!narrowQuery || narrowQuery.matches);
+  }
+
+  function drawerFocusables() {
+    var bar = $('tabbar');
+    var items = [];
+    var active = bar.querySelector('.tab.is-active .tab-hit');
+    var first = bar.querySelector('.tab .tab-hit');
+    if (active || first) items.push(active || first);
+    items.push($('new-tab-btn'));
+    return items;
+  }
+
+  function onDrawerKey(ev) {
+    if (ev.key !== 'Tab') return;
+    var items = drawerFocusables();
+    if (!items.length) return;
+    ev.preventDefault();
+    var at = items.indexOf(document.activeElement);
+    var step = ev.shiftKey ? -1 : 1;
+    items[(at + step + items.length) % items.length].focus();
+  }
+
   function setDrawer(open) {
-    if (open) root.setAttribute('data-drawer-open', '');
-    else root.removeAttribute('data-drawer-open');
+    var wasOpen = root.hasAttribute('data-drawer-open');
+    if (open === wasOpen) return;
+    var bar = $('tabbar');
+    var main = $('main');
+    if (open) {
+      if (!drawerAvailable()) return;
+      drawerReturnFocus = document.activeElement;
+      root.setAttribute('data-drawer-open', '');
+      bar.setAttribute('role', 'dialog');
+      bar.setAttribute('aria-modal', 'true');
+      var items = drawerFocusables();
+      if (items[0]) items[0].focus();
+      main.inert = true;
+      main.setAttribute('inert', '');
+      document.addEventListener('keydown', onDrawerKey, true);
+    } else {
+      root.removeAttribute('data-drawer-open');
+      bar.removeAttribute('role');
+      bar.removeAttribute('aria-modal');
+      document.removeEventListener('keydown', onDrawerKey, true);
+      main.inert = false;
+      main.removeAttribute('inert');
+      /* Restore focus only when it is inside the closing drawer (or was
+       * dropped); a control elsewhere keeps the focus it already has. */
+      var focus = document.activeElement;
+      if (!focus || focus === document.body || bar.contains(focus)) {
+        var target = drawerReturnFocus && drawerReturnFocus !== document.body &&
+          drawerReturnFocus.isConnected ? drawerReturnFocus : $('tabs-btn');
+        try { target.focus(); } catch (err) { /* ignore */ }
+      }
+      drawerReturnFocus = null;
+    }
     $('tabs-btn').setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
@@ -132,13 +203,35 @@
     if (root.hasAttribute('data-drawer-open')) setDrawer(false);
   }
 
+  /* Leaving the narrow layout ends the drawer instead of leaving its
+   * state behind for the next time the viewport narrows. */
+  if (narrowQuery) {
+    var onNarrowChange = function () { if (!drawerAvailable()) closeDrawer(); };
+    if (narrowQuery.addEventListener) narrowQuery.addEventListener('change', onNarrowChange);
+    else if (narrowQuery.addListener) narrowQuery.addListener(onNarrowChange);
+  }
+
   /* ---------------------------------------------------- state from the container */
 
   function applyLayout(m) {
+    /* A layout change redraws the interface around whatever is being
+     * edited: keep the focus, and the address bar's text and selection,
+     * exactly as they are. */
+    var focus = document.activeElement;
+    var address = $('address');
+    var selection = focus === address
+      ? [address.selectionStart, address.selectionEnd] : null;
     root.setAttribute('data-tab-layout', m.layout);
     $('tablist').setAttribute('aria-orientation', m.layout === 'vertical' ? 'vertical' : 'horizontal');
     tabBar.setLayout(m.layout);
-    if (m.layout !== 'vertical') closeDrawer();
+    if (!drawerAvailable()) closeDrawer();
+    if (focus && focus.isConnected && document.activeElement !== focus &&
+        !$('main').inert) {
+      try { focus.focus(); } catch (err) { /* ignore */ }
+      if (selection && document.activeElement === address) {
+        try { address.setSelectionRange(selection[0], selection[1]); } catch (err) { /* ignore */ }
+      }
+    }
     layoutKnown = true;
     scheduleReport();
   }
@@ -158,6 +251,9 @@
     tabsView = m.tabs.map(resolveFavicon);
     pruneFaviconCache();
     activeId = m.activeId;
+    if (contextId && !tabsView.some(function (tab) { return tab.id === contextId; })) {
+      Y.ui.hideContextMenu();
+    }
     tabBar.render(tabsView, activeId);
     toolbar.setTabCount(tabsView.length);
     var active = activeTab();
@@ -166,7 +262,8 @@
 
   function sameTab(a, b) {
     return a && b && a.url === b.url && a.title === b.title &&
-      a.faviconId === b.faviconId && a.loading === b.loading &&
+      a.faviconId === b.faviconId && a.favicon === b.favicon &&
+      a.loading === b.loading &&
       a.canGoBack === b.canGoBack && a.canGoForward === b.canGoForward &&
       a.address === b.address;
   }
@@ -180,9 +277,14 @@
         tabsView[i] = tab;
       }
     }
+    var activeChanged = activeId !== m.activeId;
     activeId = m.activeId;
-    if (sameTab(previous, tab) && tab.id !== activeId) return;
-    tabBar.updateTab(tab, activeId);
+    if (sameTab(previous, tab) && tab.id !== activeId && !activeChanged) return;
+    /* An active-tab change touches two tabs' selected state (and the
+     * tablist entry point when there is no active tab), so redraw the
+     * list; a plain update touches only its own tab. */
+    if (activeChanged) tabBar.render(tabsView, activeId);
+    else tabBar.updateTab(tab, activeId);
     if (tab.id === activeId) syncToolbar(tab, false);
   }
 
@@ -199,16 +301,31 @@
 
   /* ------------------------------------------------------ context menu */
 
+  var contextId = null;
+
   function openContextMenu(id, x, y) {
     var index = -1;
     for (var i = 0; i < tabsView.length; i++) if (tabsView[i].id === id) index = i;
     if (index === -1) return;
     var vertical = root.getAttribute('data-tab-layout') === 'vertical';
     function act(action) { return function () { send('ui:context', { id: id, action: action }); }; }
-    tabBar.setMenuOpen(id);
+    function move(delta) {
+      return function () { send('ui:move', { id: id, index: index + delta }); };
+    }
+    contextId = id;
     Y.ui.showContextMenu(x, y, [
       { label: 'Reload', action: act('reload') },
       { label: 'Duplicate', action: act('duplicate') },
+      {
+        label: vertical ? 'Move tab up' : 'Move tab left',
+        disabled: index === 0,
+        action: move(-1)
+      },
+      {
+        label: vertical ? 'Move tab down' : 'Move tab right',
+        disabled: index === tabsView.length - 1,
+        action: move(1)
+      },
       { label: 'Close tab', action: act('close') },
       { label: 'Close other tabs', disabled: tabsView.length < 2, action: act('closeOthers') },
       {
@@ -218,8 +335,12 @@
       }
     ], {
       returnFocus: tabBar.hitElement(id),
-      onClose: function () { tabBar.setMenuOpen(null); }
+      onClose: function () {
+        contextId = null;
+        tabBar.setMenuOpen(null);
+      }
     });
+    tabBar.setMenuOpen(id);
   }
 
   /* --------------------------------------------- where we are on screen */

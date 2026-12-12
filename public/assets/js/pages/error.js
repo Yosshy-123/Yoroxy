@@ -23,13 +23,15 @@
       detail: 'The service worker failed to start. Reload the page and try again.'
     }
   };
-  var page = pages[type] || {
+  /* Own properties only: "?type=constructor" is an unknown error. */
+  var known = type && Object.prototype.hasOwnProperty.call(pages, type);
+  var page = known ? pages[type] : {
     heading: 'Something went wrong',
     detail: 'An unknown error occurred.'
   };
 
   /* textContent only: the parameters come from the address bar */
-  document.getElementById('code').textContent = type && pages[type] ? type : 'error';
+  document.getElementById('code').textContent = known ? type : 'error';
   document.getElementById('heading').textContent = page.heading;
   document.getElementById('detail').textContent = page.detail;
 

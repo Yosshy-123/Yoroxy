@@ -8,7 +8,11 @@
  * Tab titles and URLs come from web pages and are therefore untrusted: they
  * are only ever written with textContent / attributes.
  *
- *   Y.ui.createTabBar(listEl, handlers) -> { render, updateTab, setLayout }
+ * Tabs are reordered by dragging, by Alt+Arrow keys on the focused tab, or
+ * from the tab's context menu.
+ *
+ *   Y.ui.createTabBar(listEl, handlers)
+ *     -> { render, updateTab, setLayout, setMenuOpen, hitElement }
  */
 (function (global) {
   'use strict';
@@ -21,10 +25,16 @@
    *             onContext(id, x, y) }
    */
   function createTabBar(listEl, handlers) {
-    var elements = {}; // tab id -> element
+    /* Null-prototype maps: tab ids are arbitrary strings, and a plain {}
+     * would answer lookups like "constructor" or "toString" with inherited
+     * values instead of "no such tab". */
+    var elements = Object.create(null); // tab id -> element
     var layout = 'horizontal';
     var dragId = null;
     var lastScrolledId = null;
+    var menuOpenId = null;
+    var dropMark = null; // { el, cls } currently shown drop indicator
+    var rectCache = Object.create(null); // tab id -> rect, during a drag
 
     function isInView(el) {
       var r = el.getBoundingClientRect();
@@ -58,6 +68,7 @@
       hit.setAttribute('role', 'tab');
       hit.setAttribute('aria-haspopup', 'menu');
       hit.setAttribute('aria-expanded', 'false');
+      hit.setAttribute('aria-keyshortcuts', moveKeys());
       el.appendChild(hit);
 
       var fav = document.createElement('span');
@@ -113,20 +124,26 @@
       });
       el.addEventListener('contextmenu', function (ev) {
         ev.preventDefault();
-        handlers.onContext(tab.id, ev.clientX, ev.clientY);
+        /* Keyboard invocation (Shift+F10 / Menu key) reports no pointer
+         * position in some browsers; anchor the menu to the tab then. */
+        if (ev.clientX || ev.clientY) {
+          handlers.onContext(tab.id, ev.clientX, ev.clientY);
+        } else {
+          var r = hit.getBoundingClientRect();
+          handlers.onContext(tab.id, r.left, r.bottom);
+        }
       });
       hit.addEventListener('keydown', function (ev) { onTabKey(ev, tab.id); });
 
       el.addEventListener('dragstart', function (ev) {
         dragId = tab.id;
+        rectCache = Object.create(null);
         ev.dataTransfer.effectAllowed = 'move';
         try { ev.dataTransfer.setData('text/plain', tab.id); } catch (err) { /* ignore */ }
         el.classList.add('dragging');
       });
       el.addEventListener('dragend', function () {
-        dragId = null;
-        clearDropMarks();
-        el.classList.remove('dragging');
+        endDrag();
       });
       /* direct references, so updates never query the subtree */
       el.tabHit = hit;
@@ -149,6 +166,10 @@
         img.src = tab.favicon;
         img.addEventListener('error', function () {
           img.replaceWith(globeNode());
+          /* Forget the signature so the next update of this tab tries the
+           * icon again instead of leaving the fallback in place. */
+          var owner = img.closest ? img.closest('.tab') : null;
+          if (owner) owner.tabSig = null;
         });
         return img;
       }
@@ -169,11 +190,18 @@
       el.classList.toggle('is-active', active);
       hit.setAttribute('aria-selected', active ? 'true' : 'false');
       hit.tabIndex = active ? 0 : -1;
-      var tip = tab.title + (tab.url && tab.url !== 'yoroxy://newtab' ? '\n' + tab.url : '');
+      var name = tab.title && tab.title.trim() ? tab.title : 'Untitled';
+      var tip = name + (tab.url && tab.url !== 'yoroxy://newtab' ? '\n' + tab.url : '');
       if (el.title !== tip) el.title = tip;
-      if (el.tabTitle.textContent !== tab.title) el.tabTitle.textContent = tab.title;
+      if (el.tabTitle.textContent !== name) el.tabTitle.textContent = name;
 
-      var sig = tab.loading ? 'spin' : (tab.faviconId || 'globe');
+      /* The signature covers whether the icon data is actually present,
+       * not only its id: a view can carry an id whose data has not arrived
+       * (the fallback shows), and the same id with data must then replace
+       * the fallback. */
+      var sig = tab.loading ? 'spin'
+        : tab.faviconId ? (tab.favicon ? 'icon:' + tab.faviconId : 'missing:' + tab.faviconId)
+        : 'globe';
       if (el.tabSig !== sig) {
         el.tabSig = sig;
         el.tabFavicon.textContent = '';
@@ -182,7 +210,19 @@
     }
 
     function render(tabs, activeId) {
-      var seen = {};
+      var seen = Object.create(null);
+      /* Remember a focused tab so reordering or removing tabs does not
+       * drop focus to the document body. */
+      var focusedId = null;
+      var focusedIndex = -1;
+      if (listEl.contains(document.activeElement)) {
+        var owner = document.activeElement.closest
+          ? document.activeElement.closest('.tab') : null;
+        if (owner) {
+          focusedId = owner.getAttribute('data-id');
+          focusedIndex = Array.prototype.indexOf.call(listEl.children, owner);
+        }
+      }
       tabs.forEach(function (tab, index) {
         seen[tab.id] = true;
         var el = elements[tab.id];
@@ -197,10 +237,24 @@
         if (!seen[id]) {
           if (elements[id].parentNode) elements[id].parentNode.removeChild(elements[id]);
           delete elements[id];
+          if (dragId === id) endDrag();
+          if (menuOpenId === id) menuOpenId = null;
+          if (dropMark && dropMark.el.getAttribute('data-id') === id) dropMark = null;
         }
       });
+      /* With no active tab, the first tab is the tablist's entry point so
+       * it stays reachable by keyboard. */
+      if (!elements[activeId] && listEl.children.length) {
+        listEl.children[0].tabHit.tabIndex = 0;
+      }
+      if (focusedId !== null && !listEl.contains(document.activeElement)) {
+        var target = elements[focusedId] ||
+          listEl.children[Math.min(focusedIndex, listEl.children.length - 1)];
+        if (target && target.tabHit) target.tabHit.focus();
+      }
       /* Scroll only when the active tab changed or is out of view, not on
        * every render (title updates re-render the list). */
+      if (!activeId) lastScrolledId = null;
       var active = elements[activeId];
       if (active && active.scrollIntoView &&
           (activeId !== lastScrolledId || !isInView(active))) {
@@ -209,11 +263,40 @@
       }
     }
 
+    function moveKeys() {
+      return layout === 'vertical' ? 'Alt+ArrowUp Alt+ArrowDown' : 'Alt+ArrowLeft Alt+ArrowRight';
+    }
+
     /* --- keyboard navigation (roving tabindex) --- */
     function onTabKey(ev, id) {
+      if (ev.isComposing || ev.keyCode === 229) return;
       var ids = Array.prototype.map.call(listEl.children, function (c) { return c.getAttribute('data-id'); });
       var i = ids.indexOf(id);
+      if (i === -1) return;
       var vertical = layout === 'vertical';
+      if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
+        ev.preventDefault();
+        var r = elements[id].tabHit.getBoundingClientRect();
+        handlers.onContext(id, r.left, r.bottom);
+        return;
+      }
+      /* Alt+Arrow moves the tab itself, the keyboard counterpart of
+       * dragging it. The DOM order is updated at once so repeated presses
+       * keep moving the same tab; the next render reconciles it. */
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+        var delta = ev.key === (vertical ? 'ArrowDown' : 'ArrowRight') ? 1
+          : ev.key === (vertical ? 'ArrowUp' : 'ArrowLeft') ? -1 : 0;
+        if (!delta) return;
+        ev.preventDefault();
+        var to = i + delta;
+        if (to < 0 || to >= ids.length) return;
+        var movedEl = elements[id];
+        var ref = delta > 0 ? listEl.children[to].nextSibling : listEl.children[to];
+        listEl.insertBefore(movedEl, ref);
+        if (movedEl.tabHit && document.activeElement !== movedEl.tabHit) movedEl.tabHit.focus();
+        handlers.onMove(id, to);
+        return;
+      }
       var next = null;
       if (ev.key === (vertical ? 'ArrowDown' : 'ArrowRight')) next = ids[(i + 1) % ids.length];
       else if (ev.key === (vertical ? 'ArrowUp' : 'ArrowLeft')) next = ids[(i - 1 + ids.length) % ids.length];
@@ -233,53 +316,104 @@
     }
 
     /* --- drag & drop reordering --- */
+
+    /* Only the one marked element is touched when the indicator moves;
+     * tab rectangles are read once per drag (and after a scroll), not on
+     * every dragover. */
     function clearDropMarks() {
-      Object.keys(elements).forEach(function (id) {
-        elements[id].classList.remove('drop-before', 'drop-after');
-      });
+      if (dropMark) {
+        dropMark.el.classList.remove(dropMark.cls);
+        dropMark = null;
+      }
+    }
+
+    function markDrop(el, before) {
+      var cls = before ? 'drop-before' : 'drop-after';
+      if (dropMark && dropMark.el === el && dropMark.cls === cls) return;
+      clearDropMarks();
+      el.classList.add(cls);
+      dropMark = { el: el, cls: cls };
+    }
+
+    function endDrag() {
+      var dragged = dragId ? elements[dragId] : null;
+      dragId = null;
+      rectCache = Object.create(null);
+      clearDropMarks();
+      if (dragged) dragged.classList.remove('dragging');
+    }
+
+    function rectOfTab(el) {
+      var id = el.getAttribute('data-id');
+      if (!rectCache[id]) rectCache[id] = el.getBoundingClientRect();
+      return rectCache[id];
     }
 
     function dropPosition(ev, el) {
-      var r = el.getBoundingClientRect();
-      var before = layout === 'vertical'
+      var r = rectOfTab(el);
+      return layout === 'vertical'
         ? ev.clientY < r.top + r.height / 2
         : ev.clientX < r.left + r.width / 2;
-      return before;
+    }
+
+    function dragTarget(ev) {
+      var el = ev.target.closest ? ev.target.closest('.tab') : null;
+      if (!el || el.getAttribute('data-id') === dragId) return null;
+      return el;
     }
 
     listEl.addEventListener('dragover', function (ev) {
       if (!dragId) return;
-      var el = ev.target.closest ? ev.target.closest('.tab') : null;
-      if (!el || el.getAttribute('data-id') === dragId) return;
+      var el = dragTarget(ev);
+      if (!el) {
+        clearDropMarks();
+        return;
+      }
       ev.preventDefault();
       ev.dataTransfer.dropEffect = 'move';
-      clearDropMarks();
-      el.classList.add(dropPosition(ev, el) ? 'drop-before' : 'drop-after');
+      markDrop(el, dropPosition(ev, el));
     });
+
+    listEl.addEventListener('dragleave', function (ev) {
+      if (dragId && !listEl.contains(ev.relatedTarget)) clearDropMarks();
+    });
+
+    /* Scrolling moves every tab, so cached rectangles no longer apply. */
+    listEl.addEventListener('scroll', function () {
+      rectCache = Object.create(null);
+    }, true);
 
     listEl.addEventListener('drop', function (ev) {
       if (!dragId) return;
-      var el = ev.target.closest ? ev.target.closest('.tab') : null;
-      if (!el) return;
-      ev.preventDefault();
-      var targetId = el.getAttribute('data-id');
-      var before = dropPosition(ev, el);
-      var ids = Array.prototype.map.call(listEl.children, function (c) { return c.getAttribute('data-id'); });
-      var from = ids.indexOf(dragId);
-      var to = ids.indexOf(targetId) + (before ? 0 : 1);
-      if (from < to) to -= 1;
+      var el = dragTarget(ev);
       var moved = dragId;
-      dragId = null;
-      clearDropMarks();
+      var to = -1;
+      var from = -1;
+      if (el) {
+        ev.preventDefault();
+        var before = dropPosition(ev, el);
+        var ids = Array.prototype.map.call(listEl.children, function (c) { return c.getAttribute('data-id'); });
+        from = ids.indexOf(moved);
+        to = ids.indexOf(el.getAttribute('data-id')) + (before ? 0 : 1);
+        if (from < to) to -= 1;
+      }
+      endDrag();
       if (from !== -1 && to !== from) handlers.onMove(moved, to);
     });
 
     return {
       render: render,
       updateTab: updateTab,
-      setLayout: function (value) { layout = value; },
+      setLayout: function (value) {
+        layout = value;
+        rectCache = Object.create(null);
+        Object.keys(elements).forEach(function (key) {
+          elements[key].tabHit.setAttribute('aria-keyshortcuts', moveKeys());
+        });
+      },
       /* aria-expanded on the tab whose context menu is open (or null). */
       setMenuOpen: function (id) {
+        menuOpenId = id;
         Object.keys(elements).forEach(function (key) {
           elements[key].tabHit.setAttribute('aria-expanded', key === id ? 'true' : 'false');
         });

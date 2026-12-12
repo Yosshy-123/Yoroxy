@@ -10,19 +10,20 @@
  *                  visitor shares the proxy's address and one rate-limit
  *                  bucket; with it set but no proxy actually there, clients
  *                  could pick their own address.
- *   HOST           address to listen on (default: every interface). A host
- *                  name or IP address without spaces.
+ *   HOST           address to listen on (default: every interface). An IP
+ *                  address, or a host name the resolver maps to one; a
+ *                  name is resolved once at listen time, so what it binds
+ *                  depends on the machine's resolver configuration.
  *
- * Local mode is not an environment variable: the entry point passes it
- * as an argument (readConfig(env, { local: true }), see start.js), so a
- * stray variable in a deployment environment cannot enable it. In local
- * mode HOST defaults to 127.0.0.1 and must be a loopback address when
- * set, proxied connections may reach loopback / private addresses, and
+ * Local mode is passed as an argument by the entry point
+ * (readConfig(env, { local: true }), see start.js). In local mode HOST
+ * defaults to 127.0.0.1 and must be a loopback address when set,
+ * proxied connections may reach loopback / private addresses, and
  * there is no rate limit.
  *
  * An invalid value throws; start.js reports it and exits.
  */
-import net from 'node:net';
+import { isLoopbackAddress } from './ip-address.js';
 
 const DEFAULT_PORT = 8080;
 const MAX_PROXY_HOPS = 10;
@@ -41,13 +42,23 @@ function hostName(name, value) {
   return value;
 }
 
+/*
+ * Loopback spellings accepted for HOST in local mode: any 127.0.0.0/8
+ * address and ::1 in any spelling (see ip-address.js), and the name
+ * localhost with an optional trailing dot. A name is accepted as the
+ * name itself; Node resolves it at listen time, and on a machine whose
+ * resolver maps localhost elsewhere the bind follows the resolver - the
+ * numeric forms do not have that dependence.
+ */
 function isLoopbackHost(host) {
-  if (host.toLowerCase() === 'localhost' || host === '::1') return true;
-  return net.isIPv4(host) && host.startsWith('127.');
+  if (host.toLowerCase().replace(/\.$/, '') === 'localhost') return true;
+  return isLoopbackAddress(host);
 }
 
 export function readConfig(env, { local = false } = {}) {
-  const host = env.HOST === undefined ? (local ? '127.0.0.1' : undefined) : hostName('HOST', env.HOST);
+  const rawHost = env.HOST === undefined ? (local ? '127.0.0.1' : undefined) : hostName('HOST', env.HOST);
+  // Brackets are URL spelling; listen() wants the bare address.
+  const host = rawHost === undefined ? undefined : rawHost.replace(/^\[(.*)\]$/, '$1');
   // Local mode lets every proxied connection reach this machine's own
   // addresses; bound to a network interface it would hand that to the
   // whole network, so refuse to start.

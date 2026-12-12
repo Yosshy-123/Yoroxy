@@ -19,9 +19,9 @@
 
     <div id="main" class="main" data-loading="false">
       <div id="toolbar" class="toolbar" role="toolbar" aria-label="Browser toolbar">
-        <button id="tabs-btn" class="tool-btn tabs-btn" type="button" title="Tabs" aria-label="Tabs" aria-expanded="false" aria-controls="tabbar">
+        <button id="tabs-btn" class="tool-btn tabs-btn" type="button" title="Tabs" aria-label="Tabs, 1 tab open" aria-expanded="false" aria-controls="tabbar">
           <span class="icon" data-icon="tabs"></span>
-          <span id="tab-count" class="badge">1</span>
+          <span id="tab-count" class="badge" aria-hidden="true">1</span>
         </button>
         <button id="back-btn" class="tool-btn" type="button" title="Back" aria-label="Back" disabled>
           <span class="icon" data-icon="back"></span>
@@ -56,13 +56,13 @@
         </button>
       </div>
       <div id="loadbar" class="loadbar" aria-hidden="true"></div>
-      <div id="toasts" class="toasts" aria-live="polite"></div>
+      <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
       <div id="content" class="content"></div>
     </div>
   </div>
 
   <div id="drawer-backdrop" class="drawer-backdrop"></div>
-  <div id="ctxmenu" class="ctxmenu" role="menu" hidden></div>
+  <div id="ctxmenu" class="ctxmenu" role="menu" tabindex="-1" hidden></div>
 
   <script src="/assets/js/common/config.js"></script>
   <script src="/assets/js/common/icons.js"></script>

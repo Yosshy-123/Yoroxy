@@ -16,10 +16,17 @@
  *     start-up (the repository holds text files only); a corrupt source
  *     fails the start-up instead of a later request.
  *
- * Bodies large enough to benefit are compressed once at start-up (gzip
- * and brotli, node:zlib) and served by Accept-Encoding, with a strong
- * ETag per variant. Cache-Control is no-cache throughout: URLs are not
- * versioned, so clients revalidate and get a 304 when nothing changed.
+ * Bodies large enough to benefit are compressed (gzip and brotli,
+ * node:zlib) and served by Accept-Encoding, with a strong ETag per
+ * variant. Compression runs asynchronously off the start-up path: the
+ * server listens immediately, and a request that accepts a compressed
+ * variant waits for that variant rather than being served identity.
+ * Cache-Control is no-cache throughout: URLs are not versioned, so
+ * clients revalidate and get a 304 when nothing changed.
+ *
+ * Routing is case-sensitive and strict: /CONTAINER.HTML and
+ * /container.html/ are not the page, they are 404s. One canonical URL
+ * per resource keeps caches and the CSP story unambiguous.
  *
  * Express serves nothing of its own accord beyond this: Wisp (/wisp/) is
  * a WebSocket upgrade handled in create-server.js, and there is no CORS
@@ -52,68 +59,119 @@ const CONTENT_TYPES = Object.freeze({
 const COMPRESSIBLE = new Set(['.js', '.css', '.wasm', '.json', '.svg', '.txt']);
 
 /*
- * Compressed variants are cached by content hash across createApp calls:
- * the test suite builds many servers over the same public/ tree, and
- * recompressing the multi-megabyte bundles each time would dominate it.
+ * Compressed variants, cached by content hash and compressibility for
+ * the lifetime of one app: two servers over different trees never share
+ * bodies, and the cache dies with the server that built it.
  */
-const variantCache = new Map(); // sha256 -> variants
-
 function etagFor(body, encoding) {
   const hash = crypto.createHash('sha256').update(body).digest('base64url').slice(0, 27);
   return `"${hash}${encoding ? '-' + encoding : ''}"`;
 }
 
-/** { identity: {body, etag}, gzip?: {...}, br?: {...} } for one body. */
-function variantsFor(body, compressible) {
-  const key = crypto.createHash('sha256').update(body).digest('hex');
-  let variants = variantCache.get(key);
-  if (variants) return variants;
-  variants = { identity: { body, etag: etagFor(body, '') } };
-  if (compressible && body.length >= COMPRESS_MIN_BYTES) {
-    const gzip = zlib.gzipSync(body, { level: 6 });
-    if (gzip.length < body.length) variants.gzip = { body: gzip, etag: etagFor(body, 'gzip') };
-    const br = zlib.brotliCompressSync(body, {
-      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
-    });
-    if (br.length < body.length) variants.br = { body: br, etag: etagFor(body, 'br') };
+function createVariantCache() {
+  const cache = new Map(); // `${sha256}:${compressible}` -> variants
+
+  function variantsFor(body, compressible) {
+    const hash = crypto.createHash('sha256').update(body).digest('hex');
+    const key = `${hash}:${compressible ? 1 : 0}`;
+    let variants = cache.get(key);
+    if (variants) return variants;
+    variants = { identity: { body, etag: etagFor(body, '') }, ready: null };
+    if (compressible && body.length >= COMPRESS_MIN_BYTES) {
+      // Filled in asynchronously; sendVariant waits on `ready` when the
+      // client accepts a compressed variant that is not built yet.
+      variants.ready = Promise.all([
+        compress(zlib.gzip, body, { level: 6 }).then((gzip) => {
+          if (gzip.length < body.length) variants.gzip = { body: gzip, etag: etagFor(body, 'gzip') };
+        }),
+        compress(zlib.brotliCompress, body, {
+          params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+        }).then((br) => {
+          if (br.length < body.length) variants.br = { body: br, etag: etagFor(body, 'br') };
+        }),
+      ]).then(() => { variants.ready = null; }, () => { variants.ready = null; });
+    }
+    if (cache.size >= 128) cache.clear();
+    cache.set(key, variants);
+    return variants;
   }
-  if (variantCache.size >= 128) variantCache.clear();
-  variantCache.set(key, variants);
-  return variants;
+
+  return { variantsFor };
+}
+
+function compress(fn, body, options) {
+  return new Promise((resolve, reject) => {
+    fn(body, options, (err, out) => (err ? reject(err) : resolve(out)));
+  });
 }
 
 /*
- * Picks the encoding the client accepts best (q values honoured; brotli
- * wins ties as the smaller body). Returns 'br' | 'gzip' | 'identity',
- * or null when the client refuses everything we have.
+ * Picks the encoding the client accepts best. Rules (RFC 9110 12.5.3):
+ * an explicit entry beats '*', a q of 0 refuses that encoding even when
+ * '*' would allow it, identity is acceptable unless refused explicitly
+ * or by '*;q=0' without an identity entry - but a listed compressed
+ * coding is preferred over it, since listing one is asking for it - and
+ * a q outside 0..1 makes
+ * the entry invalid. Brotli wins ties as the smaller body. Returns
+ * 'br' | 'gzip' | 'identity', or null when the client refuses
+ * everything available. `available` says which compressed variants
+ * exist (or are still being built).
  */
-function pickEncoding(header, variants) {
-  if (!variants.gzip && !variants.br) return 'identity';
-  if (typeof header !== 'string' || header === '') return 'identity';
-  const quality = { br: 0, gzip: 0, identity: 1, '*': 0 };
-  let identityListed = false;
+function pickEncoding(header, available) {
+  if (typeof header !== 'string' || header.trim() === '') return 'identity';
+  const explicit = new Map();
   for (const part of header.split(',')) {
-    const [name, ...params] = part.trim().toLowerCase().split(';');
-    const q = params.map((p) => p.trim()).find((p) => p.startsWith('q='));
-    const value = q ? Number(q.slice(2)) : 1;
-    if (!(name in quality) || Number.isNaN(value)) continue;
-    quality[name] = value;
-    if (name === 'identity') identityListed = true;
+    const [rawName, ...params] = part.trim().toLowerCase().split(';');
+    const name = rawName.trim();
+    if (name === '' || explicit.has(name)) continue;
+    let q = 1;
+    let valid = true;
+    for (const param of params) {
+      const p = param.trim();
+      if (!p.startsWith('q=')) continue;
+      const text = p.slice(2).trim();
+      // qvalue: 0, 0.xxx, 1 or 1.000 - nothing else is a quality.
+      if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(text)) { valid = false; break; }
+      q = Number(text);
+    }
+    if (valid) explicit.set(name, q);
   }
-  if (!identityListed && quality['*'] === 0 && (quality.br > 0 || quality.gzip > 0)) {
-    quality.identity = 0; // an explicit compressed list without identity
-  }
+  const qualityOf = (name) => {
+    if (explicit.has(name)) return explicit.get(name);
+    if (explicit.has('*')) return explicit.get('*');
+    if (name !== 'identity') return 0;
+    // Identity is the fallback: acceptable, but below any compressed
+    // coding the client actually listed with a positive q.
+    const listed = ['br', 'gzip'].some((coding) => (explicit.get(coding) ?? 0) > 0);
+    return listed ? 0.001 : 1;
+  };
   const candidates = [
-    ['br', variants.br ? Math.max(quality.br, quality['*']) : 0],
-    ['gzip', variants.gzip ? Math.max(quality.gzip, quality['*']) : 0],
-    ['identity', Math.max(quality.identity, quality['*'])],
+    ['br', available.br ? qualityOf('br') : 0],
+    ['gzip', available.gzip ? qualityOf('gzip') : 0],
+    ['identity', qualityOf('identity')],
   ].filter(([, q]) => q > 0);
   if (candidates.length === 0) return null;
+  // Stable sort: equal q keeps the br > gzip > identity order above.
   candidates.sort((a, b) => b[1] - a[1]);
   return candidates[0][0];
 }
 
-function sendVariant(req, res, variants, contentType) {
+async function sendVariant(req, res, variants, contentType) {
+  try {
+    await sendVariantInner(req, res, variants, contentType);
+  } catch {
+    if (!res.headersSent) res.status(500).json({ error: 'internal error' });
+    else res.destroy();
+  }
+}
+
+async function sendVariantInner(req, res, variants, contentType) {
+  // A compressed variant may still be building; a client that accepts
+  // one waits for it instead of silently getting identity.
+  if (variants.ready && typeof req.headers['accept-encoding'] === 'string') {
+    const wanted = pickEncoding(req.headers['accept-encoding'], { br: true, gzip: true });
+    if (wanted === 'br' || wanted === 'gzip') await variants.ready;
+  }
   const encoding = pickEncoding(req.headers['accept-encoding'], variants);
   if (encoding === null) {
     res.status(406).json({ error: 'not acceptable' });
@@ -184,7 +242,10 @@ function loadWasm(publicDir) {
 export function createApp({ publicDir, pages }) {
   const app = express();
   app.disable('x-powered-by');
+  app.enable('case sensitive routing');
+  app.enable('strict routing');
   app.use(securityHeaders);
+  const { variantsFor } = createVariantCache();
 
   for (const [urlPath, rel] of pages.routes) {
     const page = pages.pages.get(rel);
@@ -215,7 +276,20 @@ export function createApp({ publicDir, pages }) {
       const contentType = CONTENT_TYPES[ext] || 'application/octet-stream';
       // File names are literal paths, not Express patterns.
       const route = `/${dir}/${rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`;
-      app.get(route, (req, res) => sendVariant(req, res, variants, contentType));
+      app.get(route, (req, res) => {
+        if (ext === '.svg') {
+          // An SVG is a document that can carry script; served from this
+          // origin it must not run any when navigated to directly.
+          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+        }
+        if (ext === '.css') {
+          // The sandboxed interface document has an opaque origin; its
+          // stylesheet fetch is cross-origin by construction (see
+          // security-headers.js).
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        }
+        sendVariant(req, res, variants, contentType);
+      });
     }
   }
 

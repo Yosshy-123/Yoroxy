@@ -21,7 +21,8 @@ import crypto from 'node:crypto';
 import { ensureServers } from '../../support/ensure-servers.mjs';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { covers } from '../../support/traceability.mjs';
-import { loadFixturePath, sleep, withShellTest } from '../../support/shell.mjs';
+import { loadFixturePath, withShellTest } from '../../support/shell.mjs';
+import { assertStable } from '../../support/stable.mjs';
 
 /** What the container currently believes and has applied. */
 const containerState = (page) =>
@@ -105,7 +106,12 @@ describe('security: interface isolation', () => {
         const interfaceBefore = await interfaceState(page);
         await loadFixturePath(page, fixtureBase, '/ui-attack');
         await page.ui.waitForFunction(() => [...document.querySelectorAll('.tab .tab-title')].some((e) => e.textContent === 'UI Attack Done'));
-        await sleep(800); // a message acted on would show within this time
+        // A message acted on would show within this window; poll both
+        // ends' state unchanged throughout it.
+        await assertStable(
+          async () => ({ container: await containerState(page), interface: await interfaceState(page) }),
+          { windowMs: 800, message: 'forged messages must not change either end' }
+        );
 
         const containerAfter = await containerState(page);
         assert.deepEqual(containerAfter.ids, containerBefore.ids, 'no tab opened or closed');
@@ -170,8 +176,13 @@ describe('security: interface isolation', () => {
             window.parent.postMessage(m === 'JSON-WITH-PROTO-KEY' ? JSON.parse('{"type":"ui:new","__proto__":{"polluted":true}}') : m, origin);
           }
         }, bad);
-        await sleep(600);
-        assert.deepEqual(await containerState(page), before, 'not one of them had any effect');
+        // Poll the container state against `before` for the window in
+        // which any of these messages acting would show.
+        await assertStable(() => containerState(page), {
+          windowMs: 600,
+          expected: before,
+          message: 'not one of them had any effect',
+        });
         assert.equal(await page.evaluate(() => ({}).polluted), undefined, 'no prototype pollution');
 
         // control: a valid message is acted on, so the checks above are not just a dead channel
@@ -190,7 +201,7 @@ describe('security: interface isolation', () => {
           const U = { validate: Y.validators.validate, FROM_UI: Y.uiMessages.FROM_UI, FROM_CONTAINER: Y.uiMessages.FROM_CONTAINER };
           const ok = (table, m) => U.validate(table, m) !== null;
           const tab = { id: 'tab-1', url: 'https://a/', title: 't', favicon: null, faviconId: null, loading: false, canGoBack: false, canGoForward: true, address: 'https://a/' };
-          const iconTab = { ...tab, favicon: 'data:image/png;base64,AAAA' };
+          const iconTab = { ...tab, id: 'tab-2', favicon: 'data:image/png;base64,AAAA', faviconId: '4-abc' };
           const original = { type: 'ui:submit', text: 'x', newTab: false };
           const copy = U.validate(U.FROM_UI, original);
           return {
@@ -201,6 +212,7 @@ describe('security: interface isolation', () => {
             scriptIcon: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, favicon: 'javascript:alert(1)' }, activeId: null }),
             tooLongTitle: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, title: 'x'.repeat(513) }, activeId: null }),
             tooManyTabs: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: Array.from({ length: 31 }, () => tab), activeId: null }),
+            duplicateTabIds: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: [tab, tab], activeId: 'tab-1' }),
             tabExtraField: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, extra: 1 }, activeId: null }),
             tabMissingField: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { id: 'tab-1' }, activeId: null }),
             badLayout: ok(U.FROM_CONTAINER, { type: 'ui:layout', layout: 'diagonal' }),
@@ -213,7 +225,7 @@ describe('security: interface isolation', () => {
         });
         assert.deepEqual(verdicts, {
           validUi: true, validTabs: true, nullActive: true,
-          blobIcon: false, scriptIcon: false, tooLongTitle: false, tooManyTabs: false,
+          blobIcon: false, scriptIcon: false, tooLongTitle: false, tooManyTabs: false, duplicateTabIds: false,
           tabExtraField: false, tabMissingField: false, badLayout: false,
           wrongDirection: false, wrongDirection2: false, isCopy: true, nonPlain: false, date: false,
         });

@@ -38,7 +38,10 @@
     var tabs = deps.tabs;
     var guard = deps.guard;
 
-    function make(tab, openerTab, requestedUrl) {
+    function make(tab, openerTab, requestedUrl, opts) {
+      if (opts && opts.reused && typeof guard.markUnlearnable === 'function') {
+        guard.markUnlearnable(tab);
+      }
       if (requestedUrl) guard.trustOrigin(tab, requestedUrl);
       var baseUrl = openerTab && /^https?:/i.test(openerTab.url) ? openerTab.url : null;
 
@@ -124,10 +127,11 @@
           if (targetOrigin && typeof targetOrigin === 'object') {
             if (transfer === undefined) transfer = targetOrigin.transfer;
           }
-          if (!guard.mayDeliver(tab, openerTab, targetOrigin)) return; // receiver not positively allowed
           var win = Y.tabRegistry.frameWindow(tab);
           if (!win) return;
-          try {
+          /* Check and send in one synchronous step: the receiving
+           * document cannot change between them. */
+          var send = function () {
             /* The tab's iframe always lives on this app's own origin (the
                proxied site is served under the proxy prefix), so that origin
                is the only targetOrigin the browser will accept. Do NOT derive
@@ -136,6 +140,13 @@
                location.origin: in the launcher's about:blank window it is
                "null". */
             win.postMessage(message, Y.url.appOrigin(), transfer);
+          };
+          try {
+            if (typeof guard.deliver === 'function') {
+              guard.deliver(tab, openerTab, targetOrigin, send);
+            } else if (guard.mayDeliver(tab, openerTab, targetOrigin)) {
+              send();
+            }
           } catch (err) {
             /* A message that cannot be cloned is the page's own mistake and is
                dropped, as postMessage itself would throw to the sender. Anything
@@ -147,7 +158,16 @@
       var locationAccessor = { get: function () { return loc; }, set: go, enumerable: false };
       Object.defineProperty(handle, 'location', locationAccessor);
       Object.defineProperty(handle, 'closed', { get: function () { return tab.closed; } });
-      Object.defineProperty(handle, 'name', { get: function () { return tab.name || ''; } });
+      Object.defineProperty(handle, 'name', {
+        get: function () { return tab.name || ''; },
+        set: function (value) {
+          var name = String(value).slice(0, 200);
+          if (typeof tabs.rename === 'function') tabs.rename(tab, name);
+          else tab.name = name || null;
+        }
+      });
+      Object.defineProperty(handle, 'length', { get: function () { return 0; } });
+      Object.defineProperty(handle, 'frames', { get: function () { return handle; } });
       Object.defineProperty(handle, 'opener', { get: function () { return null; } });
       ['top', 'parent', 'self', 'window'].forEach(function (key) {
         Object.defineProperty(handle, key, { get: function () { return handle; } });

@@ -15,6 +15,7 @@
   var Y = global.Yoroxy;
   var C = Y.config;
   var FRAME_URL = '/container.html';
+  var FETCH_TIMEOUT_MS = 10000;
 
   var doc = global.document;
   var message = doc.getElementById('message');
@@ -26,19 +27,30 @@
     notice.hidden = false;
   }
 
-  /* Opens the shell in a new tab and injects the frame HTML. Returns true on success. */
+  /*
+   * Opens the shell in a new tab and injects the frame HTML. Returns true on
+   * success. The new tab keeps no opener reference back to this page, and a
+   * tab whose document could not be written is closed again rather than left
+   * behind as a blank page.
+   */
   function openNewShellTab(frameHtml) {
+    var tab = null;
     try {
-      var tab = global.open('about:blank', '_blank');
+      tab = global.open('about:blank', '_blank');
       if (!tab) return false;
+      try { tab.opener = null; } catch (err) { /* the write below still decides */ }
       var base = '<base href="' + global.location.origin + '">';
       var withBase = frameHtml.replace(/<head\b[^>]*>/i, function (open) { return open + base; });
       tab.document.open();
       tab.document.write(withBase);
       tab.document.close();
+      if (!tab.document.getElementById('ui')) throw new Error('shell document was not written');
       return true;
     } catch (err) {
       console.error('openNewShellTab error', err);
+      if (tab) {
+        try { tab.close(); } catch (closeErr) { /* nothing more to do */ }
+      }
       return false;
     }
   }
@@ -87,8 +99,16 @@
     });
   }
 
+  var starting = false;
+
   function start() {
-    global.fetch(FRAME_URL)
+    if (starting) return;
+    starting = true;
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = controller
+      ? setTimeout(function () { controller.abort(); }, FETCH_TIMEOUT_MS)
+      : null;
+    global.fetch(FRAME_URL, controller ? { signal: controller.signal } : undefined)
       .then(function (res) {
         if (!res.ok) throw new Error('fetch failed: ' + res.status);
         return res.text();
@@ -97,7 +117,11 @@
         if (openNewShellTab(html)) cloakOriginalTab();
         else handlePopupBlocked(html);
       })
-      .catch(handleLoadFailure);
+      .catch(handleLoadFailure)
+      .then(function () {
+        clearTimeout(timer);
+        starting = false;
+      });
   }
 
   /* Register the proxy service worker from this real document, before the

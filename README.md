@@ -19,7 +19,7 @@ npm run start:local
 
 | | `npm start` | `npm run start:local` |
 | --- | --- | --- |
-| Listen address | All interfaces (changeable with `HOST`) | `127.0.0.1` (refuses to start on anything but loopback) |
+| Listen address | All interfaces (set with `HOST`) | `127.0.0.1` (refuses to start on anything but loopback) |
 | Proxy destinations | Public addresses only | Loopback and private addresses also allowed |
 | Rate limiting | Yes | No |
 
@@ -33,7 +33,7 @@ In local mode, sites running locally can also be opened through the proxy. Use `
 | `HOST` | All interfaces | Listen address. In local mode the default is `127.0.0.1`, and only loopback addresses may be specified |
 | `TRUSTED_PROXY` | `0` | Number of reverse proxies in front of the server. `X-Forwarded-For` / `X-Forwarded-Host` are trusted only when this is set |
 
-Invalid values cause startup to fail with an error. Local mode is not an environment variable: it is enabled only by `npm run start:local`, so a stray variable in a deployment environment cannot turn a public server into a local one.
+Invalid values cause startup to fail with an error. Local mode is enabled only by `npm run start:local`.
 
 ## Architecture
 
@@ -64,11 +64,13 @@ vendor/scramjet/   Provenance and checksums of the vendored files
 ## Development
 
 ```sh
+npx playwright install chromium  # First-time setup for the E2E tests
 npm test            # All tests (including Playwright E2E)
 npm run test:unit   # Unit tests only
 npm run lint        # eslint
 npm run check       # lint + unit
 npm run verify:vendor  # Verify vendored-file checksums
+npm run audit       # Audit production dependencies
 ```
 
 Restart the server after changing scripts (CSP hashes and static files are loaded at startup).

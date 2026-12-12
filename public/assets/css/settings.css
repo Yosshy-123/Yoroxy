@@ -3,14 +3,8 @@
 ========================= */
 
 body {
-  /* min-height: 100dvh, not 100%: a percentage here only resolves against
-     html's own height, and html has no explicit height of its own (see
-     tokens.css) - so min-height:100% silently resolves to "auto" and does
-     nothing, letting body shrink-wrap its content and leaving any
-     remaining viewport uncovered (the background then repeats to fill
-     it - a real, shipped bug on both this page and the error page). A
-     viewport unit resolves directly against the real viewport regardless
-     of any ancestor's sizing, sidestepping that whole chain. */
+  /* 100dvh, not 100%: a percentage would resolve against html's height,
+     which is auto, so it would not cover the viewport. */
   min-height: 100dvh;
   background: linear-gradient(180deg, var(--color-bg-base), var(--color-bg-subtle));
   font-size: 15px;
@@ -294,7 +288,8 @@ body {
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
   font: inherit;
-  font-size: 0.875rem;
+  /* 16px: smaller text makes iOS zoom in when the field is focused */
+  font-size: 1rem;
 }
 
 .field input[aria-invalid="true"] {

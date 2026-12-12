@@ -71,26 +71,41 @@
         var del = el('button', { type: 'button', class: 'btn btn-small btn-danger', text: 'Delete', 'aria-label': 'Delete ' + engine.name });
         del.addEventListener('click', function () {
           var res = S.deleteEngine(engine.id);
-          opts.showNotice(res.resetDefault ? 'The default search engine was reset to Startpage.' : '');
+          var notice = '';
+          if (res.resetDefault) {
+            /* Name the engine that is default now, from the saved settings. */
+            var current = S.load();
+            var fallback = S.getEngines(current).filter(function (e) {
+              return e.id === current.search.defaultEngineId;
+            })[0];
+            notice = 'The default search engine was reset to ' + (fallback ? fallback.name : 'the default') + '.';
+          }
+          opts.showNotice(notice);
         });
         row.appendChild(el('span', { class: 'engine-actions' }, [edit, del]));
       }
       return row;
     }
 
+    function focusEditButton(id) {
+      var row = opts.listEl.querySelector('[data-id="' + id + '"]');
+      var button = row && row.querySelector('.engine-actions button');
+      if (button) button.focus();
+    }
+
     function renderEditRow(engine) {
-      var nameInput = el('input', { type: 'text', id: 'edit-name', value: engine.name, maxlength: String(C.MAX_ENGINE_NAME), autocomplete: 'off', spellcheck: 'false' });
-      var urlInput = el('input', { type: 'text', id: 'edit-url', value: engine.template, autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false' });
-      var nameError = el('p', { class: 'field-error', role: 'alert', hidden: true });
-      var urlError = el('p', { class: 'field-error', role: 'alert', hidden: true });
-      var generalError = el('p', { class: 'field-error', role: 'alert', hidden: true });
+      var nameInput = el('input', { type: 'text', id: 'edit-name', value: engine.name, maxlength: String(C.MAX_ENGINE_NAME), autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-name-error' });
+      var urlInput = el('input', { type: 'text', id: 'edit-url', value: engine.template, maxlength: String(C.MAX_ENGINE_TEMPLATE), autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-url-help edit-url-error' });
+      var nameError = el('p', { class: 'field-error', id: 'edit-name-error', role: 'alert', hidden: true });
+      var urlError = el('p', { class: 'field-error', id: 'edit-url-error', role: 'alert', hidden: true });
+      var generalError = el('p', { class: 'field-error', role: 'alert', tabindex: '-1', hidden: true });
 
       var form = el('form', { class: 'engine-edit', novalidate: true }, [
         el('div', { class: 'field' }, [el('label', { for: 'edit-name', text: 'Name' }), nameInput, nameError]),
         el('div', { class: 'field' }, [
           el('label', { for: 'edit-url', text: 'Search URL' }),
           urlInput,
-          el('p', { class: 'field-help', text: 'Use %s where the search terms should go. Example: https://example.com/search?q=%s' }),
+          el('p', { class: 'field-help', id: 'edit-url-help', text: 'Use %s where the search terms should go. Example: https://example.com/search?q=%s' }),
           urlError
         ]),
         generalError,
@@ -106,6 +121,7 @@
         if (res.ok) {
           editingId = null;
           opts.rerender();
+          focusEditButton(engine.id);
           return;
         }
         showError(nameError, res.errors.name);
@@ -113,11 +129,14 @@
         showError(generalError, res.errors.general);
         setInvalid(nameInput, !!res.errors.name);
         setInvalid(urlInput, !!res.errors.template);
-        (res.errors.name ? nameInput : urlInput).focus();
+        if (res.errors.name) nameInput.focus();
+        else if (res.errors.template) urlInput.focus();
+        else generalError.focus();
       });
       form.querySelector('[data-action="cancel"]').addEventListener('click', function () {
         editingId = null;
         opts.rerender();
+        focusEditButton(engine.id);
       });
 
       var row = el('div', { class: 'engine', 'data-id': engine.id }, [form]);
@@ -126,10 +145,12 @@
     }
 
     function renderEngines(settings) {
-      opts.listEl.textContent = '';
+      var fragment = document.createDocumentFragment();
       S.getEngines(settings).forEach(function (engine) {
-        opts.listEl.appendChild(renderEngineRow(engine, settings));
+        fragment.appendChild(renderEngineRow(engine, settings));
       });
+      opts.listEl.textContent = '';
+      opts.listEl.appendChild(fragment);
     }
 
     return {

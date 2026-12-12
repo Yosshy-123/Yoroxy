@@ -12,6 +12,9 @@
  *                        closeDrawer(), activateAt(n) })
  *
  * activateAt(n): n is 1..8 for that position, 9 for the last tab.
+ * Held keys do not repeat a shortcut, keys belonging to an IME composition
+ * are left to the composition, and no shortcut runs while the context menu
+ * is open (the menu owns the keyboard then).
  */
 (function (global) {
   'use strict';
@@ -20,6 +23,9 @@
 
   function installShortcuts(deps) {
     document.addEventListener('keydown', function (ev) {
+      if (ev.repeat || ev.isComposing || ev.keyCode === 229) return;
+      var menu = document.getElementById('ctxmenu');
+      if (menu && !menu.hidden) return;
       if (ev.key === 'Escape') {
         /* While the address bar is being edited, Escape belongs to it
          * (revert); it must not also close the drawer. */
