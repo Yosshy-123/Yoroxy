@@ -47,7 +47,7 @@ describe('new-window: window.open', () => {
   });
 
   it('T-22b: window.open() / window.open("about:blank") returns a handle for a blank tab', async () => {
-    covers('T-22', ['FR-NEW-07']);
+    covers('T-22b', ['FR-NEW-07']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-22b', page, async () => {
         const frame = await activeFrame(page);
@@ -88,7 +88,7 @@ describe('new-window: window.open', () => {
   });
 
   it('T-73: a window.open() handle can postMessage into the tab it opened', async () => {
-    covers('T-73', ['BRIDGE-POSTMESSAGE']);
+    covers('T-73', ['BRIDGE-POSTMESSAGE', 'FR-NEW-07']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-73', page, async () => {
         const opener = await activeFrame(page);
@@ -117,7 +117,7 @@ describe('new-window: window.open', () => {
       await withFailureArtifacts('T-73b', page, async () => {
         const results = await page.evaluate(() => {
           const Y = window.Yoroxy;
-          const site = (u) => Y.url.abs(Y.url.encodeProxy(u));
+          const site = (u) => Y.url.abs(Y.url.proxyPath('/sj/test-controller/test-frame/', u));
           const sent = [];
           const listeners = [];
           const A = 'https://a.example/x';
@@ -163,7 +163,7 @@ describe('new-window: window.open', () => {
           out.otherOriginWhileLoading = attempt(site('https://evil.example/'), { mutate: (t) => { t.loading = true; t.pending = site('https://evil.example/'); } });
           out.requestedOriginWhileLoading = attempt(site(A), { mutate: (t) => { t.loading = true; t.pending = site('https://evil.example/'); } });
           out.internalPage = attempt(Y.url.abs(Y.url.internalPath({ kind: 'internal', name: 'newtab' })));
-          out.unproxiedAppPath = attempt(window.location.origin + '/uv/uv.config.js');
+          out.unproxiedAppPath = attempt(window.location.origin + '/scramjet/scramjet.js');
           out.blank = attempt('about:blank');
           out.blankWithSiteTarget = attempt('about:blank', { args: ['https://a.example'] });
           out.locationThrows = attempt(site(A), { mutate: (t) => { Object.defineProperty(t.win, 'location', { get() { throw new Error('cross-origin'); } }); } });

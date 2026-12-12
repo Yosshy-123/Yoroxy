@@ -25,6 +25,24 @@
 
   var tabsView = []; // last list of tab views from the container
   var activeId = null;
+  var faviconCache = {}; // faviconId -> data URL, for icons already sent
+
+  /* The container sends an icon's data URL only when it changed; views carry
+   * its id every time. Resolve to the data URL here, and drop cached icons
+   * no open tab references. */
+  function resolveFavicon(tab) {
+    if (tab.favicon && tab.faviconId) faviconCache[tab.faviconId] = tab.favicon;
+    tab.favicon = tab.faviconId ? (faviconCache[tab.faviconId] || null) : null;
+    return tab;
+  }
+
+  function pruneFaviconCache() {
+    var used = {};
+    tabsView.forEach(function (tab) { if (tab.faviconId) used[tab.faviconId] = true; });
+    Object.keys(faviconCache).forEach(function (id) {
+      if (!used[id]) delete faviconCache[id];
+    });
+  }
   var layoutKnown = false;
 
   /* ------------------------------------------------------ the channel */
@@ -55,7 +73,6 @@
       closeDrawer();
     },
     onClose: function (id) { send('ui:close', { id: id }); },
-    onNew: function () { closeDrawer(); send('ui:new'); },
     onMove: function (id, index) { send('ui:move', { id: id, index: index }); },
     onContext: function (id, x, y) { openContextMenu(id, x, y); }
   });
@@ -101,13 +118,18 @@
 
   /* ------------------------------------------------------------ drawer */
 
+  function setDrawer(open) {
+    if (open) root.setAttribute('data-drawer-open', '');
+    else root.removeAttribute('data-drawer-open');
+    $('tabs-btn').setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
   function toggleDrawer() {
-    if (root.hasAttribute('data-drawer-open')) root.removeAttribute('data-drawer-open');
-    else root.setAttribute('data-drawer-open', '');
+    setDrawer(!root.hasAttribute('data-drawer-open'));
   }
 
   function closeDrawer() {
-    root.removeAttribute('data-drawer-open');
+    if (root.hasAttribute('data-drawer-open')) setDrawer(false);
   }
 
   /* ---------------------------------------------------- state from the container */
@@ -133,7 +155,8 @@
   }
 
   function setTabs(m, activated) {
-    tabsView = m.tabs;
+    tabsView = m.tabs.map(resolveFavicon);
+    pruneFaviconCache();
     activeId = m.activeId;
     tabBar.render(tabsView, activeId);
     toolbar.setTabCount(tabsView.length);
@@ -141,13 +164,26 @@
     if (activated && active) syncToolbar(active, true);
   }
 
+  function sameTab(a, b) {
+    return a && b && a.url === b.url && a.title === b.title &&
+      a.faviconId === b.faviconId && a.loading === b.loading &&
+      a.canGoBack === b.canGoBack && a.canGoForward === b.canGoForward &&
+      a.address === b.address;
+  }
+
   function updateTab(m) {
+    var tab = resolveFavicon(m.tab);
+    var previous = null;
     for (var i = 0; i < tabsView.length; i++) {
-      if (tabsView[i].id === m.tab.id) tabsView[i] = m.tab;
+      if (tabsView[i].id === tab.id) {
+        previous = tabsView[i];
+        tabsView[i] = tab;
+      }
     }
     activeId = m.activeId;
-    tabBar.updateTab(m.tab, activeId);
-    if (m.tab.id === activeId) syncToolbar(m.tab, false);
+    if (sameTab(previous, tab) && tab.id !== activeId) return;
+    tabBar.updateTab(tab, activeId);
+    if (tab.id === activeId) syncToolbar(tab, false);
   }
 
   function showToast(m) {
@@ -169,6 +205,7 @@
     if (index === -1) return;
     var vertical = root.getAttribute('data-tab-layout') === 'vertical';
     function act(action) { return function () { send('ui:context', { id: id, action: action }); }; }
+    tabBar.setMenuOpen(id);
     Y.ui.showContextMenu(x, y, [
       { label: 'Reload', action: act('reload') },
       { label: 'Duplicate', action: act('duplicate') },
@@ -179,7 +216,10 @@
         disabled: index === tabsView.length - 1,
         action: act('closeAfter')
       }
-    ]);
+    ], {
+      returnFocus: tabBar.hitElement(id),
+      onClose: function () { tabBar.setMenuOpen(null); }
+    });
   }
 
   /* --------------------------------------------- where we are on screen */
@@ -218,18 +258,21 @@
     global.requestAnimationFrame(report);
   }
 
+  /* Geometry can only change with the slot's size, the layout / drawer state
+   * on the root, or the menu / backdrop showing. Observe exactly those;
+   * toasts resize the slot, which the ResizeObserver already covers. */
   if (global.ResizeObserver) {
     var resizeObserver = new global.ResizeObserver(scheduleReport);
     resizeObserver.observe($('content'));
     resizeObserver.observe(root);
   }
-  new global.MutationObserver(scheduleReport).observe(document.body, {
-    subtree: true,
-    childList: true,
+  var geometryObserver = new global.MutationObserver(scheduleReport);
+  geometryObserver.observe(root, {
     attributes: true,
-    attributeFilter: ['hidden', 'style', 'class', 'data-drawer-open', 'data-tab-layout']
+    attributeFilter: ['data-drawer-open', 'data-tab-layout', 'style']
   });
-  new global.MutationObserver(scheduleReport).observe(root, { attributes: true });
+  geometryObserver.observe($('ctxmenu'), { attributes: true, attributeFilter: ['hidden'] });
+  geometryObserver.observe($('drawer-backdrop'), { attributes: true, attributeFilter: ['hidden', 'class', 'style'] });
   global.addEventListener('resize', scheduleReport);
 
   /* ---------------------------------------------------------------- boot */

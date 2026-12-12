@@ -17,13 +17,21 @@
   Y.ui = Y.ui || {};
 
   /*
-   * handlers: { onActivate(id), onClose(id), onNew(), onMove(id, index),
+   * handlers: { onActivate(id), onClose(id), onMove(id, index),
    *             onContext(id, x, y) }
    */
   function createTabBar(listEl, handlers) {
     var elements = {}; // tab id -> element
     var layout = 'horizontal';
     var dragId = null;
+    var lastScrolledId = null;
+
+    function isInView(el) {
+      var r = el.getBoundingClientRect();
+      var box = listEl.getBoundingClientRect();
+      return r.right > box.left && r.left < box.right &&
+        r.bottom > box.top && r.top < box.bottom;
+    }
 
     function buildTab(tab) {
       var el = document.createElement('div');
@@ -48,6 +56,8 @@
       var hit = document.createElement('div');
       hit.className = 'tab-hit';
       hit.setAttribute('role', 'tab');
+      hit.setAttribute('aria-haspopup', 'menu');
+      hit.setAttribute('aria-expanded', 'false');
       el.appendChild(hit);
 
       var fav = document.createElement('span');
@@ -77,7 +87,6 @@
        * mouse/click operable; keyboard/AT users close a tab via Alt+W or
        * the "Close tab" context-menu item instead. */
       close.setAttribute('aria-hidden', 'true');
-      close.setAttribute('aria-label', 'Close tab');
       close.title = 'Close tab';
       close.innerHTML = Y.icons.svg('close');
       el.appendChild(close);
@@ -86,7 +95,11 @@
         ev.stopPropagation();
         handlers.onClose(tab.id);
       });
-      close.addEventListener('mousedown', function (ev) { ev.stopPropagation(); });
+      /* preventDefault as well: an aria-hidden control must not take focus. */
+      close.addEventListener('mousedown', function (ev) {
+        ev.stopPropagation();
+        ev.preventDefault();
+      });
 
       el.addEventListener('click', function () { handlers.onActivate(tab.id); });
       el.addEventListener('auxclick', function (ev) {
@@ -115,7 +128,11 @@
         clearDropMarks();
         el.classList.remove('dragging');
       });
-      el.tabHit = hit; /* direct reference, avoids a query on every update */
+      /* direct references, so updates never query the subtree */
+      el.tabHit = hit;
+      el.tabTitle = title;
+      el.tabFavicon = fav;
+      el.tabSig = null;
       return el;
     }
 
@@ -152,15 +169,15 @@
       el.classList.toggle('is-active', active);
       hit.setAttribute('aria-selected', active ? 'true' : 'false');
       hit.tabIndex = active ? 0 : -1;
-      el.title = tab.title + (tab.url && tab.url !== 'yoroxy://newtab' ? '\n' + tab.url : '');
-      el.querySelector('.tab-title').textContent = tab.title;
+      var tip = tab.title + (tab.url && tab.url !== 'yoroxy://newtab' ? '\n' + tab.url : '');
+      if (el.title !== tip) el.title = tip;
+      if (el.tabTitle.textContent !== tab.title) el.tabTitle.textContent = tab.title;
 
-      var fav = el.querySelector('.tab-favicon');
-      var sig = tab.loading ? 'spin' : (tab.favicon || 'globe');
-      if (fav.getAttribute('data-sig') !== sig) {
-        fav.setAttribute('data-sig', sig);
-        fav.textContent = '';
-        fav.appendChild(faviconNode(tab));
+      var sig = tab.loading ? 'spin' : (tab.faviconId || 'globe');
+      if (el.tabSig !== sig) {
+        el.tabSig = sig;
+        el.tabFavicon.textContent = '';
+        el.tabFavicon.appendChild(faviconNode(tab));
       }
     }
 
@@ -182,8 +199,14 @@
           delete elements[id];
         }
       });
+      /* Scroll only when the active tab changed or is out of view, not on
+       * every render (title updates re-render the list). */
       var active = elements[activeId];
-      if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      if (active && active.scrollIntoView &&
+          (activeId !== lastScrolledId || !isInView(active))) {
+        lastScrolledId = activeId;
+        active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
     }
 
     /* --- keyboard navigation (roving tabindex) --- */
@@ -254,7 +277,16 @@
     return {
       render: render,
       updateTab: updateTab,
-      setLayout: function (value) { layout = value; }
+      setLayout: function (value) { layout = value; },
+      /* aria-expanded on the tab whose context menu is open (or null). */
+      setMenuOpen: function (id) {
+        Object.keys(elements).forEach(function (key) {
+          elements[key].tabHit.setAttribute('aria-expanded', key === id ? 'true' : 'false');
+        });
+      },
+      hitElement: function (id) {
+        return elements[id] ? elements[id].tabHit : null;
+      }
     };
   }
 

@@ -3,8 +3,9 @@
  * own server with createServer() on an ephemeral port, so nothing here
  * depends on (or disturbs) the shared app server of the suite.
  *
- * SRV-T1 blockLocal   SRV-T2 listen/close   SRV-T3 readConfig   SRV-T4 404s
- * SRV-T5 dropped connections   SRV-T6 page registry   SEC-T6 rate limit / Origin
+ * SRV-T1 Wisp SSRF guard   SRV-T2 listen/close   SRV-T3 readConfig
+ * SRV-T4 404s   SRV-T5 dropped connections   SRV-T6 page registry
+ * SEC-T6 /wisp/ admission: rate limit, connection cap, Origin
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,15 +15,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { covers } from '../../support/traceability.mjs';
+import { WISP, wispAttempt, wispFetch, closeWs } from '../../support/wisp-client.mjs';
 import { createServer } from '../../../src/server/create-server.js';
 import { readConfig } from '../../../src/server/config.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
 import { createRateLimiter } from '../../../src/server/rate-limit.js';
 import { normalizeIp, clientIp, isLocalUser } from '../../../src/server/request-guard.js';
 
-async function start({ trustedProxy, testOnly = {} } = {}) {
+async function start({ trustedProxy, local = false, testOnly = {} } = {}) {
   // Rate limiting is off unless a test supplies its own limit.
-  const app = createServer({ trustedProxy, testOnly: { disableRateLimit: !testOnly.rateLimit, ...testOnly } });
+  const app = createServer({ trustedProxy, local, testOnly: { disableRateLimit: !testOnly.rateLimit, ...testOnly } });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const { port } = app.server.address();
   return { ...app, port, base: `http://127.0.0.1:${port}` };
@@ -31,32 +33,10 @@ async function start({ trustedProxy, testOnly = {} } = {}) {
 /** A loopback HTTP server that answers every request with "hello". */
 async function startTarget() {
   const server = http.createServer((_req, res) => res.end('hello'));
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  // No host: dual-stack, so "localhost" reaches it whether DNS answers
+  // 127.0.0.1 or ::1 first.
+  await new Promise((resolve) => server.listen(0, resolve));
   return { port: server.address().port, close: () => new Promise((resolve) => server.close(resolve)) };
-}
-
-/*
- * A Bare v3 request with exact control of the Host header and of extra
- * headers (fetch cannot set Host), as another machine's browser would send it.
- */
-function bareAs(port, target, { host = `127.0.0.1:${port}`, headers = {} } = {}) {
-  return new Promise((resolve, reject) => {
-    http.get({
-      host: '127.0.0.1',
-      port,
-      path: '/bare/v3/',
-      headers: {
-        Host: host,
-        'x-bare-url': target,
-        'x-bare-headers': JSON.stringify({ Host: new URL(target).host }),
-        ...headers,
-      },
-    }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
-    }).on('error', reject);
-  });
 }
 
 /** Raw HTTP request with an exact request-target (fetch would normalise "/../"). */
@@ -74,15 +54,16 @@ describe('server: createServer', () => {
   it('SRV-T1: the person on this machine may reach local addresses, anyone else is refused', async () => {
     covers('SRV-T1', ['SERVER-CREATE']);
     const target = await startTarget();
-    const url = `http://127.0.0.1:${target.port}/`;
     const app = await start();
     const { port } = app;
     try {
       for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `LOCALHOST:${port}`, `[::1]:${port}`]) {
-        const res = await bareAs(port, url, { host });
-        assert.equal(res.status, 200, `Host ${host}: a loopback client using a loopback name`);
-        assert.equal(res.body, 'hello');
+        const res = await wispFetch(port, '127.0.0.1', target.port, { host });
+        assert.match(res.body, /hello/, `Host ${host}: a loopback client using a loopback name reaches the target`);
       }
+      // A hostname that resolves to loopback is just as reachable for them.
+      const byName = await wispFetch(port, 'localhost', target.port);
+      assert.match(byName.body, /hello/, 'localhost as the destination');
       const refusedCases = {
         'a reverse proxy added X-Forwarded-For': { headers: { 'X-Forwarded-For': '203.0.113.9' } },
         'a reverse proxy added Forwarded': { headers: { Forwarded: 'for=203.0.113.9' } },
@@ -92,11 +73,15 @@ describe('server: createServer', () => {
         'the Host only starts like a loopback one': { host: `localhost.example.com:${port}` },
       };
       for (const [why, options] of Object.entries(refusedCases)) {
-        const res = await bareAs(port, url, options);
-        assert.equal(res.status, 500, why);
-        assert.match(res.body, /Forbidden IP/, why);
+        const res = await wispFetch(port, '127.0.0.1', target.port, options);
+        assert.equal(res.closeReason, WISP.HOST_BLOCKED, why);
         assert.doesNotMatch(res.body, /hello/, why);
       }
+      // Private destinations are refused the same way, without connecting.
+      const priv = await wispFetch(port, '10.0.0.1', 80, { host: 'proxy.example.com' });
+      assert.equal(priv.closeReason, WISP.HOST_BLOCKED, 'a private destination');
+      const byNameRefused = await wispFetch(port, 'localhost', target.port, { host: 'proxy.example.com' });
+      assert.equal(byNameRefused.closeReason, WISP.HOST_BLOCKED, 'a name resolving to loopback');
     } finally {
       await Promise.all([app.close(), target.close()]);
     }
@@ -107,26 +92,29 @@ describe('server: createServer', () => {
     const target = await startTarget();
     const app = await start({ trustedProxy: 1 });
     try {
-      const res = await bareAs(app.port, `http://127.0.0.1:${target.port}/`, { headers: { 'X-Forwarded-For': '127.0.0.1' } });
-      assert.equal(res.status, 500);
-      assert.match(res.body, /Forbidden IP/);
-      const direct = await bareAs(app.port, `http://127.0.0.1:${target.port}/`);
-      assert.match(direct.body, /Forbidden IP/, 'even a request that looks local: TRUSTED_PROXY says a proxy is in front');
+      const res = await wispFetch(app.port, '127.0.0.1', target.port, { headers: { 'X-Forwarded-For': '127.0.0.1' } });
+      assert.equal(res.closeReason, WISP.HOST_BLOCKED);
+      assert.doesNotMatch(res.body, /hello/);
+      const direct = await wispFetch(app.port, '127.0.0.1', target.port);
+      assert.equal(direct.closeReason, WISP.HOST_BLOCKED, 'even a request that looks local: TRUSTED_PROXY says a proxy is in front');
     } finally {
       await Promise.all([app.close(), target.close()]);
     }
   });
 
-  it('SRV-T1: the test-only switch lets everyone reach local addresses', async () => {
+  it('SRV-T1: the test-only switch and local mode let everyone reach local addresses', async () => {
     covers('SRV-T1d-switch', ['SERVER-CREATE']);
     const target = await startTarget();
     const open = await start({ testOnly: { allowLocalTargets: true } });
+    const local = await start({ local: true });
     try {
-      const res = await bareAs(open.port, `http://127.0.0.1:${target.port}/`, { headers: { 'X-Forwarded-For': '203.0.113.9' }, host: 'proxy.example.com' });
-      assert.equal(res.status, 200);
-      assert.equal(res.body, 'hello');
+      const asStranger = { headers: { 'X-Forwarded-For': '203.0.113.9' }, host: 'proxy.example.com' };
+      const res = await wispFetch(open.port, '127.0.0.1', target.port, asStranger);
+      assert.match(res.body, /hello/, 'testOnly.allowLocalTargets');
+      const localRes = await wispFetch(local.port, '127.0.0.1', target.port, asStranger);
+      assert.match(localRes.body, /hello/, 'local mode (LOCAL=1 / start:local)');
     } finally {
-      await Promise.all([open.close(), target.close()]);
+      await Promise.all([open.close(), local.close(), target.close()]);
     }
   });
 
@@ -152,12 +140,23 @@ describe('server: createServer', () => {
     assert.equal(isLocalUser({ headers: { host: 'localhost' } }), false, 'no socket');
   });
 
-  it('SRV-T1: Bare speaks v3 only (no legacy v1/v2)', async () => {
+  it('SRV-T1: the proxy endpoint is the /wisp/ upgrade only; plain HTTP and /bare/ are 404', async () => {
     covers('SRV-T1c', ['SERVER-CREATE']);
     const app = await start();
     try {
-      const manifest = await (await fetch(`${app.base}/bare/`)).json();
-      assert.deepEqual(manifest.versions, ['v3']);
+      for (const p of ['/wisp/', '/wisp', '/bare/', '/bare/v3/']) {
+        const res = await rawGet(app.port, p);
+        assert.equal(res.status, 404, `plain HTTP ${p}`);
+        assert.deepEqual(JSON.parse(res.body), { error: 'not found' }, p);
+      }
+      // An upgrade anywhere but /wisp/ is refused (the socket is destroyed,
+      // so the attempt fails instead of opening).
+      for (const path of ['/bare/', '/bare/v3/', '/wisp', '/container.html']) {
+        await assert.rejects(wispAttempt(app.port, { path }), undefined, `upgrade ${path} must not open`);
+      }
+      const ok = await wispAttempt(app.port);
+      assert.equal(ok.status, 101, 'the /wisp/ upgrade opens');
+      await closeWs(ok.ws);
     } finally {
       await app.close();
     }
@@ -168,17 +167,20 @@ describe('server: createServer', () => {
     const app = await start();
     try {
       const bodies = [];
-      // malformed Bare headers, an unknown Bare route, and a forbidden address
-      bodies.push(await (await fetch(`${app.base}/bare/v3/`, { headers: { 'x-bare-url': 'not a url', 'x-bare-headers': '{}' } })).text());
-      bodies.push(await (await fetch(`${app.base}/bare/v3/`, { headers: { 'x-bare-url': 'http://127.0.0.1:9/', 'x-bare-headers': '{}', 'x-bare-pass-status': 'x' } })).text());
-      bodies.push(await (await fetch(`${app.base}/bare/nope/`)).text());
-      bodies.push(await (await fetch(`${app.base}/bare/v3/`, { headers: { 'x-bare-url': 'http://127.0.0.1:9/', 'x-bare-headers': '{}' } })).text());
+      for (const p of ['/wisp/', '/bare/', '/bare/v3/', '/nope', '/src/server/create-server.js']) {
+        bodies.push((await rawGet(app.port, p)).body);
+      }
       for (const body of bodies) {
         assert.doesNotMatch(body, /"stack"/);
         assert.doesNotMatch(body, /node_modules|\.js:\d+|\bat [A-Za-z.<]/, 'no stack frames');
         assert.ok(!body.includes(process.cwd()), 'no local path');
-        assert.ok(JSON.parse(body).code !== undefined || body === '{}', 'the error code survives');
+        assert.equal(JSON.parse(body).error, 'not found', 'a short error message only');
       }
+      // A refused Wisp stream answers with the reason byte and nothing else:
+      // no message, no stack, no path crosses the wire.
+      const refused = await wispFetch(app.port, '127.0.0.1', 9, { host: 'proxy.example.com' });
+      assert.equal(refused.closeReason, WISP.HOST_BLOCKED);
+      assert.equal(refused.body, '');
     } finally {
       await app.close();
     }
@@ -222,12 +224,30 @@ describe('server: configuration', () => {
       assert.throws(() => readConfig({ TRUSTED_PROXY: bad }), /TRUSTED_PROXY/, JSON.stringify(bad));
     }
   });
+
+  it('SRV-T3: LOCAL=1 is local mode with a loopback HOST; any other LOCAL value is refused', () => {
+    covers('SRV-T3c', ['SERVER-CONFIG']);
+    assert.equal(readConfig({}).local, false);
+    assert.equal(readConfig({}).host, undefined, 'no HOST and not local: every interface');
+    assert.deepEqual(
+      (({ local, host }) => ({ local, host }))(readConfig({ LOCAL: '1' })),
+      { local: true, host: '127.0.0.1' },
+      'start:local binds loopback by default'
+    );
+    assert.equal(readConfig({ LOCAL: '1', HOST: '::1' }).host, '::1', 'an explicit loopback HOST is honoured');
+    for (const host of ['0.0.0.0', '192.168.1.5', 'example.com']) {
+      assert.throws(() => readConfig({ LOCAL: '1', HOST: host }), /loopback/, `LOCAL=1 with HOST=${host} is refused`);
+    }
+    for (const off of ['0', '', 'true', 'yes']) {
+      assert.throws(() => readConfig({ LOCAL: off }), /LOCAL/, `LOCAL=${JSON.stringify(off)} is refused, not silently off`);
+    }
+  });
 });
 
 describe('server: routing', () => {
   it('SRV-T4: unknown paths are a JSON 404 and source files are not exposed', async () => {
     covers('SRV-T4', ['SERVER-ROUTES']);
-    covers('S-01', ['SERVER-NO-LEGACY-ROUTE']);
+    covers('S-01b', ['SERVER-NO-LEGACY-ROUTE']);
     const app = await start();
     try {
       for (const p of ['/nope', '/proxy.html', '/package.json', '/index.js', '/src/server/create-server.js', '/../index.js', '/%2e%2e/index.js', '/%2e%2e%2fpackage.json', '/..%2findex.js', '/internal/%2e%2e/%2e%2e/index.js']) {
@@ -280,8 +300,8 @@ describe('server: routing', () => {
 
       await drop('GET /container.html HTTP/1.1\r\nHost: x\r\n'); // headers never finished
       await drop('GET /container.html HTTP/1.1\r\nHost: x\r\n\r\n'); // closed before reading the answer
-      await drop('POST /bare/v3/ HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc'); // body cut short
-      await drop('GET /bare/v3/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'); // bad upgrade
+      await drop('POST /wisp/ HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc'); // body cut short
+      await drop('GET /wisp/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'); // bad upgrade (no key)
       await drop('garbage\r\n\r\n'); // malformed request
 
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -344,93 +364,131 @@ describe('server: page registry', () => {
   });
 });
 
-describe('server: /bare/ guard', () => {
-  it('SEC-T6: requests beyond the limit get 429, the server carries on', async () => {
-    covers('SEC-T6', ['SECURITY-BARE-GUARD']);
+describe('server: /wisp/ guard', () => {
+  /* One admission attempt: opens and immediately closes, returns the status. */
+  async function attemptStatus(port, options) {
+    const attempt = await wispAttempt(port, options);
+    if (attempt.ws) await closeWs(attempt.ws);
+    return attempt;
+  }
+
+  it('SEC-T6: connections beyond the limit get 429, the server carries on', async () => {
+    covers('SEC-T6', ['SECURITY-WISP-GUARD']);
     const app = await start({ testOnly: { rateLimit: { capacity: 5, refillPerSecond: 0.5 } } });
     try {
       const statuses = [];
-      for (let i = 0; i < 8; i++) statuses.push((await fetch(`${app.base}/bare/`)).status);
-      assert.deepEqual(statuses, [200, 200, 200, 200, 200, 429, 429, 429]);
-      const limited = await fetch(`${app.base}/bare/`);
+      for (let i = 0; i < 8; i++) statuses.push((await attemptStatus(app.port)).status);
+      assert.deepEqual(statuses, [101, 101, 101, 101, 101, 429, 429, 429]);
+      const limited = await attemptStatus(app.port);
       assert.equal(limited.status, 429);
-      assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+      assert.ok(Number(limited.headers['retry-after']) >= 1, 'Retry-After is sent');
       assert.equal((await fetch(`${app.base}/container.html`)).status, 200, 'pages are not rate limited');
+      assert.equal((await rawGet(app.port, '/wisp/')).status, 404, 'plain HTTP /wisp/ is not the proxy endpoint');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('SEC-T6l: local mode has no rate limit', async () => {
+    covers('SEC-T6l', ['SECURITY-WISP-GUARD']);
+    const app = await start({ local: true, testOnly: { rateLimit: { capacity: 1, refillPerSecond: 0.01 } } });
+    try {
+      for (let i = 0; i < 3; i++) {
+        assert.equal((await attemptStatus(app.port)).status, 101, `connection ${i + 1}`);
+      }
     } finally {
       await app.close();
     }
   });
 
   it('SEC-T6: another site\'s Origin gets 403; the same site and no Origin are served', async () => {
-    covers('SEC-T6b', ['SECURITY-BARE-GUARD']);
+    covers('SEC-T6b', ['SECURITY-WISP-GUARD']);
     const app = await start();
     try {
-      const status = async (headers) => (await fetch(`${app.base}/bare/`, { headers })).status;
+      const status = async (headers) => (await attemptStatus(app.port, { headers })).status;
       assert.equal(await status({ Origin: 'https://evil.example' }), 403);
       assert.equal(await status({ Origin: 'null' }), 403);
       assert.equal(await status({ Origin: `http://127.0.0.1:${app.port + 1}` }), 403, 'same host, other port');
       assert.equal(await status({ 'Sec-Fetch-Site': 'cross-site' }), 403);
-      assert.equal(await status({ Origin: app.base }), 200);
-      assert.equal(await status({ 'Sec-Fetch-Site': 'same-origin' }), 200);
-      assert.equal(await status({}), 200);
+      assert.equal(await status({ Origin: app.base }), 101);
+      assert.equal(await status({ 'Sec-Fetch-Site': 'same-origin' }), 101);
+      assert.equal(await status({}), 101);
 
-      // preflights from another site are refused, so the CORS * of Bare is never granted
-      const preflight = await fetch(`${app.base}/bare/v3/`, { method: 'OPTIONS', headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'GET' } });
-      assert.equal(preflight.status, 403);
+      // A cross-site preflight is never granted CORS: plain HTTP is not the
+      // proxy endpoint at all, and no Access-Control-Allow-Origin is sent.
+      const preflight = await fetch(`${app.base}/wisp/`, { method: 'OPTIONS', headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'GET' } });
+      assert.equal(preflight.status, 404);
       assert.equal(preflight.headers.get('access-control-allow-origin'), null);
     } finally {
       await app.close();
     }
   });
 
-  it('SEC-T6: a WebSocket upgrade from another site is refused, and is rate limited', async () => {
-    covers('SEC-T6c', ['SECURITY-BARE-GUARD']);
+  it('SEC-T6: a refused upgrade does not spend a rate-limit token', async () => {
+    covers('SEC-T6c', ['SECURITY-WISP-GUARD']);
     const app = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.1 } } });
     try {
-      const upgrade = (origin) =>
-        new Promise((resolve) => {
-          const socket = net.connect(app.port, '127.0.0.1', () => {
-            socket.write(`GET /bare/v3/ HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n${origin ? `Origin: ${origin}\r\n` : ''}\r\n`);
-          });
-          let data = '';
-          socket.on('data', (d) => (data += d));
-          socket.on('close', () => resolve(data.split('\r\n')[0]));
-          socket.on('error', () => {});
-          setTimeout(() => socket.destroy(), 500);
-        });
-      assert.match(await upgrade('https://evil.example'), /403/);
-      // The refusal above did not use a token: two more attempts still reach Bare (which answers
-      // with its own error for the incomplete handshake), the third is limited.
-      assert.doesNotMatch(await upgrade(null), /403|429/);
-      assert.doesNotMatch(await upgrade(null), /403|429/);
-      assert.match(await upgrade(null), /429/);
+      assert.equal((await attemptStatus(app.port, { headers: { Origin: 'https://evil.example' } })).status, 403);
+      // The refusal above did not use a token: two connections still open,
+      // the third is limited.
+      assert.equal((await attemptStatus(app.port)).status, 101);
+      assert.equal((await attemptStatus(app.port)).status, 101);
+      assert.equal((await attemptStatus(app.port)).status, 429);
     } finally {
       await app.close();
     }
   });
 
+  it('SEC-T6: simultaneous connections per client are capped at 8', async () => {
+    covers('SEC-T6f', ['SECURITY-WISP-GUARD']);
+    const app = await start();
+    const open = [];
+    try {
+      for (let i = 0; i < 8; i++) {
+        const attempt = await wispAttempt(app.port);
+        assert.equal(attempt.status, 101, `connection ${i + 1}`);
+        open.push(attempt.ws);
+      }
+      assert.equal((await attemptStatus(app.port)).status, 429, 'the ninth simultaneous connection');
+      // Closing one frees its slot (the server notices asynchronously).
+      await closeWs(open.pop());
+      const deadline = Date.now() + 5000;
+      let status = 429;
+      while (Date.now() < deadline && status === 429) {
+        const attempt = await wispAttempt(app.port);
+        status = attempt.status;
+        if (attempt.ws) open.push(attempt.ws);
+        else await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(status, 101, 'a slot freed by closing can be reused');
+    } finally {
+      await Promise.all(open.map(closeWs));
+      await app.close();
+    }
+  });
+
   it('SEC-T6: X-Forwarded-For is believed only behind a trusted proxy', async () => {
-    covers('SEC-T6d', ['SECURITY-BARE-GUARD']);
+    covers('SEC-T6d', ['SECURITY-WISP-GUARD']);
     const direct = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } } });
     const proxied = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } }, trustedProxy: 1 });
     try {
       const run = async (app, forwardedFor) => {
         const out = [];
-        for (let i = 0; i < 3; i++) out.push((await fetch(`${app.base}/bare/`, { headers: forwardedFor(i) })).status);
+        for (let i = 0; i < 3; i++) out.push((await attemptStatus(app.port, { headers: forwardedFor(i) })).status);
         return out;
       };
-      // Spoofing a different address per request must not evade the limit when no proxy is trusted.
-      assert.deepEqual(await run(direct, (i) => ({ 'X-Forwarded-For': `10.0.0.${i}` })), [200, 200, 429]);
+      // Spoofing a different address per connection must not evade the limit when no proxy is trusted.
+      assert.deepEqual(await run(direct, (i) => ({ 'X-Forwarded-For': `10.0.0.${i}` })), [101, 101, 429]);
       // Behind one trusted proxy, the entry it appended identifies the client; spoofed extras to the left are ignored.
-      assert.deepEqual(await run(proxied, (i) => ({ 'X-Forwarded-For': `1.1.1.${i}, 203.0.113.7` })), [200, 200, 429]);
-      assert.deepEqual(await run(proxied, (i) => ({ 'X-Forwarded-For': `203.0.113.${50 + i}` })), [200, 200, 200]);
+      assert.deepEqual(await run(proxied, (i) => ({ 'X-Forwarded-For': `1.1.1.${i}, 203.0.113.7` })), [101, 101, 429]);
+      assert.deepEqual(await run(proxied, (i) => ({ 'X-Forwarded-For': `203.0.113.${50 + i}` })), [101, 101, 101]);
     } finally {
       await Promise.all([direct.close(), proxied.close()]);
     }
   });
 
   it('SEC-T6: limiter and address helpers', () => {
-    covers('SEC-T6e', ['SECURITY-BARE-GUARD']);
+    covers('SEC-T6e', ['SECURITY-WISP-GUARD']);
     let now = 0;
     const limiter = createRateLimiter({ capacity: 2, refillPerSecond: 1, now: () => now, sweepIntervalMs: 1e9 });
     assert.deepEqual([limiter.take('a'), limiter.take('a'), limiter.take('a'), limiter.take('b')], [true, true, false, true]);

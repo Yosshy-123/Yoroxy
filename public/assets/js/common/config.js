@@ -17,9 +17,11 @@
     MAX_TAB_TITLE: 512, // page titles are untrusted and can be arbitrarily long
     MAX_FAVICON_BYTES: 256 * 1024, // larger icons are not shown (and not downloaded further)
 
-    /* service worker */
-    SW_SCRIPT: '/uv/sw.js',
-    SW_SCOPE: '/uv/service/',
+    /* service worker and proxy */
+    SW_SCRIPT: '/sw.js',
+    SW_SCOPE: '/',
+    PROXY_PREFIX: '/sj/',
+    WISP_PATH: '/wisp/',
     SW_READY_TIMEOUT_MS: 5000,
 
     /* pop-up blocking when navigator.userActivation is unavailable */

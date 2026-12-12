@@ -1,7 +1,6 @@
 /*
  * Right-click context menu on a tab: Reload / Duplicate / Close other tabs /
- * Close tabs to the right (or below, in vertical layout). Previously
- * untested despite being fully implemented (FR-TAB-13).
+ * Close tabs to the right (or below, in vertical layout) (FR-TAB-13).
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -100,7 +99,7 @@ describe('tab context menu', () => {
   });
 
   it('T-46b: in vertical layout the label reads "Close tabs below"', async () => {
-    covers('T-46', ['FR-TAB-13', 'FR-UI-04']);
+    covers('T-46b', ['FR-TAB-13', 'FR-UI-04']);
     await withShellTest({ loadPath: '/p2', extraTabs: 3 }, async (page) => {
       await withFailureArtifacts('T-46b', page, async () => {
         await page.evaluate(() => window.Yoroxy.settings.setTabLayout('vertical'));

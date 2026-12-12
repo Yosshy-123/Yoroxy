@@ -91,16 +91,20 @@
     function setUrl(url, force) {
       currentUrl = url || '';
       if (force) editing = false;
-      if (!editing) els.input.value = currentUrl;
+      if (!editing && els.input.value !== currentUrl) els.input.value = currentUrl;
     }
 
     function setNav(state) {
-      els.back.disabled = !state.canGoBack;
-      els.forward.disabled = !state.canGoForward;
+      var back = !state.canGoBack;
+      var forward = !state.canGoForward;
+      if (els.back.disabled !== back) els.back.disabled = back;
+      if (els.forward.disabled !== forward) els.forward.disabled = forward;
     }
 
     function setLoading(value) {
-      loading = !!value;
+      value = !!value;
+      if (value === loading) return;
+      loading = value;
       els.main.setAttribute('data-loading', loading ? 'true' : 'false');
       var label = loading ? 'Stop' : 'Reload';
       els.reload.setAttribute('aria-label', label);
@@ -110,7 +114,8 @@
     }
 
     function setTabCount(n) {
-      els.tabCount.textContent = String(n);
+      var text = String(n);
+      if (els.tabCount.textContent !== text) els.tabCount.textContent = text;
     }
 
     function focusAddress() {

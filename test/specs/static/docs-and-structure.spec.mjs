@@ -3,8 +3,9 @@
  *
  * STRUCT-T1    No import cycle among the ES modules; no cycle among the
  *              browser scripts' use of the shared Yoroxy namespace.
- * STRUCT-T2    Removed mechanisms are gone from the code (version handshake,
- *              legacy Bare, test-only switches, ...).
+ * STRUCT-T2    Mechanisms that are not part of the design do not appear
+ *              in the code (a bridge version handshake, another proxy
+ *              engine, test-only environment switches, ...).
  * STRUCT-T3    Every page ends with boot-seal.js; error.html loads no
  *              settings scripts; no script is both unused and exported.
  */
@@ -68,27 +69,32 @@ describe('structure', () => {
     for (const f of files) if (!state.has(f)) visit(f, []);
   });
 
-  it('STRUCT-T2: removed mechanisms are gone from the code', () => {
+  it('STRUCT-T2: mechanisms outside the design do not appear in the code', () => {
     covers('STRUCT-T2', ['STRUCTURE']);
     const self = 'test/specs/static/docs-and-structure.spec.mjs';
     const files = walk('.', (f) => /\.(m?js|html|json|yml|md)$/.test(f) && f !== self && f !== 'package-lock.json' && !f.startsWith('test/visual/baselines'));
     const banned = {
       'API_VERSION': 'bridge version handshake',
       's.version ===': 'bridge version handshake',
-      'legacySupport: true': 'legacy Bare',
-      'existingTests': 'migration-era test split',
-      'newTests': 'migration-era test split',
+      'legacySupport': 'a second proxy engine',
+      '@tomphttp/bare-server-node': 'a second proxy engine',
+      'x-bare-url': 'a second proxy protocol',
+      'blockLocal': 'a second SSRF guard',
+      '__uv$config': 'a second proxy engine config',
+      'encodeProxy': 'a second proxy URL codec',
+      'existingTests': 'a split test list',
+      'newTests': 'a split test list',
       'YOROXY_PLAYWRIGHT_REQUIRE_PATH': 'Playwright lookup switch',
       'YOROXY_TEST_ALLOW_LOCAL_BARE': 'test-only environment switch',
     };
     for (const f of files) {
-      if (f === 'public/uv/uv.bundle.js' || f === 'public/uv/uv.client.js') continue;
+      if (f.startsWith('public/scramjet/') || f.startsWith('src/server/wisp/')) continue; // vendored bundles
       const text = read(f);
       for (const [needle, what] of Object.entries(banned)) assert.ok(!text.includes(needle), `${f} still contains ${needle} (${what})`);
     }
-    assert.ok(!/\blegacySupport\s*:\s*true/.test(read('src/server/create-server.js')));
-    assert.ok(/legacySupport:\s*false/.test(read('src/server/create-server.js')));
-    assert.ok(!fs.existsSync(path.join(root, 'lib')), 'lib/ moved to src/server/');
+    assert.ok(!fs.existsSync(path.join(root, 'public/uv')), 'no second proxy bundle under public/');
+    assert.ok(!fs.existsSync(path.join(root, 'vendor/uv')), 'no second proxy vendor record');
+    assert.ok(!fs.existsSync(path.join(root, 'lib')), 'server code lives in src/server/, not lib/');
     assert.ok(!('main' in JSON.parse(read('package.json'))), 'package.json has no main');
   });
 

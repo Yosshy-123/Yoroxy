@@ -54,6 +54,7 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
   var NONE = -1;
+  var MAX_ENTRIES = 200;
 
   /* snapshot (optional): { urls: [string], index } to start from (a duplicated tab) */
   function create(snapshot) {
@@ -67,8 +68,23 @@
     }
 
     if (snapshot && Array.isArray(snapshot.urls) && snapshot.urls.length) {
-      snapshot.urls.forEach(function (u) { entries.push(makeEntry(u, ++docSeq, null)); });
-      index = Math.max(0, Math.min(snapshot.index, entries.length - 1));
+      var urls = snapshot.urls.slice(-MAX_ENTRIES);
+      var dropped = snapshot.urls.length - urls.length;
+      urls.forEach(function (u) { entries.push(makeEntry(u, ++docSeq, null)); });
+      index = Math.max(0, Math.min(snapshot.index - dropped, entries.length - 1));
+    }
+
+    /* Drops the oldest entries past the cap, keeping index / target aligned.
+     * The committed entry is never dropped: trimming stops at it. */
+    function trim() {
+      var excess = entries.length - MAX_ENTRIES;
+      if (excess <= 0) return;
+      var keepFrom = index === NONE ? entries.length : index;
+      var drop = Math.min(excess, keepFrom);
+      if (drop <= 0) return;
+      entries.splice(0, drop);
+      index -= drop;
+      if (target !== NONE) target = Math.max(0, target - drop);
     }
 
     function effective() {
@@ -93,6 +109,7 @@
       entries.splice(index + 1);
       entries.push(makeEntry(url, doc, key));
       index = entries.length - 1;
+      trim();
     }
 
     function refreshEntry(entry, url, sameDocument, key) {
@@ -169,6 +186,7 @@
       beginTraversal: beginTraversal,
       cancelTraversal: cancelTraversal,
       pendingIndex: function () { return target; },
+      pendingUrl: function () { return target === NONE ? null : entries[target].url; },
       canGoBack: function () { return effective() > 0; },
       canGoForward: function () { var e = effective(); return e !== NONE && e < entries.length - 1; },
       /* plain data, for tests and for duplicating a tab */

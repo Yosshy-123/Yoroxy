@@ -34,9 +34,11 @@
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
+  var MAX_TRUSTED_ORIGINS = 8;
+
   function createPostMessageGuard(deps) {
     var tabs = deps.tabs;
-    var trusted = {}; // tab.id -> { allowed: { origin: true }, learned: boolean }
+    var trusted = {}; // tab.id -> { allowed: { origin: true }, order: [origin], learned: boolean }
 
     function originOf(url) {
       try {
@@ -55,8 +57,8 @@
       try {
         var href = tab.iframe.contentWindow.location.href;
         if (href === 'about:blank') return { kind: 'blank' };
-        var prefix = global.__uv$config && global.__uv$config.prefix;
-        if (!prefix || new URL(href).pathname.indexOf(prefix) !== 0) return null; // not a proxied page
+        var u = new URL(href);
+        if (!Y.url.decodeProxyPath(u.pathname, '', '')) return null; // not a proxied page
         var loc = Y.url.fromLocation(href);
         if (loc.kind !== 'web') return null;
         var origin = originOf(loc.url);
@@ -67,12 +69,22 @@
     }
 
     function trustState(tab) {
-      return trusted[tab.id] || (trusted[tab.id] = { allowed: {}, learned: false });
+      return trusted[tab.id] ||
+        (trusted[tab.id] = { allowed: {}, order: [], learned: false });
+    }
+
+    function addTrusted(st, origin) {
+      if (st.allowed[origin]) return;
+      st.allowed[origin] = true;
+      st.order.push(origin);
+      while (st.order.length > MAX_TRUSTED_ORIGINS) {
+        delete st.allowed[st.order.shift()];
+      }
     }
 
     function trustOrigin(tab, url) {
       var o = originOf(url);
-      if (o) trustState(tab).allowed[o] = true;
+      if (o) addTrusted(trustState(tab), o);
     }
 
     tabs.on('update', function (tab) {
@@ -82,9 +94,25 @@
         if (tab.closed) { delete trusted[tab.id]; return; }
         if (st.learned) return;
         var r = receiver(tab);
-        if (r && r.kind === 'web') { st.allowed[r.origin] = true; st.learned = true; }
+        if (r && r.kind === 'web') { addTrusted(st, r.origin); st.learned = true; }
       } catch (err) { /* tracking failure only means fewer trusted origins */ }
     });
+
+    /* A closed tab emits no 'update'; sweep its trusted origins when the
+     * tab set changes so they cannot outlive the tab (tab ids are never
+     * reused, but the entries would accumulate). */
+    if (typeof tabs.on === 'function') {
+      tabs.on('tabs', function () {
+        try {
+          if (typeof tabs.getTabs !== 'function') return;
+          var live = {};
+          tabs.getTabs().forEach(function (t) { live[t.id] = true; });
+          Object.keys(trusted).forEach(function (id) {
+            if (!live[id]) delete trusted[id];
+          });
+        } catch (err) { /* sweeping failure only leaves stale entries */ }
+      });
+    }
 
     /* targetOrigin as given to postMessage(message, targetOrigin | { targetOrigin }) */
     function requestedTarget(arg) {
@@ -108,7 +136,8 @@
           var want = target === '/' ? originOf(openerTab && openerTab.url) : originOf(target);
           return !!want && want === r.origin;
         }
-        return trustState(tab).allowed[r.origin] === true;
+        var st = trusted[tab.id];
+        return !!st && st.allowed[r.origin] === true;
       } catch (err) {
         return false;
       }

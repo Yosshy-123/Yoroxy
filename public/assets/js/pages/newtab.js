@@ -2,8 +2,10 @@
  * New Tab page (yoroxy://newtab).
  *
  * Inside the shell the search box posts its text to the shell (see
- * common/shell-client.js) so that the address bar rules apply. When the page is opened on its own it resolves
- * the input itself and navigates.
+ * common/shell-client.js) so that the address bar rules apply. When the page
+ * is opened on its own it resolves the input itself and hands the
+ * destination to a shell window (?goto=), because a proxied page only works
+ * while a shell owns it.
  */
 (function (global) {
   'use strict';
@@ -24,11 +26,7 @@
     var desc = Y.url.resolve(text, Y.settings.load());
     if (desc.kind === 'none') return;
     if (desc.kind === 'web') {
-      Y.sw.register().then(function () {
-        global.location.href = Y.url.encodeProxy(desc.url);
-      }, function () {
-        global.location.href = Y.url.internalPath({ kind: 'error', type: 'sw-failed', url: desc.url });
-      });
+      global.location.href = '/container.html?goto=' + encodeURIComponent(desc.url);
     } else if (desc.kind === 'blank') {
       global.location.href = 'about:blank';
     } else {

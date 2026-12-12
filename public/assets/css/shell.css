@@ -199,9 +199,7 @@ html[data-tab-layout="vertical"] .tab {
 }
 
 /* Wraps just the favicon+title: this, not `.tab`, carries role="tab" (see
-   the comment in tab-ui.js's buildTab() for why the close button must be
-   a sibling rather than a descendant of it). Reproduces the flex layout
-   `.tab` used to apply directly to its favicon/title/close children. */
+   buildTab() in tab-bar.js for why the close button is its sibling). */
 .tab-hit {
   display: flex;
   align-items: center;

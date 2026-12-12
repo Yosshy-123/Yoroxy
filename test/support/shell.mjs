@@ -113,7 +113,9 @@ export async function waitForInterface(page) {
     if (Date.now() > deadline) throw new Error('the interface frame never appeared');
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  await uiFrameOf(page).waitForSelector('#tablist .tab', { timeout: 30000 });
+  // Attached, not visible: in the narrow vertical layout the tab list is
+  // inside the closed drawer.
+  await uiFrameOf(page).waitForSelector('#tablist .tab', { state: 'attached', timeout: 30000 });
   // The first tab exists as soon as it is created, but its page (New Tab) is still loading: acting on
   // it before its scripts have run (typing in the search box, clicking its links) would race them.
   const handle = await page.mainFrame().waitForSelector('.tab-frame.is-active', { state: 'attached', timeout: 30000 });

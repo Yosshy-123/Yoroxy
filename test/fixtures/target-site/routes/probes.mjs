@@ -47,7 +47,7 @@ export function handleTopProbe(res) {
 
 /*
  * SEC-T1 probe. The script runs as the page's own <script>, so it goes through
- * Ultraviolet's JS rewriting like any real site's would. For each of 13 ways
+ * Scramjet's JS rewriting like any real site's would. For each of 13 ways
  * of getting hold of the shell it reports whether the object it obtained is
  * the shell document (the one containing #address). The numbering is the one
  * in the refactoring spec's appendix A/B.
@@ -97,8 +97,8 @@ export function handleReachProbe(res) {
         reach(12, function () { return viaTop(w.Function('return top')()); });
         reach(13, function () { return viaTop(w.Reflect.get(w, 'parent')); });
 
-        // The interface itself, from the container (what #4 / #10 obtain): every way in must be refused.
-        var T = window['to' + 'p'];
+        // The interface itself, from the container (what #7 obtains): every way in must be refused.
+        var T = Object.getOwnPropertyDescriptors(window).top.get.call(window);
         var uiAccess = {};
         function attempt(name, fn) { try { uiAccess[name] = !!fn(); } catch (e) { uiAccess[name] = false; } }
         // control: the interface frame is there and is a window we may talk to, just not read
@@ -119,8 +119,8 @@ export function handleReachProbe(res) {
 }
 
 /*
- * SEC-T2 probe. Reaches the shell through the computed-name route that cannot
- * be blocked (window['to'+'p'], residual risk R1) and tries every way of
+ * SEC-T2 probe. Reaches the shell through the descriptor route that cannot
+ * be blocked (residual risk R1, technique #7) and tries every way of
  * making the shell run code of the attacker's choosing. Each attempt, if it
  * runs, sets a flag on the shell's window; the test reads the flags from there.
  */
@@ -132,7 +132,7 @@ export function handleCspProbe(res) {
       'CSP Probe (pending)',
       `<h1>CSP Probe</h1><pre id="result">pending</pre>
       <script>
-        var T = window['to' + 'p'];
+        var T = Object.getOwnPropertyDescriptors(window).top.get.call(window);
         var out = {};
         function attempt(name, fn) {
           try { fn(); } catch (e) { out[name] = e.name; }
@@ -165,7 +165,7 @@ export function handleExposureProbe(res) {
       'Exposure Probe (pending)',
       `<h1>Exposure Probe</h1><pre id="result">pending</pre>
       <script>
-        var T = window['to' + 'p'];
+        var T = Object.getOwnPropertyDescriptors(window).top.get.call(window);
         var out = {};
         out.namespace = typeof T.Yoroxy;
         out.keys = Object.keys(T.__yoroxyShell);
@@ -193,13 +193,13 @@ export function handleMsgProbe(res, fixtureOrigin) {
       `<h1>Msg Probe</h1>
       <script>
         var target = ${JSON.stringify(fixtureOrigin)} + '/p3';
-        var T = window['to' + 'p']; // the real shell window (see SEC-T1, #4)
+        var T = Object.getOwnPropertyDescriptors(window).top.get.call(window); // the real shell window (see SEC-T1, #7)
         var messages = [
           { type: 'yoroxy:submit', text: target },
           { type: 'yoroxy:newTab' },
           { type: 'yoroxy:settingsChanged' }
         ];
-        // (computed name: UV rewrites a literal .postMessage( call into one the real shell lacks)
+        // (computed name: Scramjet rewrites a literal .postMessage( call into one the real shell lacks)
         messages.forEach(function (m) { T['post' + 'Message'](m, '*'); });
         document.title = 'Msg Probe Done';
       </script>`

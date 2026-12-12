@@ -46,10 +46,18 @@ export function createRateLimiter({
     return true;
   }
 
+  /** Seconds until `key` holds a whole token again (for Retry-After). */
+  function retryAfterSeconds(key) {
+    const b = buckets.get(key);
+    if (!b) return 1;
+    const tokens = Math.min(capacity, b.tokens + ((now() - b.updated) / 1000) * refillPerSecond);
+    if (tokens >= 1) return 1;
+    return Math.max(1, Math.ceil((1 - tokens) / refillPerSecond));
+  }
+
   return {
     take,
-    /** Seconds until one token is available again (for Retry-After). */
-    retryAfterSeconds: () => Math.max(1, Math.ceil(1 / refillPerSecond)),
+    retryAfterSeconds,
     dispose: () => clearInterval(timer),
   };
 }

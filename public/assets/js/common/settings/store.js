@@ -45,7 +45,7 @@
     notifyListeners();
     /* A page inside the shell: tell the shell directly (needed when storage
      * is unavailable, and faster than waiting for the storage event). */
-    Y.shellClient.settingsChanged();
+    if (Y.shellClient) Y.shellClient.settingsChanged();
   }
 
   function save(settings) {

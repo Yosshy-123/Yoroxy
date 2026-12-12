@@ -1,8 +1,8 @@
 /*
  * SCR-T1..T3  the page area scrolls with the wheel in both tab layouts, also
  *             while a toast is shown or after a menu was closed. (The interface
- *             used to be clipped to its parts with a non-rectangular clip-path,
- *             which in Chromium stops wheel scrolling of the page underneath.)
+ *             is never clipped to its parts with a non-rectangular clip-path:
+ *             in Chromium that stops wheel scrolling of the page underneath.)
  * TOAST-T1    a toast has a close button and closes on Escape; a closed toast
  *             lets the container forget its action
  * TOAST-T2    nothing of the interface paints over the page area: no clip-path,

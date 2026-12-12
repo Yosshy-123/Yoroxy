@@ -28,10 +28,31 @@
 
     var kind, url, title, internalName = null;
 
+    /* Unchanged href, nothing pending: kind / url / internalName cannot have
+     * moved, so only the title and back / forward state are re-read. */
+    if (!tab.pending && !tab.loading && href === tab.lastRefreshHref && tab.url) {
+      var lightTitle = tab.title;
+      if (tab.kind === 'web') {
+        var lightDoc = '';
+        try { lightDoc = (win.document.title || '').trim(); } catch (err) { /* ignore */ }
+        lightTitle = Y.text.truncate(lightDoc, C.MAX_TAB_TITLE) || (Y.url.hostOf(tab.url) || 'Untitled');
+      }
+      var lightBack = tab.history.canGoBack();
+      var lightForward = tab.history.canGoForward();
+      var lightChanged = tab.title !== lightTitle || tab.canGoBack !== lightBack ||
+        tab.canGoForward !== lightForward;
+      tab.title = lightTitle;
+      tab.canGoBack = lightBack;
+      tab.canGoForward = lightForward;
+      return lightChanged;
+    }
+
+    var loadingTimedOut = false;
     if (tab.loading && Date.now() - tab.loadStarted > C.LOADING_TIMEOUT_MS) {
       tab.loading = false;
       tab.pending = null;
       tab.history.cancelTraversal();
+      loadingTimedOut = true;
     }
 
     if (tab.pending) {
@@ -59,7 +80,7 @@
     var canBack = tab.history.canGoBack();
     var canForward = tab.history.canGoForward();
 
-    var changed = tab.kind !== kind || tab.url !== url || tab.title !== title ||
+    var changed = loadingTimedOut || tab.kind !== kind || tab.url !== url || tab.title !== title ||
       tab.internalName !== internalName || tab.canGoBack !== canBack ||
       tab.canGoForward !== canForward;
     tab.kind = kind;
@@ -68,6 +89,7 @@
     tab.internalName = internalName;
     tab.canGoBack = canBack;
     tab.canGoForward = canForward;
+    tab.lastRefreshHref = tab.pending ? null : href;
     return changed;
   }
 
@@ -120,12 +142,27 @@
       href = win.location.href;
     } catch (err) { return; }
     var url = Y.url.fromLocation(href).url;
-    var sameDocument = source === 'event' || source === 'poll';
+    // While a Back / Forward step is in flight, a poll that still sees the
+    // old URL must not settle the step on it; the step's own fallback
+    // decides when the native move did not take.
+    if (source !== 'load' && tab.history.pendingIndex() !== -1 &&
+        url !== tab.history.pendingUrl()) return;
+    var sameDocument = source === 'event' || source === 'poll' || source === 'note';
     tab.history.observe(url, {
       type: source === 'load' && type === undefined ? loadType(win) : type,
       sameDocument: sameDocument,
       key: currentKey(win)
     });
+  }
+
+  /*
+   * The patch reports pushState / replaceState (proxied documents have no
+   * Navigation API to tell them apart). The frame's URL is read synchronously
+   * here, while it is the URL that call produced, and observed at once.
+   */
+  function noteHistory(tab, type) {
+    if (tab.closed || (type !== 'push' && type !== 'replace')) return;
+    recordNavigation(tab, type, 'note');
   }
 
   /*
@@ -143,7 +180,17 @@
       var activeId = getActiveId();
       getTabs().forEach(function (tab) {
         if (tab.id !== activeId && !background) return;
-        if (!tab.navigationEvents) recordNavigation(tab, undefined, 'poll');
+        if (!tab.navigationEvents && !tab.pending && !tab.loading && tab.kind === 'web') {
+          /* Only a changed href can be a new same-document entry; an
+           * unchanged one (the common background case) needs no URL parse.
+           * Internal and blank pages never gain entries this way. */
+          var href = null;
+          try { href = tab.iframe.contentWindow.location.href; } catch (err) { /* ignore */ }
+          if (href !== null && href !== tab.lastPolledHref && href !== 'about:blank') {
+            recordNavigation(tab, undefined, 'poll');
+          }
+          tab.lastPolledHref = href;
+        }
         if (refresh(tab)) onChanged(tab);
       });
     }, C.SYNC_ACTIVE_MS);
@@ -152,6 +199,7 @@
   Y.tabSyncPoller = {
     refresh: refresh,
     recordNavigation: recordNavigation,
+    noteHistory: noteHistory,
     startSyncPoller: startSyncPoller
   };
 })(window);

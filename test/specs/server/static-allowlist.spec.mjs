@@ -1,7 +1,8 @@
 /*
- * R-SEC-01  Static files come from /assets and /uv only.
+ * R-SEC-01  Static files come from /assets and /scramjet only (plus /sw.js).
  * R-SEC-02  No page needs 'unsafe-inline' styles, and none carries inline
- *           style markup; the header and the <meta> policy are the same.
+ *           style markup; the <meta> policy is the header policy without
+ *           frame-ancestors (which a <meta> policy cannot carry).
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -46,22 +47,24 @@ function makeSite() {
   put('private/data.json', 'TOP-SECRET');
   put('assets/a.js', 'var a = 1;');
   put('assets/.hidden', 'TOP-SECRET');
-  put('uv/b.js', 'var b = 2;');
+  put('scramjet/b.js', 'var b = 2;');
+  put('scramjet/sw.js', 'var sw = 3;');
+  put('other/c.js', 'TOP-SECRET');
   return { dir, put };
 }
 
 describe('static files', () => {
-  it('R-SEC-01: only /assets and /uv are served; nothing else under public/, whatever its name', async () => {
+  it('R-SEC-01: only /assets and /scramjet are served; nothing else under public/, whatever its name', async () => {
     covers('R-SEC-01', ['REFACTOR-STATIC-ALLOWLIST']);
     const site = makeSite();
     const app = await listen(site.dir);
     try {
-      for (const p of ['/secret.txt', '/.env', '/private/data.json', '/assets/.hidden', '/assets/', '/uv/']) {
+      for (const p of ['/secret.txt', '/.env', '/private/data.json', '/assets/.hidden', '/assets/', '/scramjet/', '/other/c.js', '/wisp/', '/bare/']) {
         const res = await rawGet(app.port, p);
         assert.equal(res.status, 404, `${p} must be 404`);
         assert.ok(!res.body.includes('TOP-SECRET'), p);
       }
-      for (const p of ['/assets/../secret.txt', '/uv/../secret.txt', '/%2e%2e/secret.txt', '/assets/%2e%2e/secret.txt', '/assets/..%2fsecret.txt', '/assets/%2e%2e%2fsecret.txt']) {
+      for (const p of ['/assets/../secret.txt', '/scramjet/../secret.txt', '/%2e%2e/secret.txt', '/assets/%2e%2e/secret.txt', '/assets/..%2fsecret.txt', '/assets/%2e%2e%2fsecret.txt']) {
         const res = await rawGet(app.port, p);
         assert.notEqual(res.status, 200, `${p} must not be served`);
         assert.ok(!res.body.includes('TOP-SECRET'), p);
@@ -69,22 +72,29 @@ describe('static files', () => {
       const a = await rawGet(app.port, '/assets/a.js');
       assert.equal(a.status, 200);
       assert.equal(a.body, 'var a = 1;');
-      assert.equal((await rawGet(app.port, '/uv/b.js')).status, 200);
+      assert.equal((await rawGet(app.port, '/scramjet/b.js')).status, 200);
+      // The service worker entry is also served at the root, with the header
+      // that allows its root scope.
+      const sw = await rawGet(app.port, '/sw.js');
+      assert.equal(sw.status, 200);
+      assert.equal(sw.body, 'var sw = 3;');
+      assert.equal(sw.headers['service-worker-allowed'], '/');
+      assert.match(sw.headers['cache-control'], /no-cache/);
     } finally {
       await app.close();
     }
   });
 
-  it('R-SEC-01: the server refuses to start when assets/ or uv/ holds an HTML file', () => {
+  it('R-SEC-01: the server refuses to start when assets/ or scramjet/ holds an HTML file', () => {
     covers('R-SEC-01b', ['REFACTOR-STATIC-ALLOWLIST']);
-    for (const where of ['assets/x.html', 'uv/y.html', 'assets/deep/z.HTML']) {
+    for (const where of ['assets/x.html', 'scramjet/y.html', 'assets/deep/z.HTML']) {
       const site = makeSite();
       site.put(where, '<!doctype html><html><head></head><body></body></html>');
-      assert.throws(() => createServer({ publicDir: site.dir }), /not allowed under assets\/ or uv\//, where);
+      assert.throws(() => createServer({ publicDir: site.dir }), /not allowed under assets\/ or scramjet\//, where);
     }
   });
 
-  it('R-SEC-02: no page allows inline styles, and the header policy equals the <meta> policy', async () => {
+  it('R-SEC-02: no page allows inline styles; the <meta> policy is the header policy minus frame-ancestors', async () => {
     covers('R-SEC-02', ['REFACTOR-CSP-STYLE']);
     const app = await listen(realPublic);
     try {
@@ -102,10 +112,16 @@ describe('static files', () => {
         assert.equal(res.status, 200, p);
         const header = res.headers['content-security-policy'];
         const meta = res.body.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
-        assert.equal(meta, header, `${p}: header and meta policy are the same`);
+        assert.match(header, /(?:^|; )frame-ancestors ('self'|'none')(?:;|$)/, `${p}: the header policy restricts who may frame the page`);
+        assert.doesNotMatch(meta, /frame-ancestors/, `${p}: frame-ancestors is ignored in a <meta> policy, so it is not repeated there`);
+        const headerWithoutFrameAncestors = header
+          .split(';')
+          .map((d) => d.trim())
+          .filter((d) => !d.startsWith('frame-ancestors'))
+          .join('; ');
+        assert.equal(meta, headerWithoutFrameAncestors, `${p}: apart from frame-ancestors, header and meta policy are the same`);
         assert.doesNotMatch(header, /unsafe-inline/, p);
         assert.match(header, /style-src 'self'(?:;|$)/, p);
-        assert.doesNotMatch(meta, /frame-ancestors/, `${p}: frame-ancestors is ignored in a <meta> policy`);
         assert.doesNotMatch(res.body, /<style\b|\sstyle\s*=/i, `${p}: no inline style markup`);
       }
     } finally {

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Yoroxy controller host</title>
+</head>
+<body>
+  <!--
+    Hosts the Scramjet controller for the shell. The shell itself may run in
+    an about:blank window, which has no service-worker client of its own, so
+    the controller (which talks to the worker over a MessagePort) lives in
+    this real document instead. The shell reaches it same-origin through
+    window.__yoroxyControllerHost (see container/controller-host.js).
+  -->
+  <script src="/scramjet/scramjet.js"></script>
+  <script src="/scramjet/controller.api.js"></script>
+  <script src="/scramjet/libcurl.js"></script>
+  <script src="/assets/js/common/config.js"></script>
+  <script src="/assets/js/common/sw-register.js"></script>
+  <script src="/assets/js/container/scramjet-patch.js"></script>
+  <script src="/assets/js/container/controller-host.js"></script>
+  <script src="/assets/js/common/boot-seal.js"></script>
+</body>
+</html>

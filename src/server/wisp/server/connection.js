@@ -1,0 +1,344 @@
+// One Wisp connection: handshake, packet routing, and the stream tasks
+// that move bytes between the WebSocket and each destination socket.
+//
+// Yoroxy patch: streams live in a Map and every close path checks object
+// identity, so a stream_id reused after a close can never be killed by
+// the previous stream's tasks. Requests are validated (type, port,
+// hostname) before anything is logged or resolved; UDP streams are
+// refused. Stream-count limits are enforced when the CONNECT arrives,
+// counting streams still connecting. Invalid packets are counted: a few
+// warnings, then the connection is dropped. A client that stops
+// answering pings is terminated.
+
+import * as logging from "../logging.js";
+import * as filter from "./filter.js";
+import { AsyncQueue, AsyncWebSocket, get_conn_id } from "../websocket.js";
+import { lookup_ip, normalize_hostname, NodeTCPSocket } from "./net.js";
+import {
+  WispBuffer,
+  WispPacket,
+  ContinuePayload,
+  ClosePayload,
+  ConnectPayload,
+  DataPayload,
+  InfoPayload,
+  close_reasons,
+} from "../packet.js";
+import { options } from "./options.js";
+
+export class HandshakeError extends Error {}
+
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+const PING_INTERVAL_MS = 30_000;
+// A client gets two ping intervals to answer before it is terminated.
+const PONG_DEADLINE_MS = PING_INTERVAL_MS * 2;
+// Invalid packets: warn about the first few, drop the connection at the cap.
+const INVALID_WARN_LIMIT = 5;
+const INVALID_CLOSE_LIMIT = 50;
+// Bytes a client may queue toward one destination before the stream is
+// throttled. The CONTINUE window (send_buffer_size packets) is the normal
+// flow control; this only stops a client ignoring it.
+const SEND_QUEUE_LIMIT_BYTES = 8 * 1024 * 1024;
+
+export class ServerStream {
+  constructor(conn, stream_id, hostname, socket) {
+    this.conn = conn;
+    this.stream_id = stream_id;
+    this.hostname = hostname; // normalized, for the per-host limit
+    this.socket = socket;
+    this.send_buffer = new AsyncQueue();
+    this.packets_sent = 0;
+    this.closed = false;
+  }
+
+  async setup(addresses) {
+    await this.socket.connect(addresses);
+    if (this.closed) {
+      this.socket.close();
+      return;
+    }
+    this.tcp_to_ws().catch((error) => {
+      logging.error(`(${this.conn.conn_id}) a tcp to ws task encountered an error - ${error}`);
+      this.close();
+    });
+    this.ws_to_tcp().catch((error) => {
+      logging.error(`(${this.conn.conn_id}) a ws to tcp task encountered an error - ${error}`);
+      this.close();
+    });
+  }
+
+  async tcp_to_ws() {
+    while (true) {
+      const data = await this.socket.recv();
+      if (data == null) break;
+      const packet = new WispPacket({
+        type: DataPayload.type,
+        stream_id: this.stream_id,
+        payload: new DataPayload({ data: new WispBuffer(data) }),
+      });
+      if (!(await this.conn.ws.send(packet))) break;
+    }
+    await this.close(close_reasons.Voluntary);
+  }
+
+  async ws_to_tcp() {
+    while (true) {
+      const data = await this.send_buffer.get();
+      if (data == null) break;
+      await this.socket.send(data);
+      this.packets_sent += 1;
+      if (this.packets_sent % (options.send_buffer_size / 2) !== 0) continue;
+      const packet = new WispPacket({
+        type: ContinuePayload.type,
+        stream_id: this.stream_id,
+        payload: new ContinuePayload({
+          buffer_remaining: Math.max(0, options.send_buffer_size - this.send_buffer.size),
+        }),
+      });
+      this.conn.ws.send(packet);
+    }
+    await this.close();
+  }
+
+  close_buffers() {
+    this.closed = true;
+    this.send_buffer.close();
+    this.socket.close();
+  }
+
+  async close(reason = null, send_packet = true) {
+    await this.conn.close_stream(this, reason, send_packet);
+  }
+
+  put_data(data) {
+    if (this.closed) return;
+    if (
+      this.send_buffer.bytes + data.byteLength > SEND_QUEUE_LIMIT_BYTES ||
+      this.send_buffer.size >= options.send_buffer_size * 2
+    ) {
+      this.close(close_reasons.ConnThrottled);
+      return;
+    }
+    this.send_buffer.put(data);
+  }
+}
+
+export class ServerConnection {
+  constructor(ws, { wisp_version, allowPrivateIps = false, allowLoopbackIps = false } = {}) {
+    this.ws = new AsyncWebSocket(ws);
+    // Whether this connection may reach private / loopback destinations
+    // is decided per connection by the gateway (the person on this
+    // machine may, everyone else may not), so it cannot live in the
+    // process-wide options object. filter.js reads these two fields.
+    // Both default to false: the SSRF guard is on unless the gateway
+    // says otherwise for this one connection.
+    this.allowPrivateIps = allowPrivateIps;
+    this.allowLoopbackIps = allowLoopbackIps;
+    this.wisp_version = wisp_version || options.wisp_version;
+    this.streams = new Map(); // stream_id -> ServerStream
+    this.conn_id = get_conn_id();
+    this.invalid_packets = 0;
+    this.ping_task = null;
+    this.last_pong = Date.now();
+    this.cleaned_up = false;
+  }
+
+  async setup() {
+    logging.info(`setting up new wisp v${this.wisp_version} connection with id ${this.conn_id}`);
+    if (this.wisp_version === 2) {
+      try {
+        await this.setup_wisp_v2();
+      } catch (error) {
+        logging.warn(`(${this.conn_id}) error during wisp v2 handshake: ${error.message}`);
+        await this.cleanup();
+        throw error;
+      }
+    }
+    // Initial CONTINUE: the client's send window for new streams.
+    this.ws.send(new WispPacket({
+      type: ContinuePayload.type,
+      stream_id: 0,
+      payload: new ContinuePayload({ buffer_remaining: options.send_buffer_size }),
+    }));
+    this.last_pong = Date.now();
+    this.ws.on_pong(() => {
+      this.last_pong = Date.now();
+    });
+    this.ping_task = setInterval(() => {
+      if (Date.now() - this.last_pong > PONG_DEADLINE_MS) {
+        logging.warn(`(${this.conn_id}) no pong within ${PONG_DEADLINE_MS}ms, terminating`);
+        this.ws.terminate();
+        return;
+      }
+      this.ws.ping();
+    }, PING_INTERVAL_MS);
+    this.ping_task.unref();
+  }
+
+  async setup_wisp_v2() {
+    // No extensions are offered: UDP streams are disabled and there is
+    // no MOTD or password auth, so the extension list is empty and the
+    // client's list needs no parsing beyond the packet shape.
+    this.ws.send(new WispPacket({
+      type: InfoPayload.type,
+      stream_id: 0,
+      payload: new InfoPayload({ major_ver: this.wisp_version, minor_ver: 0, extensions: null }),
+    }));
+    let timer = null;
+    let data;
+    try {
+      data = await Promise.race([
+        this.ws.recv(),
+        new Promise((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new HandshakeError("handshake timed out")),
+            HANDSHAKE_TIMEOUT_MS,
+          );
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (data == null) throw new HandshakeError("ws closed before handshake complete");
+    if (typeof data === "string") throw new HandshakeError("unexpected ws text frame");
+    const packet = WispPacket.parse_all(new WispBuffer(new Uint8Array(data)));
+    if (packet.type !== InfoPayload.type) {
+      throw new HandshakeError(`unexpected packet of type ${packet.type}`);
+    }
+  }
+
+  // Counts a malformed or out-of-place packet. Returns false when the
+  // connection has used up its allowance and is being dropped.
+  note_invalid(message) {
+    this.invalid_packets += 1;
+    if (this.invalid_packets <= INVALID_WARN_LIMIT) {
+      logging.warn(`(${this.conn_id}) ${message}`);
+    }
+    if (this.invalid_packets >= INVALID_CLOSE_LIMIT) {
+      logging.warn(`(${this.conn_id}) too many invalid packets, closing`);
+      this.ws.terminate();
+      return false;
+    }
+    return true;
+  }
+
+  create_stream(stream_id, type, hostname, port) {
+    const normalized = normalize_hostname(hostname);
+    const limit_reason = filter.check_stream_limits(this, normalized);
+    if (limit_reason) {
+      this.send_close_packet(stream_id, limit_reason);
+      return;
+    }
+    const socket = new NodeTCPSocket(normalized, port);
+    const stream = new ServerStream(this, stream_id, normalized, socket);
+    this.streams.set(stream_id, stream);
+    (async () => {
+      try {
+        const addresses = await lookup_ip(normalized);
+        if (this.streams.get(stream_id) !== stream) return; // closed during lookup
+        const allowed = filter.allowed_addresses(this, addresses);
+        if (allowed.length === 0) {
+          logging.warn(`(${this.conn_id}) refusing to create a stream to ${normalized}:${port}`);
+          await stream.close(close_reasons.HostBlocked);
+          return;
+        }
+        await stream.setup(allowed);
+      } catch (error) {
+        if (this.streams.get(stream_id) !== stream) return;
+        logging.warn(`(${this.conn_id}) creating a stream to ${normalized}:${port} failed - ${error.message}`);
+        await stream.close(close_reasons.NetworkError);
+      }
+    })();
+  }
+
+  // Identity-checked: only the stream currently registered under its id
+  // can close (and announce) itself, so tasks of a replaced stream are
+  // no-ops.
+  async close_stream(stream, reason = null, send_packet = true) {
+    if (this.streams.get(stream.stream_id) !== stream) {
+      stream.close_buffers();
+      return;
+    }
+    this.streams.delete(stream.stream_id);
+    if (reason) {
+      logging.info(`(${this.conn_id}) closing stream to ${stream.hostname} for reason ${reason}`);
+    }
+    stream.close_buffers();
+    if (reason && send_packet) await this.send_close_packet(stream.stream_id, reason);
+  }
+
+  route_packet(buffer) {
+    const packet = WispPacket.parse_all(buffer);
+    if (packet.stream_id === 0) {
+      this.note_invalid("received packet with stream ID 0 after handshake");
+      return;
+    }
+    const stream = this.streams.get(packet.stream_id);
+
+    if (packet.type === ConnectPayload.type) {
+      if (stream) {
+        this.note_invalid("received a CONNECT packet for a stream which already exists");
+        return;
+      }
+      const { stream_type, port, hostname } = packet.payload;
+      // Validate before the hostname is logged or resolved.
+      const refusal = filter.check_stream_request(stream_type, hostname.trim(), port);
+      if (refusal) {
+        this.send_close_packet(packet.stream_id, refusal);
+        return;
+      }
+      logging.info(`(${this.conn_id}) opening new TCP stream to ${normalize_hostname(hostname)}:${port}`);
+      this.create_stream(packet.stream_id, stream_type, hostname, port);
+    } else if (packet.type === DataPayload.type) {
+      if (!stream) {
+        this.note_invalid("received a DATA packet for a stream which doesn't exist");
+        return;
+      }
+      stream.put_data(packet.payload.data.bytes);
+    } else if (packet.type === ContinuePayload.type) {
+      this.note_invalid("client sent a CONTINUE packet, this should never be possible");
+    } else if (packet.type === ClosePayload.type) {
+      if (stream) stream.close(packet.payload.reason, false);
+    } else {
+      this.note_invalid(`received packet of unexpected type ${packet.type}`);
+    }
+  }
+
+  async send_close_packet(stream_id, reason) {
+    await this.ws.send(new WispPacket({
+      type: ClosePayload.type,
+      stream_id,
+      payload: new ClosePayload({ reason: reason || close_reasons.Unknown }),
+    }));
+  }
+
+  async run() {
+    while (true) {
+      const data = await this.ws.recv();
+      if (data == null) break;
+      if (typeof data === "string") {
+        if (!this.note_invalid("unexpected ws text frame")) break;
+        continue;
+      }
+      try {
+        // data is an ArrayBuffer; the Uint8Array constructor does not copy.
+        this.route_packet(new WispBuffer(new Uint8Array(data)));
+      } catch (error) {
+        if (!this.note_invalid(`routing a packet failed - ${error.message}`)) break;
+      }
+    }
+    await this.cleanup();
+  }
+
+  async cleanup() {
+    if (this.cleaned_up) return;
+    this.cleaned_up = true;
+    clearInterval(this.ping_task);
+    for (const stream of [...this.streams.values()]) {
+      await this.close_stream(stream);
+    }
+    logging.info(`(${this.conn_id}) wisp connection closed`);
+    this.ws.close();
+  }
+}

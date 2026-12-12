@@ -12,9 +12,17 @@
  *                  could pick their own address.
  *   HOST           address to listen on (default: every interface). A host
  *                  name or IP address without spaces.
+ *   LOCAL          "1" runs the server for the person on this machine only
+ *                  (npm run start:local): HOST defaults to 127.0.0.1 and
+ *                  must be a loopback address when set, proxied
+ *                  connections may reach loopback / private addresses,
+ *                  and there is no rate limit. Any other set value is an
+ *                  error, so a typo cannot silently run the open server.
  *
  * An invalid value throws; index.js reports it and exits.
  */
+import net from 'node:net';
+
 const DEFAULT_PORT = 8080;
 const MAX_PROXY_HOPS = 10;
 
@@ -32,10 +40,27 @@ function hostName(name, value) {
   return value;
 }
 
+function isLoopbackHost(host) {
+  if (host.toLowerCase() === 'localhost' || host === '::1') return true;
+  return net.isIPv4(host) && host.startsWith('127.');
+}
+
 export function readConfig(env) {
+  if (env.LOCAL !== undefined && env.LOCAL !== '1') {
+    throw new Error(`LOCAL must be "1" or unset (got ${JSON.stringify(env.LOCAL)})`);
+  }
+  const local = env.LOCAL === '1';
+  const host = env.HOST === undefined ? (local ? '127.0.0.1' : undefined) : hostName('HOST', env.HOST);
+  // Local mode lets every proxied connection reach this machine's own
+  // addresses; bound to a network interface it would hand that to the
+  // whole network, so refuse to start.
+  if (local && !isLoopbackHost(host)) {
+    throw new Error(`HOST must be a loopback address when LOCAL=1 (got ${JSON.stringify(host)})`);
+  }
   return {
     port: env.PORT === undefined ? DEFAULT_PORT : integerIn('PORT', env.PORT, 0, 65535),
     trustedProxy: env.TRUSTED_PROXY === undefined ? 0 : integerIn('TRUSTED_PROXY', env.TRUSTED_PROXY, 0, MAX_PROXY_HOPS),
-    host: env.HOST === undefined ? undefined : hostName('HOST', env.HOST),
+    host,
+    local,
   };
 }

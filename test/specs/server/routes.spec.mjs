@@ -25,7 +25,7 @@ function freePort() {
 }
 
 describe('server routes', () => {
-  it('S-01: the retired /proxy.html path is a plain 404 JSON response', async () => {
+  it('S-01: /proxy.html is not a route and answers a plain 404 JSON response', async () => {
     covers('S-01', ['SERVER-NO-LEGACY-ROUTE']);
     const { appBase } = await ensureServers();
     const res = await fetch(appBase + '/proxy.html', { redirect: 'manual' });

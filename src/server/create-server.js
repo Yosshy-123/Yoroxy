@@ -9,13 +9,18 @@
  * Options:
  *   publicDir      directory served (default: ../../public)
  *   trustedProxy   reverse proxies in front (see config.js)
+ *   local          true: run for the person on this machine only
+ *                  (config.js LOCAL): every proxied connection may reach
+ *                  loopback / private addresses and there is no rate
+ *                  limit. The caller binds the listen address.
  *   testOnly       switches that exist for the test suite and must never be
  *                  set by the real entry point (index.js):
- *     allowLocalTargets  true: Bare may reach loopback / private addresses for
- *                        everyone. Off, only the person on this machine may
- *                        (see bare-gateway.js); everyone else is refused: the
+ *     allowLocalTargets  true: proxied connections may reach loopback /
+ *                        private addresses for everyone. Off, only the
+ *                        person on this machine may (see
+ *                        wisp-gateway.js); everyone else is refused: the
  *                        SSRF guard.
- *     disableRateLimit   true: no per-client rate limit on /bare/
+ *     disableRateLimit   true: no per-client rate limit on /wisp/
  *     rateLimit          { capacity, refillPerSecond } replacing
  *                        DEFAULT_RATE_LIMIT
  *     exposeTestHooks    keep window.Yoroxy in the served pages
@@ -25,10 +30,9 @@
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createBareServer } from '@tomphttp/bare-server-node';
 import { createApp } from './static-routes.js';
 import { buildShellPages } from './pages/page-registry.js';
-import { createBareGateway } from './bare-gateway.js';
+import { createWispGateway } from './wisp-gateway.js';
 import { createRateLimiter } from './rate-limit.js';
 import { isIgnorableNetworkError } from './network-errors.js';
 import {
@@ -41,10 +45,12 @@ import {
 const DEFAULT_PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../public');
 
 /*
- * Generous on purpose: one page load fans out into dozens of /bare/
- * requests, and every tab polls. 300 requests of burst, then 60 per second
- * per client (3600 per minute), is far above any person's browsing and still
- * stops a script from using the server as a bulk relay.
+ * Charged once per Wisp connection, not per proxied request: one
+ * connection carries a whole shell's traffic. 300 connections of burst,
+ * then 60 per second per client, is far above any person's browsing
+ * (reconnects included) and still stops a script from churning
+ * connections against the server. Simultaneous connections are capped
+ * separately in wisp-gateway.js.
  */
 export const DEFAULT_RATE_LIMIT = Object.freeze({ capacity: 300, refillPerSecond: 60 });
 
@@ -56,8 +62,14 @@ export const DEFAULT_RATE_LIMIT = Object.freeze({ capacity: 300, refillPerSecond
  */
 const KEEP_ALIVE_TIMEOUT_MS = 65_000;
 const HEADERS_TIMEOUT_MS = 70_000;
+// A whole request (headers plus body; this server takes no bodies) must
+// finish well inside the header timeout's order of magnitude, and the
+// number of simultaneous sockets is bounded: each Wisp connection is
+// capped separately in wisp-gateway.js, this caps everything else.
+const REQUEST_TIMEOUT_MS = 120_000;
+const MAX_CONNECTIONS = 1024;
 
-export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0, testOnly = {} } = {}) {
+export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0, local = false, testOnly = {} } = {}) {
   const {
     allowLocalTargets = false,
     disableRateLimit = false,
@@ -68,19 +80,22 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
   const root = path.resolve(publicDir);
   const pages = buildShellPages({ publicDir: root, exposeTestHooks });
   const app = createApp({ publicDir: root, pages });
-  // Two Bare servers: one with the SSRF guard (refuses loopback, private and
-  // other non-public addresses), one without, used only for the person on this
-  // machine (bare-gateway.js). A test may drop the guard for everyone.
-  const bareServer = createBareServer('/bare/', { legacySupport: false, blockLocal: !allowLocalTargets });
-  const localBareServer = allowLocalTargets ? bareServer : createBareServer('/bare/', { legacySupport: false, blockLocal: false });
-  const limiter = disableRateLimit ? null : createRateLimiter(rateLimit);
-  const gateway = createBareGateway({ bareServer, localBareServer, limiter, trustedProxy });
+  // Wisp carries the proxied traffic over one WebSocket per shell. Who may
+  // reach loopback / private destinations through it is decided per
+  // connection in wisp-gateway.js; local mode and tests may allow it for
+  // everyone.
+  const limiter = disableRateLimit || local ? null : createRateLimiter(rateLimit);
+  const gateway = createWispGateway({
+    limiter,
+    trustedProxy,
+    allowLocalTargets: allowLocalTargets || local,
+  });
 
   const server = http.createServer((req, res) => {
     watchStreams(req, res);
 
     try {
-      if (!gateway.handleRequest(req, res)) app(req, res);
+      app(req, res);
     } catch (err) {
       handleRoutingError(err, res);
     }
@@ -101,21 +116,25 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
   installServerErrorHandlers(server);
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
   server.headersTimeout = HEADERS_TIMEOUT_MS;
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.maxConnections = MAX_CONNECTIONS;
 
   let closed = null;
-  /** Stops accepting connections, drops idle ones, releases Bare and timers. */
+  /*
+   * Shutdown: Wisp first (its sockets are upgraded connections the HTTP
+   * server would otherwise wait on, and its streams should stop before
+   * the pages they belong to go away), then stop accepting and drop
+   * idle HTTP connections.
+   */
   function close() {
     if (closed) return closed;
     closed = new Promise((resolve) => {
-      const finish = () => {
-        gateway.close();
-        resolve();
-      };
+      gateway.close();
       if (!server.listening) {
-        finish();
+        resolve();
         return;
       }
-      server.close(finish);
+      server.close(() => resolve());
       server.closeIdleConnections();
     });
     return closed;

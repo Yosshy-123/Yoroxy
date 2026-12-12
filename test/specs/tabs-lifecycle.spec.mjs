@@ -106,7 +106,7 @@ describe('tab lifecycle', () => {
   });
 
   it('T-55b: one user gesture only ever opens one tab, independent of the tab-count limit', async () => {
-    covers('T-55', ['FR-NEW-21']);
+    covers('T-55b', ['FR-NEW-21']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-55b', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');

@@ -9,14 +9,15 @@
  *                          Node ES modules (the Express server, maintenance scripts)
  *   - test/**              Node ES modules that also embed browser code inside
  *                          page.evaluate(), hence both sets of globals
- * public/uv/** is vendored Ultraviolet and is not linted.
+ * public/scramjet/** and src/server/wisp/** are vendored Scramjet / wisp-js
+ * and are not linted.
  */
 import js from '@eslint/js';
 import globals from 'globals';
 
 export default [
   {
-    ignores: ['node_modules/**', 'public/uv/**', 'test/reports/**'],
+    ignores: ['node_modules/**', 'public/scramjet/**', 'src/server/wisp/**', 'test/reports/**'],
   },
   js.configs.recommended,
   {
