@@ -1,53 +1,79 @@
-<div align="center">
-  <h1>Yoroxy</h1>
-  <h3>A fast, simple, and highly customizable proxy.</h3>
-  <a href="https://render.com/deploy?repo=https://github.com/Yosshy-123/Yoroxy.git"><img height="30px" src="https://render.com/images/deploy-to-render-button.svg" /></a>
-</div>
+# Yoroxy
 
----
+A web proxy with a tabbed UI. [Scramjet](https://github.com/MercuryWorkshop/scramjet) v2.1.0 running in the browser rewrites pages, traffic goes from the libcurl transport through a Wisp WebSocket to the server, and the server makes the TCP connection to the destination. TLS terminates in the browser (libcurl); the server sees only the encrypted bytes and the connection target.
 
-## Directory structure
+## Running
 
-```
-├── public/
-│   ├── assets/
-│   │   ├── css/
-│   │   │   ├── frame.css
-│   │   │   └── style.css
-│   │   ├── images/
-│   │   │   └── search.svg
-│   │   └── js/
-│   │       ├── frame.js
-│   │       └── main.js
-│   ├── uv/
-│   │   ├── sw.js
-│   │   ├── uv.bundle.js
-│   │   ├── uv.client.js
-│   │   ├── uv.config.js
-│   │   ├── uv.handler.js
-│   │   └── uv.sw.js
-│   ├── index.html
-│   ├── proxy-frame.html
-│   └── proxy.html
-├── index.js
-├── LICENSE
-├── package.json
-├── README.md
-└── render.yaml
+Requires Node.js 22 or later.
+
+```sh
+npm install
+npm start          # http://localhost:8080
 ```
 
----
+To use it only for yourself on your own machine, run it in local mode.
 
-## Bug reports & feedback
+```sh
+npm run start:local
+```
 
-For bug reports or suggestions for improvement, please **open an Issue** or contact *Yosshy_123@proton.me*.
+| | `npm start` | `npm run start:local` |
+| --- | --- | --- |
+| Listen address | All interfaces (changeable with `HOST`) | `127.0.0.1` (refuses to start on anything but loopback) |
+| Proxy destinations | Public addresses only | Loopback and private addresses also allowed |
+| Rate limiting | Yes | No |
 
-> [!NOTE]
-> If you contact by email, replies may be delayed.
-> If possible, prefer creating an Issue as it is easier to track.
+In local mode, sites running locally can also be opened through the proxy. Use `npm start` to run it as a public server. See [SECURITY.md](SECURITY.md) for the destination restrictions in detail.
 
----
+## Environment variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `8080` | Listen port. `0` lets the OS pick a free port |
+| `HOST` | All interfaces | Listen address. In local mode the default is `127.0.0.1`, and only loopback addresses may be specified |
+| `TRUSTED_PROXY` | `0` | Number of reverse proxies in front of the server. `X-Forwarded-For` / `X-Forwarded-Host` are trusted only when this is set |
+| `LOCAL` | Unset | `1` enables local mode. Any other value is a startup error |
+
+Invalid values cause startup to fail with an error.
+
+## Architecture
+
+The shell has a two-layer structure.
+
+- **Container** (`public/container.html`): the core holding tabs, history, and state. Tabs sit side by side as same-origin iframes (30 at most). The launcher (`public/index.html`) injects the shell into an `about:blank` window and opens it.
+- **UI** (`public/shell-ui.html`): the tab bar, address bar, and other chrome. It runs in a `sandbox="allow-scripts"` iframe with an opaque origin and talks to the container only through validated `postMessage`.
+- **controller-host** (`public/internal/controller-host.html`): a hidden document holding the Scramjet controller and the libcurl transport. The controller lives in a real document so it can talk to the service worker even when the shell runs inside `about:blank`. Proxied pages work only while the shell tab is alive.
+- **Patch plugin** (`public/assets/js/container/scramjet-patch.js`): enters proxied pages and routes `window.open`, link and form targets, history operations, and the like into the shell's tabs.
+- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and SRI; static files are loaded at startup and served pre-compressed with gzip / brotli.
+
+Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>` and cannot be used for reloading or sharing. Cookies and storage are virtualized by Scramjet.
+
+## Directory layout
+
+```text
+public/            Shell pages and static files
+  assets/js/       Scripts for the shell, UI, and internal pages
+  internal/        controller-host, new tab, error, and settings pages
+  scramjet/        Vendored Scramjet / controller / libcurl (see vendor/scramjet/UPSTREAM.md)
+src/server/        HTTP server and Wisp gateway
+  wisp/            Vendored Wisp server (see above)
+scripts/           start:local and vendored-file checksum verification
+test/              Unit / E2E / visual / a11y tests
+vendor/scramjet/   Provenance and checksums of the vendored files
+```
+
+## Development
+
+```sh
+npm test            # All tests (including Playwright E2E)
+npm run test:unit   # Unit tests only
+npm run lint        # eslint
+npm run check       # lint + unit
+npm run verify:vendor  # Verify vendored-file checksums
+```
+
+Restart the server after changing scripts (CSP hashes and static files are loaded at startup).
 
 ## License
 
-This project is provided under the **AGPL-3.0 License**.
+AGPL-3.0-only. See [vendor/scramjet/UPSTREAM.md](vendor/scramjet/UPSTREAM.md) for the licenses of the vendored files.

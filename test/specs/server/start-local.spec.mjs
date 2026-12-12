@@ -1,0 +1,100 @@
+/*
+ * `npm run start:local` (scripts/start-local.mjs) itself, spawned as a
+ * real process: it binds loopback only, proxied connections may reach
+ * local addresses, and SIGTERM stops it.
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { covers } from '../../support/traceability.mjs';
+import { wispFetch } from '../../support/wisp-client.mjs';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+
+/** Spawns start-local.mjs on an ephemeral port; resolves { child, port, output }. */
+function spawnStartLocal() {
+  const child = spawn(process.execPath, [path.join(root, 'scripts/start-local.mjs')], {
+    cwd: root,
+    env: { ...process.env, PORT: '0', HOST: undefined, LOCAL: undefined },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`start:local never listened; output:\n${output}`)), 15000);
+    const onData = (d) => {
+      output += d.toString();
+      const m = /Server Listening on (\d+)/.exec(output);
+      if (m) {
+        clearTimeout(timer);
+        resolve(Number(m[1]));
+      }
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      reject(new Error(`start:local exited early (code ${code}, signal ${signal}); output:\n${output}`));
+    });
+  });
+  return { child, ready, output: () => output };
+}
+
+function httpStatus(host, port, requestPath = '/container.html') {
+  return new Promise((resolve) => {
+    const req = http.get({ host, port, path: requestPath, timeout: 3000 }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+  });
+}
+
+describe('server: start:local', () => {
+  it('SRV-T7: start:local binds loopback, reaches local targets, and stops on SIGTERM', async () => {
+    covers('SRV-T7', ['SERVER-START-LOCAL']);
+    const target = http.createServer((_req, res) => res.end('hello'));
+    await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve));
+    const { child, ready } = spawnStartLocal();
+    try {
+      const port = await ready;
+      assert.equal(await httpStatus('127.0.0.1', port), 200, 'reachable on loopback');
+
+      // Not reachable on a non-loopback interface of this machine.
+      const external = Object.values(os.networkInterfaces())
+        .flat()
+        .find((i) => i && i.family === 'IPv4' && !i.internal);
+      if (external) {
+        assert.equal(await httpStatus(external.address, port), null, `not reachable on ${external.address}`);
+      }
+
+      // Local mode: even a request that looks like it came through a
+      // reverse proxy may reach a loopback target through /wisp/.
+      const res = await wispFetch(port, '127.0.0.1', target.address().port, {
+        host: 'proxy.example.com',
+        headers: { 'X-Forwarded-For': '203.0.113.9' },
+      });
+      assert.match(res.body, /hello/, 'a local target is reachable through the proxy');
+
+      const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+      child.kill('SIGTERM');
+      const { code, signal } = await Promise.race([
+        exited,
+        new Promise((resolve) => setTimeout(() => resolve({ code: 'timeout', signal: null }), 10000)),
+      ]);
+      assert.notEqual(code, 'timeout', 'SIGTERM stops the process');
+      assert.ok(code === 0 || signal === 'SIGTERM', `clean stop (code ${code}, signal ${signal})`);
+      assert.equal(await httpStatus('127.0.0.1', port), null, 'the port is closed after SIGTERM');
+    } finally {
+      if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
+      await new Promise((resolve) => target.close(resolve));
+    }
+  });
+});

@@ -1,0 +1,144 @@
+/*
+ * Assembles the HTTP server. Nothing listens until the caller says so, and
+ * nothing here reads process.env or touches process-wide state (see
+ * config.js and lifecycle.js), so tests can create and close servers freely.
+ *
+ *   const { server, close } = createServer({ trustedProxy });
+ *   server.listen(port);
+ *
+ * Options:
+ *   publicDir      directory served (default: ../../public)
+ *   trustedProxy   reverse proxies in front (see config.js)
+ *   local          true: run for the person on this machine only
+ *                  (config.js LOCAL): every proxied connection may reach
+ *                  loopback / private addresses and there is no rate
+ *                  limit. The caller binds the listen address.
+ *   testOnly       switches that exist for the test suite and must never be
+ *                  set by the real entry point (index.js):
+ *     allowLocalTargets  true: proxied connections may reach loopback /
+ *                        private addresses for everyone. Off, only the
+ *                        person on this machine may (see
+ *                        wisp-gateway.js); everyone else is refused: the
+ *                        SSRF guard.
+ *     disableRateLimit   true: no per-client rate limit on /wisp/
+ *     rateLimit          { capacity, refillPerSecond } replacing
+ *                        DEFAULT_RATE_LIMIT
+ *     exposeTestHooks    keep window.Yoroxy in the served pages
+ *
+ * Returns { server, close }.
+ */
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createApp } from './static-routes.js';
+import { buildShellPages } from './pages/page-registry.js';
+import { createWispGateway } from './wisp-gateway.js';
+import { createRateLimiter } from './rate-limit.js';
+import { isIgnorableNetworkError } from './network-errors.js';
+import {
+  watchStreams,
+  handleRoutingError,
+  handleUpgradeError,
+  installServerErrorHandlers,
+} from './error-handlers.js';
+
+const DEFAULT_PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../public');
+
+/*
+ * Charged once per Wisp connection, not per proxied request: one
+ * connection carries a whole shell's traffic. 300 connections of burst,
+ * then 60 per second per client, is far above any person's browsing
+ * (reconnects included) and still stops a script from churning
+ * connections against the server. Simultaneous connections are capped
+ * separately in wisp-gateway.js.
+ */
+export const DEFAULT_RATE_LIMIT = Object.freeze({ capacity: 300, refillPerSecond: 60 });
+
+/*
+ * Keep-alive and header timeouts exceed the 60 s idle timeout common to load
+ * balancers (e.g. AWS ALB): a server that closes an idle connection first
+ * makes the balancer reuse a dead socket and return sporadic 502s.
+ * headersTimeout must be larger than keepAliveTimeout.
+ */
+const KEEP_ALIVE_TIMEOUT_MS = 65_000;
+const HEADERS_TIMEOUT_MS = 70_000;
+// A whole request (headers plus body; this server takes no bodies) must
+// finish well inside the header timeout's order of magnitude, and the
+// number of simultaneous sockets is bounded: each Wisp connection is
+// capped separately in wisp-gateway.js, this caps everything else.
+const REQUEST_TIMEOUT_MS = 120_000;
+const MAX_CONNECTIONS = 1024;
+
+export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0, local = false, testOnly = {} } = {}) {
+  const {
+    allowLocalTargets = false,
+    disableRateLimit = false,
+    rateLimit = DEFAULT_RATE_LIMIT,
+    exposeTestHooks = false,
+  } = testOnly;
+
+  const root = path.resolve(publicDir);
+  const pages = buildShellPages({ publicDir: root, exposeTestHooks });
+  const app = createApp({ publicDir: root, pages });
+  // Wisp carries the proxied traffic over one WebSocket per shell. Who may
+  // reach loopback / private destinations through it is decided per
+  // connection in wisp-gateway.js; local mode and tests may allow it for
+  // everyone.
+  const limiter = disableRateLimit || local ? null : createRateLimiter(rateLimit);
+  const gateway = createWispGateway({
+    limiter,
+    trustedProxy,
+    allowLocalTargets: allowLocalTargets || local,
+  });
+
+  const server = http.createServer((req, res) => {
+    watchStreams(req, res);
+
+    try {
+      app(req, res);
+    } catch (err) {
+      handleRoutingError(err, res);
+    }
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', (err) => {
+      if (!isIgnorableNetworkError(err)) console.warn('Socket error during upgrade:', err);
+    });
+
+    try {
+      if (!gateway.handleUpgrade(req, socket, head)) socket.destroy();
+    } catch (err) {
+      handleUpgradeError(err, socket);
+    }
+  });
+
+  installServerErrorHandlers(server);
+  server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout = HEADERS_TIMEOUT_MS;
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.maxConnections = MAX_CONNECTIONS;
+
+  let closed = null;
+  /*
+   * Shutdown: Wisp first (its sockets are upgraded connections the HTTP
+   * server would otherwise wait on, and its streams should stop before
+   * the pages they belong to go away), then stop accepting and drop
+   * idle HTTP connections.
+   */
+  function close() {
+    if (closed) return closed;
+    closed = new Promise((resolve) => {
+      gateway.close();
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      server.close(() => resolve());
+      server.closeIdleConnections();
+    });
+    return closed;
+  }
+
+  return { server, close };
+}

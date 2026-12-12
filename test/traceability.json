@@ -1,0 +1,940 @@
+{
+  "$schema": "informal: FR-ID -> { description, tests }. A test counts only when it passes. tests lists exactly the testIds whose covers() declares the requirement (checked by traceability-report.mjs).",
+  "requirements": [
+    {
+      "id": "FR-TAB-05",
+      "description": "閉じた後の隣接タブ活性化",
+      "tests": [
+        "T-09",
+        "T-42"
+      ]
+    },
+    {
+      "id": "FR-TAB-07",
+      "description": "タブ上限30",
+      "tests": [
+        "T-10",
+        "T-53",
+        "T-54",
+        "T-55"
+      ]
+    },
+    {
+      "id": "FR-TAB-09",
+      "description": "URL/タイトル同期のポーリング",
+      "tests": [
+        "T-56",
+        "T-59"
+      ]
+    },
+    {
+      "id": "FR-TAB-10",
+      "description": "favicon取得",
+      "tests": [
+        "T-57",
+        "T-58"
+      ]
+    },
+    {
+      "id": "FR-TAB-11",
+      "description": "favicon失敗時のフォールバック/スピナー",
+      "tests": [
+        "T-57",
+        "T-58"
+      ]
+    },
+    {
+      "id": "FR-TAB-12",
+      "description": "ドラッグ&ドロップ並替え",
+      "tests": [
+        "T-39",
+        "T-40",
+        "T-41"
+      ]
+    },
+    {
+      "id": "FR-TAB-13",
+      "description": "右クリックメニュー",
+      "tests": [
+        "T-43",
+        "T-44",
+        "T-45",
+        "T-46",
+        "T-46b"
+      ]
+    },
+    {
+      "id": "FR-TAB-14",
+      "description": "ARIA・矢印キー操作",
+      "tests": [
+        "T-47",
+        "T-48",
+        "T-49",
+        "T-50"
+      ]
+    },
+    {
+      "id": "FR-TAB-15",
+      "description": "タイトル/URLのtextContent描画（XSS耐性）",
+      "tests": [
+        "T-70",
+        "T-71"
+      ]
+    },
+    {
+      "id": "FR-TAB-16",
+      "description": "ショートカット Alt+T/W/L/1-9",
+      "tests": [
+        "T-51",
+        "T-52"
+      ]
+    },
+    {
+      "id": "FR-URL-01",
+      "description": "表示は復元済み実URL",
+      "tests": [
+        "T-02",
+        "T-61"
+      ]
+    },
+    {
+      "id": "FR-URL-02",
+      "description": "確定/Escapeでの編集破棄",
+      "tests": [
+        "T-62"
+      ]
+    },
+    {
+      "id": "FR-URL-03",
+      "description": "同一URL再入力での再読込",
+      "tests": [
+        "T-60"
+      ]
+    },
+    {
+      "id": "FR-URL-06",
+      "description": "Reload⇄Stopトグル",
+      "tests": [
+        "T-06",
+        "T-06b",
+        "T-06d",
+        "T-63",
+        "T-06u3"
+      ]
+    },
+    {
+      "id": "FR-URL-08",
+      "description": "Alt+Enterで新規タブ",
+      "tests": [
+        "T-64"
+      ]
+    },
+    {
+      "id": "URL-RULE-6",
+      "description": "対応外スキーム（data/file/blob/vbscript/view-source/chrome）",
+      "tests": [
+        "T-04",
+        "T-65"
+      ]
+    },
+    {
+      "id": "URL-RULE-8",
+      "description": "検索置換の安全性（split/join、複数%s）",
+      "tests": [
+        "T-03",
+        "T-66",
+        "T-67"
+      ]
+    },
+    {
+      "id": "FR-SET-22",
+      "description": "エンジン名境界値",
+      "tests": [
+        "T-14",
+        "T-15",
+        "T-68"
+      ]
+    },
+    {
+      "id": "FR-SET-42",
+      "description": "設定スキーマの欠落補完",
+      "tests": [
+        "T-69"
+      ]
+    },
+    {
+      "id": "FR-NEW-05",
+      "description": "window.open名前解決",
+      "tests": [
+        "T-31",
+        "T-72"
+      ]
+    },
+    {
+      "id": "FR-NEW-07",
+      "description": "window.openの戻り値",
+      "tests": [
+        "T-22",
+        "T-22b",
+        "T-73"
+      ]
+    },
+    {
+      "id": "BRIDGE-POSTMESSAGE",
+      "description": "ハンドル経由のpostMessage",
+      "tests": [
+        "T-73",
+        "T-73b"
+      ]
+    },
+    {
+      "id": "BRIDGE-VALIDURL",
+      "description": "超長URL・不正スキームの拒否",
+      "tests": [
+        "T-74",
+        "T-75"
+      ]
+    },
+    {
+      "id": "TABMANAGER-NAVTOKEN",
+      "description": "高速連続ナビゲーションのレース制御",
+      "tests": [
+        "T-76"
+      ]
+    },
+    {
+      "id": "SW-FAILURE",
+      "description": "SW登録失敗時のsw-failedページ遷移",
+      "tests": [
+        "T-77"
+      ]
+    },
+    {
+      "id": "FR-EN-05",
+      "description": "日本語混入の継続的検知（動的文言含む）",
+      "tests": [
+        "T-34",
+        "T-78"
+      ]
+    },
+    {
+      "id": "I18N-CUSTOM-ENGINE",
+      "description": "絵文字・サロゲートペアを含む入力の往復",
+      "tests": [
+        "T-79"
+      ]
+    },
+    {
+      "id": "SECURITY-TOP-ISOLATION",
+      "description": "プロキシ先スクリプトからのシェル内部アクセス遮断",
+      "tests": [
+        "T-80"
+      ]
+    },
+    {
+      "id": "VISUAL-REGRESSION",
+      "description": "レイアウト崩れの自動検知",
+      "tests": [
+        "V-01",
+        "V-02",
+        "V-03",
+        "V-04",
+        "V-05",
+        "V-06"
+      ]
+    },
+    {
+      "id": "A11Y-SCAN",
+      "description": "axeによる自動アクセシビリティ検査",
+      "tests": [
+        "A-01",
+        "A-01b",
+        "A-02",
+        "A-03"
+      ]
+    },
+    {
+      "id": "LAUNCHER-OPEN",
+      "description": "index.htmlが新しいタブにシェルを開く",
+      "tests": [
+        "L-01"
+      ]
+    },
+    {
+      "id": "LAUNCHER-CLOAK",
+      "description": "元のタブが中立ページへ遷移する",
+      "tests": [
+        "L-02"
+      ]
+    },
+    {
+      "id": "LAUNCHER-POPUP-BLOCKED",
+      "description": "ポップアップがブロックされた場合のページ内通知（alertなし）",
+      "tests": [
+        "L-03"
+      ]
+    },
+    {
+      "id": "LAUNCHER-SW",
+      "description": "ランチャー経由でService Workerが登録される",
+      "tests": [
+        "L-04"
+      ]
+    },
+    {
+      "id": "SERVER-NO-LEGACY-ROUTE",
+      "description": "/proxy.htmlはルートではなく404",
+      "tests": [
+        "S-01",
+        "S-01b"
+      ]
+    },
+    {
+      "id": "SERVER-CWD-INDEPENDENT",
+      "description": "作業ディレクトリに依存せず静的ファイルを配信する",
+      "tests": [
+        "S-03"
+      ]
+    },
+    {
+      "id": "SERVER-NETWORK-ERRORS",
+      "description": "切断系エラーの判定とステータス",
+      "tests": [
+        "N-01",
+        "N-02",
+        "N-03",
+        "N-04",
+        "SRV-T5"
+      ]
+    },
+    {
+      "id": "SECURITY-REACH-PATHS",
+      "description": "プロキシ先ページからシェルへの到達経路（13本中残余2本のみ）",
+      "tests": [
+        "SEC-T1",
+        "SEC-T1b"
+      ]
+    },
+    {
+      "id": "SECURITY-CSP",
+      "description": "シェルに到達されてもコードが実行できない（CSP）",
+      "tests": [
+        "SEC-T2"
+      ]
+    },
+    {
+      "id": "SECURITY-HEADERS",
+      "description": "全HTMLにCSP・nosniff等。ランチャー注入シェルでもCSP有効",
+      "tests": [
+        "SEC-T7",
+        "SEC-T7b"
+      ]
+    },
+    {
+      "id": "SECURITY-SRI",
+      "description": "全scriptにintegrity付与、改変で不実行",
+      "tests": [
+        "SEC-T5",
+        "SEC-T5b"
+      ]
+    },
+    {
+      "id": "SERVER-CREATE",
+      "description": "createServer: Wisp SSRFガード・/wisp/ upgradeのみ・listen/close",
+      "tests": [
+        "SRV-T1",
+        "SRV-T1b",
+        "SRV-T1d-switch",
+        "SRV-T1e",
+        "SRV-T1c",
+        "SRV-T1d",
+        "SRV-T2"
+      ]
+    },
+    {
+      "id": "SERVER-CONFIG",
+      "description": "PORT/TRUSTED_PROXY/LOCALの検証",
+      "tests": [
+        "SRV-T3",
+        "SRV-T3b",
+        "SRV-T3c"
+      ]
+    },
+    {
+      "id": "SERVER-ROUTES",
+      "description": "404・ソース非公開・HTMLはCSP付きのみ",
+      "tests": [
+        "SRV-T4",
+        "SRV-T4b"
+      ]
+    },
+    {
+      "id": "SERVER-SHELL-ASSETS",
+      "description": "pages(html-transform/csp/page-registry): integrity/CSP生成とインライン検出",
+      "tests": [
+        "SRV-T6",
+        "SRV-T6b",
+        "SRV-T6c"
+      ]
+    },
+    {
+      "id": "SECURITY-WISP-GUARD",
+      "description": "/wisp/ のレート制限・同時接続上限とOrigin検査",
+      "tests": [
+        "SEC-T6",
+        "SEC-T6l",
+        "SEC-T6b",
+        "SEC-T6c",
+        "SEC-T6f",
+        "SEC-T6d",
+        "SEC-T6e",
+        "SEC-T6g",
+        "SEC-T6h",
+        "SEC-T6i",
+        "SEC-T6j",
+        "SEC-T6k"
+      ]
+    },
+    {
+      "id": "SECURITY-EXPOSURE",
+      "description": "公開面の縮小（Yoroxy非公開・ブリッジ最小・ハンドルにdocumentなし）",
+      "tests": [
+        "SEC-T3",
+        "SEC-T4",
+        "SEC-T4b"
+      ]
+    },
+    {
+      "id": "SECURITY-INTERNAL-MESSAGES",
+      "description": "内部ページ→シェルのpostMessage検証",
+      "tests": [
+        "SEC-T11a",
+        "SEC-T11b",
+        "SEC-T11c"
+      ]
+    },
+    {
+      "id": "SECURITY-FAVICON-LIMIT",
+      "description": "favicon 256KiB上限（Content-Length有無とも）",
+      "tests": [
+        "SEC-T8-ok-length",
+        "SEC-T8-ok-chunked",
+        "SEC-T8-over-length",
+        "SEC-T8-over-chunked"
+      ]
+    },
+    {
+      "id": "TAB-TITLE-LIMIT",
+      "description": "タブタイトルを512文字で切る",
+      "tests": [
+        "TAB-T2"
+      ]
+    },
+    {
+      "id": "SECURITY-ENGINE-TEMPLATE",
+      "description": "検索URLのホスト部の%sを拒否",
+      "tests": [
+        "SET-T3"
+      ]
+    },
+    {
+      "id": "SETTINGS-NAME-LIMIT",
+      "description": "検索エンジン名の上限40とmaxlengthの一致",
+      "tests": [
+        "SET-T4"
+      ]
+    },
+    {
+      "id": "TAB-RECORD",
+      "description": "タブレコードの全フィールドを宣言（暗黙フィールドなし）",
+      "tests": [
+        "TAB-T1"
+      ]
+    },
+    {
+      "id": "TEST-TRACEABILITY",
+      "description": "トレーサビリティはpass時のみ記録。launchBrowser/StrictCspの挙動差",
+      "tests": [
+        "TST-T1",
+        "TST-T2"
+      ]
+    },
+    {
+      "id": "STRUCTURE",
+      "description": "循環依存なし・削除済み機構の残存なし・boot-sealが最後",
+      "tests": [
+        "STRUCT-T1",
+        "STRUCT-T1b",
+        "STRUCT-T2",
+        "STRUCT-T3"
+      ]
+    },
+    {
+      "id": "SECURITY-UI-ISOLATION",
+      "description": "UI（sandbox iframe・opaque origin）へのスクリプト到達が全経路で不可",
+      "tests": [
+        "SEC-T10",
+        "SEC-T10b",
+        "SEC-T10c",
+        "SEC-T10d",
+        "SEC-T10e",
+        "SEC-T10f"
+      ]
+    },
+    {
+      "id": "LAUNCHER-NO-MANUAL-LINK",
+      "description": "ランチャーは /container.html を手動で開く導線を出さない（失敗時は再試行のみ）",
+      "tests": [
+        "L-03",
+        "L-05"
+      ]
+    },
+    {
+      "id": "SHELL-SCROLL",
+      "description": "縦タブ・横タブでホイールスクロールが効く（トースト表示中・メニューを閉じた後も）",
+      "tests": [
+        "SCR-T3",
+        "SCR-T1-horizontal",
+        "SCR-T1-vertical",
+        "SCR-T2-horizontal",
+        "SCR-T2-vertical"
+      ]
+    },
+    {
+      "id": "TOAST-DISMISS",
+      "description": "トーストは×ボタン・Escで手動で消せる。ホバー中は消えない",
+      "tests": [
+        "TOAST-T1",
+        "TOAST-T1b"
+      ]
+    },
+    {
+      "id": "TOAST-BACKGROUND",
+      "description": "UIがページ領域に重ならない（切り抜きなし・透明背景・トーストはレイアウト内の帯）",
+      "tests": [
+        "TOAST-T2-horizontal",
+        "TOAST-T2-vertical"
+      ]
+    },
+    {
+      "id": "SHELL-MODAL",
+      "description": "コンテキストメニュー/ドロワー表示中だけUIがページを覆う",
+      "tests": [
+        "MODAL-T1",
+        "MODAL-T2"
+      ]
+    },
+    {
+      "id": "TAB-HISTORY",
+      "description": "戻る/進む（連打・ページのhistory.*・同一ドキュメント・リダイレクト・複製）",
+      "tests": [
+        "HIST-T1",
+        "HIST-T2",
+        "HIST-T3",
+        "HIST-T4",
+        "HIST-T5",
+        "HIST-T6",
+        "HIST-T7"
+      ]
+    },
+    {
+      "id": "NEWWINDOW-HANDLE-LOCATION",
+      "description": "window.open()のハンドルに対するw.locationがページのスクリプトで使える",
+      "tests": [
+        "OPEN-T1"
+      ]
+    },
+    {
+      "id": "REFACTOR-STRUCTURE",
+      "description": "スクリプト読込順とディレクトリ依存規則",
+      "tests": [
+        "R-STR-01",
+        "R-STR-02"
+      ]
+    },
+    {
+      "id": "REFACTOR-DOCS",
+      "description": "コード中の *.md 参照が実在する",
+      "tests": [
+        "R-DOC-01"
+      ]
+    },
+    {
+      "id": "REFACTOR-VENDOR",
+      "description": "同梱Scramjet/Wispがチェックサムと一致する",
+      "tests": [
+        "R-SUP-01"
+      ]
+    },
+    {
+      "id": "REFACTOR-SSRF-DEFAULT",
+      "description": "本番入口はテスト専用スイッチを渡さず、既定でローカル宛を拒否する",
+      "tests": [
+        "R-SEC-04"
+      ]
+    },
+    {
+      "id": "REFACTOR-STATIC-ALLOWLIST",
+      "description": "静的配信は /assets と /scramjet のみ(allow-list、/sw.js含む)",
+      "tests": [
+        "R-SEC-01",
+        "R-SEC-01b"
+      ]
+    },
+    {
+      "id": "REFACTOR-CSP-STYLE",
+      "description": "CSPに style 'unsafe-inline' がなく、ヘッダーとmetaが一致する",
+      "tests": [
+        "R-SEC-02"
+      ]
+    },
+    {
+      "id": "REFACTOR-ERROR-FORMAT",
+      "description": "ルーティング例外はJSONの500で応答する",
+      "tests": [
+        "R-ERR-01"
+      ]
+    },
+    {
+      "id": "REFACTOR-LOG-SECRETS",
+      "description": "不正リクエストの生バイトをログに出さない",
+      "tests": [
+        "R-LOG-01"
+      ]
+    },
+    {
+      "id": "REFACTOR-CONFIG-VALIDATION",
+      "description": "PORT・TRUSTED_PROXY・HOSTの境界値検証",
+      "tests": [
+        "R-VAL-01"
+      ]
+    },
+    {
+      "id": "REFACTOR-UNITS",
+      "description": "ブラウザ側の純ロジック(truncate/validators/tab-view/toast/engine id/tab-registry/tab-traversal)",
+      "tests": [
+        "R-UNIT-01",
+        "R-UNIT-02",
+        "R-UNIT-03",
+        "R-UNIT-04",
+        "R-UNIT-05",
+        "R-UNIT-06",
+        "R-UNIT-06b",
+        "R-UNIT-07",
+        "R-UNIT-07b",
+        "R-UNIT-07c",
+        "R-UNIT-07d"
+      ]
+    },
+    {
+      "id": "REFACTOR-HANDLE-ORIGIN",
+      "description": "window.openハンドルのpostMessageが注入シェルでも届く",
+      "tests": [
+        "R-INT-01"
+      ]
+    },
+    {
+      "id": "BRIDGE-HANDLE-FACADE",
+      "description": "window.openハンドルfacade（top/parent/self・realm漏洩なし）",
+      "tests": [
+        "NEW-T4"
+      ]
+    },
+    {
+      "id": "FR-COM-01",
+      "description": "Settings AboutのDiscordリンク",
+      "tests": [
+        "T-38"
+      ]
+    },
+    {
+      "id": "FR-COM-02",
+      "description": "New TabフッターのDiscordリンク",
+      "tests": [
+        "T-37"
+      ]
+    },
+    {
+      "id": "FR-COM-04",
+      "description": "Discordリンクは実タブで開きシェルのタブ数は不変",
+      "tests": [
+        "T-37",
+        "T-38"
+      ]
+    },
+    {
+      "id": "FR-INT-01",
+      "description": "起動時はNew Tab 1つ・アドレス欄空",
+      "tests": [
+        "T-01"
+      ]
+    },
+    {
+      "id": "FR-INT-02",
+      "description": "歯車アイコンでSettingsを開く",
+      "tests": [
+        "T-11"
+      ]
+    },
+    {
+      "id": "FR-INT-03",
+      "description": "Settingsタブの再利用",
+      "tests": [
+        "T-11"
+      ]
+    },
+    {
+      "id": "FR-NEW-02",
+      "description": "target=_blankのリンク/フォームは前景シェルタブで開く",
+      "tests": [
+        "T-28",
+        "T-29",
+        "T-19",
+        "T-20",
+        "T-21"
+      ]
+    },
+    {
+      "id": "FR-NEW-03",
+      "description": "動的生成リンクも捕捉",
+      "tests": [
+        "T-30"
+      ]
+    },
+    {
+      "id": "FR-NEW-08",
+      "description": "programmatic form.submit()も新規タブ",
+      "tests": [
+        "T-28"
+      ]
+    },
+    {
+      "id": "FR-NEW-20",
+      "description": "単独New Tabから?goto=でシェルへ引き渡し",
+      "tests": [
+        "T-33"
+      ]
+    },
+    {
+      "id": "FR-NEW-21",
+      "description": "1ジェスチャ1タブ（ポップアップ抑制）",
+      "tests": [
+        "T-23",
+        "T-24",
+        "T-55",
+        "T-55b"
+      ]
+    },
+    {
+      "id": "FR-NEW-22",
+      "description": "ブロック時の復旧トースト",
+      "tests": [
+        "T-23"
+      ]
+    },
+    {
+      "id": "FR-NEW-23",
+      "description": "30タブ上限はスクリプト経由でも有効",
+      "tests": [
+        "T-53"
+      ]
+    },
+    {
+      "id": "FR-SET-10",
+      "description": "縦レイアウト切替の即時反映",
+      "tests": [
+        "T-12"
+      ]
+    },
+    {
+      "id": "FR-SET-21",
+      "description": "既定エンジン変更の反映",
+      "tests": [
+        "T-13"
+      ]
+    },
+    {
+      "id": "FR-SET-23",
+      "description": "既定カスタムエンジン削除時のフォールバック",
+      "tests": [
+        "T-16"
+      ]
+    },
+    {
+      "id": "FR-SET-30",
+      "description": "既定値リセット",
+      "tests": [
+        "RESET-DEFAULTS"
+      ]
+    },
+    {
+      "id": "FR-SET-40",
+      "description": "設定のlocalStorage永続化",
+      "tests": [
+        "T-17"
+      ]
+    },
+    {
+      "id": "FR-SET-41",
+      "description": "storage例外時の警告とメモリ内適用",
+      "tests": [
+        "T-18"
+      ]
+    },
+    {
+      "id": "FR-SET-43",
+      "description": "レイアウト設定の他シェル同期",
+      "tests": [
+        "T-12"
+      ]
+    },
+    {
+      "id": "FR-TAB-02",
+      "description": "+で新規タブ追加・フォーカス",
+      "tests": [
+        "T-07"
+      ]
+    },
+    {
+      "id": "FR-TAB-04",
+      "description": "背景タブの状態保持（再読込なし）",
+      "tests": [
+        "T-08"
+      ]
+    },
+    {
+      "id": "FR-UI-04",
+      "description": "縦レイアウトの表示文言・同期",
+      "tests": [
+        "T-12",
+        "T-46b"
+      ]
+    },
+    {
+      "id": "FR-UI-05",
+      "description": "レイアウト切替でタブを再読込しない",
+      "tests": [
+        "T-12"
+      ]
+    },
+    {
+      "id": "FR-URL-05",
+      "description": "戻る/進むと履歴記録",
+      "tests": [
+        "T-06",
+        "T-06b",
+        "T-06c",
+        "T-06d",
+        "T-06u1",
+        "T-06u2",
+        "T-06u3",
+        "T-06u4",
+        "T-06u5",
+        "T-06u6",
+        "T-06u7",
+        "T-06u8",
+        "T-06u9",
+        "T-06u10",
+        "T-06u11",
+        "T-06u12",
+        "T-06u13",
+        "T-06u14",
+        "T-06u15",
+        "T-06u16",
+        "T-06u17",
+        "T-06u18"
+      ]
+    },
+    {
+      "id": "PROXY-FRAGMENT-NAV",
+      "description": "fragment付き遷移とBack・target=_blank+fragment",
+      "tests": [
+        "NEW-T2",
+        "NEW-T3"
+      ]
+    },
+    {
+      "id": "PROXY-LINK-INPUT",
+      "description": "右クリック/SVGリンク/rel=noopener",
+      "tests": [
+        "NEW-T6",
+        "NEW-T7",
+        "NEW-T8"
+      ]
+    },
+    {
+      "id": "PROXY-META-REFRESH-DELAYED",
+      "description": "遅延meta refreshのreplace遷移",
+      "tests": [
+        "NEW-T1"
+      ]
+    },
+    {
+      "id": "PROXY-NESTED-CLOSE",
+      "description": "入れ子iframeのwindow.closeでタブが閉じない",
+      "tests": [
+        "NEW-T9"
+      ]
+    },
+    {
+      "id": "PROXY-WINDOW-OPEN-TARGETS",
+      "description": "window.openの_parent等の対象解決",
+      "tests": [
+        "NEW-T5"
+      ]
+    },
+    {
+      "id": "SECURITY-CSP-PAGES",
+      "description": "全ページ（controller-host含む）のCSP/SRI。wasm許可はcontroller-hostのみ",
+      "tests": [
+        "SEC-T7",
+        "SEC-T5"
+      ]
+    },
+    {
+      "id": "SECURITY-SSRF-ALLOWLIST",
+      "description": "SSRF許可リスト方式（unicastのみ許可）",
+      "tests": [
+        "SEC-T6g"
+      ]
+    },
+    {
+      "id": "SECURITY-STREAM-LIMITS",
+      "description": "Wispストリーム上限（接続あたり総数256/ホスト32）",
+      "tests": [
+        "SEC-T6j",
+        "SEC-T6k"
+      ]
+    },
+    {
+      "id": "SERVER-START-LOCAL",
+      "description": "start:local本体（loopbackバインド・ローカル宛到達・SIGTERM終了）",
+      "tests": [
+        "SRV-T7"
+      ]
+    },
+    {
+      "id": "SERVER-WASM-DELIVERY",
+      "description": "scramjet.wasm配信（型・マジック・チェックサム・圧縮・.b64非配信）",
+      "tests": [
+        "WASM-T1",
+        "WASM-T2",
+        "WASM-T3"
+      ]
+    },
+    {
+      "id": "SHELL-FRAME-POOL",
+      "description": "閉じたタブのframe再利用（frameが増え続けない）",
+      "tests": [
+        "NEW-T11"
+      ]
+    },
+    {
+      "id": "TAB-HISTORY-PUSHSTATE",
+      "description": "pushState連続呼び出しの履歴",
+      "tests": [
+        "NEW-T10"
+      ]
+    }
+  ]
+}
