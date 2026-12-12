@@ -490,6 +490,13 @@ export class ServerConnection {
     for (const stream of [...this.streams.values()]) {
       await this.close_stream(stream);
     }
+    // Inbound frames still queued - pipelined behind a failed
+    // handshake, or left when routing stopped at the invalid-packet
+    // limit - are discarded, not drained: nobody routes them now,
+    // and their bytes must leave the connection's budget total and
+    // the gateway's aggregate totals with the connection, instead
+    // of counting against every later connection.
+    this.ws.data_queue.discard();
     logging.info(`(${this.conn_id}) wisp connection closed`);
     this.stream_budget?.dispose();
     this.ws.close();

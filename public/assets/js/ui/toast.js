@@ -74,14 +74,14 @@
 
     function startTimer() {
       stopTimer();
-      startedAt = Date.now();
+      startedAt = performance.now();
       timer = setTimeout(dismiss, remaining);
     }
 
     function pause() {
       if (timer === null) return;
       /* Never hand time back: a pause near expiry keeps only what is left. */
-      remaining = Math.max(0, remaining - (Date.now() - startedAt));
+      remaining = Math.max(0, remaining - (performance.now() - startedAt));
       stopTimer();
     }
 

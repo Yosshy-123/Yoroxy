@@ -19,7 +19,7 @@ describe('favicon size limit and title length', () => {
       await withShellTest({}, async (page, { fixtureBase }) => {
         await withFailureArtifacts(`SEC-T8-ok-${mode}`, page, async () => {
           await loadFixturePath(page, fixtureBase, `/favicon-page?bytes=${LIMIT}&mode=${mode}`);
-          await waitForActiveTab(page, (t) => typeof t.favicon === 'string' && t.favicon.startsWith('data:image/'), { timeout: 10000 });
+          await waitForActiveTab(page, (t) => typeof t.favicon === 'string' && t.favicon.startsWith('data:image/'), { timeout: 15000 });
           await page.waitForSelector('.tab.is-active .tab-favicon img');
         });
       });

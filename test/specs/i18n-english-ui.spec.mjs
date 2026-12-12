@@ -55,9 +55,15 @@ describe('i18n: English-only UI', () => {
         assertNoJapanese(await page.textContent('#toasts'), 'tab-limit toast');
 
         // Free up room before opening Settings (we're at the 30-tab cap).
-        while ((await page.evaluate(() => window.Yoroxy.shell.tabs.getTabs().length)) > 1) {
+        for (let i = 0; i < 40; i++) {
+          if ((await page.evaluate(() => window.Yoroxy.shell.tabs.getTabs().length)) <= 1) break;
           await page.click('.tab:last-child .tab-close');
         }
+        assert.equal(
+          await page.evaluate(() => window.Yoroxy.shell.tabs.getTabs().length),
+          1,
+          'closing down to one tab'
+        );
 
         // Settings validation errors + reset-confirmation dialog.
         await page.click('#settings-btn');

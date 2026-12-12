@@ -88,10 +88,10 @@ npm run build       # Rebuild public/assets/dist/ and the pages' bundle referenc
 ```sh
 npm ci                           # Development dependencies
 npx playwright install chromium  # First-time setup for the E2E tests
-npm test            # All tests (including Playwright E2E)
+npm test            # All tests (including Playwright E2E); verify:vendor runs first
 npm run test:unit   # Unit tests only
 npm run lint        # eslint
-npm run check       # lint + unit
+npm run check       # lint + verify:vendor + unit
 npm run verify:vendor  # Verify vendored-file checksums
 npm run audit       # npm audit: fail on moderate-or-higher advisories in any dependency, development ones included
 ```
@@ -107,7 +107,7 @@ A single spec file runs standalone, with its own servers: `node --test test/spec
 | `YOROXY_TEST_BROWSER` | `chromium` | Browser engine for the E2E specs: `chromium` or `firefox` |
 | `YOROXY_UPDATE_BASELINES` | Unset | `1` recaptures the visual baselines instead of comparing against them |
 
-CI (`.github/workflows/ci.yml`) runs three jobs on pushes to `main` and on pull requests: lint, `verify:vendor` (the vendored files under `public/scramjet/` and `src/server/wisp/` still match the checksums in `vendor/scramjet/checksums.json`), unit tests, and report-only coverage; the full suite on Chromium, visual tests included; and a Firefox subset - the launcher-injected shell, the internal pages, and the CSP and site-permission specs, the routes whose behaviour differs by engine. Reports and failure artifacts are uploaded only when a job fails. Playwright's browser binaries are cached between runs, keyed to `package-lock.json`.
+CI (`.github/workflows/ci.yml`) runs three jobs on pushes to `main` and on pull requests: lint, `verify:vendor` (the vendored files under `public/scramjet/` and `src/server/wisp/` still match the checksums in `vendor/scramjet/checksums.json`), unit tests, and report-only coverage, on the oldest supported Node line and the newest LTS line; the full suite on Chromium, visual tests included; and a Firefox subset - the launcher-injected shell, the internal pages, and the CSP and site-permission specs, the routes whose behaviour differs by engine. No step is retried, so a flaky failure stays visible until its cause is fixed. The coverage report is uploaded whenever it is produced; the test reports and failure artifacts are uploaded only when a browser job fails or is cancelled, and the failed tests are also listed in the run summary. Playwright's browser binaries are cached between runs, keyed to `package-lock.json`.
 
 To run the Firefox subset locally, install the browser once and select the engine; the arguments are spec-file path substrings, the same list CI passes:
 

@@ -147,10 +147,21 @@ export function handleCspProbe(res) {
         attempt('onerror', function () {
           T.document.body.insertAdjacentHTML('beforeend', '<img src="x:" onerror="window.__csp_onerror = 1">');
         });
-        setTimeout(function () {
-          document.title = 'CSP Probe Done';
-          document.getElementById('result').textContent = JSON.stringify(out);
-        }, 500);
+        // The timer and error-handler attempts settle asynchronously.
+        // Report done once every flag is set (nothing blocked them) or
+        // the window has elapsed (the policy refused them), whichever
+        // comes first, so a slow renderer cannot truncate the control.
+        var started = Date.now();
+        (function settle() {
+          var allRan = T.__csp_fn === 1 && T.__csp_timer === 1 &&
+            T.__csp_inline === 1 && T.__csp_onerror === 1;
+          if (allRan || Date.now() - started >= 3000) {
+            document.title = 'CSP Probe Done';
+            document.getElementById('result').textContent = JSON.stringify(out);
+            return;
+          }
+          setTimeout(settle, 50);
+        })();
       </script>`
     )
   );

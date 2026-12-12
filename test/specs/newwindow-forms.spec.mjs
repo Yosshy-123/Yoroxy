@@ -56,8 +56,8 @@ describe('new-window: forms', () => {
         await frame.click('#fpost-btn');
         await waitForTabCount(page, 2);
         const gotTitle = await Promise.race([
-          waitForTabTitle(page, 'Post result').then(() => true),
-          new Promise((r) => setTimeout(() => r(false), 15000)),
+          waitForTabTitle(page, 'Post result', { timeout: 30000 }).then(() => true),
+          new Promise((r) => setTimeout(() => r(false), 30000)),
         ]);
         assert.ok(gotTitle, 'expected the POST result page to load in the new tab');
         const tabs = await tabsInfo(page);

@@ -94,7 +94,7 @@ async function resolvePorts() {
  * reported by the timeout (or by the child's own bind failure) instead
  * of being mistaken for the server under test.
  */
-function waitForHttp(url, { label, child, check, expectation, timeoutMs = 15000, intervalMs = 100 }) {
+function waitForHttp(url, { label, child, check, expectation, timeoutMs = 30000, intervalMs = 100 }) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -186,6 +186,24 @@ function killAndWait(child) {
  * shared across many spec files by a single orchestrator).
  */
 export async function startServers() {
+  /*
+   * A probed free port is released before the child binds it, so a
+   * parallel worker can claim it in between; that surfaces as the
+   * child's EADDRINUSE exit. With unpinned ports the answer is simply
+   * to probe again, so a lost race is retried instead of failing the
+   * file. Pinned ports are the caller's choice and are not retried.
+   */
+  const unpinned = pinnedPort('YOROXY_TEST_APP_PORT') === null && pinnedPort('YOROXY_TEST_FIXTURE_PORT') === null;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await startServersOnce();
+    } catch (err) {
+      if (!unpinned || attempt >= 5 || !/EADDRINUSE/.test(err.message)) throw err;
+    }
+  }
+}
+
+async function startServersOnce() {
   const { appPort, fixturePort } = await resolvePorts();
   const appBase = `http://localhost:${appPort}`;
   const fixtureBase = `http://127.0.0.1:${fixturePort}`;

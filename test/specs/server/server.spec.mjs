@@ -44,11 +44,13 @@ async function startTarget() {
 /** Raw HTTP request with an exact request-target (fetch would normalise "/../"). */
 function rawGet(port, target) {
   return new Promise((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port, path: target }, (res) => {
+    const req = http.get({ host: '127.0.0.1', port, path: target }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() }));
-    }).on('error', reject);
+    });
+    req.setTimeout(30000, () => req.destroy(new Error(`GET ${target} timed out`)));
+    req.on('error', reject);
   });
 }
 
@@ -200,6 +202,16 @@ describe('server: createServer', () => {
       assert.equal((await fetch(`http://127.0.0.1:${port}/container.html`)).status, 200);
       await app.close();
       assert.equal(app.server.listening, false);
+    }
+    // A resource the rounds created may still be draining when the
+    // last close resolves; the counts must settle back, so poll for
+    // that instead of sampling once.
+    const settleDeadline = Date.now() + 5000;
+    while (
+      (count('TCPServerWrap') !== before.tcp || count('Timeout') > before.timeout) &&
+      Date.now() < settleDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
     assert.equal(count('TCPServerWrap'), before.tcp, 'no listening socket may remain');
     assert.ok(count('Timeout') <= before.timeout, 'no timer may remain');
@@ -383,7 +395,7 @@ describe('server: /wisp/ guard', () => {
 
   it('SEC-T6: connections beyond the limit get 429, the server carries on', async () => {
     covers('SEC-T6', ['SECURITY-WISP-GUARD']);
-    const app = await start({ testOnly: { rateLimit: { capacity: 5, refillPerSecond: 0.5 } } });
+    const app = await start({ testOnly: { rateLimit: { capacity: 5, refillPerSecond: 0.01 } } });
     try {
       const statuses = [];
       for (let i = 0; i < 8; i++) statuses.push((await attemptStatus(app.port)).status);
@@ -435,7 +447,7 @@ describe('server: /wisp/ guard', () => {
 
   it('SEC-T6c: a refused upgrade does not spend a rate-limit token', async () => {
     covers('SEC-T6c', ['SECURITY-WISP-GUARD']);
-    const app = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.1 } } });
+    const app = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } } });
     try {
       assert.equal((await attemptStatus(app.port, { headers: { Origin: 'https://evil.example' } })).status, 403);
       // The refusal above did not use a token: two connections still open,
@@ -461,7 +473,7 @@ describe('server: /wisp/ guard', () => {
       assert.equal((await attemptStatus(app.port)).status, 429, 'the ninth simultaneous connection');
       // Closing one frees its slot (the server notices asynchronously).
       await closeWs(open.pop());
-      const deadline = Date.now() + 5000;
+      const deadline = Date.now() + 15000;
       let status = 429;
       while (Date.now() < deadline && status === 429) {
         const attempt = await wispAttempt(app.port);

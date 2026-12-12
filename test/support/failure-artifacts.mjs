@@ -22,9 +22,11 @@ export async function withFailureArtifacts(name, page, fn) {
     try {
       const dir = path.join(reportsDir, slug(name));
       await fs.mkdir(dir, { recursive: true });
-      await page.screenshot({ path: path.join(dir, 'screenshot.png') }).catch(() => {});
-      const tabs = await page
-        .evaluate(() => {
+      await page.screenshot({ path: path.join(dir, 'screenshot.png'), timeout: 5000 }).catch(() => {});
+      // Bounded: artifact collection must not hang a failing test on a
+      // page that no longer answers.
+      const tabs = await Promise.race([
+        page.evaluate(() => {
           try {
             const tabs = window.Yoroxy?.shell?.tabs;
             return tabs
@@ -33,8 +35,9 @@ export async function withFailureArtifacts(name, page, fn) {
           } catch (e) {
             return { evalError: String(e) };
           }
-        })
-        .catch((e) => ({ error: String(e) }));
+        }).catch((e) => ({ error: String(e) })),
+        new Promise((resolve) => setTimeout(() => resolve({ error: 'timed out reading tab state' }), 5000)),
+      ]);
       await fs.writeFile(
         path.join(dir, 'state.json'),
         JSON.stringify({ error: String(err && err.message || err), tabs, url: page.url() }, null, 2)

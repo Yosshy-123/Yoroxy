@@ -182,9 +182,9 @@
     if (controller) return Promise.resolve();
     if (ensuring) return ensuring;
     var budget = budgetMs > 0 ? budgetMs : DEFAULT_ENSURE_BUDGET_MS;
-    var deadline = Date.now() + budget;
+    var deadline = performance.now() + budget;
     function remaining() {
-      return Math.max(0, deadline - Date.now());
+      return Math.max(0, deadline - performance.now());
     }
     var transport = null;
     var created = null;

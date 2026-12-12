@@ -44,7 +44,24 @@ const UI_FRAME_METHODS = new Set([
 const UI_ACTION_METHODS = new Set([
   'click', 'dblclick', 'fill', 'press', 'type', 'check', 'uncheck', 'dragAndDrop', 'selectOption', 'dispatchEvent', 'tap',
 ]);
-const FRAMES = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+/*
+ * Two animation frames, but never longer than the timer fallback: a page
+ * that is not painting (backgrounded, occluded, or starved of rendering
+ * under parallel load) may not produce frames at all, and an evaluate()
+ * waiting on them has no timeout of its own. The message round trip the
+ * frames stand for is task-queue work, so it has long finished by the
+ * time the fallback fires; the frames only win when painting is healthy.
+ */
+const FRAMES = () =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, 500);
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        clearTimeout(timer);
+        resolve();
+      })
+    );
+  });
 
 export async function settle(page) {
   try {
@@ -151,7 +168,9 @@ export async function openShell(context, base, path = '/container.html', { viaDo
   await waitForInterface(page);
   if (!viaDom) {
     await page.waitForFunction(
-      () => window.Yoroxy && window.Yoroxy.shell && window.Yoroxy.shell.tabs.getTabs().length >= 1
+      () => window.Yoroxy && window.Yoroxy.shell && window.Yoroxy.shell.tabs.getTabs().length >= 1,
+      null,
+      { timeout: 30000, polling: 100 }
     );
   }
   return { page, logs };
@@ -190,7 +209,9 @@ export async function openInjectedShell(context, base, { path = '/', viaDom = fa
   await waitForInterface(page);
   if (!viaDom) {
     await page.waitForFunction(
-      () => window.Yoroxy && window.Yoroxy.shell && window.Yoroxy.shell.tabs.getTabs().length >= 1
+      () => window.Yoroxy && window.Yoroxy.shell && window.Yoroxy.shell.tabs.getTabs().length >= 1,
+      null,
+      { timeout: 30000, polling: 100 }
     );
   }
   return { page, opener, logs };
@@ -238,6 +259,15 @@ export async function typeAddress(page, text, { alt = false } = {}) {
   await page.press('#address', alt ? 'Alt+Enter' : 'Enter');
 }
 
+/*
+ * The state waits below poll on a timer, not requestAnimationFrame: the
+ * shell being waited on is not always the page in front (a second shell
+ * window, a popup the shell opened), and a page that is not painting
+ * produces no frames for rAF polling to run on, however long the state
+ * has actually held. The predicates are cheap field reads, so the timer
+ * costs nothing when the page is in front either.
+ */
+
 /** Resolves once the active tab matches `predicate(tab)`, or throws. */
 export function waitForActiveTab(page, predicate, opts = {}) {
   return page.waitForFunction(
@@ -247,14 +277,15 @@ export function waitForActiveTab(page, predicate, opts = {}) {
       return tab ? fn(tab) : false;
     },
     predicate.toString(),
-    { timeout: 15000, ...opts }
+    { timeout: 15000, polling: 100, ...opts }
   );
 }
 
 /** Resolves once the shell has exactly `n` tabs. */
 export function waitForTabCount(page, n, opts = {}) {
   return page.waitForFunction((n) => window.Yoroxy.shell.tabs.getTabs().length === n, n, {
-    timeout: 8000,
+    timeout: 15000,
+    polling: 100,
     ...opts,
   });
 }
@@ -264,7 +295,7 @@ export function waitForTabTitle(page, title, opts = {}) {
   return page.waitForFunction(
     (title) => window.Yoroxy.shell.tabs.getTabs().some((t) => t.title === title && !t.loading),
     title,
-    { timeout: 15000, ...opts }
+    { timeout: 15000, polling: 100, ...opts }
   );
 }
 

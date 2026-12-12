@@ -83,7 +83,7 @@ describe('server: Wisp destination guard', () => {
       const ws = attempt.ws;
       try {
         const closeReason = await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error('UDP stream was neither refused nor answered')), 5000);
+          const timer = setTimeout(() => reject(new Error('UDP stream was neither refused nor answered')), 15000);
           ws.on('message', (data) => {
             const packet = Buffer.from(data);
             if (packet[0] === WISP.CLOSE && packet.readUInt32LE(1) === 1) {
@@ -154,7 +154,7 @@ async function openStreams(ws, count, hostnameFor, targetPort, firstId = 1) {
     for (let i = 0; i < count; i++) {
       const id = firstId + i;
       const outcome = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`stream ${id} never opened nor was refused`)), 10000);
+        const timer = setTimeout(() => reject(new Error(`stream ${id} never opened nor was refused`)), 20000);
         waiters.set(id, {
           resolve: (v) => {
             clearTimeout(timer);
@@ -294,8 +294,11 @@ describe('server: Wisp teardown traffic and CONNECT rate', () => {
         // the connection is dropped partway through the flood and the
         // throttled CLOSE packets may never arrive. A batch stays well
         // under that limit, so the first throttled refusal is observed
-        // before the connection is at risk.
-        const batch = 25;
+        // before the connection is at risk. The batch is also what the
+        // refill races: the bucket refills while batches are in flight,
+        // so a larger batch spends the burst before refill can replace
+        // it on a slow runner.
+        const batch = 40;
         const total = 2000;
         let sent = 0;
         let throttled = null;

@@ -103,7 +103,7 @@
     message.textContent = 'Popup was blocked. Please click the button to open the new tab.';
     showButton(function () {
       button.disabled = true;
-      if (Date.now() - fetchedAt > FRAME_HTML_TTL_MS) {
+      if (performance.now() - fetchedAt > FRAME_HTML_TTL_MS) {
         /* Too old to write: fetch a current copy. Opening then happens
          * outside this click, so it may be blocked again - in which case
          * the button is offered again with the fresh copy. */
@@ -162,7 +162,7 @@
       /* The reuse age runs from when the HTML arrived, not from when the
        * fetch started: time spent fetching is not time the copy has been
        * sitting unused. */
-      var fetchedAt = Date.now();
+      var fetchedAt = performance.now();
       if (openNewShellTab(html)) cloakOriginalTab();
       else handlePopupBlocked(html, fetchedAt);
     }).catch(function (err) {

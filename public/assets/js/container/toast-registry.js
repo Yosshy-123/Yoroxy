@@ -47,7 +47,7 @@
         : (typeof opts.onAction === 'function'
           ? null
           : 'text\n' + message + '\n' + (actionLabel || ''));
-      var now = Date.now();
+      var now = performance.now();
       if (key !== null) {
         if (recent[key] && now - recent[key] < DEDUPE_MS) return;
         if (!recent[key]) recentOrder.push(key);

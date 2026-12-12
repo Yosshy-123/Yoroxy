@@ -27,13 +27,14 @@ async function listen(publicDir) {
 /* Raw request line: no client-side normalisation of ".." or "%2e". */
 function rawGet(port, requestPath) {
   return new Promise((resolve, reject) => {
-    http
+    const req = http
       .get({ host: '127.0.0.1', port, path: requestPath }, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
-      })
-      .on('error', reject);
+      });
+    req.setTimeout(30000, () => req.destroy(new Error(`GET ${requestPath} timed out`)));
+    req.on('error', reject);
   });
 }
 

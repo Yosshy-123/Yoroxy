@@ -146,7 +146,7 @@
     }
 
     var loadingTimedOut = false;
-    if (tab.loading && Date.now() - tab.loadStarted > C.LOADING_TIMEOUT_MS) {
+    if (tab.loading && performance.now() - tab.loadStarted > C.LOADING_TIMEOUT_MS) {
       /* Give up waiting, but remember what was pending: if the load does
        * arrive later, the manager records it as this navigation (a new
        * entry, or the traversal target it was heading for) instead of
@@ -281,7 +281,7 @@
      * for the same URL, so it is never suppressed this way. */
     if ((source === 'event' || source === 'poll') && tab.fragmentRecorded &&
         shown === tab.fragmentRecorded.url &&
-        Date.now() - tab.fragmentRecorded.at < FRAGMENT_RECORDED_MS) {
+        performance.now() - tab.fragmentRecorded.at < FRAGMENT_RECORDED_MS) {
       tab.fragmentRecorded = null;
       return;
     }

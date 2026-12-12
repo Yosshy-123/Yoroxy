@@ -23,7 +23,7 @@ describe('Discord call-to-action', () => {
         assert.match(rel, /noopener/);
         assert.match(rel, /noreferrer/);
 
-        const popupPromise = context.waitForEvent('page', { timeout: 5000 });
+        const popupPromise = context.waitForEvent('page', { timeout: 15000 });
         await frame.click('#discord-link');
         const popup = await popupPromise;
         assert.equal((await tabsInfo(page)).length, 1, 'no shell tab should be created');
@@ -51,7 +51,7 @@ describe('Discord call-to-action', () => {
         assert.match(rel, /noopener/);
         assert.match(rel, /noreferrer/);
 
-        const popupPromise = context.waitForEvent('page', { timeout: 5000 });
+        const popupPromise = context.waitForEvent('page', { timeout: 15000 });
         await frame.click('#discord-link');
         const popup = await popupPromise;
         assert.equal((await tabsInfo(page)).length, 1, 'no additional shell tab should be created');

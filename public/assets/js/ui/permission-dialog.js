@@ -270,11 +270,16 @@
     var onDecision = opts.onDecision;
     var queue = []; // [{ ids: [...], origin, features, detail, key }], [0] is shown
     var returnFocus = null;
-    var shownAt = 0; // when the prompt on screen appeared
+    /* When the prompt on screen appeared, on the monotonic clock: a
+     * wall-clock step must neither lift the guard early nor hold it
+     * past its interval. Before the first prompt (and after the last
+     * one hides) it sits a full interval in the past, so nothing is
+     * guarded then. */
+    var shownAt = -GRANT_GUARD_MS;
     var guardTimer = null;
 
     function grantGuarded() {
-      return Date.now() - shownAt < GRANT_GUARD_MS;
+      return performance.now() - shownAt < GRANT_GUARD_MS;
     }
 
     /* Allow / Always allow read as unavailable while the guard runs. They
@@ -308,13 +313,24 @@
       });
     }
 
-    function show(entry) {
-      shownAt = Date.now();
+    /* The timer is what lifts the buttons' unavailable reading when
+     * the guard interval ends. If it fires while the guard still
+     * runs, it re-arms for the remainder: a single early firing must
+     * not leave the buttons reading unavailable with nothing left
+     * scheduled to lift them. */
+    function armGuard() {
       if (guardTimer !== null) clearTimeout(guardTimer);
+      var remaining = GRANT_GUARD_MS - (performance.now() - shownAt);
       guardTimer = setTimeout(function () {
         guardTimer = null;
         reflectGuard();
-      }, GRANT_GUARD_MS);
+        if (grantGuarded()) armGuard();
+      }, Math.max(0, remaining));
+    }
+
+    function show(entry) {
+      shownAt = performance.now();
+      armGuard();
       reflectGuard();
       originEl.textContent = displayOrigin(entry.origin);
       featureEl.textContent = phraseFor(entry.features);
@@ -349,6 +365,12 @@
         clearTimeout(guardTimer);
         guardTimer = null;
       }
+      /* No prompt is shown, so no guard runs: the buttons must not
+       * keep reading unavailable from a prompt that was withdrawn
+       * inside its guard interval, with its timer now cleared. The
+       * next prompt re-applies the guard in show(). */
+      shownAt = -GRANT_GUARD_MS;
+      reflectGuard();
       announcer.textContent = '';
       backdrop.hidden = true;
       setInert(false);
@@ -366,6 +388,10 @@
 
     /* Answer the prompt on screen and move to the next one, if any. */
     function decide(decision) {
+      /* An answer attempt re-reads the guard, so a guard timer the
+       * browser delayed cannot leave the buttons reading unavailable
+       * past the interval the attempt itself is judged by. */
+      reflectGuard();
       /* A granting answer inside the guard interval is dropped, not
        * queued: the prompt stays up for a deliberate answer. */
       if (decision !== 'block' && grantGuarded()) return;

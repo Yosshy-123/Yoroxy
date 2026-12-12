@@ -416,7 +416,7 @@
    * block cooldown for `origin`. Expired entries are dropped as they
    * are met. */
   function inBlockCooldown(origin, features, detail) {
-    var now = Date.now();
+    var now = performance.now();
     var cooled = false;
     features.forEach(function (feature) {
       var key = cooldownKey(origin, feature, detail);
@@ -429,7 +429,7 @@
   }
 
   function noteBlockCooldown(origin, features, detail) {
-    var until = Date.now() + PERMISSION_BLOCK_COOLDOWN_MS;
+    var until = performance.now() + PERMISSION_BLOCK_COOLDOWN_MS;
     features.forEach(function (feature) {
       var key = cooldownKey(origin, feature, detail);
       if (!permissionCooldowns[key]) permissionCooldownOrder.push(key);

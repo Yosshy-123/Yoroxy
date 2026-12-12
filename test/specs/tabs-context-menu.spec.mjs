@@ -31,14 +31,14 @@ describe('tab context menu', () => {
 
         await openMenuOn(page, 1);
         await page.click('#ctxmenu button:has-text("Reload")');
-        await page.waitForFunction(
-          (id) => {
-            const t = window.Yoroxy.shell.tabs.getTabs().find((x) => x.id === id);
-            return t && t.loading === false;
-          },
-          aId,
-          { timeout: 15000 }
-        );
+        // Wait on the marker itself: loading is already false before the
+        // reload starts, so it cannot tell the two documents apart. The
+        // tab is in the background, so poll on a timer: its frame may
+        // not be painting.
+        await aFrame.waitForFunction(() => window.__marker === undefined, null, {
+          timeout: 15000,
+          polling: 100,
+        });
         const aFrameAfter = await page.mainFrame().$(`iframe[data-tab-id="${aId}"]`).then((h) => h.contentFrame());
         assert.equal(await aFrameAfter.evaluate(() => window.__marker), undefined);
       });

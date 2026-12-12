@@ -28,6 +28,7 @@ function load(...files) {
     URL,
     URLSearchParams,
     TextDecoder,
+    performance,
     document: { baseURI: 'http://app.example/container.html' },
   });
   for (const f of files) vm.runInContext(fs.readFileSync(new URL(f, JS), 'utf8'), context, { filename: f });

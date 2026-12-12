@@ -108,7 +108,7 @@ describe('security: interface isolation', () => {
         const containerBefore = await containerState(page);
         const interfaceBefore = await interfaceState(page);
         await loadFixturePath(page, fixtureBase, '/ui-attack');
-        await page.ui.waitForFunction(() => [...document.querySelectorAll('.tab .tab-title')].some((e) => e.textContent === 'UI Attack Done'));
+        await page.ui.waitForFunction(() => [...document.querySelectorAll('.tab .tab-title')].some((e) => e.textContent === 'UI Attack Done'), null, { timeout: 15000, polling: 100 });
         // A message acted on would show within this window; poll both
         // ends' state unchanged throughout it.
         await assertStable(
@@ -190,7 +190,7 @@ describe('security: interface isolation', () => {
 
         // control: a valid message is acted on, so the checks above are not just a dead channel
         await page.ui.evaluate(() => window.parent.postMessage({ type: 'ui:new' }, new URL(location.href).origin));
-        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getTabs().length === 2);
+        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getTabs().length === 2, null, { timeout: 15000, polling: 100 });
       });
     });
   });
@@ -224,11 +224,11 @@ describe('security: interface isolation', () => {
         await page.waitForFunction(
           () => document.getElementById('ui').src.includes('/shell-ui.html'),
           null,
-          { timeout: 15000 },
+          { timeout: 15000, polling: 100 },
         );
         await waitForInterface(page);
         await page.click('#new-tab-btn');
-        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getTabs().length === 2);
+        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getTabs().length === 2, null, { timeout: 15000, polling: 100 });
       });
     });
   });

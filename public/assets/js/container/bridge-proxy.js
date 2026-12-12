@@ -174,7 +174,7 @@
       if (active === false) return false;
       /* navigator.userActivation unavailable: rate limit instead */
       var bucket = openerTab.popupTimes;
-      var now = Date.now();
+      var now = performance.now();
       while (bucket.length && now - bucket[0] > C.POPUP_RATE_WINDOW_MS) bucket.shift();
       if (bucket.length >= C.POPUP_RATE_LIMIT) return false;
       bucket.push(now);

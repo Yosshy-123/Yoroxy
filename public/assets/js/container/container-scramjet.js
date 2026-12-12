@@ -75,7 +75,7 @@
   ].map(function (feature) { return feature + " 'none'"; }).join('; ');
 
   function remaining(deadline) {
-    return deadline - Date.now();
+    return deadline - performance.now();
   }
 
   /* `promise`, rejected with `message` once `ms` passes. The timer is
@@ -359,14 +359,14 @@
     }
 
     function ensure() {
-      var deadline = Date.now() + CONTROLLER_TIMEOUT_MS;
+      var deadline = performance.now() + CONTROLLER_TIMEOUT_MS;
       return attempt(deadline, MAX_HOST_ATTEMPTS, function (hostRef, budget) {
         return hostRef.api.ensure(budget);
       }).then(function () {});
     }
 
     function navigate(tab, url, isValid) {
-      var deadline = Date.now() + CONTROLLER_TIMEOUT_MS;
+      var deadline = performance.now() + CONTROLLER_TIMEOUT_MS;
       return attempt(deadline, MAX_HOST_ATTEMPTS, function (hostRef, budget) {
         var generation = hostGeneration;
         /* A navigation the caller has already superseded does not even

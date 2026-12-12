@@ -10,6 +10,10 @@
  *                                             new baseline (after a deliberate
  *                                             vendor update or patch change)
  *
+ * Verification runs before the test suite (`pretest`), as part of
+ * `npm run check`, and as its own CI step, so a vendored change whose
+ * checksums were not re-recorded fails locally before it can fail CI.
+ *
  * Where each file comes from, and what local patches it carries, is written
  * in vendor/scramjet/UPSTREAM.md.
  */
@@ -39,8 +43,13 @@ function listFiles(dir, base = dir) {
   return out.sort();
 }
 
-function measureFile(full) {
-  const stat = fs.lstatSync(full);
+function measureFile(full, rel) {
+  let stat;
+  try {
+    stat = fs.lstatSync(full);
+  } catch (err) {
+    throw new Error(`cannot stat ${rel} (${err.code || err.message})`);
+  }
   if (stat.isSymbolicLink()) return sha256('symlink:' + fs.readlinkSync(full));
   if (!stat.isFile()) {
     // A FIFO, socket or device is recorded by kind, never opened:
@@ -53,15 +62,25 @@ function measureFile(full) {
       : 'special';
     return sha256('special:' + kind);
   }
-  return sha256(fs.readFileSync(full));
+  try {
+    return sha256(fs.readFileSync(full));
+  } catch (err) {
+    throw new Error(`cannot read ${rel} (${err.code || err.message})`);
+  }
 }
 
 /** Map of repo-relative path -> sha256 for every vendored file. */
 function measure() {
   const files = {};
   for (const dir of VENDORED_DIRS) {
-    for (const rel of listFiles(path.join(ROOT, dir))) {
-      files[`${dir}/${rel}`] = measureFile(path.join(ROOT, dir, rel));
+    let rels;
+    try {
+      rels = listFiles(path.join(ROOT, dir));
+    } catch (err) {
+      throw new Error(`cannot list ${dir}/ (${err.code || err.message})`);
+    }
+    for (const rel of rels) {
+      files[`${dir}/${rel}`] = measureFile(path.join(ROOT, dir, rel), `${dir}/${rel}`);
     }
   }
   return files;
@@ -88,8 +107,16 @@ function readRecord() {
   } catch {
     throw new Error('vendor/scramjet/checksums.json is not valid JSON');
   }
-  if (!record || typeof record.files !== 'object' || record.files === null) {
+  if (!record || typeof record.files !== 'object' || record.files === null
+      || Array.isArray(record.files)) {
     throw new Error('vendor/scramjet/checksums.json has no files map');
+  }
+  for (const [name, hash] of Object.entries(record.files)) {
+    const vendored = VENDORED_DIRS.some((dir) => name.startsWith(dir + '/'))
+      && !name.split('/').includes('..');
+    if (!vendored || !/^[0-9a-f]{64}$/.test(hash)) {
+      throw new Error(`vendor/scramjet/checksums.json has a malformed entry: ${name}`);
+    }
   }
   return record;
 }
@@ -165,15 +192,22 @@ function verify() {
         : ' is not recorded in vendor/scramjet/checksums.json'));
   if (problems.length) {
     for (const p of problems) console.error('FAIL: ' + p);
+    console.error('If the change is deliberate, re-record the checksums with:'
+      + ' node scripts/verify-vendor.mjs --update');
     process.exit(1);
   }
   console.log(`vendored Scramjet / Wisp files match vendor/scramjet/checksums.json (${Object.keys(files).length} files)`);
 }
 
 const args = process.argv.slice(2);
-if (args.length === 0) verify();
-else if (args.length === 1 && args[0] === '--update') update();
-else {
-  console.error(`usage: node scripts/verify-vendor.mjs [--update] (got: ${args.join(' ')})`);
-  process.exit(2);
+try {
+  if (args.length === 0) verify();
+  else if (args.length === 1 && args[0] === '--update') update();
+  else {
+    console.error(`usage: node scripts/verify-vendor.mjs [--update] (got: ${args.join(' ')})`);
+    process.exit(2);
+  }
+} catch (err) {
+  console.error('FAIL: ' + err.message);
+  process.exit(1);
 }

@@ -26,6 +26,37 @@ import { activeFrame, loadFixturePath, openShell, withShellTest, wrapShellPage, 
 import { appPages } from '../../support/pages.mjs';
 import { decide, waitForPrompt } from '../../support/permission-dialog.mjs';
 
+/*
+ * decide() with the prompt's state attached to any failure: whether the
+ * backdrop is still up, whether the grant buttons still read
+ * aria-disabled, and whether the interface document is visible at all
+ * separates a withdrawn prompt, a guard that never lifted, and a page
+ * whose timers are not running - three failures that otherwise look
+ * identical from the timeout alone. Bringing the page to the front
+ * first keeps a backgrounded window from throttling the interface's
+ * timers while the prompt is answered.
+ */
+async function decideChecked(page, choice) {
+  await page.bringToFront().catch(() => {});
+  try {
+    await decide(page, choice);
+  } catch (err) {
+    const state = await Promise.race([
+      page.ui.evaluate(() => ({
+        backdropHidden: document.getElementById('permission-backdrop')?.hidden,
+        allowAriaDisabled: document.getElementById('permission-allow')?.getAttribute('aria-disabled'),
+        alwaysAriaDisabled: document.getElementById('permission-always')?.getAttribute('aria-disabled'),
+        title: document.getElementById('permission-title')?.textContent,
+        visibility: document.visibilityState,
+        hasFocus: document.hasFocus(),
+      })).catch((e) => ({ evaluateError: String(e) })),
+      new Promise((resolve) => setTimeout(() => resolve({ evaluateError: 'timed out' }), 5000)),
+    ]);
+    err.message += `; prompt state at failure: ${JSON.stringify(state)}`;
+    throw err;
+  }
+}
+
 const FLAGS = ['__csp_fn', '__csp_timer', '__csp_inline', '__csp_onerror'];
 
 /** Runs the attack from /csp-probe and returns which flags the shell ended up with. */
@@ -185,7 +216,15 @@ describe('security: Content-Security-Policy', () => {
         s.textContent = 'window.__inj_inline = 1';
         document.body.appendChild(s);
         document.body.insertAdjacentHTML('beforeend', '<img src="x:" onerror="window.__inj_onerror = 1">');
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        // Violation events are dispatched asynchronously; wait for both
+        // to arrive instead of sampling after a fixed interval. If the
+        // policy is broken they never come and the deadline ends the
+        // wait, so the assertions below report what actually ran.
+        const deadline = Date.now() + 10000;
+        const reported = (prefix) => violations.some((d) => d.startsWith(prefix));
+        while (!(reported('script-src-elem') && reported('script-src-attr')) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
         return { ran: [window.__inj_inline === 1, window.__inj_onerror === 1], violations };
       });
       assert.deepEqual(outcome.ran, [false, false], 'injected code must not run in the launcher-opened shell');
@@ -274,7 +313,7 @@ describe('security: Content-Security-Policy', () => {
         });
         const result = () => frame.evaluate(() => window.__perm);
         const waitResult = (want) => frame.waitForFunction(
-          (w) => window.__perm === w, want, { timeout: 15000 },
+          (w) => window.__perm === w, want, { timeout: 15000, polling: 100 },
         );
 
         // Block: the prompt names the real origin, and the page gets
@@ -283,7 +322,7 @@ describe('security: Content-Security-Policy', () => {
         const title = await waitForPrompt(page);
         assert.ok(title.includes(new URL(fixtureBase).host), `prompt names the site: ${title}`);
         assert.ok(title.includes('camera'), `prompt names the feature: ${title}`);
-        await decide(page, 'block');
+        await decideChecked(page, 'block');
         await waitResult('NotAllowedError');
         assert.equal(await result(), 'NotAllowedError');
 
@@ -291,7 +330,7 @@ describe('security: Content-Security-Policy', () => {
         // same origin and feature does not prompt again.
         await askLocation();
         await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
-        await decide(page, 'always');
+        await decideChecked(page, 'always');
         await waitResult('granted');
         await askLocation();
         await waitResult('granted');
@@ -322,8 +361,8 @@ describe('security: Content-Security-Policy', () => {
           );
         });
         await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
-        await decide(page, 'block');
-        await back.waitForFunction(() => window.__perm === 'error:1', null, { timeout: 15000 });
+        await decideChecked(page, 'block');
+        await back.waitForFunction(() => window.__perm === 'error:1', null, { timeout: 15000, polling: 100 });
       });
     });
   });

@@ -41,7 +41,7 @@ Patches applied (each marked with a `Yoroxy patch` comment):
 npm run verify:vendor
 ```
 
-This compares the SHA-256 of every file under `public/scramjet/**` and `src/server/wisp/**` against `checksums.json`. It fails if a file is unrecorded, missing, or different.
+This compares the SHA-256 of every file under `public/scramjet/**` and `src/server/wisp/**` against `checksums.json`. It fails if a file is unrecorded, missing, or different. `npm test` and `npm run check` run it before the tests, and CI runs it as its own step, so a vendored change whose checksums were not re-recorded fails locally first. Checkout does not rewrite these files' line endings (see `.gitattributes`), so the bytes verified are the bytes recorded.
 
 ## Updating
 
