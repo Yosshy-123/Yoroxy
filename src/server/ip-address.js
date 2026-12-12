@@ -107,3 +107,21 @@ export function normalizeIp(address) {
   if (mapped) return mapped.join('.');
   return groups.slice(0, 4).map((g) => g.toString(16)).join(':') + '::/64';
 }
+
+/*
+ * Exact-address key: every spelling of one address collapses to one
+ * key, and different addresses never share one. Host comparison
+ * uses this, not normalizeIp: keying an IPv6 host by its /64 would
+ * call every address in the subnet the same host.
+ */
+export function normalizeIpExact(address) {
+  if (!address) return 'unknown';
+  const ip = String(address).trim();
+  const v4 = parseIpv4Loose(ip.replace(/%.*$/, ''));
+  if (v4) return v4.join('.');
+  const groups = expandIpv6(ip);
+  if (!groups) return ip.toLowerCase();
+  const mapped = ipv4MappedBytes(groups);
+  if (mapped) return mapped.join('.');
+  return groups.map((g) => g.toString(16)).join(':');
+}

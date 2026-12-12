@@ -122,7 +122,7 @@
          * which nothing re-sends.
          */
         var tiers = [
-          ['ui:focusAddress', 'ui:closeDrawer', 'ui:permissionCancel'],
+          ['ui:focusAddress', 'ui:closeDrawer', 'ui:shortcut', 'ui:permissionCancel'],
           ['ui:update', 'ui:layout'],
           ['ui:tabs', 'ui:active'],
           ['ui:toast', 'ui:permissionRequest']

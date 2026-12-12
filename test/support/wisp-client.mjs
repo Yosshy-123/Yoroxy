@@ -62,6 +62,59 @@ export function wispAttempt(port, { host = `127.0.0.1:${port}`, headers = {}, pa
   });
 }
 
+/*
+ * Collects every packet a Wisp connection receives, for tests that drive
+ * several streams on one connection and assert on the packet sequence.
+ * waitFor(predicate) resolves with the first matching packet (already
+ * received or yet to come) and rejects on timeout or connection close.
+ */
+export class PacketCollector {
+  constructor(ws) {
+    this.ws = ws;
+    this.packets = [];
+    this.waiters = [];
+    this.closed = false;
+    ws.on('message', (data) => {
+      const packet = Buffer.from(data);
+      const parsed = {
+        type: packet[0],
+        streamId: packet.readUInt32LE(1),
+        payload: packet.subarray(5),
+        closeReason: packet[0] === WISP.CLOSE ? packet[5] : null,
+      };
+      this.packets.push(parsed);
+      this.waiters = this.waiters.filter(({ predicate, resolve }) => {
+        if (!predicate(parsed)) return true;
+        resolve(parsed);
+        return false;
+      });
+    });
+    ws.once('close', () => {
+      this.closed = true;
+      for (const { reject } of this.waiters.splice(0)) {
+        reject(new Error('the Wisp connection closed while waiting for a packet'));
+      }
+    });
+  }
+
+  waitFor(predicate, timeoutMs = 10000) {
+    const found = this.packets.find(predicate);
+    if (found) return Promise.resolve(found);
+    if (this.closed) return Promise.reject(new Error('the Wisp connection is already closed'));
+    return new Promise((resolve, reject) => {
+      const waiter = { predicate, resolve, reject };
+      this.waiters.push(waiter);
+      setTimeout(() => {
+        const index = this.waiters.indexOf(waiter);
+        if (index !== -1) {
+          this.waiters.splice(index, 1);
+          reject(new Error('timed out waiting for a Wisp packet'));
+        }
+      }, timeoutMs).unref();
+    });
+  }
+}
+
 export function closeWs(ws) {
   return new Promise((resolve) => {
     if (ws.readyState === WebSocket.CLOSED) return resolve();

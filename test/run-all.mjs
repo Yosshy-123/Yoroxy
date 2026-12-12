@@ -1,25 +1,45 @@
 #!/usr/bin/env node
 /*
  * Orchestrates the whole suite:
- *   1. Starts the app server + fixture server exactly once.
- *   2. Runs every *.spec.mjs under specs/, visual/, a11y/ in-process via
- *      node:test's programmatic API, sharing those two servers.
- *   3. Prints human-readable ('spec') output, and writes a JUnit XML
+ *   1. Runs every *.spec.mjs under specs/, visual/, a11y/ via node:test's
+ *      programmatic API. Each spec file runs in its own worker process
+ *      (node:test's file isolation), and each worker starts its own app +
+ *      fixture server pair through ensureServers() on free ports, so files
+ *      can run in parallel without sharing server state.
+ *   2. Prints human-readable ('spec') output, and writes a JUnit XML
  *      report to reports/junit.xml for CI.
- *   4. Runs the traceability cross-check and prints/writes its report.
- *   5. Stops both servers, and exits non-zero if any test failed OR any
- *      requirement in traceability.json ended up with zero coverage.
+ *   3. Runs the traceability cross-check and prints/writes its report.
+ *   4. Exits non-zero if any test failed OR any requirement in
+ *      traceability.json ended up with zero coverage.
  *
- * Usage: node test/run-all.mjs [glob-ish substring to filter file names]
+ * Parallelism: YOROXY_TEST_JOBS caps how many spec files run at once
+ * (default: min(2, available parallelism) — each worker drives a
+ * browser, so more workers than that mostly contend; CI sets 4.
+ * 1 restores the fully serial
+ * run). A file that proves flaky under parallelism can be pinned to the
+ * serial tail instead of slowing the whole suite: list a path substring
+ * in SERIAL_FILES below, or pass YOROXY_TEST_SERIAL_FILES as a
+ * comma-separated list of substrings. Serial files run after the
+ * parallel batch, one at a time, each still with its own server pair.
+ *
+ * Usage: node test/run-all.mjs [substring ...]  (keep files matching any)
  */
 import { run } from 'node:test';
 import { spec as SpecReporter } from 'node:test/reporters';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startServers } from './support/harness.mjs';
 import { resetCoverageLog } from './support/traceability.mjs';
+
+/*
+ * Spec files pinned to the serial tail because they flake under parallel
+ * load (path substrings). Keep this list evidence-based: a file belongs
+ * here only after it has actually failed under parallelism while passing
+ * serially.
+ */
+const SERIAL_FILES = [];
 
 function xmlEscape(s) {
   return String(s).replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
@@ -40,7 +60,7 @@ function toJUnitXml(summary) {
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const filter = process.argv[2] || '';
+const filters = process.argv.slice(2);
 
 function walk(dir) {
   const out = [];
@@ -53,37 +73,62 @@ function walk(dir) {
 }
 
 const files = [...walk(path.join(here, 'specs')), ...walk(path.join(here, 'visual')), ...walk(path.join(here, 'a11y'))]
-  .filter((f) => f.includes(filter))
+  .filter((f) => filters.length === 0 || filters.some((x) => f.includes(x)))
   .sort();
 
 if (files.length === 0) {
-  console.error(`No spec files matched filter "${filter}".`);
+  console.error(`No spec files matched filter ${JSON.stringify(filters)}.`);
   process.exit(1);
 }
 
-console.log(`Running ${files.length} spec file(s):`);
-for (const f of files) console.log(`  - ${path.relative(here, f)}`);
+function parseJobs() {
+  const raw = process.env.YOROXY_TEST_JOBS;
+  if (raw === undefined || raw === '') return Math.max(1, Math.min(2, os.availableParallelism()));
+  const jobs = Number(raw);
+  if (!Number.isInteger(jobs) || jobs < 1) {
+    throw new Error(`YOROXY_TEST_JOBS must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return jobs;
+}
+
+const jobs = parseJobs();
+const serialSubstrings = [
+  ...SERIAL_FILES,
+  ...(process.env.YOROXY_TEST_SERIAL_FILES || '').split(',').map((s) => s.trim()).filter(Boolean),
+];
+const isSerial = (file) => serialSubstrings.some((s) => file.includes(s));
+const parallelFiles = jobs > 1 ? files.filter((f) => !isSerial(f)) : [];
+const serialFiles = jobs > 1 ? files.filter(isSerial) : files;
+
+console.log(`Running ${files.length} spec file(s) with up to ${jobs} in parallel` +
+  (serialFiles.length > 0 && jobs > 1 ? ` (${serialFiles.length} pinned serial)` : '') + ':');
+for (const f of files) console.log(`  - ${path.relative(here, f)}${isSerial(f) && jobs > 1 ? ' (serial)' : ''}`);
 console.log('');
 
 fs.mkdirSync(path.join(here, 'reports'), { recursive: true });
 resetCoverageLog();
 
-const { appBase, fixtureBase, stop } = await startServers();
-process.env.YOROXY_SERVERS_ALREADY_RUNNING = '1';
-process.env.YOROXY_APP_BASE = appBase;
-process.env.YOROXY_FIXTURE_BASE = fixtureBase;
+/*
+ * No shared servers are started here: each worker process starts its own
+ * app + fixture pair via ensureServers() (free ports, stopped when the
+ * file finishes). The environment markers for a shared pair must not leak
+ * in from the caller's environment, or workers would reuse a pair that
+ * this process never started.
+ */
+delete process.env.YOROXY_SERVERS_ALREADY_RUNNING;
+delete process.env.YOROXY_APP_BASE;
+delete process.env.YOROXY_FIXTURE_BASE;
 
-let testsFailed = false;
+// Our own tally, independent of whichever reporter consumes the stream,
+// so we always know the pass/fail exit status even if a reporter's own
+// API shape changes between Node versions, and so we can emit a plain
+// JUnit XML file for CI without depending on node:test's own JUnit
+// reporter transform (which would require consuming the stream twice).
+const summary = { pass: 0, fail: 0, failures: [], cases: [] };
 
-try {
-  const stream = run({ files, concurrency: 1, timeout: 120_000 });
-
-  // Our own tally, independent of whichever reporter consumes the stream,
-  // so we always know the pass/fail exit status even if a reporter's own
-  // API shape changes between Node versions, and so we can emit a plain
-  // JUnit XML file for CI without depending on node:test's own JUnit
-  // reporter transform (which would require consuming the stream twice).
-  const summary = { pass: 0, fail: 0, failures: [], cases: [] };
+async function runBatch(batchFiles, concurrency) {
+  if (batchFiles.length === 0) return;
+  const stream = run({ files: batchFiles, concurrency, timeout: 120_000 });
   stream.on('test:pass', (evt) => {
     if (evt.details?.type !== 'test') return; // ignore describe()/suite-level pass events
     summary.pass++;
@@ -96,29 +141,32 @@ try {
     summary.failures.push({ name: evt.name, file: evt.file, error });
     summary.cases.push({ name: evt.name, file: evt.file, ok: false, error, durationMs: evt.details?.duration_ms ?? 0 });
   });
-
   for await (const chunk of stream.compose(new SpecReporter())) {
     process.stdout.write(chunk);
   }
+}
 
-  fs.writeFileSync(path.join(here, 'reports', 'summary.json'), JSON.stringify(summary, null, 2));
-  fs.writeFileSync(path.join(here, 'reports', 'junit.xml'), toJUnitXml(summary));
-  testsFailed = summary.fail > 0;
+await runBatch(parallelFiles, jobs);
+await runBatch(serialFiles, 1);
 
-  console.log('');
-  console.log(`${summary.pass} passed, ${summary.fail} failed.`);
-  if (summary.fail > 0) {
-    console.log('Failed tests:');
-    for (const f of summary.failures) console.log(`  - [${f.file}] ${f.name}: ${f.error}`);
-  }
-} finally {
-  await stop();
+fs.writeFileSync(path.join(here, 'reports', 'summary.json'), JSON.stringify(summary, null, 2));
+fs.writeFileSync(path.join(here, 'reports', 'junit.xml'), toJUnitXml(summary));
+const testsFailed = summary.fail > 0;
+
+console.log('');
+console.log(`${summary.pass} passed, ${summary.fail} failed.`);
+if (summary.fail > 0) {
+  console.log('Failed tests:');
+  for (const f of summary.failures) console.log(`  - [${f.file}] ${f.name}: ${f.error}`);
 }
 
 // --- traceability cross-check -------------------------------------------
 let traceabilityFailed = false;
 try {
-  execFileSync(process.execPath, [path.join(here, 'support', 'traceability-report.mjs')], { stdio: 'inherit' });
+  execFileSync(process.execPath, [path.join(here, 'support', 'traceability-report.mjs')], {
+    stdio: 'inherit',
+    env: { ...process.env, ...(filters.length > 0 ? { YOROXY_TRACEABILITY_STATIC_ONLY: '1' } : {}) },
+  });
 } catch (err) {
   traceabilityFailed = true;
 }

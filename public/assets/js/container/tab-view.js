@@ -8,6 +8,10 @@
  *   Y.tabView.viewOf(tab) -> { id, url, title, favicon, faviconId, loading,
  *                              canGoBack, canGoForward, address }
  *
+ * A password in the tab's URL is never part of the view (url-utils.js
+ * stripPassword): the interface shows and lets the user copy the address,
+ * and neither needs the credential.
+ *
  * The icon itself (a data URL, up to MAX_FAVICON_DATA_URL) is sent only when
  * it changed since the last view of this tab; every view carries faviconId,
  * a short 64-bit hash the interface resolves against the icons it already
@@ -23,6 +27,11 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
   var C = Y.config;
   var truncate = Y.text.truncate;
+  /* url-utils.js loads before this file in the container bundle; the
+   * identity fallback is for a load of this file on its own. */
+  var stripPassword = Y.url && Y.url.stripPassword
+    ? Y.url.stripPassword
+    : function (url) { return url; };
 
   /* Tab icons are data: URLs (see tab-favicon.js); anything else is not shown. */
   function iconFor(tab) {
@@ -62,7 +71,7 @@
       tab.faviconSent = icon;
       tab.faviconId = faviconId(icon);
     }
-    var url = truncate(tab.url, C.MAX_BRIDGE_URL);
+    var url = truncate(stripPassword(tab.url), C.MAX_BRIDGE_URL);
     return {
       id: tab.id,
       url: url,

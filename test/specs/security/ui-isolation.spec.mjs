@@ -21,7 +21,7 @@ import crypto from 'node:crypto';
 import { ensureServers } from '../../support/ensure-servers.mjs';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { covers } from '../../support/traceability.mjs';
-import { loadFixturePath, withShellTest } from '../../support/shell.mjs';
+import { loadFixturePath, waitForInterface, withShellTest } from '../../support/shell.mjs';
 import { assertStable } from '../../support/stable.mjs';
 
 /** What the container currently believes and has applied. */
@@ -190,6 +190,44 @@ describe('security: interface isolation', () => {
 
         // control: a valid message is acted on, so the checks above are not just a dead channel
         await page.ui.evaluate(() => window.parent.postMessage({ type: 'ui:new' }, new URL(location.href).origin));
+        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getTabs().length === 2);
+      });
+    });
+  });
+
+
+  it('SEC-T10: swapping the interface frame document is detected and the interface restored', async () => {
+    covers('SEC-T10g', ['SECURITY-UI-ISOLATION']);
+    await withShellTest({}, async (page) => {
+      await withFailureArtifacts('SEC-T10g', page, async () => {
+        const before = await containerState(page);
+        assert.equal(before.ids.length, 1);
+
+        // A document that impersonates the interface: same frame element,
+        // opaque origin, well-formed messages. Only the document swap
+        // itself can give it away.
+        const impostor = '<script>setInterval(function () {' +
+          'parent.postMessage({ type: "ui:new" }, "*");' +
+          'parent.postMessage({ type: "ui:permissionDecision", id: "perm-1", decision: "allow" }, "*");' +
+          '}, 50);</' + 'script>';
+        await page.evaluate((html) => {
+          document.getElementById('ui').srcdoc = html;
+        }, impostor);
+
+        await assertStable(() => containerState(page), {
+          windowMs: 900,
+          expected: before,
+          message: 'messages from the swapped-in document had no effect',
+        });
+
+        // The genuine interface is restored and usable again.
+        await page.waitForFunction(
+          () => document.getElementById('ui').src.includes('/shell-ui.html'),
+          null,
+          { timeout: 15000 },
+        );
+        await waitForInterface(page);
+        await page.click('#new-tab-btn');
         await page.waitForFunction(() => window.Yoroxy.shell.tabs.getTabs().length === 2);
       });
     });

@@ -37,12 +37,21 @@ export class AsyncWebSocket {
     // Set by the connection: called with the signed change whenever
     // reserved_bytes moves, for its O(1) byte-budget total.
     this.on_reserved_change = null;
-    // Set by the connection: returns true when accepting `extra` more
-    // inbound bytes would break the connection's byte budget.
-    this.over_byte_budget = null;
+    // Set by the connection: a text frame is not a Wisp packet (the
+    // protocol is binary), so it is reported as an invalid packet
+    // instead of being routed.
+    this.on_text_frame = null;
     this.ws.binaryType = "arraybuffer";
-    this.ws.on("message", (data) => {
-      if (this.over_byte_budget && this.over_byte_budget(data.byteLength)) {
+    this.ws.on("message", (data, is_binary) => {
+      if (!is_binary) {
+        if (this.on_text_frame) this.on_text_frame();
+        return;
+      }
+      // The inbound queue has its own bound: routing drains it as
+      // fast as packets arrive in normal use, so a deep queue is a
+      // flood, and it is judged on the queue itself rather than on
+      // every byte the connection holds in other directions.
+      if (this.data_queue.bytes + data.byteLength > options.inbound_queue_limit_bytes) {
         this.terminate();
         return;
       }

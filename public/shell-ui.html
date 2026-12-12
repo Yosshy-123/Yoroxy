@@ -4,13 +4,22 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy interface</title>
-  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=b9fed3cf63a8" />
+  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=b6cb13251856" />
 </head>
 <body>
+  <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
+  <!-- Shown by CSS alone, after a delay, when the interface bundle never
+       runs; shell-ui.js hides it as soon as the interface is up. The link
+       reloads this document, and the container re-sends the tab state
+       when the interface announces itself again. -->
+  <div id="boot-fallback" class="boot-fallback" role="alert">
+    <p>The browser interface did not start.</p>
+    <a href="/shell-ui.html">Reload the interface</a>
+  </div>
   <div id="app">
     <nav id="tabbar" class="tabbar" aria-label="Tabs">
       <div id="tablist" class="tablist" role="tablist" aria-orientation="horizontal"></div>
-      <button id="new-tab-btn" class="new-tab-btn" type="button" title="New tab" aria-label="New tab">
+      <button id="new-tab-btn" class="new-tab-btn" type="button" title="New tab (Alt+T)" aria-label="New tab" aria-keyshortcuts="Alt+T">
         <span class="icon" data-icon="plus"></span>
         <span class="new-tab-label">New tab</span>
       </button>
@@ -41,6 +50,7 @@
             class="address"
             type="text"
             aria-label="Address bar"
+            aria-keyshortcuts="Alt+L"
             placeholder="Search or enter address"
             autocapitalize="off"
             autocomplete="off"
@@ -55,14 +65,15 @@
         </button>
       </div>
       <div id="loadbar" class="loadbar" aria-hidden="true"></div>
+      <p id="loading-status" class="visually-hidden" role="status" aria-live="polite"></p>
       <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
-      <div id="content" class="content"></div>
+      <div id="content" class="content" role="tabpanel"></div>
     </div>
   </div>
 
   <div id="drawer-backdrop" class="drawer-backdrop"></div>
   <div id="ctxmenu" class="ctxmenu" role="menu" tabindex="-1" hidden></div>
 
-  <script src="/assets/dist/shell-ui.js?v=ada702e87f9c"></script>
+  <script src="/assets/dist/shell-ui.js?v=992d55ac13e8"></script>
 </body>
 </html>

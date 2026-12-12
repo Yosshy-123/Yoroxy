@@ -14,7 +14,11 @@
  * distinct. `url` is capped at MAX_URL_LENGTH characters: a longer URL is
  * stored truncated, with `hash` identifying the full URL, so two URLs that
  * differ only past the cap stay distinct entries and a truncated entry is
- * never mistaken for the full one.
+ * never mistaken for the full one. The stack as a whole is capped at
+ * MAX_ENTRIES entries and MAX_TOTAL_CHARS stored URL characters, whichever
+ * is reached first, so a run of very long URLs cannot pin unbounded text
+ * on the tab; the oldest entries go first and the current entry is never
+ * dropped to meet the cap.
  *   doc  the document it belongs to. Entries made by pushState / hash links
  *        share their document's number, so a step between two entries of the
  *        same number is a same-document step (no page load needed)
@@ -61,10 +65,16 @@
 
   var NONE = -1;
   var MAX_ENTRIES = 200;
-  /* The longest URL an entry stores; matches the bridge URL cap
-   * (config MAX_BRIDGE_URL), which this module cannot read: it is also
-   * loaded on its own. */
-  var MAX_URL_LENGTH = 8192;
+  /* The longest URL an entry stores. This is the history's own cap, not
+   * the bridge URL cap (config MAX_BRIDGE_URL, 8192): that one bounds
+   * what a page or the interface may hand the shell in one message,
+   * while an entry here is a URL the frame itself settled on, and
+   * truncating it sooner would make Back / Forward reopen a different
+   * address than the one that was shown. This module is also loaded on
+   * its own, so it reads no config. */
+  var MAX_URL_LENGTH = 32768;
+  /* Stored URL characters across the whole stack (see the note above). */
+  var MAX_TOTAL_CHARS = 256 * 1024;
   var MAX_KEY_LENGTH = 256;
 
   /* 32-bit FNV-1a of a string, as a number. Shared with tab-sync-poller.js
@@ -108,6 +118,7 @@
     var index = NONE;
     var target = NONE;
     var docSeq = 0;
+    var totalChars = 0; // stored URL characters, for MAX_TOTAL_CHARS
 
     function makeEntry(stored, doc, key) {
       return { url: stored.url, doc: doc, key: key || null, hash: stored.hash || null };
@@ -124,19 +135,35 @@
         doc = typeof doc === 'number' && isFinite(doc) && doc > 0 ? Math.floor(doc) : ++docSeq;
         if (doc > docSeq) docSeq = doc;
         entries.push(makeEntry(stored, doc, null));
+        totalChars += stored.url.length;
       });
       var at = typeof snapshot.index === 'number' && isFinite(snapshot.index) ? Math.floor(snapshot.index) - dropped : entries.length - 1;
       index = Math.max(0, Math.min(at, entries.length - 1));
+      trim();
     }
 
-    /* Drops the oldest entries past the cap. Only push() trims, with the
-     * committed entry last and no traversal pending, so dropping from the
-     * front never touches the committed entry. */
+    /* Drops the oldest entries past either cap. Only entries before the
+     * committed one go, so trimming never touches the current entry or
+     * the forward entries; a stack whose current entry alone is past
+     * the character cap keeps it. */
     function trim() {
-      var drop = Math.min(entries.length - MAX_ENTRIES, index);
+      var drop = 0;
+      while (drop < index &&
+          (entries.length - drop > MAX_ENTRIES ||
+           totalChars - droppedChars(drop) > MAX_TOTAL_CHARS)) {
+        drop++;
+      }
       if (drop <= 0) return;
+      totalChars -= droppedChars(drop);
       entries.splice(0, drop);
       index -= drop;
+      if (target !== NONE) target -= drop;
+    }
+
+    function droppedChars(count) {
+      var chars = 0;
+      for (var i = 0; i < count; i++) chars += entries[i].url.length;
+      return chars;
     }
 
     function effective() {
@@ -158,17 +185,21 @@
 
     function push(stored, sameDocument, key) {
       var doc = sameDocument && index !== NONE ? entries[index].doc : ++docSeq;
-      entries.splice(index + 1);
+      var dropped = entries.splice(index + 1);
+      dropped.forEach(function (entry) { totalChars -= entry.url.length; });
       entries.push(makeEntry(stored, doc, key));
+      totalChars += stored.url.length;
       index = entries.length - 1;
       trim();
     }
 
     function refreshEntry(entry, stored, sameDocument, key) {
+      totalChars += stored.url.length - entry.url.length;
       entry.url = stored.url;
       entry.hash = stored.hash;
       if (key) entry.key = key;
       if (!sameDocument) entry.doc = ++docSeq;
+      trim(); // a longer replacement URL counts against the same cap
     }
 
     function observe(url, opts) {

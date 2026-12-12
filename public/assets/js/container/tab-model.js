@@ -26,6 +26,9 @@
       openerId: opts.openerId || null,
       origin: opts.origin || 'user',
       name: opts.name || null,
+      /* opener group the window name resolves in (tab-registry.js);
+       * null until the registry insert or the bridge assigns one */
+      groupId: null,
       iframe: opts.iframe,
       history: Y.tabHistory.create(),
       canGoBack: false,
@@ -43,6 +46,10 @@
       /* token of the navigation that actually started loading, if any */
       navStartedToken: -1,
       faviconSource: null,
+      /* the icon candidate set the source was chosen from, and the
+       * candidates in it that definitely failed (tab-favicon.js) */
+      faviconCandidateKey: null,
+      faviconFailed: null,
       faviconToken: 0,
       /* in-flight favicon fetch: its AbortController, retry timer, attempt count */
       faviconAbort: null,

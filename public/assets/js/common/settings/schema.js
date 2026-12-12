@@ -14,26 +14,24 @@
   var CUSTOM_ID_RE = /^custom-[a-z0-9]{8}$/;
 
   /*
-   * Permanent site permissions: one entry per origin and feature the user
-   * chose "Always allow" for. The feature names are every powerful
-   * feature the Scramjet patch intercepts and asks the shell about
-   * (container/scramjet-patch.js, validated again in
-   * container/bridge-proxy.js); protocol/ui-messages.js carries the
-   * same list on the wire, and the container reads this list directly,
-   * so all of them must agree.
+   * Permanent site permissions: one entry per origin, feature and
+   * request detail the user chose "Always allow" for:
+   *   { origin, feature }          a request with no detail
+   *   { origin, feature, detail }  exactly that detail (config.js
+   *                                Y.permissionDetail), never a wider
+   *                                or narrower form of the feature
+   * The feature names are every powerful feature the Scramjet patch
+   * intercepts and asks the shell about (container/scramjet-patch.js,
+   * validated again in container/bridge-proxy.js). The list itself is
+   * defined once in common/config.js (PERMISSION_FEATURES) and read
+   * from there; the wording keyed by these names lives in
+   * ui/permission-dialog.js (the prompt) and pages/settings.js (the
+   * grant labels), and the container reads the list through this
+   * module.
    * An origin is stored exactly as a URL serialises it (scheme, host and
    * port, nothing else), so a grant can only ever match that one origin.
    */
-  var PERMISSION_FEATURES = Object.freeze([
-    'camera', 'microphone', 'display-capture', 'geolocation',
-    'clipboard-read', 'payment', 'notifications',
-    'publickey-credentials-get', 'publickey-credentials-create',
-    'credential-management', 'midi', 'usb', 'serial', 'hid', 'bluetooth',
-    'idle-detection', 'device-motion', 'device-orientation',
-    'window-management', 'local-fonts', 'storage-access',
-    'screen-wake-lock', 'xr-spatial-tracking', 'encrypted-media',
-    'speaker-selection', 'persistent-storage'
-  ]);
+  var PERMISSION_FEATURES = C.PERMISSION_FEATURES;
   var MAX_PERMISSIONS = 200;
   var MAX_PERMISSION_ORIGIN = C.MAX_PERMISSION_ORIGIN;
   /* The longest feature name, for the known-fields reserve below. */
@@ -151,6 +149,82 @@
     return taken;
   }
 
+  /*
+   * How a stored origin is shown: an internationalised host arrives in
+   * punycode ("xn--..."), so the decoded name is shown for recognition
+   * with the exact origin after it, and a look-alike decoded name never
+   * stands alone. ui/permission-dialog.js shows a requesting origin the
+   * same way.
+   */
+  function punycodeDecode(input) {
+    var output = [];
+    var n = 128;
+    var i = 0;
+    var bias = 72;
+    var index = input.lastIndexOf('-');
+    var pos;
+    if (index > 0) {
+      for (pos = 0; pos < index; pos++) output.push(input.charCodeAt(pos));
+      index++;
+    } else {
+      index = 0;
+    }
+    function digitValue(ch) {
+      var code = ch.charCodeAt(0);
+      if (code >= 48 && code <= 57) return code - 22; // 0-9 -> 26-35
+      if (code >= 97 && code <= 122) return code - 97; // a-z -> 0-25
+      if (code >= 65 && code <= 90) return code - 65; // A-Z -> 0-25
+      return -1;
+    }
+    function adapt(delta, numPoints, first) {
+      delta = first ? Math.floor(delta / 700) : Math.floor(delta / 2);
+      delta += Math.floor(delta / numPoints);
+      var k = 0;
+      while (delta > 455) { // ((36 - 1) * 26) / 2
+        delta = Math.floor(delta / 35);
+        k += 36;
+      }
+      return k + Math.floor(36 * delta / (delta + 38));
+    }
+    while (index < input.length) {
+      var oldI = i;
+      var w = 1;
+      for (var k = 36; ; k += 36) {
+        if (index >= input.length) return null;
+        var digit = digitValue(input.charAt(index++));
+        if (digit < 0) return null;
+        i += digit * w;
+        if (i > 0x7fffffff) return null;
+        var t = k <= bias ? 1 : (k >= bias + 26 ? 26 : k - bias);
+        if (digit < t) break;
+        w *= 36 - t;
+        if (w > 0x7fffffff) return null;
+      }
+      var outLength = output.length + 1;
+      bias = adapt(i - oldI, outLength, oldI === 0);
+      n += Math.floor(i / outLength);
+      i %= outLength;
+      if (n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) return null;
+      output.splice(i, 0, n);
+      i++;
+    }
+    return String.fromCodePoint.apply(null, output);
+  }
+
+  function displayOrigin(origin) {
+    var url;
+    try { url = new URL(origin); } catch (err) { return origin; }
+    if (url.hostname.indexOf('xn--') === -1) return origin;
+    var labels = url.hostname.split('.').map(function (label) {
+      if (label.indexOf('xn--') !== 0) return label;
+      var decoded = punycodeDecode(label.slice(4));
+      return decoded === null || decoded === '' ? label : decoded;
+    });
+    var shown = url.protocol + '//' + labels.join('.') +
+      (url.port ? ':' + url.port : '');
+    return shown === origin ? origin : shown + ' (' + origin + ')';
+  }
+
   function defaults() {
     return {
       tabLayout: 'horizontal',
@@ -186,7 +260,8 @@
    * most MAX_CUSTOM_ENGINES engines, each with 44 structural characters
    * (braces, keys, the fixed-length id) plus its name and template as JSON,
    * and at most MAX_PERMISSIONS permission entries, each with 32 structural
-   * characters plus its origin and feature. A name or template character
+   * characters plus its origin and feature, and the entries' details
+   * together at most MAX_PERMISSION_DETAIL_TOTAL_JSON characters. A name or template character
    * costs at most two JSON characters (a quote or backslash escapes;
    * control characters and unpaired surrogates, which would escape to six,
    * are rejected by nameError / templateError), so each such string costs
@@ -199,7 +274,10 @@
   var KNOWN_FIELDS_RESERVE = 1024 + C.MAX_CUSTOM_ENGINES *
       (44 + 2 * (C.MAX_ENGINE_NAME + 1) + 2 * (C.MAX_ENGINE_TEMPLATE + 1)) +
     MAX_PERMISSIONS * (32 + (MAX_PERMISSION_ORIGIN + 2) +
-      (MAX_PERMISSION_FEATURE_LENGTH + 2));
+      (MAX_PERMISSION_FEATURE_LENGTH + 2)) +
+    /* The stored details together, capped in sanitize below; the
+     * per-entry key and punctuation are inside the 32 above. */
+    C.MAX_PERMISSION_DETAIL_TOTAL_JSON;
   var UNKNOWN_CHAR_BUDGET = Math.max(0, C.MAX_SETTINGS_LENGTH - KNOWN_FIELDS_RESERVE);
 
   function newUnknownBudget() {
@@ -275,19 +353,34 @@
     if (LAYOUTS.indexOf(raw.tabLayout) !== -1) out.tabLayout = raw.tabLayout;
     keepUnknown(raw, out, ['tabLayout', 'search', 'permissions'], budget);
 
-    /* Permission entries keep exactly their two fields: anything else on an
-     * entry is dropped, never carried along. Duplicates collapse to one. */
+    /* Permission entries keep exactly their fields: anything else on an
+     * entry is dropped, never carried along. An entry whose detail is
+     * not the canonical shape for its feature, or whose detail would
+     * pass the stored-detail caps, is dropped whole: keeping it without
+     * its detail would turn it into a grant for a different request.
+     * Duplicates collapse to one. */
     var grants = Array.isArray(raw.permissions) ? raw.permissions : [];
     var granted = Object.create(null);
+    var detailTotal = 0;
     var scannedGrants = Math.min(grants.length, MAX_SCANNED_PERMISSIONS);
     for (var g = 0; g < scannedGrants && out.permissions.length < MAX_PERMISSIONS; g++) {
       var grant = grants[g];
       if (!grant || typeof grant !== 'object' || Array.isArray(grant)) continue;
       if (!isPermissionOrigin(grant.origin) || !isPermissionFeature(grant.feature)) continue;
-      var grantKey = grant.origin + '\n' + grant.feature;
+      var detail = Y.permissionDetail.normalize(
+        grant.detail === undefined ? null : grant.detail, [grant.feature]);
+      if (detail === undefined) continue;
+      var detailJson = detail ? JSON.stringify(detail).length : 0;
+      if (detailJson > C.MAX_PERMISSION_DETAIL_JSON ||
+          detailTotal + detailJson > C.MAX_PERMISSION_DETAIL_TOTAL_JSON) continue;
+      var grantKey = grant.origin + '\n' + grant.feature + '\n' +
+        Y.permissionDetail.key(detail);
       if (granted[grantKey]) continue;
       granted[grantKey] = true;
-      out.permissions.push({ origin: grant.origin, feature: grant.feature });
+      detailTotal += detailJson;
+      var entry = { origin: grant.origin, feature: grant.feature };
+      if (detail) entry.detail = detail;
+      out.permissions.push(entry);
     }
 
     var search = raw.search;
@@ -323,7 +416,7 @@
     LAYOUTS: LAYOUTS,
     PERMISSION_FEATURES: PERMISSION_FEATURES,
     MAX_PERMISSIONS: MAX_PERMISSIONS,
-    MAX_PERMISSION_ORIGIN: MAX_PERMISSION_ORIGIN,
+    displayOrigin: displayOrigin,
     isPermissionOrigin: isPermissionOrigin,
     isPermissionFeature: isPermissionFeature,
     defaults: defaults,

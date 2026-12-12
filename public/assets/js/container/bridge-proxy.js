@@ -22,7 +22,7 @@
  *                                              (or has restored) a temporary
  *                                              window.name on the tab's top
  *                                              document
- *   requestPermission({ opener, features }, respond)
+ *   requestPermission({ opener, features, detail }, respond)
  *                                 -> boolean   a powerful-feature request
  *                                              from the opener document;
  *                                              respond(allowed) is called
@@ -30,7 +30,32 @@
  *                                              The real origin is derived
  *                                              here from the requesting
  *                                              document, never taken from
- *                                              the caller.
+ *                                              the caller, and that document
+ *                                              itself is handed to the shell
+ *                                              with the request. `detail`
+ *                                              is the granularity inside the
+ *                                              one feature (config.js
+ *                                              Y.permissionDetail); a detail
+ *                                              outside that shape denies
+ *                                              the request.
+ *   shortcut({ opener, action, index })
+ *                                 -> boolean   a shell shortcut pressed
+ *                                              in the opener document (any
+ *                                              frame of the active tab);
+ *                                              action is newTab /
+ *                                              closeActive / focusAddress /
+ *                                              activateAt / back / forward,
+ *                                              index the digit 1-9 for
+ *                                              activateAt and null for the
+ *                                              rest. True when the shell
+ *                                              took it.
+ *   openerHandle(win)             -> { postMessage, closed } | null
+ *                                              for the tab whose top
+ *                                              document `win` is, a handle
+ *                                              to its opener tab, or null
+ *                                              when it has none. Delivery
+ *                                              is the postMessage guard's,
+ *                                              child to opener.
  *
  * Nothing returned contains a Window, Document or Element of the shell.
  */
@@ -51,23 +76,13 @@
   }
 
   /*
-   * The powerful features the patch may ask about. The names are the
-   * Permissions-Policy feature names where one exists, so the shell's
-   * prompt, its stored always-allow entries and the tab frame's allow
-   * delegation all name the same thing. The patch's list
-   * (scramjet-patch.js) must agree with this one.
+   * The powerful features the patch may ask about: config
+   * PERMISSION_FEATURES (common/config.js) is the one definition, so
+   * the shell's prompt, its stored always-allow entries and the tab
+   * frame's allow delegation all name the same thing.
    */
   var PERMISSION_FEATURES = Object.create(null);
-  [
-    'camera', 'microphone', 'display-capture', 'geolocation',
-    'clipboard-read', 'payment', 'notifications',
-    'publickey-credentials-get', 'publickey-credentials-create',
-    'credential-management', 'midi', 'usb', 'serial', 'hid', 'bluetooth',
-    'idle-detection', 'device-motion', 'device-orientation',
-    'window-management', 'local-fonts', 'storage-access',
-    'screen-wake-lock', 'xr-spatial-tracking', 'encrypted-media',
-    'speaker-selection', 'persistent-storage'
-  ].forEach(function (feature) { PERMISSION_FEATURES[feature] = 1; });
+  C.PERMISSION_FEATURES.forEach(function (feature) { PERMISSION_FEATURES[feature] = 1; });
   var MAX_PERMISSION_FEATURES = C.MAX_PERMISSION_FEATURES;
   var MAX_PERMISSION_ORIGIN = C.MAX_PERMISSION_ORIGIN;
   /* In-flight caps: the shell queues and joins identical requests, so
@@ -80,12 +95,18 @@
   var PERMISSION_TIMEOUT_MS = 20 * 60 * 1000;
 
   /*
-   * deps: { tabs, activation?, toast?(options), requestPermission? }
+   * deps: { tabs, activation?, toast?(options), requestPermission?,
+   *         shortcut? }
    *   activation: () => true | false | null  (replaceable for tests)
-   *   requestPermission: ({ tab, origin, features }) -> Promise<boolean>
+   *   requestPermission: ({ tab, origin, features, detail, document })
+   *     -> Promise<boolean>
    *     the shell's prompt; it owns the dialog queue, the joining of
    *     identical requests and any stored always-allow decision, and
    *     is asked on every request. Without it every request is denied.
+   *   shortcut: (action, index) -> boolean
+   *     the shell performing a shortcut pressed inside the active
+   *     tab's page, as the interface performs the same shortcut.
+   *     Without it no shortcut is taken.
    */
   function createBridgeProxy(deps) {
     var tabs = deps.tabs;
@@ -93,7 +114,8 @@
     var toast = deps.toast || function () {};
     var shellRequestPermission = typeof deps.requestPermission === 'function'
       ? deps.requestPermission
-      : (typeof deps.confirmPermission === 'function' ? deps.confirmPermission : null);
+      : null;
+    var shellShortcut = typeof deps.shortcut === 'function' ? deps.shortcut : null;
     var guard = Y.createPostMessageGuard({ tabs: tabs });
     var makeHandle = Y.createWindowHandleFactory({ tabs: tabs, guard: guard });
     var isValidUrl = Y.windowHandle.isValidUrl;
@@ -105,6 +127,14 @@
     function groupOf(tab) {
       if (!tab.groupId) tab.groupId = 'group-' + (++groupSeq);
       return tab.groupId;
+    }
+
+    /* A group no existing tab belongs to: a noopener tab starts its own
+     * name scope, so names it or its opener chain later claim cannot be
+     * resolved from the opener's group, and the opener's names cannot be
+     * resolved from it. */
+    function newGroup() {
+      return 'group-' + (++groupSeq);
     }
 
     function isActiveTab(tab) {
@@ -160,10 +190,15 @@
       var groupId = openerTab ? groupOf(openerTab) : null;
       var openerId = openerTab ? openerTab.id : null;
       var host = openerTab ? Y.url.hostOf(openerTab.url) : '';
+      var destination = target === 'about:blank' ? 'a blank tab' : Y.url.hostOf(target);
       toast({
-        message: 'Pop-up blocked: ' + (host || 'this site') + ' tried to open a new tab.',
+        message: 'Pop-up blocked: ' + (host || 'this site') + ' tried to open ' +
+          (destination || 'a new tab') + '.',
         actionLabel: 'Open',
         timeout: 10000,
+        /* The same site retrying the same pop-up is one event: the first
+         * toast and its action stand, repeats inside the window drop. */
+        dedupeKey: 'popup\n' + (openerId || '') + '\n' + target + '\n' + (tabName || ''),
         onAction: function () {
           var existing = tabName ? tabs.findByName(tabName, groupId) : null;
           if (existing) {
@@ -221,7 +256,7 @@
         openerId: noopener ? null : openerTab.id,
         origin: noopener ? 'user' : source,
         name: name,
-        groupId: groupOf(openerTab)
+        groupId: noopener ? newGroup() : groupOf(openerTab)
       });
       if (!tab) return { blocked: true, window: null }; /* MAX_TABS (toast shown by the shell) */
       return { blocked: false, window: noopener ? null : makeHandle(tab, openerTab, url) };
@@ -300,7 +335,8 @@
           (!isActiveTab(openerTab) || !allowScriptOpen(openerTab, options.userActivated))) {
         toast({
           message: 'Pop-up blocked: a form submission to a new tab was blocked.',
-          timeout: 10000
+          timeout: 10000,
+          dedupeKey: 'popup-form\n' + openerTab.id + '\n' + (name || '')
         });
         return { abort: true };
       }
@@ -321,7 +357,7 @@
         openerId: noopener ? null : openerTab.id,
         origin: noopener ? 'user' : source,
         name: name,
-        groupId: groupOf(openerTab)
+        groupId: noopener ? newGroup() : groupOf(openerTab)
       });
       if (!tab) return { abort: true }; /* MAX_TABS (toast shown by the shell) */
       var framePrefix = tabs.framePrefix(tab);
@@ -410,7 +446,17 @@
       var opener = req.opener || null;
       var tab = opener ? tabs.tabForWindow(opener) : null;
       var features = normalizeFeatures(req.features);
-      if (!tab || tab.closed || !features || !shellRequestPermission) return deny();
+      /* The detail is validated against the one definition
+       * (config.js Y.permissionDetail) and handed on in canonical
+       * form; a detail outside that shape denies the request rather
+       * than being dropped, which would ask about a narrower request
+       * than the one being made. */
+      var detail = features
+        ? Y.permissionDetail.normalize(
+          req.detail === undefined ? null : req.detail, features)
+        : undefined;
+      if (!tab || tab.closed || !features || detail === undefined ||
+          !shellRequestPermission) return deny();
       var origin = requestingOrigin(opener);
       var doc = null;
       try { doc = opener.document; } catch (err) { /* unreadable: denied below */ }
@@ -438,7 +484,7 @@
       }
       var decision;
       try {
-        decision = shellRequestPermission({ tab: tab, origin: origin, features: features });
+        decision = shellRequestPermission({ tab: tab, origin: origin, features: features, detail: detail, document: doc });
       } catch (err) {
         finish(false);
         return false;
@@ -450,7 +496,96 @@
       return true;
     }
 
-    return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, requestPermission: requestPermission });
+    var SHORTCUT_ACTIONS = Object.create(null);
+    ['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back', 'forward']
+      .forEach(function (action) { SHORTCUT_ACTIONS[action] = 1; });
+
+    /*
+     * A shell shortcut pressed with focus inside a tab's page. The
+     * opener may be any frame of the tab - focus can sit in a nested
+     * frame - but only the active tab's page can be focused, so a
+     * request naming another tab is not a key press and is refused:
+     * a background page must not close or switch the tab in front.
+     * The action and index are validated to the exact shapes the
+     * interface's shortcut message carries (protocol/ui-messages.js
+     * 'ui:shortcut'). True only when the shell took the shortcut.
+     */
+    function shortcut(req) {
+      req = req || {};
+      if (!shellShortcut || typeof req.action !== 'string' ||
+          !SHORTCUT_ACTIONS[req.action]) return false;
+      var index = req.index === undefined ? null : req.index;
+      if (req.action === 'activateAt') {
+        if (typeof index !== 'number' || Math.floor(index) !== index ||
+            index < 1 || index > 9) return false;
+      } else if (index !== null) {
+        return false;
+      }
+      var tab = req.opener ? tabs.tabForWindow(req.opener) : null;
+      if (!tab || tab.closed || !isActiveTab(tab)) return false;
+      try {
+        return shellShortcut(req.action, index) === true;
+      } catch (err) {
+        return false;
+      }
+    }
+
+    /*
+     * The opener handle for the tab whose top document `win` is: the
+     * patch wraps it in a page-realm facade exposing postMessage and
+     * closed, which is the part of the opener relationship a popup
+     * reporting back needs. Only that top document may ask, and only
+     * while the opener tab it was opened from still exists; a tab
+     * opened with noopener, by the user, or whose opener has closed
+     * has no handle. Nothing of the opener tab - its location,
+     * document or name - is in the handle.
+     *
+     * Delivery is the postMessage guard's, in the child-to-opener
+     * direction (postmessage-guard.js): an explicit targetOrigin must
+     * equal the site origin of the document actually in the opener
+     * tab now, and '*' or an omitted targetOrigin delivers only to a
+     * trusted origin for that tab, never to whatever site the opener
+     * tab has since been navigated to.
+     */
+    function openerHandle(win) {
+      var tab = topTabOf(win);
+      if (!tab || tab.closed || !tab.openerId) return null;
+      var openerTab = tabs.find ? tabs.find(tab.openerId) : null;
+      if (!openerTab || openerTab.closed || openerTab === tab) return null;
+      var handle = {
+        postMessage: function (message, targetOrigin, transfer) {
+          if (tab.closed || openerTab.closed) return;
+          if (targetOrigin && typeof targetOrigin === 'object') {
+            if (transfer === undefined) transfer = targetOrigin.transfer;
+          }
+          var target = Y.tabRegistry.frameWindow(openerTab);
+          if (!target) return;
+          /* Check and send in one synchronous step, as the window
+           * handle does (window-handle.js): the receiving document
+           * cannot change between them, and the browser-side
+           * targetOrigin is this app's own origin, the origin the
+           * tab's iframe lives on. */
+          var send = function () {
+            target.postMessage(message, Y.url.appOrigin(), transfer);
+          };
+          try {
+            guard.deliver(openerTab, tab, targetOrigin, send);
+          } catch (err) {
+            if (err && err.name === 'DataCloneError') throw err;
+            console.warn('[Yoroxy] postMessage to an opener handle failed', err);
+          }
+        }
+      };
+      Object.defineProperty(handle, 'closed', {
+        get: function () {
+          return openerTab.closed ||
+            !!(tabs.find && tabs.find(openerTab.id) !== openerTab);
+        }
+      });
+      return handle;
+    }
+
+    return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, requestPermission: requestPermission, shortcut: shortcut, openerHandle: openerHandle });
   }
 
   Y.createBridgeProxy = createBridgeProxy;

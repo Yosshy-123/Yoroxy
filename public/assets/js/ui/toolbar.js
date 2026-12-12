@@ -3,7 +3,9 @@
  *
  * The address bar shows the *real* URL of the active tab (decoded from the
  * proxy path) and only overwrites what the user typed when they are not
- * editing.
+ * editing. Typed text is a draft: it survives losing focus (Escape
+ * reverts it, submitting clears it), and the shell keeps one draft per
+ * tab through draft() / restoreDraft().
  */
 (function (global) {
   'use strict';
@@ -26,6 +28,7 @@
     var maxLength = handlers.maxLength || 0;
 
     var reloadIcon = els.reload.querySelector('[data-icon]');
+    var loadingStatus = document.getElementById('loading-status');
 
     els.back.addEventListener('click', function () { handlers.onBack(); });
     els.forward.addEventListener('click', function () { handlers.onForward(); });
@@ -40,6 +43,15 @@
     /* --- address bar --- */
     var downX = null;
     els.input.addEventListener('focus', function () {
+      /* A draft being resumed keeps its text unselected, caret at the
+       * end, so typing continues it instead of replacing it. */
+      if (editing && els.input.value !== currentUrl) {
+        try {
+          els.input.setSelectionRange(els.input.value.length,
+            els.input.value.length);
+        } catch (err) { /* ignore */ }
+        return;
+      }
       els.input.select();
     });
     /* Keep the select-all from focus when the focusing click is released,
@@ -122,7 +134,9 @@
     els.input.addEventListener('blur', function () {
       els.input.removeAttribute('data-just-focused');
       downX = null;
-      if (editing) revert();
+      /* The draft stays: blur is not a decision to discard typed text.
+       * Escape reverts it and a tab switch swaps in that tab's draft. */
+      if (editing && els.input.value === currentUrl) editing = false;
     });
 
     /* Fallback for submissions that don't go through the keydown handler
@@ -166,8 +180,14 @@
     function setNav(state) {
       var back = !state.canGoBack;
       var forward = !state.canGoForward;
+      /* Disabling the focused button drops focus to the document body;
+       * hand it to the address bar so keyboard use continues from a
+       * known place. */
+      var rescue = (back && document.activeElement === els.back) ||
+        (forward && document.activeElement === els.forward);
       if (els.back.disabled !== back) els.back.disabled = back;
       if (els.forward.disabled !== forward) els.forward.disabled = forward;
+      if (rescue) els.input.focus();
     }
 
     function setLoading(value) {
@@ -180,6 +200,10 @@
       els.reload.title = label;
       reloadIcon.setAttribute('data-icon', loading ? 'close' : 'reload'); /* "stop" is the same cross as "close" */
       reloadIcon.innerHTML = Y.icons.svg(loading ? 'close' : 'reload');
+      /* The load bar is visual only; the same transitions are announced. */
+      if (loadingStatus) {
+        loadingStatus.textContent = loading ? 'Loading page' : 'Page loaded';
+      }
     }
 
     function setTabCount(n) {
@@ -193,7 +217,25 @@
 
     function focusAddress() {
       els.input.focus();
-      els.input.select();
+      if (!editing) els.input.select();
+    }
+
+    /* The unsaved draft, or null when the bar shows the tab's address. */
+    function draft() {
+      return editing && els.input.value !== currentUrl ? els.input.value : null;
+    }
+
+    /* Show a tab's saved draft (or its address, for null) without taking
+     * focus: the caller decides where focus goes after a tab switch. */
+    function restoreDraft(text) {
+      if (text === null || text === undefined || text === currentUrl) {
+        editing = false;
+        setValue(currentUrl);
+      } else {
+        editing = true;
+        setValue(text);
+      }
+      markValidity();
     }
 
     return {
@@ -201,7 +243,9 @@
       setNav: setNav,
       setLoading: setLoading,
       setTabCount: setTabCount,
-      focusAddress: focusAddress
+      focusAddress: focusAddress,
+      draft: draft,
+      restoreDraft: restoreDraft
     };
   }
 

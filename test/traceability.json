@@ -1,1008 +1,493 @@
 {
-  "$schema": "informal: FR-ID -> { description, tests }. A test counts only when it passes. tests lists exactly the testIds whose covers() declares the requirement (checked by traceability-report.mjs).",
+  "$schema": "informal: requirement id -> description. The tests covering each requirement are generated from the covers() declarations in the spec files (see test/support/traceability-report.mjs); a test counts only when it passes.",
   "requirements": [
     {
       "id": "FR-TAB-05",
-      "description": "Adjacent tab activation after closing a tab",
-      "tests": [
-        "T-09",
-        "T-42"
-      ]
+      "description": "Adjacent tab activation after closing a tab"
     },
     {
       "id": "FR-TAB-07",
-      "description": "Tab limit of 30",
-      "tests": [
-        "T-10",
-        "T-53",
-        "T-54",
-        "T-55"
-      ]
+      "description": "Tab limit of 30"
     },
     {
       "id": "FR-TAB-09",
-      "description": "Polling for URL/title synchronization",
-      "tests": [
-        "T-56",
-        "T-59"
-      ]
+      "description": "Polling for URL/title synchronization"
     },
     {
       "id": "FR-TAB-10",
-      "description": "Favicon retrieval",
-      "tests": [
-        "T-57",
-        "T-58"
-      ]
+      "description": "Favicon retrieval"
     },
     {
       "id": "FR-TAB-11",
-      "description": "Favicon fallback/spinner on failure",
-      "tests": [
-        "T-57",
-        "T-58"
-      ]
+      "description": "Favicon fallback/spinner on failure"
     },
     {
       "id": "FR-TAB-12",
-      "description": "Drag-and-drop reordering",
-      "tests": [
-        "T-39",
-        "T-40",
-        "T-41"
-      ]
+      "description": "Drag-and-drop reordering"
     },
     {
       "id": "FR-TAB-13",
-      "description": "Context menu",
-      "tests": [
-        "T-43",
-        "T-44",
-        "T-45",
-        "T-46",
-        "T-46b"
-      ]
+      "description": "Context menu"
     },
     {
       "id": "FR-TAB-14",
-      "description": "ARIA and arrow-key operation",
-      "tests": [
-        "T-47",
-        "T-48",
-        "T-49",
-        "T-50"
-      ]
+      "description": "ARIA and arrow-key operation"
     },
     {
       "id": "FR-TAB-15",
-      "description": "Rendering title/URL with textContent (XSS resistance)",
-      "tests": [
-        "T-70",
-        "T-71"
-      ]
+      "description": "Rendering title/URL with textContent (XSS resistance)"
     },
     {
       "id": "FR-TAB-16",
-      "description": "Shortcuts Alt+T/W/L/1-9",
-      "tests": [
-        "T-51",
-        "T-52"
-      ]
+      "description": "Shortcuts Alt+T/W/L/1-9"
     },
     {
       "id": "FR-URL-01",
-      "description": "Display shows the restored real URL",
-      "tests": [
-        "T-02",
-        "T-61"
-      ]
+      "description": "Display shows the restored real URL"
     },
     {
       "id": "FR-URL-02",
-      "description": "Edits are discarded on confirm/Escape",
-      "tests": [
-        "T-62"
-      ]
+      "description": "Edits are discarded on confirm/Escape"
     },
     {
       "id": "FR-URL-03",
-      "description": "Reloading when the same URL is re-entered",
-      "tests": [
-        "T-60"
-      ]
+      "description": "Reloading when the same URL is re-entered"
     },
     {
       "id": "FR-URL-06",
-      "description": "Reload/Stop toggle",
-      "tests": [
-        "T-06",
-        "T-06b",
-        "T-06d",
-        "T-63",
-        "T-06u3"
-      ]
+      "description": "Reload/Stop toggle"
     },
     {
       "id": "FR-URL-08",
-      "description": "Alt+Enter opens a new tab",
-      "tests": [
-        "T-64"
-      ]
+      "description": "Alt+Enter opens a new tab"
     },
     {
       "id": "URL-RULE-6",
-      "description": "Unsupported schemes (data/file/blob/vbscript/view-source/chrome)",
-      "tests": [
-        "T-04",
-        "T-65"
-      ]
+      "description": "Unsupported schemes (data/file/blob/vbscript/view-source/chrome)"
     },
     {
       "id": "URL-RULE-8",
-      "description": "Search substitution safety (split/join, multiple %s)",
-      "tests": [
-        "T-03",
-        "T-66",
-        "T-67"
-      ]
+      "description": "Search substitution safety (split/join, multiple %s)"
     },
     {
       "id": "URL-CREDENTIALS",
-      "description": "Credential-shaped address input opens the address or an error, never a search carrying the password",
-      "tests": [
-        "T-81"
-      ]
+      "description": "Credential-shaped address input opens the address or an error, never a search carrying the password"
     },
     {
       "id": "FR-SET-22",
-      "description": "Engine name boundary values",
-      "tests": [
-        "T-14",
-        "T-15",
-        "T-68"
-      ]
+      "description": "Engine name boundary values"
     },
     {
       "id": "FR-SET-42",
-      "description": "Filling in missing settings schema fields",
-      "tests": [
-        "T-69"
-      ]
+      "description": "Filling in missing settings schema fields"
     },
     {
       "id": "FR-NEW-05",
-      "description": "window.open name resolution",
-      "tests": [
-        "T-31",
-        "T-72",
-        "T-31b",
-        "T-82"
-      ]
+      "description": "window.open name resolution"
     },
     {
       "id": "FR-NEW-07",
-      "description": "window.open return value",
-      "tests": [
-        "T-22",
-        "T-22b",
-        "T-73"
-      ]
+      "description": "window.open return value"
     },
     {
       "id": "BRIDGE-POSTMESSAGE",
-      "description": "postMessage through the handle",
-      "tests": [
-        "T-73",
-        "T-73b"
-      ]
+      "description": "postMessage through the handle"
     },
     {
       "id": "BRIDGE-VALIDURL",
-      "description": "Rejection of overlong URLs and invalid schemes",
-      "tests": [
-        "T-74",
-        "T-75"
-      ]
+      "description": "Rejection of overlong URLs and invalid schemes"
     },
     {
       "id": "TABMANAGER-NAVTOKEN",
-      "description": "Race control for rapid consecutive navigation",
-      "tests": [
-        "T-76"
-      ]
+      "description": "Race control for rapid consecutive navigation"
     },
     {
       "id": "SW-FAILURE",
-      "description": "Navigation to the sw-failed page when SW registration fails",
-      "tests": [
-        "T-77"
-      ]
+      "description": "Navigation to the sw-failed page when SW registration fails"
     },
     {
       "id": "FR-EN-05",
-      "description": "Continuous detection of Japanese text leaking in (including dynamic strings)",
-      "tests": [
-        "T-34",
-        "T-78"
-      ]
+      "description": "Continuous detection of Japanese text leaking in (including dynamic strings)"
     },
     {
       "id": "I18N-CUSTOM-ENGINE",
-      "description": "Round-trip of input containing emoji and surrogate pairs",
-      "tests": [
-        "T-79"
-      ]
+      "description": "Round-trip of input containing emoji and surrogate pairs"
     },
     {
       "id": "SECURITY-TOP-ISOLATION",
-      "description": "Blocking shell-internal access from proxied scripts",
-      "tests": [
-        "T-80"
-      ]
+      "description": "Blocking shell-internal access from proxied scripts"
     },
     {
       "id": "VISUAL-REGRESSION",
-      "description": "Automatic detection of layout breakage",
-      "tests": [
-        "V-01",
-        "V-02",
-        "V-03",
-        "V-04",
-        "V-05",
-        "V-06"
-      ]
+      "description": "Automatic detection of layout breakage"
     },
     {
       "id": "A11Y-SCAN",
-      "description": "Automated accessibility checks with axe",
-      "tests": [
-        "A-01",
-        "A-01b",
-        "A-02",
-        "A-03"
-      ]
+      "description": "Automated accessibility checks with axe"
     },
     {
       "id": "LAUNCHER-OPEN",
-      "description": "index.html opens the shell in a new tab",
-      "tests": [
-        "L-01"
-      ]
+      "description": "index.html opens the shell in a new tab"
     },
     {
       "id": "LAUNCHER-CLOAK",
-      "description": "The original tab navigates to a neutral page",
-      "tests": [
-        "L-02"
-      ]
+      "description": "The original tab navigates to a neutral page"
     },
     {
       "id": "LAUNCHER-POPUP-BLOCKED",
-      "description": "In-page notice when the popup is blocked (no alert)",
-      "tests": [
-        "L-03"
-      ]
+      "description": "In-page notice when the popup is blocked (no alert)"
     },
     {
       "id": "LAUNCHER-SW",
-      "description": "Service Worker registration through the launcher",
-      "tests": [
-        "L-04"
-      ]
+      "description": "Service Worker registration through the launcher"
     },
     {
       "id": "SERVER-UNKNOWN-ROUTE-404",
-      "description": "/proxy.html is not a route and returns 404",
-      "tests": [
-        "S-01",
-        "S-01b"
-      ]
+      "description": "/proxy.html is not a route and returns 404"
     },
     {
       "id": "SERVER-CWD-INDEPENDENT",
-      "description": "Static files are served regardless of the working directory",
-      "tests": [
-        "S-03"
-      ]
+      "description": "Static files are served regardless of the working directory"
     },
     {
       "id": "SERVER-NETWORK-ERRORS",
-      "description": "Classification and status of disconnect-type errors",
-      "tests": [
-        "N-01",
-        "N-02",
-        "N-03",
-        "N-04",
-        "SRV-T5"
-      ]
+      "description": "Classification and status of disconnect-type errors"
     },
     {
       "id": "SECURITY-REACH-PATHS",
-      "description": "Reach paths from proxied pages to the shell (only 2 residual paths out of 13)",
-      "tests": [
-        "SEC-T1",
-        "SEC-T1b"
-      ]
+      "description": "Reach paths from proxied pages to the shell (only 2 residual paths out of 13)"
     },
     {
       "id": "SECURITY-CSP",
-      "description": "Code cannot run even if the shell is reached (CSP)",
-      "tests": [
-        "SEC-T2"
-      ]
+      "description": "Code cannot run even if the shell is reached (CSP)"
     },
     {
       "id": "SECURITY-HEADERS",
-      "description": "CSP, nosniff, etc. on all HTML; CSP also applies to the launcher-injected shell",
-      "tests": [
-        "SEC-T7",
-        "SEC-T7b",
-        "SEC-T7c",
-        "SEC-T7d"
-      ]
+      "description": "CSP, nosniff, etc. on all HTML; CSP also applies to the launcher-injected shell"
     },
     {
       "id": "SECURITY-SRI",
-      "description": "integrity on all scripts; tampering prevents execution",
-      "tests": [
-        "SEC-T5",
-        "SEC-T5b"
-      ]
+      "description": "integrity on all scripts; tampering prevents execution"
     },
     {
       "id": "SERVER-CREATE",
-      "description": "createServer: Wisp SSRF guard, /wisp/ upgrade only, listen/close",
-      "tests": [
-        "SRV-T1",
-        "SRV-T1b",
-        "SRV-T1d-switch",
-        "SRV-T1e",
-        "SRV-T1c",
-        "SRV-T1d",
-        "SRV-T2"
-      ]
+      "description": "createServer: Wisp SSRF guard, /wisp/ upgrade only, listen/close"
     },
     {
       "id": "SERVER-CONFIG",
-      "description": "PORT/TRUSTED_PROXY validation and the local argument (not enabled by environment variables)",
-      "tests": [
-        "SRV-T3",
-        "SRV-T3b",
-        "SRV-T3c"
-      ]
+      "description": "PORT/TRUSTED_PROXY validation and the local argument (not enabled by environment variables)"
     },
     {
       "id": "SERVER-ROUTES",
-      "description": "404, sources not exposed, HTML only with CSP",
-      "tests": [
-        "SRV-T4",
-        "SRV-T4b"
-      ]
+      "description": "404, sources not exposed, HTML only with CSP"
     },
     {
       "id": "SERVER-SHELL-ASSETS",
-      "description": "pages (html-transform/csp/page-registry): integrity/CSP generation and inline detection",
-      "tests": [
-        "SRV-T6",
-        "SRV-T6b",
-        "SRV-T6c"
-      ]
+      "description": "pages (html-transform/csp/page-registry): integrity/CSP generation and inline detection"
     },
     {
       "id": "SECURITY-WISP-GUARD",
-      "description": "/wisp/ rate limiting, simultaneous-connection cap, and Origin check",
-      "tests": [
-        "SEC-T6",
-        "SEC-T6l",
-        "SEC-T6b",
-        "SEC-T6c",
-        "SEC-T6f",
-        "SEC-T6d",
-        "SEC-T6e",
-        "SEC-T6g",
-        "SEC-T6h",
-        "SEC-T6i",
-        "SEC-T6j",
-        "SEC-T6k"
-      ]
+      "description": "/wisp/ rate limiting, simultaneous-connection cap, and Origin check"
     },
     {
       "id": "SECURITY-EXPOSURE",
-      "description": "Reduced exposed surface (no Yoroxy global exposed, minimal bridge, no document on handles)",
-      "tests": [
-        "SEC-T3",
-        "SEC-T4",
-        "SEC-T4b"
-      ]
+      "description": "Reduced exposed surface (no Yoroxy global exposed, minimal bridge, no document on handles)"
     },
     {
       "id": "SECURITY-INTERNAL-MESSAGES",
-      "description": "Validation of postMessage from internal pages to the shell",
-      "tests": [
-        "SEC-T11a",
-        "SEC-T11b",
-        "SEC-T11c"
-      ]
+      "description": "Validation of postMessage from internal pages to the shell"
     },
     {
       "id": "SECURITY-FAVICON-LIMIT",
-      "description": "Favicon 256 KiB limit (with and without Content-Length)",
-      "tests": [
-        "SEC-T8-ok-length",
-        "SEC-T8-ok-chunked",
-        "SEC-T8-over-length",
-        "SEC-T8-over-chunked"
-      ]
+      "description": "Favicon 64 KiB limit (with and without Content-Length)"
     },
     {
       "id": "TAB-TITLE-LIMIT",
-      "description": "Tab titles are truncated at 512 characters",
-      "tests": [
-        "TAB-T2"
-      ]
+      "description": "Tab titles are truncated at 512 characters"
     },
     {
       "id": "SECURITY-ENGINE-TEMPLATE",
-      "description": "Reject %s in the host part of the search URL",
-      "tests": [
-        "SET-T3"
-      ]
+      "description": "Reject %s in the host part of the search URL"
     },
     {
       "id": "SETTINGS-NAME-LIMIT",
-      "description": "Search engine name limit of 40 matches maxlength",
-      "tests": [
-        "SET-T4"
-      ]
+      "description": "Search engine name limit of 40 matches maxlength"
     },
     {
       "id": "TAB-RECORD",
-      "description": "All tab record fields are declared (no implicit fields)",
-      "tests": [
-        "TAB-T1"
-      ]
+      "description": "All tab record fields are declared (no implicit fields)"
     },
     {
       "id": "TEST-TRACEABILITY",
-      "description": "Traceability is recorded only on pass; launchBrowser/StrictCsp behavior differences",
-      "tests": [
-        "TST-T1",
-        "TST-T2"
-      ]
+      "description": "Traceability is recorded only on pass; launchBrowser/StrictCsp behavior differences"
     },
     {
       "id": "STRUCTURE",
-      "description": "No circular dependencies, no mechanisms outside the design, boot-seal last, bundles match sources, build failure modes",
-      "tests": [
-        "STRUCT-T1",
-        "STRUCT-T1b",
-        "STRUCT-T2",
-        "STRUCT-T3",
-        "STRUCT-T4",
-        "STRUCT-T5"
-      ]
+      "description": "No circular dependencies, no mechanisms outside the design, boot-seal last, bundles match sources, build failure modes"
     },
     {
       "id": "SECURITY-UI-ISOLATION",
-      "description": "No script reach path can access the UI (sandbox iframe, opaque origin)",
-      "tests": [
-        "SEC-T10",
-        "SEC-T10b",
-        "SEC-T10c",
-        "SEC-T10d",
-        "SEC-T10e",
-        "SEC-T10f"
-      ]
+      "description": "No script reach path can access the UI (sandbox iframe, opaque origin)"
     },
     {
       "id": "LAUNCHER-NO-MANUAL-LINK",
-      "description": "The launcher offers no way to open /container.html manually (retry only on failure)",
-      "tests": [
-        "L-03",
-        "L-05"
-      ]
+      "description": "The launcher offers no way to open /container.html manually (retry only on failure)"
     },
     {
       "id": "SHELL-SCROLL",
-      "description": "Wheel scrolling works in vertical and horizontal tab layouts (while a toast is shown and after closing a menu)",
-      "tests": [
-        "SCR-T3",
-        "SCR-T1-horizontal",
-        "SCR-T1-vertical",
-        "SCR-T2-horizontal",
-        "SCR-T2-vertical"
-      ]
+      "description": "Wheel scrolling works in vertical and horizontal tab layouts (while a toast is shown and after closing a menu)"
     },
     {
       "id": "TOAST-DISMISS",
-      "description": "Toasts can be dismissed manually with the close button or Esc, and do not disappear while hovered",
-      "tests": [
-        "TOAST-T1",
-        "TOAST-T1b"
-      ]
+      "description": "Toasts can be dismissed manually with the close button or Esc, and do not disappear while hovered"
     },
     {
       "id": "TOAST-BACKGROUND",
-      "description": "The UI does not overlap the page area (no clipping, transparent background, toast as an in-layout band)",
-      "tests": [
-        "TOAST-T2-horizontal",
-        "TOAST-T2-vertical"
-      ]
+      "description": "The UI does not overlap the page area (no clipping, transparent background, toast as an in-layout band)"
     },
     {
       "id": "SHELL-MODAL",
-      "description": "The UI covers the page only while a context menu/drawer is shown",
-      "tests": [
-        "MODAL-T1",
-        "MODAL-T2"
-      ]
+      "description": "The UI covers the page only while a context menu/drawer is shown"
     },
     {
       "id": "TAB-HISTORY",
-      "description": "Back/forward (rapid repeats, page history.*, same-document, redirects, duplication)",
-      "tests": [
-        "HIST-T1",
-        "HIST-T2",
-        "HIST-T3",
-        "HIST-T4",
-        "HIST-T5",
-        "HIST-T6",
-        "HIST-T7"
-      ]
+      "description": "Back/forward (rapid repeats, page history.*, same-document, redirects, duplication)"
     },
     {
       "id": "NEWWINDOW-HANDLE-LOCATION",
-      "description": "w.location on a window.open() handle is usable from page scripts",
-      "tests": [
-        "OPEN-T1"
-      ]
+      "description": "w.location on a window.open() handle is usable from page scripts"
     },
     {
       "id": "SCRIPT-DEPENDENCIES",
-      "description": "Script load order and directory dependency rules",
-      "tests": [
-        "R-STR-01",
-        "R-STR-02"
-      ]
+      "description": "Script load order and directory dependency rules"
     },
     {
       "id": "DOC-REFERENCES",
-      "description": "*.md references in code exist",
-      "tests": [
-        "R-DOC-01"
-      ]
+      "description": "*.md references in code exist"
     },
     {
       "id": "VENDOR-CHECKSUMS",
-      "description": "Vendored Scramjet/Wisp match their checksums",
-      "tests": [
-        "R-SUP-01"
-      ]
+      "description": "Vendored Scramjet/Wisp match their checksums"
     },
     {
       "id": "SSRF-DEFAULT-DENY",
-      "description": "Production entry points pass no test-only switches and reject local destinations by default",
-      "tests": [
-        "R-SEC-04"
-      ]
+      "description": "Production entry points pass no test-only switches and reject local destinations by default"
     },
     {
       "id": "STATIC-ALLOWLIST",
-      "description": "Static serving is limited to /assets/dist and /scramjet (allow-list, including /sw.js; asset sources not served)",
-      "tests": [
-        "R-SEC-01",
-        "R-SEC-01b"
-      ]
+      "description": "Static serving is limited to /assets/dist and /scramjet (allow-list, including /sw.js; asset sources not served)"
     },
     {
       "id": "CSP-STYLE-POLICY",
-      "description": "CSP has no style 'unsafe-inline', and header and meta match",
-      "tests": [
-        "R-SEC-02"
-      ]
+      "description": "CSP has no style 'unsafe-inline', and header and meta match"
     },
     {
       "id": "ERROR-RESPONSE-FORMAT",
-      "description": "Routing exceptions are answered with a JSON 500",
-      "tests": [
-        "R-ERR-01"
-      ]
+      "description": "Routing exceptions are answered with a JSON 500"
     },
     {
       "id": "LOG-REDACTION",
-      "description": "Raw bytes of invalid requests are not logged",
-      "tests": [
-        "R-LOG-01"
-      ]
+      "description": "Raw bytes of invalid requests are not logged"
     },
     {
       "id": "CONFIG-VALIDATION",
-      "description": "Boundary-value validation of PORT, TRUSTED_PROXY, and HOST",
-      "tests": [
-        "R-VAL-01"
-      ]
+      "description": "Boundary-value validation of PORT, TRUSTED_PROXY, and HOST"
     },
     {
       "id": "BROWSER-UNITS",
-      "description": "Browser-side pure logic (truncate/validators/tab-view/toast/engine id/tab-registry/tab-traversal)",
-      "tests": [
-        "R-UNIT-01",
-        "R-UNIT-02",
-        "R-UNIT-03",
-        "R-UNIT-04",
-        "R-UNIT-05",
-        "R-UNIT-06",
-        "R-UNIT-06b",
-        "R-UNIT-07",
-        "R-UNIT-07b",
-        "R-UNIT-07c",
-        "R-UNIT-07d"
-      ]
+      "description": "Browser-side pure logic (truncate/validators/tab-view/toast/engine id/tab-registry/tab-traversal)"
     },
     {
       "id": "HANDLE-POSTMESSAGE-ORIGIN",
-      "description": "postMessage on a window.open handle is delivered even in the injected shell",
-      "tests": [
-        "R-INT-01"
-      ]
+      "description": "postMessage on a window.open handle is delivered even in the injected shell"
     },
     {
       "id": "BRIDGE-HANDLE-FACADE",
-      "description": "window.open handle facade (top/parent/self, no realm leakage)",
-      "tests": [
-        "NEW-T4"
-      ]
+      "description": "window.open handle facade (top/parent/self, no realm leakage)"
     },
     {
       "id": "FR-COM-01",
-      "description": "Discord link in Settings About",
-      "tests": [
-        "T-38"
-      ]
+      "description": "Discord link in Settings About"
     },
     {
       "id": "FR-COM-02",
-      "description": "Discord link in the New Tab footer",
-      "tests": [
-        "T-37"
-      ]
+      "description": "Discord link in the New Tab footer"
     },
     {
       "id": "FR-COM-04",
-      "description": "Discord links open in a real tab and the shell tab count is unchanged",
-      "tests": [
-        "T-37",
-        "T-38"
-      ]
+      "description": "Discord links open in a real tab and the shell tab count is unchanged"
     },
     {
       "id": "FR-INT-01",
-      "description": "One New Tab at startup with an empty address bar",
-      "tests": [
-        "T-01"
-      ]
+      "description": "One New Tab at startup with an empty address bar"
     },
     {
       "id": "FR-INT-02",
-      "description": "Opening Settings with the gear icon",
-      "tests": [
-        "T-11"
-      ]
+      "description": "Opening Settings with the gear icon"
     },
     {
       "id": "FR-INT-03",
-      "description": "Reuse of the Settings tab",
-      "tests": [
-        "T-11"
-      ]
+      "description": "Reuse of the Settings tab"
     },
     {
       "id": "FR-NEW-02",
-      "description": "target=_blank links/forms open in a foreground shell tab",
-      "tests": [
-        "T-28",
-        "T-29",
-        "T-19",
-        "T-20",
-        "T-21",
-        "T-25b"
-      ]
+      "description": "target=_blank links/forms open in a foreground shell tab"
     },
     {
       "id": "FR-NEW-03",
-      "description": "Dynamically created links are also captured",
-      "tests": [
-        "T-30"
-      ]
+      "description": "Dynamically created links are also captured"
     },
     {
       "id": "FR-NEW-08",
-      "description": "Programmatic form.submit() also opens a new tab",
-      "tests": [
-        "T-28"
-      ]
+      "description": "Programmatic form.submit() also opens a new tab"
     },
     {
       "id": "FR-NEW-20",
-      "description": "Handoff from a standalone New Tab to the shell via #goto=, and internal pages recognising the injected shell from either launcher spelling",
-      "tests": [
-        "T-33",
-        "T-33b",
-        "T-33c"
-      ]
+      "description": "Handoff from a standalone New Tab to the shell via #goto=, and internal pages recognising the injected shell from either launcher spelling"
     },
     {
       "id": "FR-NEW-21",
-      "description": "One tab per gesture (popup suppression)",
-      "tests": [
-        "T-23",
-        "T-24",
-        "T-55",
-        "T-55b"
-      ]
+      "description": "One tab per gesture (popup suppression)"
     },
     {
       "id": "FR-NEW-22",
-      "description": "Recovery toast when blocked",
-      "tests": [
-        "T-23"
-      ]
+      "description": "Recovery toast when blocked"
     },
     {
       "id": "FR-NEW-23",
-      "description": "The 30-tab limit also applies through scripts",
-      "tests": [
-        "T-53"
-      ]
+      "description": "The 30-tab limit also applies through scripts"
     },
     {
       "id": "FR-SET-10",
-      "description": "Vertical layout switching takes effect immediately",
-      "tests": [
-        "T-12"
-      ]
+      "description": "Vertical layout switching takes effect immediately"
     },
     {
       "id": "FR-SET-21",
-      "description": "Changing the default engine takes effect",
-      "tests": [
-        "T-13"
-      ]
+      "description": "Changing the default engine takes effect"
     },
     {
       "id": "FR-SET-23",
-      "description": "Fallback when the default custom engine is deleted",
-      "tests": [
-        "T-16"
-      ]
+      "description": "Fallback when the default custom engine is deleted"
     },
     {
       "id": "FR-SET-30",
-      "description": "Reset to defaults",
-      "tests": [
-        "RESET-DEFAULTS"
-      ]
+      "description": "Reset to defaults"
     },
     {
       "id": "FR-SET-40",
-      "description": "Settings persist in localStorage",
-      "tests": [
-        "T-17"
-      ]
+      "description": "Settings persist in localStorage"
     },
     {
       "id": "FR-SET-41",
-      "description": "Warning and in-memory application when storage throws",
-      "tests": [
-        "T-18"
-      ]
+      "description": "Warning and in-memory application when storage throws"
     },
     {
       "id": "FR-SET-43",
-      "description": "Layout setting syncs to other shells",
-      "tests": [
-        "T-12"
-      ]
+      "description": "Layout setting syncs to other shells"
     },
     {
       "id": "FR-TAB-02",
-      "description": "The + button adds and focuses a new tab",
-      "tests": [
-        "T-07"
-      ]
+      "description": "The + button adds and focuses a new tab"
     },
     {
       "id": "FR-TAB-04",
-      "description": "Background tab state is kept (no reload)",
-      "tests": [
-        "T-08"
-      ]
+      "description": "Background tab state is kept (no reload)"
     },
     {
       "id": "FR-UI-04",
-      "description": "Vertical layout labels and sync",
-      "tests": [
-        "T-12",
-        "T-46b"
-      ]
+      "description": "Vertical layout labels and sync"
     },
     {
       "id": "FR-UI-05",
-      "description": "Layout switching does not reload tabs",
-      "tests": [
-        "T-12"
-      ]
+      "description": "Layout switching does not reload tabs"
     },
     {
       "id": "FR-URL-05",
-      "description": "Back/forward and history recording",
-      "tests": [
-        "T-06",
-        "T-06b",
-        "T-06c",
-        "T-06d",
-        "T-06u1",
-        "T-06u2",
-        "T-06u3",
-        "T-06u4",
-        "T-06u5",
-        "T-06u6",
-        "T-06u7",
-        "T-06u8",
-        "T-06u9",
-        "T-06u10",
-        "T-06u11",
-        "T-06u12",
-        "T-06u13",
-        "T-06u14",
-        "T-06u15",
-        "T-06u16",
-        "T-06u17",
-        "T-06u18"
-      ]
+      "description": "Back/forward and history recording"
     },
     {
       "id": "PROXY-FRAGMENT-NAV",
-      "description": "Fragment navigation and Back; target=_blank with a fragment",
-      "tests": [
-        "NEW-T2",
-        "NEW-T3"
-      ]
+      "description": "Fragment navigation and Back; target=_blank with a fragment"
     },
     {
       "id": "PROXY-LINK-INPUT",
-      "description": "Right-click/SVG links/rel=noopener",
-      "tests": [
-        "NEW-T6",
-        "NEW-T7",
-        "NEW-T8"
-      ]
+      "description": "Right-click/SVG links/rel=noopener"
     },
     {
       "id": "PROXY-META-REFRESH-DELAYED",
-      "description": "Delayed meta refresh replace navigation",
-      "tests": [
-        "NEW-T1"
-      ]
+      "description": "Delayed meta refresh replace navigation"
     },
     {
       "id": "PROXY-NESTED-CLOSE",
-      "description": "window.close() in a nested iframe does not close the tab",
-      "tests": [
-        "NEW-T9"
-      ]
+      "description": "window.close() in a nested iframe does not close the tab"
     },
     {
       "id": "PROXY-WINDOW-OPEN-TARGETS",
-      "description": "Resolution of window.open targets such as _parent",
-      "tests": [
-        "NEW-T5"
-      ]
+      "description": "Resolution of window.open targets such as _parent"
     },
     {
       "id": "SECURITY-CSP-PAGES",
-      "description": "CSP/SRI on all pages (including controller-host); wasm allowed only on controller-host",
-      "tests": [
-        "SEC-T7",
-        "SEC-T5"
-      ]
+      "description": "CSP/SRI on all pages (including controller-host); wasm allowed only on controller-host"
     },
     {
       "id": "SECURITY-SSRF-ALLOWLIST",
-      "description": "SSRF allow-list approach (only unicast allowed)",
-      "tests": [
-        "SEC-T6g"
-      ]
+      "description": "SSRF allow-list approach (only unicast allowed)"
     },
     {
       "id": "SECURITY-STREAM-LIMITS",
-      "description": "Wisp stream limits (256 total per connection, 32 per host)",
-      "tests": [
-        "SEC-T6j",
-        "SEC-T6k"
-      ]
+      "description": "Wisp stream limits (256 total per connection, 32 per host)"
     },
     {
       "id": "SERVER-START-LOCAL",
-      "description": "start:local itself (loopback bind, local destinations reachable, SIGTERM shutdown) and the LOCAL environment variable having no effect",
-      "tests": [
-        "SRV-T7",
-        "SRV-T7b"
-      ]
+      "description": "start:local itself (loopback bind, local destinations reachable, SIGTERM shutdown) and the LOCAL environment variable having no effect"
     },
     {
       "id": "SERVER-WASM-DELIVERY",
-      "description": "scramjet.wasm and libcurl.wasm delivery (type, magic, checksum, compression, .b64 not served)",
-      "tests": [
-        "WASM-T1",
-        "WASM-T2",
-        "WASM-T3"
-      ]
+      "description": "scramjet.wasm and libcurl.wasm delivery (type, magic, checksum, compression, .b64 not served)"
     },
     {
       "id": "SHELL-FRAME-POOL",
-      "description": "Reuse of closed tabs' frames (frames do not keep growing)",
-      "tests": [
-        "NEW-T11"
-      ]
+      "description": "Reuse of closed tabs' frames (frames do not keep growing)"
     },
     {
       "id": "TAB-HISTORY-PUSHSTATE",
-      "description": "History of consecutive pushState calls",
-      "tests": [
-        "NEW-T10"
-      ]
+      "description": "History of consecutive pushState calls"
     },
     {
       "id": "SERVER-STATIC-HTTP",
-      "description": "Static delivery HTTP semantics (headers by response kind, immutable caching, ETag/304, HEAD, Accept-Encoding q values, lazy compression, 1 KiB threshold, non-GET/HEAD 404, versioned pages revalidate)",
-      "tests": [
-        "HTTP-T1",
-        "HTTP-T2",
-        "HTTP-T3",
-        "HTTP-T4",
-        "HTTP-T5",
-        "HTTP-T6",
-        "HTTP-T7",
-        "HTTP-T8",
-        "HTTP-T9",
-        "HTTP-T10",
-        "HTTP-T11",
-        "HTTP-T12",
-        "HTTP-T13"
-      ]
+      "description": "Static delivery HTTP semantics (headers by response kind, immutable caching, ETag/304, HEAD, Accept-Encoding q values, lazy compression, 1 KiB threshold, non-GET/HEAD 404, versioned pages revalidate)"
     },
     {
       "id": "SERVER-WISP-BACKPRESSURE",
-      "description": "A client that stops reading stalls the upstream instead of buffering the download",
-      "tests": [
-        "BP-T1",
-        "BP-T2"
-      ]
+      "description": "A client that stops reading stalls the upstream instead of buffering the download"
     },
     {
       "id": "SERVER-GATEWAY-SHUTDOWN",
-      "description": "Closing during the gateway's lazy import refuses the pending upgrade and completes",
-      "tests": [
-        "GW-T1"
-      ]
+      "description": "Closing during the gateway's lazy import refuses the pending upgrade and completes"
     },
     {
       "id": "CONTROLLER-PREWARM",
-      "description": "Controller host prewarm in idle time (hidden shell defers, saveData skips)",
-      "tests": [
-        "PW-T1",
-        "PW-T2",
-        "PW-T3"
-      ]
+      "description": "Controller host prewarm in idle time (hidden shell defers, saveData skips)"
     },
     {
       "id": "CONTROLLER-HOST-RECOVERY",
-      "description": "A failed or hanging wasm fetch fails the navigation; the next navigation recovers with a fresh host",
-      "tests": [
-        "PW-T4",
-        "PW-T5"
-      ]
+      "description": "A failed or hanging wasm fetch fails the navigation; the next navigation recovers with a fresh host"
+    },
+    {
+      "id": "WISP-ENDED-STREAM-DATA",
+      "description": "DATA/CLOSE for an ended stream is dropped without dropping the connection"
+    },
+    {
+      "id": "WISP-CONNECT-RATE-LIMIT",
+      "description": "CONNECT packets are rate-limited per client"
+    },
+    {
+      "id": "SECURITY-SITE-PERMISSIONS",
+      "description": "Powerful-feature requests prompt per site; constraints snapshot, setSinkId gate, permissions.query state, block cooldown, prompt click guard"
+    },
+    {
+      "id": "PROXY-FORM-FORMACTION",
+      "description": "A submitter's formaction/formmethod decides a form submission's destination"
     }
   ]
 }

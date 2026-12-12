@@ -21,6 +21,13 @@ export function sendJsonError(req, res, status, error) {
     return;
   }
   const body = JSON.stringify({ error });
+  // The error replaces whatever response was being built; headers
+  // already set for it (a page's CSP, a variant's encoding) must not
+  // ride along on the error body. Allow is the exception: it belongs
+  // to a 405 error itself and is set by its caller.
+  for (const name of res.getHeaderNames?.() ?? []) {
+    if (name !== 'allow') res.removeHeader(name);
+  }
   applyAssetHeaders(res);
   res.setHeader('Cache-Control', 'no-store');
   res.statusCode = status;
@@ -82,7 +89,7 @@ export function installServerErrorHandlers(server) {
 
     if (socket.writable && !socket.destroyed) {
       const headers = securityHeaderLines().join('\r\n');
-      socket.end(`HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n${headers}\r\n\r\n`);
+      socket.end(`HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\nCache-Control: no-store\r\n${headers}\r\n\r\n`);
       // A peer that never reads must not hold the socket open.
       setTimeout(() => socket.destroy(), 1000).unref();
     } else {

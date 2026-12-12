@@ -5,14 +5,30 @@ export const options = {
   // streams per connection: total, and per destination host
   stream_limit_total: 256,
   stream_limit_per_host: 32,
-  // aggregate streams: per client (all its connections) and overall.
-  // Per-connection limits alone multiply by the connection caps.
+  // aggregate streams: per client (all its connections), per client
+  // and destination host, and overall. Per-connection limits alone
+  // multiply by the connection caps.
   stream_limit_per_client: 512,
+  stream_limit_per_host_per_client: 64,
   stream_limit_global: 4096,
+  // streams still connecting (DNS plus TCP attempts), per client and
+  // overall: each holds sockets and resolver work, so the connecting
+  // phase is bounded separately from established streams
+  connecting_limit_per_client: 128,
+  connecting_limit_global: 512,
 
   // bytes one connection may hold across every queue at once (inbound
-  // frames, per-stream queues both ways, unflushed WebSocket sends)
+  // frames, per-stream queues both ways, unflushed WebSocket sends),
+  // and the same total aggregated per client and overall: the
+  // per-connection budget alone multiplies by the connection caps
+  // (512 connections x 16 MiB) into gigabytes of queued bytes
   connection_byte_budget: 16 * 1024 * 1024,
+  client_byte_budget: 64 * 1024 * 1024,
+  global_byte_budget: 256 * 1024 * 1024,
+  // bytes of inbound frames waiting to be routed on one connection.
+  // Routing is fast, so a queue this deep means the client is
+  // flooding frames faster than they can be consumed
+  inbound_queue_limit_bytes: 4 * 1024 * 1024,
   // bytes of unflushed WebSocket sends; senders reserve space before
   // handing a frame over, so the cap holds in aggregate
   send_buffer_limit_bytes: 2 * 1024 * 1024,
@@ -26,6 +42,10 @@ export const options = {
   dns_ttl: 120, // seconds, successful answers
   dns_failure_ttl: 10, // seconds, failed lookups
   dns_cache_size: 4096,
+  // queueing for a resolver slot and the lookup itself have separate
+  // deadlines: a name that waited in the queue still gets a full
+  // lookup, and a lookup that hangs does not also burn queue time
+  dns_queue_timeout_ms: 2_000,
   dns_lookup_timeout_ms: 5_000,
   dns_max_waiters: 256,
 
@@ -34,8 +54,11 @@ export const options = {
 
   // A connection holding no streams, and a stream moving no bytes, are
   // closed after this long. Ping replies do not extend either: only
-  // stream activity counts.
-  idle_timeout_ms: 10 * 60 * 1000,
+  // stream activity counts. Thirty minutes covers a page left open
+  // with long-poll or keep-alive connections that move no bytes for a
+  // while; the stream and byte budgets above are what bound memory,
+  // so a longer idle window costs sockets, not unbounded state.
+  idle_timeout_ms: 30 * 60 * 1000,
 
   wisp_version: 2,
 };

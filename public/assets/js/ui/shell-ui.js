@@ -30,6 +30,12 @@
    * would answer lookups like "constructor" with inherited values. */
   var faviconCache = Object.create(null); // faviconId -> data URL, for icons already sent
 
+  /* Icons are shown at 16px; image data past the 64 KiB cap
+   * (config.js MAX_FAVICON_BYTES, in its data: URL form) is not
+   * displayed or cached here, whatever arrives. */
+  var MAX_FAVICON_DATA_URL = C.MAX_FAVICON_DATA_URL;
+  var addressDrafts = Object.create(null); // tab id -> unsaved address text
+
   /* The container sends an icon's data URL only when it changed; views carry
    * its id every time. Resolve to the data URL here, and drop cached icons
    * no open tab references. Pruning runs on every path that can add an icon
@@ -37,6 +43,10 @@
    * icon orphans the old one, and updates alone can cycle through unbounded
    * icons, each a data URL of up to MAX_FAVICON_DATA_URL characters. */
   function resolveFavicon(tab) {
+    if (tab.favicon && tab.favicon.length > MAX_FAVICON_DATA_URL) {
+      tab.favicon = null;
+      tab.faviconId = null;
+    }
     if (tab.favicon && tab.faviconId) faviconCache[tab.faviconId] = tab.favicon;
     tab.favicon = tab.faviconId ? (faviconCache[tab.faviconId] || null) : null;
     return tab;
@@ -66,6 +76,7 @@
       'ui:toast': showToast,
       'ui:focusAddress': function () { closeDrawer(); toolbar.focusAddress(); },
       'ui:closeDrawer': closeDrawer,
+      'ui:shortcut': runShortcut,
       'ui:permissionRequest': requestPermission,
       'ui:permissionCancel': function (m) { if (permissionPrompt) permissionPrompt.cancel(m.id); }
     }
@@ -144,7 +155,14 @@
   $('new-tab-btn').addEventListener('click', function () { closeDrawer(); send('ui:new'); });
   $('drawer-backdrop').addEventListener('click', closeDrawer);
 
-  Y.installShortcuts({
+  /*
+   * One set of shortcut actions for both entrances: keys pressed with
+   * focus in this document (ui/shortcuts.js) and 'ui:shortcut' messages
+   * for keys pressed inside a tab's page. A permission prompt or the
+   * context menu owns the interface while it is open, so a forwarded
+   * shortcut does not run then either.
+   */
+  var shortcutActions = {
     newTab: function () { closeDrawer(); send('ui:new'); },
     closeActive: function () { if (activeId) send('ui:close', { id: activeId }); },
     focusAddress: function () { closeDrawer(); toolbar.focusAddress(); },
@@ -155,8 +173,20 @@
         send('ui:activate', { id: target.id });
         closeDrawer();
       }
-    }
-  });
+    },
+    back: function () { closeDrawer(); send('ui:back'); },
+    forward: function () { closeDrawer(); send('ui:forward'); }
+  };
+
+  Y.installShortcuts(shortcutActions);
+
+  function runShortcut(m) {
+    var menu = $('ctxmenu');
+    var prompt = $('permission-backdrop');
+    if ((menu && !menu.hidden) || (prompt && !prompt.hidden)) return;
+    if (m.action === 'activateAt') shortcutActions.activateAt(m.index);
+    else if (shortcutActions[m.action]) shortcutActions[m.action]();
+  }
 
   /* ------------------------------------------------------------ drawer */
 
@@ -191,7 +221,10 @@
     ev.preventDefault();
     var at = items.indexOf(document.activeElement);
     var step = ev.shiftKey ? -1 : 1;
-    items[(at + step + items.length) % items.length].focus();
+    var next = at === -1
+      ? (ev.shiftKey ? items.length - 1 : 0)
+      : (at + step + items.length) % items.length;
+    items[next].focus();
   }
 
   function setDrawer(open) {
@@ -303,17 +336,48 @@
     return null;
   }
 
+  /* Keep the outgoing tab's address draft and show the incoming tab's:
+   * typed text belongs to the tab it was typed on. Drafts of closed
+   * tabs are dropped with the tab list that no longer holds them. */
+  function swapDraft(nextActiveId) {
+    if (activeId && activeId !== nextActiveId) {
+      var draft = toolbar.draft();
+      if (draft === null) delete addressDrafts[activeId];
+      else addressDrafts[activeId] = draft;
+    }
+  }
+
+  function pruneDrafts() {
+    var open = Object.create(null);
+    tabsView.forEach(function (tab) { open[tab.id] = true; });
+    Object.keys(addressDrafts).forEach(function (id) {
+      if (!open[id]) delete addressDrafts[id];
+    });
+  }
+
+  function syncPanelLabel() {
+    var content = $('content');
+    if (activeId) content.setAttribute('aria-labelledby', activeId + '-hit');
+    else content.removeAttribute('aria-labelledby');
+  }
+
   function setTabs(m, activated) {
+    if (activated) swapDraft(m.activeId);
     tabsView = m.tabs.map(resolveFavicon);
     pruneFaviconCache();
+    pruneDrafts();
     activeId = m.activeId;
+    syncPanelLabel();
     if (contextId && !tabsView.some(function (tab) { return tab.id === contextId; })) {
       Y.ui.hideContextMenu();
     }
     tabBar.render(tabsView, activeId);
     toolbar.setTabCount(tabsView.length);
     var active = activeTab();
-    if (activated && active) syncToolbar(active, true);
+    if (activated && active) {
+      syncToolbar(active, true);
+      toolbar.restoreDraft(addressDrafts[activeId] || null);
+    }
   }
 
   function sameTab(a, b) {
@@ -337,14 +401,25 @@
      * cached by resolveFavicon and nothing references it. */
     pruneFaviconCache();
     var activeChanged = activeId !== m.activeId;
+    if (activeChanged) swapDraft(m.activeId);
     activeId = m.activeId;
+    if (activeChanged) syncPanelLabel();
     if (sameTab(previous, tab) && tab.id !== activeId && !activeChanged) return;
     /* An active-tab change touches two tabs' selected state (and the
      * tablist entry point when there is no active tab), so redraw the
      * list; a plain update touches only its own tab. */
     if (activeChanged) tabBar.render(tabsView, activeId);
     else tabBar.updateTab(tab, activeId);
-    if (tab.id === activeId) syncToolbar(tab, false);
+    if (tab.id === activeId) {
+      syncToolbar(tab, activeChanged);
+      if (activeChanged) toolbar.restoreDraft(addressDrafts[activeId] || null);
+    } else if (activeChanged) {
+      var active = activeTab();
+      if (active) {
+        syncToolbar(active, true);
+        toolbar.restoreDraft(addressDrafts[activeId] || null);
+      }
+    }
   }
 
   function showToast(m) {
@@ -441,13 +516,28 @@
 
   /* Geometry can only change with the slot's size, the layout / drawer state
    * on the root, or the menu / a backdrop showing. Observe exactly those;
-   * toasts resize the slot, which the ResizeObserver already covers. */
+   * toasts resize the slot, which the ResizeObserver already covers.
+   * A modal change - the menu, a backdrop or the drawer showing or
+   * hiding - is reported synchronously, not on the next frame: the
+   * container stacks this document over the pages on that report, and
+   * a frame's delay leaves the pages reachable over a prompt that is
+   * already on screen (or a hidden prompt still covering them). */
+  function onGeometryMutation(mutations) {
+    var modalChange = mutations.some(function (mutation) {
+      return mutation.attributeName === 'data-drawer-open' ||
+        mutation.target === $('ctxmenu') ||
+        mutation.target === $('drawer-backdrop') ||
+        mutation.target === $('permission-backdrop');
+    });
+    if (modalChange) report();
+    else scheduleReport();
+  }
   if (global.ResizeObserver) {
     var resizeObserver = new global.ResizeObserver(scheduleReport);
     resizeObserver.observe($('content'));
     resizeObserver.observe(root);
   }
-  var geometryObserver = new global.MutationObserver(scheduleReport);
+  var geometryObserver = new global.MutationObserver(onGeometryMutation);
   geometryObserver.observe(root, {
     attributes: true,
     attributeFilter: ['data-drawer-open', 'data-tab-layout', 'style']
@@ -464,4 +554,8 @@
   root.style.setProperty('--vtab-w', C.VERTICAL_TAB_WIDTH + 'px');
   Y.icons.hydrate(document);
   send('ui:ready');
+  /* The interface is up: the boot fallback (shown by CSS alone when this
+   * bundle never runs) is not needed. */
+  var bootFallback = $('boot-fallback');
+  if (bootFallback) bootFallback.hidden = true;
 })(window);

@@ -1,5 +1,5 @@
 /*
- * SEC-T8  The favicon size limit (256 KiB), whether or not the server
+ * SEC-T8  The favicon size limit (64 KiB), whether or not the server
  *         declares a Content-Length.
  * TAB-T2  A page title of 1 MB is shortened to 512 characters.
  */
@@ -10,11 +10,11 @@ import { covers } from '../support/traceability.mjs';
 import { loadFixturePath, tabsInfo, waitForActiveTab, withShellTest } from '../support/shell.mjs';
 import { assertStable } from '../support/stable.mjs';
 
-const LIMIT = 256 * 1024;
+const LIMIT = 64 * 1024;
 
 describe('favicon size limit and title length', () => {
   for (const mode of ['length', 'chunked']) {
-    it(`SEC-T8: an icon of exactly 256 KiB is shown (${mode})`, async () => {
+    it(`SEC-T8: an icon of exactly 64 KiB is shown (${mode})`, async () => {
       covers(`SEC-T8-ok-${mode}`, ['SECURITY-FAVICON-LIMIT']);
       await withShellTest({}, async (page, { fixtureBase }) => {
         await withFailureArtifacts(`SEC-T8-ok-${mode}`, page, async () => {

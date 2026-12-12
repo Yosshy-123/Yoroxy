@@ -4,20 +4,16 @@
 // copies, and serialize() writes header and payload into one buffer.
 // Invalid input throws TypeError; nothing is logged here.
 
-const text_encoder = new TextEncoder();
 const text_decoder = new TextDecoder();
 
 export class WispBuffer {
+  // Bytes only: every caller already holds a Uint8Array (a received
+  // frame or a view of one).
   constructor(data) {
-    if (data instanceof Uint8Array) {
-      this.bytes = data;
-    } else if (typeof data === "number") {
-      this.bytes = new Uint8Array(data);
-    } else if (typeof data === "string") {
-      this.bytes = text_encoder.encode(data);
-    } else {
+    if (!(data instanceof Uint8Array)) {
       throw new TypeError("invalid data type passed to wisp buffer constructor");
     }
+    this.bytes = data;
     this.size = this.bytes.length;
     this.view = new DataView(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength);
   }
@@ -93,15 +89,6 @@ export class ConnectPayload {
       port: buffer.view.getUint16(1, true),
       hostname: text_decoder.decode(buffer.slice(3).bytes),
     });
-  }
-  serialize() {
-    const hostname = text_encoder.encode(this.hostname);
-    const bytes = new Uint8Array(3 + hostname.length);
-    const view = new DataView(bytes.buffer);
-    view.setUint8(0, this.stream_type);
-    view.setUint16(1, this.port, true);
-    bytes.set(hostname, 3);
-    return bytes;
   }
 }
 

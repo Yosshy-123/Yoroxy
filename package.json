@@ -16,7 +16,7 @@
     "build": "node scripts/build-assets.mjs",
     "verify:vendor": "node scripts/verify-vendor.mjs",
     "check": "npm run lint && npm run test:unit",
-    "audit": "npm audit --omit=dev --audit-level=high"
+    "audit": "npm audit --audit-level=moderate"
   },
   "license": "AGPL-3.0-only",
   "dependencies": {

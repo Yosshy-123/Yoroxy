@@ -106,24 +106,25 @@
 
   function getPermissions() {
     return load().permissions.map(function (g) {
-      return { origin: g.origin, feature: g.feature };
-    });
-  }
-
-  function hasPermission(origin, feature) {
-    if (!Schema.isPermissionOrigin(origin) || !Schema.isPermissionFeature(feature)) return false;
-    return load().permissions.some(function (g) {
-      return g.origin === origin && g.feature === feature;
+      var entry = { origin: g.origin, feature: g.feature };
+      /* A copy: the caller must not be able to widen a stored grant
+       * by mutating what it was handed. */
+      if (g.detail) entry.detail = JSON.parse(JSON.stringify(g.detail));
+      return entry;
     });
   }
 
   /*
    * Remember an "Always allow" for one origin and the features it covered.
-   * All or nothing: when the stored grants are at their cap and the new
-   * ones do not fit, nothing is written and false is returned, so the
-   * caller can treat the answer as allow-once. Invalid input likewise.
+   * `detail` is the request's detail (config.js Y.permissionDetail), or
+   * null: the grant then covers exactly that form of the one feature,
+   * and a detail beside several features is invalid. All or nothing:
+   * when the stored grants are at their cap and the new ones do not
+   * fit - the entry cap, or the stored-detail size caps - nothing is
+   * written and false is returned, so the caller can treat the answer
+   * as allow-once. Invalid input likewise.
    */
-  function grantPermissions(origin, features) {
+  function grantPermissions(origin, features, detail) {
     if (!Schema.isPermissionOrigin(origin) || !Array.isArray(features) || !features.length) {
       return false;
     }
@@ -132,26 +133,48 @@
       if (!Schema.isPermissionFeature(features[i])) return false;
       if (wanted.indexOf(features[i]) === -1) wanted.push(features[i]);
     }
+    var canonical = Y.permissionDetail.normalize(
+      detail === undefined ? null : detail, wanted);
+    if (canonical === undefined) return false;
+    var detailKey = Y.permissionDetail.key(canonical);
     var s = load();
     var missing = wanted.filter(function (feature) {
       return !s.permissions.some(function (g) {
-        return g.origin === origin && g.feature === feature;
+        return g.origin === origin && g.feature === feature &&
+          Y.permissionDetail.key(g.detail || null) === detailKey;
       });
     });
     if (!missing.length) return true;
     if (s.permissions.length + missing.length > Schema.MAX_PERMISSIONS) return false;
+    if (canonical) {
+      var detailJson = JSON.stringify(canonical).length;
+      var detailTotal = s.permissions.reduce(function (sum, g) {
+        return sum + (g.detail ? JSON.stringify(g.detail).length : 0);
+      }, 0);
+      if (detailJson > C.MAX_PERMISSION_DETAIL_JSON ||
+          detailTotal + detailJson > C.MAX_PERMISSION_DETAIL_TOTAL_JSON) return false;
+    }
     missing.forEach(function (feature) {
-      s.permissions.push({ origin: origin, feature: feature });
+      var entry = { origin: origin, feature: feature };
+      if (canonical) entry.detail = canonical;
+      s.permissions.push(entry);
     });
     save(s);
     return true;
   }
 
-  function revokePermission(origin, feature) {
+  /* Removes the one grant naming this origin, feature and detail
+   * (null detail: the grant with no detail). */
+  function revokePermission(origin, feature, detail) {
+    var canonical = Y.permissionDetail.normalize(
+      detail === undefined ? null : detail, [feature]);
+    if (canonical === undefined) return false;
+    var detailKey = Y.permissionDetail.key(canonical);
     var s = load();
     var before = s.permissions.length;
     s.permissions = s.permissions.filter(function (g) {
-      return !(g.origin === origin && g.feature === feature);
+      return !(g.origin === origin && g.feature === feature &&
+        Y.permissionDetail.key(g.detail || null) === detailKey);
     });
     if (s.permissions.length === before) return false;
     save(s);
@@ -171,6 +194,8 @@
   Y.settings = {
     load: load,
     isPersistent: Persistence.isPersistent,
+    storageInfo: Persistence.storageInfo,
+    displayOrigin: Schema.displayOrigin,
     templateWarning: Schema.templateWarning,
     getEngines: engines.getEngines,
     getDefaultEngine: engines.getDefaultEngine,
@@ -182,7 +207,6 @@
     setTabLayout: setTabLayout,
     reset: reset,
     getPermissions: getPermissions,
-    hasPermission: hasPermission,
     grantPermissions: grantPermissions,
     revokePermission: revokePermission,
     clearPermissions: clearPermissions,

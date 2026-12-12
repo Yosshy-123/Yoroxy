@@ -8,8 +8,11 @@
 // refused. Stream-count limits are enforced when the CONNECT arrives,
 // counting streams still connecting, and aggregate per-client / global
 // stream budgets are acquired there and released on close. Every queue
-// on the connection shares one byte budget. Invalid packets are
-// counted: a few warnings, then the connection is dropped. A client
+// on the connection shares one byte budget, and the gateway's
+// aggregate budgets bound streams, connecting streams and queued
+// bytes across connections. Invalid packets are counted: a few
+// warnings, then the connection is dropped; DATA or CLOSE for a
+// stream that is already gone is teardown traffic, not invalid. A client
 // that stops answering pings is terminated, and a connection or stream
 // that moves no bytes for the idle timeout is closed - ping replies do
 // not count as activity.
@@ -17,7 +20,7 @@
 import * as logging from "../logging.js";
 import * as filter from "./filter.js";
 import { AsyncQueue, AsyncWebSocket, get_conn_id } from "../websocket.js";
-import { lookup_ip, normalize_hostname, NodeTCPSocket } from "./net.js";
+import { evict_dns_cache, lookup_ip, normalize_hostname, NodeTCPSocket } from "./net.js";
 import {
   WispBuffer,
   WispPacket,
@@ -55,10 +58,12 @@ export class ServerStream {
     this.packets_sent = 0;
     this.closed = false;
     this.budget_acquired = false;
+    this.connecting_acquired = false;
     this.last_activity = performance.now();
-    // The upstream socket pauses when the whole connection is over its
-    // byte budget, not only when this stream's own queue is full.
-    this.socket.over_byte_budget = () => conn.over_byte_budget();
+    // The upstream socket pauses while a byte-budget pause is active
+    // (this connection's, the client's, or the global one), not only
+    // when this stream's own queue is full.
+    this.socket.budget_pause_active = () => conn.budget_pause_active();
     this.socket.on_queue_bytes = (delta) => conn.adjust_queued_bytes(delta);
   }
 
@@ -146,16 +151,15 @@ export class ServerStream {
 }
 
 export class ServerConnection {
-  constructor(ws, { wisp_version, allowPrivateIps = false, allowLoopbackIps = false, streamBudget = null } = {}) {
+  constructor(ws, { wisp_version, allowLocalTargets = false, streamBudget = null } = {}) {
     this.ws = new AsyncWebSocket(ws);
-    // Whether this connection may reach private / loopback destinations
+    // Whether this connection may reach this machine's own addresses
     // is decided per connection by the gateway (the person on this
     // machine may, everyone else may not), so it cannot live in the
-    // process-wide options object. filter.js reads these two fields.
-    // Both default to false: the SSRF guard is on unless the gateway
+    // process-wide options object. filter.js reads this field. It
+    // defaults to false: the SSRF guard is on unless the gateway
     // says otherwise for this one connection.
-    this.allowPrivateIps = allowPrivateIps;
-    this.allowLoopbackIps = allowLoopbackIps;
+    this.allowLocalTargets = allowLocalTargets;
     this.wisp_version = wisp_version || options.wisp_version;
     this.streams = new Map(); // stream_id -> ServerStream
     this.conn_id = get_conn_id();
@@ -170,32 +174,59 @@ export class ServerConnection {
     // Null only when a connection is built without a gateway (tests of
     // the vendored server alone); per-connection limits still apply.
     this.stream_budget = streamBudget;
-    this.ws.over_byte_budget = (extra) => this.over_byte_budget(extra);
+    this.ws.on_text_frame = () => this.note_invalid("received a text frame, the protocol is binary");
     // Every byte this connection is holding - inbound frames not yet
     // routed, per-stream queues in both directions, WebSocket sends
     // not yet flushed - as a running total. Each queue and the send
     // reservation report their signed changes, so the budget check is
     // O(1) however many streams are open.
     this.queued_bytes_total = 0;
+    // Hysteresis for this connection's own budget: paused once over
+    // the limit, cleared only back under the resume fraction, so a
+    // socket does not pause and resume on alternate chunks.
+    this.budget_paused = false;
     const adjust = (delta) => this.adjust_queued_bytes(delta);
     this.ws.data_queue.on_bytes_change = adjust;
     this.ws.on_reserved_change = adjust;
-  }
-
-  adjust_queued_bytes(delta) {
-    const was_over = this.over_byte_budget();
-    this.queued_bytes_total += delta;
-    // Crossing back under the budget is the only moment a socket
-    // paused for the budget can learn it may read again: it produces
-    // no data events while paused, and its stream may be parked
-    // waiting for exactly those bytes.
-    if (was_over && !this.over_byte_budget()) {
-      for (const stream of this.streams.values()) stream.socket.budget_cleared();
+    if (this.stream_budget) {
+      this.stream_budget.setBudgetClearedNotify(() => this.notify_budget_cleared());
     }
   }
 
+  adjust_queued_bytes(delta) {
+    this.queued_bytes_total += delta;
+    if (this.stream_budget) this.stream_budget.adjustBytes(delta);
+    if (this.queued_bytes_total > options.connection_byte_budget) {
+      this.budget_paused = true;
+    } else if (
+      this.budget_paused &&
+      this.queued_bytes_total <= options.connection_byte_budget * 0.75
+    ) {
+      this.budget_paused = false;
+      this.notify_budget_cleared();
+    }
+  }
+
+  // The only moment a socket paused for a budget can learn it may
+  // read again: it produces no data events while paused, and its
+  // stream may be parked waiting for exactly those bytes. Only
+  // sockets actually paused for a budget are notified.
+  notify_budget_cleared() {
+    if (this.budget_pause_active()) return;
+    for (const stream of this.streams.values()) {
+      if (stream.socket.has_budget_paused()) stream.socket.budget_cleared();
+    }
+  }
+
+  budget_pause_active() {
+    return this.budget_paused || (this.stream_budget?.budgetPauseActive() ?? false);
+  }
+
   over_byte_budget(extra = 0) {
-    return this.queued_bytes_total + extra > options.connection_byte_budget;
+    return (
+      this.queued_bytes_total + extra > options.connection_byte_budget ||
+      (this.stream_budget?.overBytes(extra) ?? false)
+    );
   }
 
   async setup() {
@@ -302,13 +333,19 @@ export class ServerConnection {
       this.send_close_packet(stream_id, limit_reason);
       return;
     }
-    if (this.stream_budget && !this.stream_budget.tryAcquire()) {
+    if (this.stream_budget && !this.stream_budget.tryAcquire(normalized)) {
       this.send_close_packet(stream_id, close_reasons.ConnThrottled);
       return;
     }
-    const socket = new NodeTCPSocket(normalized, port);
+    if (this.stream_budget && !this.stream_budget.tryAcquireConnecting()) {
+      this.stream_budget.release(normalized);
+      this.send_close_packet(stream_id, close_reasons.ConnThrottled);
+      return;
+    }
+    const socket = new NodeTCPSocket(port);
     const stream = new ServerStream(this, stream_id, normalized, socket);
     stream.budget_acquired = Boolean(this.stream_budget);
+    stream.connecting_acquired = Boolean(this.stream_budget);
     this.streams.set(stream_id, stream);
     this.last_activity = performance.now();
     (async () => {
@@ -323,11 +360,21 @@ export class ServerConnection {
           await stream.close(close_reasons.HostBlocked);
           return;
         }
-        await stream.setup(allowed);
+        try {
+          await stream.setup(allowed);
+        } catch (error) {
+          // Every attempt to the cached addresses failed; the answer
+          // may be stale, so the next stream to this name resolves
+          // afresh instead of inheriting the same addresses.
+          evict_dns_cache(normalized);
+          throw error;
+        }
       } catch (error) {
         if (this.streams.get(stream_id) !== stream) return;
         logging.warn_limited("stream-failed", `(${this.conn_id}) creating a stream failed - ${error.code || error.name}`);
         await stream.close(close_reasons.NetworkError);
+      } finally {
+        this.release_connecting(stream);
       }
     })();
   }
@@ -335,11 +382,18 @@ export class ServerConnection {
   // Identity-checked: only the stream currently registered under its id
   // can close (and announce) itself, so tasks of a replaced stream are
   // no-ops.
+  release_connecting(stream) {
+    if (!stream.connecting_acquired) return;
+    stream.connecting_acquired = false;
+    this.stream_budget?.releaseConnecting();
+  }
+
   async close_stream(stream, reason = null, send_packet = true) {
     if (stream.budget_acquired) {
       stream.budget_acquired = false;
-      this.stream_budget?.release();
+      this.stream_budget?.release(stream.hostname);
     }
+    this.release_connecting(stream);
     this.last_activity = performance.now();
     if (this.streams.get(stream.stream_id) !== stream) {
       stream.close_buffers();
@@ -366,6 +420,15 @@ export class ServerConnection {
         this.note_invalid("received a CONNECT packet for a stream which already exists");
         return;
       }
+      if (this.stream_budget && !this.stream_budget.takeConnect()) {
+        // Refused CONNECTs count as invalid packets as well as
+        // earning a throttled close: a client that keeps flooding
+        // past the rate limit loses the connection, not just the
+        // streams.
+        this.note_invalid("CONNECT rate limit exceeded");
+        this.send_close_packet(packet.stream_id, close_reasons.ConnThrottled);
+        return;
+      }
       const { stream_type, port, hostname } = packet.payload;
       // Validate before the hostname is logged or resolved.
       const refusal = filter.check_stream_request(stream_type, hostname.trim(), port);
@@ -376,18 +439,18 @@ export class ServerConnection {
       logging.info(`(${this.conn_id}) opening new TCP stream to ${normalize_hostname(hostname)}:${port}`);
       this.create_stream(packet.stream_id, stream_type, hostname, port);
     } else if (packet.type === DataPayload.type) {
-      if (!stream) {
-        this.note_invalid("received a DATA packet for a stream which doesn't exist");
-        return;
-      }
+      // DATA for a stream that is gone is ordinary teardown traffic:
+      // the client cannot know the exact moment the server closed
+      // it, and in-flight data crossing a close must not accumulate
+      // toward dropping the whole connection. Dropped silently.
+      if (!stream) return;
       stream.put_data(packet.payload.data.bytes);
     } else if (packet.type === ContinuePayload.type) {
       this.note_invalid("client sent a CONTINUE packet, this should never be possible");
     } else if (packet.type === ClosePayload.type) {
-      if (!stream) {
-        this.note_invalid("received a CLOSE packet for a stream which doesn't exist");
-        return;
-      }
+      // Same teardown race as DATA above: both sides closing at
+      // once is not a protocol violation.
+      if (!stream) return;
       stream.close(packet.payload.reason, false);
     } else {
       this.note_invalid(`received packet of unexpected type ${packet.type}`);
@@ -424,6 +487,7 @@ export class ServerConnection {
       await this.close_stream(stream);
     }
     logging.info(`(${this.conn_id}) wisp connection closed`);
+    this.stream_budget?.dispose();
     this.ws.close();
   }
 }

@@ -92,6 +92,9 @@
    * are listed and removed here. The section is built by script: the
    * grants it shows come from the store, not the page markup.
    */
+  /* Labels for the 26 permission features defined in common/config.js
+   * (PERMISSION_FEATURES); ui/permission-dialog.js phrases the same
+   * names for the prompt. */
   var FEATURE_LABELS = {
     'camera': 'Camera',
     'microphone': 'Microphone',
@@ -121,6 +124,36 @@
     'persistent-storage': 'Persistent storage'
   };
 
+  /* The form of the feature a grant covers, when it names one
+   * (config.js Y.permissionDetail): two grants for one feature are
+   * different grants, and the list says which is which. */
+  function detailLabel(detail) {
+    if (!detail) return '';
+    var parts = [];
+    if ('sysex' in detail) parts.push(detail.sysex ? 'with sysex' : 'without sysex');
+    if ('xrMode' in detail) {
+      var list = function (items) {
+        return items && items.length ? items.join(', ') : 'none';
+      };
+      parts.push(detail.xrMode +
+        ', required: ' + list(detail.xrRequiredFeatures) +
+        ', optional: ' + list(detail.xrOptionalFeatures));
+    }
+    if ('storageAccessFor' in detail) {
+      parts.push(detail.storageAccessFor
+        ? 'for ' + S.displayOrigin(detail.storageAccessFor)
+        : 'for an unnamed site');
+    }
+    if ('all' in detail) parts.push(detail.all ? 'all sites' : 'this site only');
+    if ('keyboardLock' in detail) parts.push('keyboard lock');
+    if ('fileSystemAccess' in detail) {
+      parts.push(detail.fileSystemAccess === 'readwrite'
+        ? 'file system read and write' : 'file system read only');
+    }
+    if ('applePay' in detail) parts.push('Apple Pay');
+    return parts.length ? ' (' + parts.join('; ') + ')' : '';
+  }
+
   function buildPermissionsSection() {
     var section = document.createElement('section');
     section.id = 'permissions';
@@ -135,8 +168,14 @@
     desc.className = 'row-desc permission-desc';
     desc.textContent = 'Sites you chose "Always allow" for. They can use the ' +
       'listed feature without asking again. Removing a grant makes the site ' +
-      'ask next time; resetting to defaults removes them all.';
+      'ask next time; it does not stop a camera, microphone or screen-share ' +
+      'stream that is already running. Resetting to defaults removes them all.';
     section.appendChild(desc);
+    var cap = document.createElement('p');
+    cap.id = 'permission-cap';
+    cap.className = 'row-desc permission-cap';
+    cap.setAttribute('role', 'status');
+    section.appendChild(cap);
     var empty = document.createElement('p');
     empty.id = 'permission-empty';
     empty.className = 'row-desc';
@@ -161,7 +200,7 @@
     section.appendChild(actions);
     var about = $('about');
     about.parentNode.insertBefore(section, about);
-    return { section: section, list: list, empty: empty, clear: clear };
+    return { section: section, list: list, empty: empty, clear: clear, cap: cap };
   }
 
   var permissionsView = buildPermissionsSection();
@@ -171,35 +210,69 @@
     var grants = settings.permissions || [];
     var signature = JSON.stringify(grants);
     if (signature === permissionsSignature) return;
+    /* The list is rebuilt below; remember which grant's Remove button
+     * (or Remove all) had focus, so a change from another tab does not
+     * drop focus to the page body. */
+    var focused = document.activeElement;
+    var focusKey = null;
+    var focusIndex = -1;
+    if (focused && permissionsView.list.contains(focused)) {
+      var rowEl = focused.closest ? focused.closest('.permission-row') : null;
+      if (rowEl) {
+        focusKey = rowEl.getAttribute('data-origin') + '\n' +
+          rowEl.getAttribute('data-feature') + '\n' +
+          rowEl.getAttribute('data-detail');
+        var buttons = permissionsView.list.querySelectorAll('.permission-remove');
+        focusIndex = Array.prototype.indexOf.call(buttons, focused);
+      }
+    } else if (focused === permissionsView.clear) {
+      focusKey = 'clear-all';
+    }
     permissionsSignature = signature;
     permissionsView.empty.hidden = grants.length > 0;
     permissionsView.list.hidden = grants.length === 0;
     permissionsView.clear.disabled = grants.length === 0;
+    var max = Y.settingsSchema.MAX_PERMISSIONS;
+    permissionsView.cap.textContent = grants.length >= max
+      ? 'The limit of ' + max + ' saved permissions is reached. ' +
+        '"Always allow" will not be saved for new sites until one is removed.'
+      : grants.length + ' of ' + max + ' saved permissions used.';
     permissionsView.list.textContent = '';
     grants.forEach(function (grant, index) {
       var row = document.createElement('div');
       row.className = 'permission-row';
       row.setAttribute('data-origin', grant.origin);
       row.setAttribute('data-feature', grant.feature);
+      row.setAttribute('data-detail',
+        Y.permissionDetail.key(grant.detail || null));
       var main = document.createElement('div');
       main.className = 'permission-main';
       var origin = document.createElement('span');
       origin.className = 'permission-origin';
-      origin.textContent = grant.origin;
+      origin.textContent = S.displayOrigin(grant.origin);
       var feature = document.createElement('span');
       feature.className = 'permission-feature';
-      feature.textContent = FEATURE_LABELS[grant.feature] || grant.feature;
+      feature.textContent = (FEATURE_LABELS[grant.feature] || grant.feature) +
+        detailLabel(grant.detail);
       main.appendChild(origin);
       main.appendChild(feature);
+      if (grant.origin.indexOf('http://') === 0) {
+        var insecure = document.createElement('span');
+        insecure.className = 'permission-warning';
+        insecure.textContent = 'Warning: this site uses http://, so its ' +
+          'connection is not encrypted.';
+        main.appendChild(insecure);
+      }
       row.appendChild(main);
       var remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'btn btn-small permission-remove';
       remove.textContent = 'Remove';
       remove.setAttribute('aria-label',
-        'Remove ' + feature.textContent + ' permission for ' + grant.origin);
+        'Remove ' + feature.textContent + ' permission for ' +
+        S.displayOrigin(grant.origin));
       remove.addEventListener('click', function () {
-        S.revokePermission(grant.origin, grant.feature);
+        S.revokePermission(grant.origin, grant.feature, grant.detail || null);
         /* The list has been rebuilt by the change notification; put focus
          * on the grant that took this one's place, or the section. */
         var buttons = permissionsView.list.querySelectorAll('.permission-remove');
@@ -210,6 +283,27 @@
       row.appendChild(remove);
       permissionsView.list.appendChild(row);
     });
+    if (focusKey === 'clear-all') {
+      if (!permissionsView.clear.disabled) permissionsView.clear.focus();
+      else permissionsView.section.focus();
+    } else if (focusKey !== null) {
+      var rows = permissionsView.list.querySelectorAll('.permission-row');
+      var target = null;
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].getAttribute('data-origin') + '\n' +
+            rows[i].getAttribute('data-feature') + '\n' +
+            rows[i].getAttribute('data-detail') === focusKey) {
+          target = rows[i].querySelector('.permission-remove');
+          break;
+        }
+      }
+      if (!target) {
+        var remaining = permissionsView.list.querySelectorAll('.permission-remove');
+        target = remaining[Math.min(focusIndex, remaining.length - 1)] || null;
+      }
+      if (target) target.focus();
+      else permissionsView.section.focus();
+    }
   }
 
   /* --------------------------------------------------------------- reset */
@@ -255,6 +349,26 @@
     engineView.render(settings);
     renderPermissions(settings);
     $('storage-warning').hidden = S.isPersistent();
+    var customCount = settings.search.customEngines.length;
+    var capNotice = $('engine-cap-notice');
+    if (capNotice) {
+      var atCap = customCount >= C.MAX_CUSTOM_ENGINES;
+      capNotice.hidden = !atCap;
+      capNotice.textContent = atCap
+        ? 'The limit of ' + C.MAX_CUSTOM_ENGINES + ' custom search engines ' +
+          'is reached. Delete one before adding another.'
+        : '';
+    }
+    var info = S.storageInfo();
+    var storageInfo = $('storage-info');
+    if (storageInfo) {
+      storageInfo.textContent = info.persistent
+        ? 'Settings are saved in this browser.'
+        : 'Settings are kept in memory for this session only ' +
+          '(fallback format version ' + info.memoryVersion + ', ' +
+          info.memoryWrites + (info.memoryWrites === 1 ? ' write' : ' writes') +
+          ' so far) and will be lost when the tab closes.';
+    }
   }
 
   function scrollToHash() {

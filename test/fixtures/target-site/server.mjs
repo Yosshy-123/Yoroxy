@@ -49,6 +49,7 @@ const ROUTES = [
   { method: 'GET', path: '/inner', desc: 'Simple page loaded into a named in-page <iframe name="inner">' },
   { method: 'GET', path: '/search?q=', desc: 'Echoes the q= query param, for verifying search-engine substitution' },
   { method: 'POST', path: '/post', desc: 'Echoes the request method + raw body, for verifying real POST delivery' },
+  { method: 'GET', path: '/form-action', desc: 'POST form to /p3 whose submitter overrides the destination with formaction=/post (and a GET form with formmethod=post)' },
   { method: 'GET', path: '/icon.png', desc: 'A real 1x1 PNG, used as a <link rel=icon> target' },
   { method: 'GET', path: '/favicon.ico', desc: 'Same PNG, served at the default favicon path' },
   { method: 'GET', path: '/file.txt', desc: 'Content-Disposition: attachment, for verifying downloads bypass tab handling' },
@@ -105,6 +106,11 @@ const server = http.createServer((req, res) => {
     req.on('end', () => send(res, 200, page('Post result', `<h1>Post</h1><p id="body">${body}</p><p id="method">${req.method}</p>`)));
     return;
   }
+  if (p === '/form-action') return send(res, 200, page('Form action',
+    '<form id="fa" action="/p3" method="post" target="_blank"><input name="a" value="1">' +
+    '<button id="fa-btn" type="submit" formaction="/post">send</button></form>' +
+    '<form id="fm" action="/p3" method="get" target="_blank"><input name="b" value="2">' +
+    '<button id="fm-btn" type="submit" formaction="/post" formmethod="post">send</button></form>'));
   if (p === '/icon.png' || p === '/favicon.ico') return send(res, 200, RED_PNG, { 'content-type': 'image/png' });
   if (p === '/file.txt') return send(res, 200, 'hi', { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename=file.txt' });
   if (p === '/spa') return send(res, 200, page('SPA', "<h1>SPA</h1><button id=\"push\" onclick=\"history.pushState({}, '', '/spa/route2'); document.title='SPA route2'\">push</button>"));

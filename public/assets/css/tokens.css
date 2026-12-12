@@ -228,4 +228,10 @@ button {
   .discord-btn {
     border-color: ButtonText;
   }
+
+  .discord-btn:hover,
+  .discord-btn:active {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }

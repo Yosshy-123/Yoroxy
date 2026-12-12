@@ -28,21 +28,12 @@ import { activeFrame, withShellTest } from '../support/shell.mjs';
 const stableContext = (options = {}) => ({ ...options, reducedMotion: 'reduce', deviceScaleFactor: 1 });
 
 /*
- * Screenshots whose text area is large enough that glyph rasterisation
- * differences between hosts exceed the default 1% allowance. Each entry is
- * the measured cross-host difference for that screenshot plus a small
- * margin, scoped to that screenshot only: every other screenshot keeps the
- * default, and a layout shift moves far more pixels than these allowances.
+ * Every screenshot uses the default 1% diff allowance: the fonts are
+ * pinned to the bundled subsets (see support/visual.mjs), so glyph
+ * rendering does not vary by host and no screenshot needs a wider
+ * allowance.
  */
-const DIFF_ALLOWANCE = {
-  'settings-about-light': 0.026,
-  'settings-about-dark': 0.026,
-  'narrow-drawer-closed': 0.014,
-  'many-tabs-horizontal': 0.015,
-  'error-unsupported-scheme': 0.017,
-};
-const screenshot = (page, name) =>
-  assertScreenshotMatches(page, name, { maxDiffRatio: DIFF_ALLOWANCE[name] ?? 0.01 });
+const screenshot = (page, name) => assertScreenshotMatches(page, name);
 
 describe('visual regression', () => {
   it('V-01: New Tab, horizontal layout, light and dark', async () => {

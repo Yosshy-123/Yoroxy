@@ -150,8 +150,13 @@ describe('new-window: standalone fallback and internal races', () => {
         await typeAddress(page, fixtureBase + '/p2');
         await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading, { timeout: 20000 });
         const frame = await activeFrame(page);
-        assert.match(await frame.textContent('h1'), /couldn.t start/);
-        assert.match(await frame.textContent('#detail'), /service worker failed to start/i);
+        assert.equal(await frame.textContent('h1'), "Yoroxy couldn't start");
+        assert.equal(
+          await frame.textContent('#detail'),
+          'Something Yoroxy needs in order to open pages failed to start. ' +
+            'Reload the page and try again.'
+        );
+        assert.equal(await frame.locator('#reload').isVisible(), true, 'Reload must be offered');
       });
     });
   });

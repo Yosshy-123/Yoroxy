@@ -2,6 +2,7 @@
 reports/junit.xml
 reports/summary.json
 reports/coverage.ndjson
+reports/lcov.info
 reports/traceability-report.json
 reports/failures/
 reports/visual-diffs/

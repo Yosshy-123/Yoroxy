@@ -5,6 +5,7 @@
  *   internalPath()   descriptor          -> real path of an internal page
  *   fromLocation()   iframe location     -> { kind, url } for display
  *   proxyPath()      real URL + frame prefix -> proxied path
+ *   stripPassword()  URL -> the form that may be shown (no password)
  *   appOrigin()      this app's origin (correct inside about:blank too)
  *
  * Note: the shell may run inside an about:blank document. Such a
@@ -24,7 +25,18 @@
     error: '/internal/error.html'
   });
 
-  var UNSUPPORTED_SCHEME_RE = /^(javascript|data|file|ftp|blob|vbscript|view-source|chrome):/i;
+  /*
+   * Schemes that name something this shell cannot open: script and local
+   * schemes, other applications' handlers (mailto:, tel:, ...), socket
+   * and file-transfer schemes, and browser-internal pages. Input in one
+   * of these shapes is an error naming the scheme, never a search: a
+   * search for "mailto:someone@example.com" would send the address to
+   * the search engine, and "ws://host" is an address the user meant,
+   * not words they meant to search for. An unlisted word before a colon
+   * ("localhost:8080", "site:example.com") is not a scheme here and
+   * keeps its host / search reading below.
+   */
+  var UNSUPPORTED_SCHEME_RE = /^(javascript|data|file|ftp|ftps|blob|vbscript|view-source|chrome|chrome-extension|moz-extension|safari-extension|edge|brave|opera|vivaldi|arc|devtools|about|mailto|tel|sms|callto|skype|facetime|im|geo|magnet|bitcoin|urn|mid|cid|news|nntp|gopher|dict|dns|ipfs|ipns|webcal|ws|wss|ssh|git|svn|hg|irc|ircs|xmpp|sip|sips|ldap|ldaps|smb|afp|nfs|pop|imap|smtp|telnet|filesystem|intent):/i;
   /*
    * Host-like input: a dotted domain (internationalised labels and a trailing
    * dot included), an IPv4 address, a bracketed IPv6 address, or localhost
@@ -152,6 +164,20 @@
             return { kind: 'web', url: credUrl.href, via: 'host' };
           }
         } catch (err) { /* fall through to the error below */ }
+        return { kind: 'error', type: 'credentials' };
+      }
+
+      /*
+       * 7b. A credential-shaped first token followed by more text
+       * ("user:password@host some words", "https://user:password@host
+       * words"): the whole input is not an address that can be opened
+       * as typed, and searching for it would send the password to the
+       * search engine. It is the credentials error, like the
+       * single-token shape that cannot be opened. A phrase whose first
+       * token carries no password ("email: foo@example.com") is not
+       * this shape and stays a search.
+       */
+      if (/\s/.test(text) && looksLikeCredentials(text.split(/\s+/)[0])) {
         return { kind: 'error', type: 'credentials' };
       }
 
@@ -288,6 +314,26 @@
     return { kind: 'web', url: href };
   }
 
+  /*
+   * The form of a URL that may be shown: a password in the authority is
+   * removed (the user name stays, as in a browser's address bar), so a
+   * credential the user typed or a site redirected through is not
+   * displayed, copied out of the address bar, or kept in a view of the
+   * tab. The URL that is loaded and recorded in history keeps it.
+   * Anything that is not an http(s) URL with a password is returned as
+   * given.
+   */
+  function stripPassword(url) {
+    try {
+      var u = new URL(url);
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.password) return url;
+      u.password = '';
+      return u.href;
+    } catch (err) {
+      return url;
+    }
+  }
+
   function hostOf(url) {
     try {
       return new URL(url).hostname;
@@ -304,6 +350,7 @@
     proxyPath: proxyPath,
     decodeProxyPath: decodeProxyPath,
     fromLocation: fromLocation,
+    stripPassword: stripPassword,
     hostOf: hostOf
   };
 })(window);

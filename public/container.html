@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/container.css?v=d140846bcee2" />
+  <link rel="stylesheet" href="/assets/dist/container.css?v=05f3bec50a72" />
   <!-- The interface document, fetched while this page's own bundle loads
        instead of only once container.js sets the frame's src. Its script is
        inlined into the document by the server, so prefetching the document
@@ -14,7 +14,7 @@
        container CSP's default-src 'self' covers the prefetch. Its
        stylesheet is a separate hashed asset, prefetched alongside. -->
   <link rel="prefetch" href="/shell-ui.html" />
-  <link rel="prefetch" href="/assets/dist/shell-ui.css?v=b9fed3cf63a8" />
+  <link rel="prefetch" href="/assets/dist/shell-ui.css?v=b6cb13251856" />
 </head>
 <body>
   <!-- The tab pages (proxied sites, same origin). Placed by container.js over the hole the interface leaves. -->
@@ -25,9 +25,11 @@
        It has no src here on purpose: container.js loads it (/shell-ui.html) once it is listening, because
        the interface announces itself as soon as it starts and an announcement nobody hears is lost.
        The allow list denies every powerful feature explicitly: the injected shell document carries no
-       Permissions-Policy header for this frame to inherit, and the interface needs none of them. -->
-  <iframe id="ui" name="ui" class="ui-frame" title="Browser interface" sandbox="allow-scripts" allow="accelerometer 'none'; autoplay 'none'; bluetooth 'none'; browsing-topics 'none'; camera 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'; encrypted-media 'none'; fullscreen 'none'; geolocation 'none'; gyroscope 'none'; hid 'none'; idle-detection 'none'; interest-cohort 'none'; local-fonts 'none'; magnetometer 'none'; microphone 'none'; midi 'none'; payment 'none'; picture-in-picture 'none'; publickey-credentials-create 'none'; publickey-credentials-get 'none'; screen-wake-lock 'none'; serial 'none'; speaker-selection 'none'; storage-access 'none'; usb 'none'; window-management 'none'; xr-spatial-tracking 'none'"></iframe>
+       Permissions-Policy header for this frame to inherit, and the interface needs none of them.
+       The frame has no name: a named frame is a navigation target any page can aim at, and this
+       frame must only ever show the interface document container.js loads into it. -->
+  <iframe id="ui" class="ui-frame" title="Browser interface" sandbox="allow-scripts" allow="accelerometer 'none'; ambient-light-sensor 'none'; attribution-reporting 'none'; autoplay 'none'; bluetooth 'none'; browsing-topics 'none'; camera 'none'; clipboard-read 'none'; clipboard-write 'none'; compute-pressure 'none'; display-capture 'none'; encrypted-media 'none'; fullscreen 'none'; gamepad 'none'; geolocation 'none'; gyroscope 'none'; hid 'none'; identity-credentials-get 'none'; idle-detection 'none'; interest-cohort 'none'; join-ad-interest-group 'none'; keyboard-map 'none'; local-fonts 'none'; magnetometer 'none'; microphone 'none'; midi 'none'; otp-credentials 'none'; payment 'none'; picture-in-picture 'none'; publickey-credentials-create 'none'; publickey-credentials-get 'none'; run-ad-auction 'none'; screen-wake-lock 'none'; serial 'none'; shared-storage 'none'; shared-storage-select-url 'none'; speaker-selection 'none'; storage-access 'none'; usb 'none'; web-share 'none'; window-management 'none'; xr-spatial-tracking 'none'"></iframe>
 
-  <script src="/assets/dist/container.js?v=4462cd81774e"></script>
+  <script src="/assets/dist/container.js?v=0f4b78e9ba1c"></script>
 </body>
 </html>

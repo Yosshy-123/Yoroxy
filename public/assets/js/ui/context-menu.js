@@ -107,14 +107,22 @@
         if (!enabled.length) return;
         var at = enabled.indexOf(document.activeElement);
         var step = ev.shiftKey ? -1 : 1;
-        enabled[(at + step + enabled.length) % enabled.length].focus();
+        /* Focus outside the cycle enters at the end the direction
+         * implies: Shift+Tab lands on the last item. */
+        var next = at === -1
+          ? (ev.shiftKey ? enabled.length - 1 : 0)
+          : (at + step + enabled.length) % enabled.length;
+        enabled[next].focus();
         return;
       }
       if (!enabled.length) return;
       var i = enabled.indexOf(document.activeElement);
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
         ev.preventDefault();
-        i = ev.key === 'ArrowDown' ? (i + 1) % enabled.length : (i - 1 + enabled.length) % enabled.length;
+        i = i === -1
+          ? (ev.key === 'ArrowDown' ? 0 : enabled.length - 1)
+          : (ev.key === 'ArrowDown' ? (i + 1) % enabled.length
+            : (i - 1 + enabled.length) % enabled.length);
         enabled[i].focus();
       } else if (ev.key === 'Home') {
         ev.preventDefault();
