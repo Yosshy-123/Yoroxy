@@ -6,9 +6,13 @@
 // the previous stream's tasks. Requests are validated (type, port,
 // hostname) before anything is logged or resolved; UDP streams are
 // refused. Stream-count limits are enforced when the CONNECT arrives,
-// counting streams still connecting. Invalid packets are counted: a few
-// warnings, then the connection is dropped. A client that stops
-// answering pings is terminated.
+// counting streams still connecting, and aggregate per-client / global
+// stream budgets are acquired there and released on close. Every queue
+// on the connection shares one byte budget. Invalid packets are
+// counted: a few warnings, then the connection is dropped. A client
+// that stops answering pings is terminated, and a connection or stream
+// that moves no bytes for the idle timeout is closed - ping replies do
+// not count as activity.
 
 import * as logging from "../logging.js";
 import * as filter from "./filter.js";
@@ -47,8 +51,20 @@ export class ServerStream {
     this.hostname = hostname; // normalized, for the per-host limit
     this.socket = socket;
     this.send_buffer = new AsyncQueue();
+    this.send_buffer.on_bytes_change = (delta) => conn.adjust_queued_bytes(delta);
     this.packets_sent = 0;
     this.closed = false;
+    this.budget_acquired = false;
+    this.last_activity = performance.now();
+    // The upstream socket pauses when the whole connection is over its
+    // byte budget, not only when this stream's own queue is full.
+    this.socket.over_byte_budget = () => conn.over_byte_budget();
+    this.socket.on_queue_bytes = (delta) => conn.adjust_queued_bytes(delta);
+  }
+
+  touch() {
+    this.last_activity = performance.now();
+    this.conn.last_activity = this.last_activity;
   }
 
   async setup(addresses) {
@@ -71,6 +87,7 @@ export class ServerStream {
     while (true) {
       const data = await this.socket.recv();
       if (data == null) break;
+      this.touch();
       const packet = new WispPacket({
         type: DataPayload.type,
         stream_id: this.stream_id,
@@ -85,6 +102,7 @@ export class ServerStream {
     while (true) {
       const data = await this.send_buffer.get();
       if (data == null) break;
+      this.touch();
       await this.socket.send(data);
       this.packets_sent += 1;
       if (this.packets_sent % (options.send_buffer_size / 2) !== 0) continue;
@@ -95,14 +113,16 @@ export class ServerStream {
           buffer_remaining: Math.max(0, options.send_buffer_size - this.send_buffer.size),
         }),
       });
-      this.conn.ws.send(packet);
+      this.conn.ws.send(packet, { control: true });
     }
     await this.close();
   }
 
   close_buffers() {
     this.closed = true;
-    this.send_buffer.close();
+    // Discard, not close: nobody drains these queues after teardown,
+    // and their bytes must leave the connection's budget total now.
+    this.send_buffer.discard();
     this.socket.close();
   }
 
@@ -114,17 +134,19 @@ export class ServerStream {
     if (this.closed) return;
     if (
       this.send_buffer.bytes + data.byteLength > SEND_QUEUE_LIMIT_BYTES ||
-      this.send_buffer.size >= options.send_buffer_size * 2
+      this.send_buffer.size >= options.send_buffer_size * 2 ||
+      this.conn.over_byte_budget(data.byteLength)
     ) {
       this.close(close_reasons.ConnThrottled);
       return;
     }
+    this.touch();
     this.send_buffer.put(data);
   }
 }
 
 export class ServerConnection {
-  constructor(ws, { wisp_version, allowPrivateIps = false, allowLoopbackIps = false } = {}) {
+  constructor(ws, { wisp_version, allowPrivateIps = false, allowLoopbackIps = false, streamBudget = null } = {}) {
     this.ws = new AsyncWebSocket(ws);
     // Whether this connection may reach private / loopback destinations
     // is decided per connection by the gateway (the person on this
@@ -139,8 +161,37 @@ export class ServerConnection {
     this.conn_id = get_conn_id();
     this.invalid_packets = 0;
     this.ping_task = null;
-    this.last_pong = Date.now();
+    this.last_pong = performance.now();
+    // Last stream activity (create / data / close), for the idle
+    // timeout. Deliberately not updated by pongs.
+    this.last_activity = performance.now();
     this.cleaned_up = false;
+    // Aggregate stream budget from the gateway (per client and global).
+    // Null only when a connection is built without a gateway (tests of
+    // the vendored server alone); per-connection limits still apply.
+    this.stream_budget = streamBudget;
+    this.ws.over_byte_budget = (extra) => this.over_byte_budget(extra);
+    // Every byte this connection is holding - inbound frames not yet
+    // routed, per-stream queues in both directions, WebSocket sends
+    // not yet flushed - as a running total. Each queue and the send
+    // reservation report their signed changes, so the budget check is
+    // O(1) however many streams are open.
+    this.queued_bytes_total = 0;
+    const adjust = (delta) => this.adjust_queued_bytes(delta);
+    this.ws.data_queue.on_bytes_change = adjust;
+    this.ws.on_reserved_change = adjust;
+  }
+
+  adjust_queued_bytes(delta) {
+    this.queued_bytes_total += delta;
+  }
+
+  queued_bytes() {
+    return this.queued_bytes_total;
+  }
+
+  over_byte_budget(extra = 0) {
+    return this.queued_bytes_total + extra > options.connection_byte_budget;
   }
 
   async setup() {
@@ -149,7 +200,7 @@ export class ServerConnection {
       try {
         await this.setup_wisp_v2();
       } catch (error) {
-        logging.warn(`(${this.conn_id}) error during wisp v2 handshake: ${error.message}`);
+        logging.warn_limited("handshake", `(${this.conn_id}) error during wisp v2 handshake: ${error.message}`);
         await this.cleanup();
         throw error;
       }
@@ -159,16 +210,29 @@ export class ServerConnection {
       type: ContinuePayload.type,
       stream_id: 0,
       payload: new ContinuePayload({ buffer_remaining: options.send_buffer_size }),
-    }));
-    this.last_pong = Date.now();
+    }), { control: true });
+    this.last_pong = performance.now();
+    this.last_activity = performance.now();
     this.ws.on_pong(() => {
-      this.last_pong = Date.now();
+      this.last_pong = performance.now();
     });
     this.ping_task = setInterval(() => {
-      if (Date.now() - this.last_pong > PONG_DEADLINE_MS) {
-        logging.warn(`(${this.conn_id}) no pong within ${PONG_DEADLINE_MS}ms, terminating`);
+      const now = performance.now();
+      if (now - this.last_pong > PONG_DEADLINE_MS) {
+        logging.warn_limited("pong-deadline", `(${this.conn_id}) no pong within ${PONG_DEADLINE_MS}ms, terminating`);
         this.ws.terminate();
         return;
+      }
+      // Idle deadlines, judged on stream activity only.
+      if (this.streams.size === 0 && now - this.last_activity > options.idle_timeout_ms) {
+        logging.warn_limited("idle-connection", `(${this.conn_id}) idle connection closed`);
+        this.ws.terminate();
+        return;
+      }
+      for (const stream of [...this.streams.values()]) {
+        if (now - stream.last_activity > options.idle_timeout_ms) {
+          stream.close(close_reasons.TransferTimeout);
+        }
       }
       this.ws.ping();
     }, PING_INTERVAL_MS);
@@ -183,7 +247,7 @@ export class ServerConnection {
       type: InfoPayload.type,
       stream_id: 0,
       payload: new InfoPayload({ major_ver: this.wisp_version, minor_ver: 0, extensions: null }),
-    }));
+    }), { control: true });
     let timer = null;
     let data;
     try {
@@ -202,7 +266,12 @@ export class ServerConnection {
     }
     if (data == null) throw new HandshakeError("ws closed before handshake complete");
     if (typeof data === "string") throw new HandshakeError("unexpected ws text frame");
-    const packet = WispPacket.parse_all(new WispBuffer(new Uint8Array(data)));
+    let packet;
+    try {
+      packet = WispPacket.parse_all(new WispBuffer(new Uint8Array(data)));
+    } catch (error) {
+      throw new HandshakeError(`malformed handshake packet: ${error.message}`);
+    }
     if (packet.type !== InfoPayload.type) {
       throw new HandshakeError(`unexpected packet of type ${packet.type}`);
     }
@@ -213,10 +282,10 @@ export class ServerConnection {
   note_invalid(message) {
     this.invalid_packets += 1;
     if (this.invalid_packets <= INVALID_WARN_LIMIT) {
-      logging.warn(`(${this.conn_id}) ${message}`);
+      logging.warn_limited("invalid-packet", `(${this.conn_id}) ${message}`);
     }
     if (this.invalid_packets >= INVALID_CLOSE_LIMIT) {
-      logging.warn(`(${this.conn_id}) too many invalid packets, closing`);
+      logging.warn_limited("invalid-packet", `(${this.conn_id}) too many invalid packets, closing`);
       this.ws.terminate();
       return false;
     }
@@ -230,23 +299,31 @@ export class ServerConnection {
       this.send_close_packet(stream_id, limit_reason);
       return;
     }
+    if (this.stream_budget && !this.stream_budget.tryAcquire()) {
+      this.send_close_packet(stream_id, close_reasons.ConnThrottled);
+      return;
+    }
     const socket = new NodeTCPSocket(normalized, port);
     const stream = new ServerStream(this, stream_id, normalized, socket);
+    stream.budget_acquired = Boolean(this.stream_budget);
     this.streams.set(stream_id, stream);
+    this.last_activity = performance.now();
     (async () => {
       try {
         const addresses = await lookup_ip(normalized);
         if (this.streams.get(stream_id) !== stream) return; // closed during lookup
         const allowed = filter.allowed_addresses(this, addresses);
         if (allowed.length === 0) {
-          logging.warn(`(${this.conn_id}) refusing to create a stream to ${normalized}:${port}`);
+          // No destination in the log: it is the visitor's browsing
+          // history, and warnings are kept.
+          logging.warn_limited("stream-refused", `(${this.conn_id}) refusing to create a stream (destination blocked)`);
           await stream.close(close_reasons.HostBlocked);
           return;
         }
         await stream.setup(allowed);
       } catch (error) {
         if (this.streams.get(stream_id) !== stream) return;
-        logging.warn(`(${this.conn_id}) creating a stream to ${normalized}:${port} failed - ${error.message}`);
+        logging.warn_limited("stream-failed", `(${this.conn_id}) creating a stream failed - ${error.code || error.name}`);
         await stream.close(close_reasons.NetworkError);
       }
     })();
@@ -256,6 +333,11 @@ export class ServerConnection {
   // can close (and announce) itself, so tasks of a replaced stream are
   // no-ops.
   async close_stream(stream, reason = null, send_packet = true) {
+    if (stream.budget_acquired) {
+      stream.budget_acquired = false;
+      this.stream_budget?.release();
+    }
+    this.last_activity = performance.now();
     if (this.streams.get(stream.stream_id) !== stream) {
       stream.close_buffers();
       return;
@@ -299,7 +381,11 @@ export class ServerConnection {
     } else if (packet.type === ContinuePayload.type) {
       this.note_invalid("client sent a CONTINUE packet, this should never be possible");
     } else if (packet.type === ClosePayload.type) {
-      if (stream) stream.close(packet.payload.reason, false);
+      if (!stream) {
+        this.note_invalid("received a CLOSE packet for a stream which doesn't exist");
+        return;
+      }
+      stream.close(packet.payload.reason, false);
     } else {
       this.note_invalid(`received packet of unexpected type ${packet.type}`);
     }
@@ -310,7 +396,7 @@ export class ServerConnection {
       type: ClosePayload.type,
       stream_id,
       payload: new ClosePayload({ reason: reason || close_reasons.Unknown }),
-    }));
+    }), { control: true });
   }
 
   async run() {

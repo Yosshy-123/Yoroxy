@@ -10,7 +10,11 @@
  *
  * Pure logic: no DOM, no timers.
  *
- * An entry is { url, doc, key }; two entries with the same URL stay distinct:
+ * An entry is { url, doc, key, hash }; two entries with the same URL stay
+ * distinct. `url` is capped at MAX_URL_LENGTH characters: a longer URL is
+ * stored truncated, with `hash` identifying the full URL, so two URLs that
+ * differ only past the cap stay distinct entries and a truncated entry is
+ * never mistaken for the full one.
  *   doc  the document it belongs to. Entries made by pushState / hash links
  *        share their document's number, so a step between two entries of the
  *        same number is a same-document step (no page load needed)
@@ -38,7 +42,9 @@
  *      differ after redirects);
  *    - 'replace' rewrites the current entry (history.replaceState,
  *      location.replace, redirects the browser reports as replacements);
- *    - 'reload' and the same URL again change nothing but the bookkeeping;
+ *    - 'reload', and the same URL loaded again, change nothing but the
+ *      bookkeeping; a same-document 'push' of the same URL (pushState) is a
+ *      new entry, as it is in the browser;
  *    - 'traverse' without a pending traversal is a move made by someone else
  *      (the browser's own Back button, ...): the index moves to the entry that
  *      matches (key, else the nearest one with that URL) instead of a new
@@ -55,36 +61,82 @@
 
   var NONE = -1;
   var MAX_ENTRIES = 200;
+  /* The longest URL an entry stores; matches the bridge URL cap
+   * (config MAX_BRIDGE_URL), which this module cannot read: it is also
+   * loaded on its own. */
+  var MAX_URL_LENGTH = 8192;
+  var MAX_KEY_LENGTH = 256;
 
-  /* snapshot (optional): { urls: [string], index } to start from (a duplicated tab) */
+  /* 32-bit FNV-1a of a string, as a number. Shared with tab-sync-poller.js
+   * (loaded after this file), which keys long hrefs the same way. */
+  function hash32(text) {
+    var hash = 0x811c9dc5;
+    for (var i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash;
+  }
+
+  /* Length + FNV-1a of a full URL, for entries whose URL was truncated. */
+  function hashUrl(url) {
+    return url.length.toString(36) + '-' + hash32(url).toString(36);
+  }
+
+  /* { url, hash }: the stored form of `url` (truncated past the cap). */
+  function storedUrl(url) {
+    if (url.length <= MAX_URL_LENGTH) return { url: url, hash: null };
+    var end = MAX_URL_LENGTH;
+    var last = url.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1; // do not split a surrogate pair
+    return { url: url.slice(0, end), hash: hashUrl(url) };
+  }
+
+  function sameStored(entry, stored) {
+    return entry.url === stored.url && entry.hash === stored.hash;
+  }
+
+  function storedKey(key) {
+    return typeof key === 'string' && key && key.length <= MAX_KEY_LENGTH ? key : null;
+  }
+
+  /* snapshot (optional): { urls, index, docs?, hashes? } to start from
+   * (a duplicated tab). `index` is the effective position: a traversal in
+   * flight in the source starts the copy at its target. */
   function create(snapshot) {
     var entries = [];
     var index = NONE;
     var target = NONE;
     var docSeq = 0;
 
-    function makeEntry(url, doc, key) {
-      return { url: url, doc: doc, key: key || null };
+    function makeEntry(stored, doc, key) {
+      return { url: stored.url, doc: doc, key: key || null, hash: stored.hash || null };
     }
 
     if (snapshot && Array.isArray(snapshot.urls) && snapshot.urls.length) {
       var urls = snapshot.urls.slice(-MAX_ENTRIES);
       var dropped = snapshot.urls.length - urls.length;
-      urls.forEach(function (u) { entries.push(makeEntry(u, ++docSeq, null)); });
-      index = Math.max(0, Math.min(snapshot.index - dropped, entries.length - 1));
+      urls.forEach(function (u, i) {
+        var stored = storedUrl(String(u == null ? '' : u));
+        var hash = snapshot.hashes && snapshot.hashes[dropped + i];
+        if (typeof hash === 'string' && hash.length <= 32) stored.hash = hash;
+        var doc = snapshot.docs && snapshot.docs[dropped + i];
+        doc = typeof doc === 'number' && isFinite(doc) && doc > 0 ? Math.floor(doc) : ++docSeq;
+        if (doc > docSeq) docSeq = doc;
+        entries.push(makeEntry(stored, doc, null));
+      });
+      var at = typeof snapshot.index === 'number' && isFinite(snapshot.index) ? Math.floor(snapshot.index) - dropped : entries.length - 1;
+      index = Math.max(0, Math.min(at, entries.length - 1));
     }
 
-    /* Drops the oldest entries past the cap, keeping index / target aligned.
-     * The committed entry is never dropped: trimming stops at it. */
+    /* Drops the oldest entries past the cap. Only push() trims, with the
+     * committed entry last and no traversal pending, so dropping from the
+     * front never touches the committed entry. */
     function trim() {
-      var excess = entries.length - MAX_ENTRIES;
-      if (excess <= 0) return;
-      var keepFrom = index === NONE ? entries.length : index;
-      var drop = Math.min(excess, keepFrom);
+      var drop = Math.min(entries.length - MAX_ENTRIES, index);
       if (drop <= 0) return;
       entries.splice(0, drop);
       index -= drop;
-      if (target !== NONE) target = Math.max(0, target - drop);
     }
 
     function effective() {
@@ -92,66 +144,82 @@
     }
 
     /* The index of the entry a move made by someone else landed on. */
-    function findLanding(url, key) {
+    function findLanding(stored, key) {
       var i;
       if (key) {
         for (i = 0; i < entries.length; i++) if (entries[i].key === key) return i;
       }
       for (var d = 1; d < entries.length; d++) {
-        if (index - d >= 0 && entries[index - d].url === url) return index - d;
-        if (index + d < entries.length && entries[index + d].url === url) return index + d;
+        if (index - d >= 0 && sameStored(entries[index - d], stored)) return index - d;
+        if (index + d < entries.length && sameStored(entries[index + d], stored)) return index + d;
       }
       return NONE;
     }
 
-    function push(url, sameDocument, key) {
+    function push(stored, sameDocument, key) {
       var doc = sameDocument && index !== NONE ? entries[index].doc : ++docSeq;
       entries.splice(index + 1);
-      entries.push(makeEntry(url, doc, key));
+      entries.push(makeEntry(stored, doc, key));
       index = entries.length - 1;
       trim();
     }
 
-    function refreshEntry(entry, url, sameDocument, key) {
-      entry.url = url;
+    function refreshEntry(entry, stored, sameDocument, key) {
+      entry.url = stored.url;
+      entry.hash = stored.hash;
       if (key) entry.key = key;
       if (!sameDocument) entry.doc = ++docSeq;
     }
 
     function observe(url, opts) {
-      if (!url) return;
+      if (typeof url !== 'string' || !url) return;
       opts = opts || {};
       var type = opts.type || 'push';
       var sameDocument = !!opts.sameDocument;
-      var key = opts.key || null;
+      var key = storedKey(opts.key);
+      var stored = storedUrl(url);
 
       if (target !== NONE) {
         index = target;
         target = NONE;
-        refreshEntry(entries[index], url, sameDocument, key);
+        refreshEntry(entries[index], stored, sameDocument, key);
         return;
       }
       if (index === NONE) {
-        push(url, false, key);
+        push(stored, false, key);
         return;
       }
       if (type === 'replace') {
-        refreshEntry(entries[index], url, sameDocument, key);
+        refreshEntry(entries[index], stored, sameDocument, key);
         return;
       }
       if (type === 'traverse') {
-        var landing = findLanding(url, key);
+        var landing = findLanding(stored, key);
         if (landing !== NONE) {
           index = landing;
-          refreshEntry(entries[index], url, sameDocument, key);
+          refreshEntry(entries[index], stored, sameDocument, key);
           return;
         }
       }
-      if (type === 'reload' || entries[index].url === url) {
-        refreshEntry(entries[index], entries[index].url === url ? url : entries[index].url, sameDocument, key);
+      if (sameStored(entries[index], stored)) {
+        /* The URL already current. A same-document push (pushState) still
+         * makes a new entry in the browser, even for the same URL, so it
+         * makes one here; a load of the same URL, a reload and a traverse
+         * that landed here only refresh the entry. */
+        if (type === 'push' && sameDocument) {
+          push(stored, true, key);
+        } else {
+          refreshEntry(entries[index], stored, sameDocument, key);
+        }
         return;
       }
-      push(url, sameDocument, key);
+      if (type === 'reload') {
+        /* A reload that ended on another URL (a redirect): the entry keeps
+         * its URL; only the bookkeeping moves. */
+        refreshEntry(entries[index], { url: entries[index].url, hash: entries[index].hash }, sameDocument, key);
+        return;
+      }
+      push(stored, sameDocument, key);
     }
 
     /*
@@ -163,7 +231,8 @@
      * document that is showing now.
      */
     function beginTraversal(delta) {
-      if (index === NONE) return null;
+      if (index === NONE || typeof delta !== 'number' || !isFinite(delta) ||
+          Math.floor(delta) !== delta || delta === 0) return null;
       var inFlight = target !== NONE;
       var t = effective() + delta;
       if (t < 0 || t >= entries.length) return null;
@@ -181,20 +250,36 @@
       target = NONE;
     }
 
+    /* Puts a cancelled traversal back in flight at `at`, so a load that
+     * arrives after the step was given up on still settles on its entry.
+     * Returns false when there is no such entry or a step is in flight. */
+    function resumeTraversal(at) {
+      if (target !== NONE || typeof at !== 'number' || Math.floor(at) !== at || at < 0 || at >= entries.length) return false;
+      target = at;
+      return true;
+    }
+
     return {
       observe: observe,
       beginTraversal: beginTraversal,
       cancelTraversal: cancelTraversal,
+      resumeTraversal: resumeTraversal,
       pendingIndex: function () { return target; },
+      currentUrl: function () { return index === NONE ? null : entries[index].url; },
       pendingUrl: function () { return target === NONE ? null : entries[target].url; },
       canGoBack: function () { return effective() > 0; },
       canGoForward: function () { var e = effective(); return e !== NONE && e < entries.length - 1; },
       /* plain data, for tests and for duplicating a tab */
       snapshot: function () {
-        return { urls: entries.map(function (e) { return e.url; }), index: index };
+        return {
+          urls: entries.map(function (e) { return e.url; }),
+          docs: entries.map(function (e) { return e.doc; }),
+          hashes: entries.map(function (e) { return e.hash; }),
+          index: effective()
+        };
       }
     };
   }
 
-  Y.tabHistory = { create: create };
+  Y.tabHistory = { create: create, hash32: hash32 };
 })(window);

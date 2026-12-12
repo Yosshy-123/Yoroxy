@@ -9,7 +9,9 @@
  *   (or a plain real URL string, or 'about:blank').
  *
  * Events: 'tabs' (list changed), 'active' (active tab changed),
- *         'update' (tab fields changed), 'limit' (MAX_TABS reached).
+ *         'update' (tab fields changed), 'limit' (MAX_TABS reached),
+ *         'focusAddress' (the last tab closed and its replacement is a New
+ *         Tab page: focus belongs in the address bar).
  */
 (function (global) {
   'use strict';
@@ -33,6 +35,7 @@
     var seq = 0;
     var navSeq = 0;
     var handlers = {};
+    var traversal = null; // created below, once its dependencies exist
 
     /* ---------------------------------------------------------- events */
     function on(type, fn) {
@@ -46,7 +49,7 @@
 
     /* ------------------------------------------------------------- proxy */
     /* Registration only: building the controller (and loading its transport)
-     * waits for the first web navigation. */
+     * is left to the caller's prewarm or the first web navigation. */
     function ensureSW() {
       var register = opts.scramjet.registerSW || opts.scramjet.ensure;
       return register.call(opts.scramjet);
@@ -78,6 +81,7 @@
       var iframe = iframePool.pop() || document.createElement('iframe');
       iframe.className = 'tab-frame';
       iframe.name = 'yoroxy-' + id;
+      /* Named after the page once it is known (tab-sync-poller.js). */
       iframe.title = 'Tab content';
       /* Deliberately not sandboxed: same-origin access is required. */
       iframe.setAttribute('allow', 'fullscreen; autoplay; clipboard-write; picture-in-picture');
@@ -105,8 +109,53 @@
       if (iframePool.length < C.MAX_TABS) iframePool.push(iframe);
     }
 
-    /* The descriptor a new tab may start from, re-checked at this boundary:
-     * only known internal pages, blank, error pages and http(s) URLs. */
+    /*
+     * The descriptor a tab may navigate to, re-checked and normalised at
+     * this boundary: only known internal pages, blank, known error pages
+     * and http(s) URLs. The result is always a fresh object carrying only
+     * the fields of its kind, with strings capped and shapes checked, so
+     * nothing a caller attached to the descriptor (an internal page's
+     * "search" that is really a path, an error's oversized name) reaches
+     * the frame. Normalising an already normalised descriptor returns an
+     * equal one.
+     */
+    var MAX_ERROR_NAME_CHARS = 512;
+    var ERROR_TYPES = { 'not-found': true, 'unsupported-scheme': true, 'credentials': true, 'sw-failed': true };
+    var WEB_VIA = { url: true, host: true, search: true };
+
+    /* An internal page's search ("?...") or hash ("#...") suffix, or ''.
+     * Anything else is dropped: the suffix is appended to the page's path,
+     * so it must not be able to become part of the path itself. */
+    function internalSuffix(value, prefix) {
+      if (typeof value !== 'string' || value.length > C.MAX_BRIDGE_URL ||
+          value.charAt(0) !== prefix || /\s/.test(value)) return '';
+      for (var i = 0; i < value.length; i++) {
+        var code = value.charCodeAt(i);
+        if (code < 0x20 || code === 0x7f) return '';
+      }
+      if (prefix === '?' && value.indexOf('#') !== -1) return '';
+      return value;
+    }
+
+    function validateError(target) {
+      var type = Object.prototype.hasOwnProperty.call(ERROR_TYPES, target.type)
+        ? target.type : 'not-found';
+      var desc = { kind: 'error', type: type };
+      if (type === 'not-found') {
+        desc.name = typeof target.name === 'string'
+          ? Y.text.truncate(target.name, MAX_ERROR_NAME_CHARS) : '';
+      } else if (type === 'unsupported-scheme') {
+        var scheme = typeof target.scheme === 'string' ? target.scheme.toLowerCase() : '';
+        desc.scheme = /^[a-z][a-z0-9+.-]{0,63}$/.test(scheme) ? scheme : '';
+      } else if (typeof target.url === 'string' && target.url.length <= C.MAX_BRIDGE_URL) {
+        try {
+          var url = new URL(target.url);
+          if (url.protocol === 'http:' || url.protocol === 'https:') desc.url = url.href;
+        } catch (err) { /* no retry address */ }
+      }
+      return desc;
+    }
+
     function validateTarget(target) {
       if (typeof target === 'string') {
         if (target === 'about:blank') return { kind: 'blank' };
@@ -114,18 +163,29 @@
       }
       if (!target || typeof target !== 'object') return { kind: 'internal', name: 'newtab' };
       if (target.kind === 'internal') {
-        return Model.INTERNAL_TITLES[target.name]
-          ? target
-          : { kind: 'error', type: 'not-found', name: String(target.name || '') };
+        if (!Object.prototype.hasOwnProperty.call(Model.INTERNAL_TITLES, target.name)) {
+          return validateError({ type: 'not-found', name: String(target.name || '') });
+        }
+        var desc = { kind: 'internal', name: target.name };
+        var search = internalSuffix(target.search, '?');
+        var hash = internalSuffix(target.hash, '#');
+        if (search) desc.search = search;
+        if (hash) desc.hash = hash;
+        return desc;
       }
-      if (target.kind === 'blank' || target.kind === 'error') return target;
+      if (target.kind === 'blank') return { kind: 'blank' };
+      if (target.kind === 'error') return validateError(target);
       if (target.kind === 'web') {
         try {
           var url = new URL(target.url);
           if (url.protocol === 'http:' || url.protocol === 'https:') {
-            return { kind: 'web', url: url.href, via: target.via || 'url' };
+            var via = Object.prototype.hasOwnProperty.call(WEB_VIA, target.via) ? target.via : 'url';
+            return { kind: 'web', url: url.href, via: via };
           }
-          return { kind: 'error', type: 'unsupported-scheme', scheme: url.protocol.replace(':', '') };
+          return validateError({
+            type: 'unsupported-scheme',
+            scheme: url.protocol.replace(':', '')
+          });
         } catch (err) {
           return { kind: 'error', type: 'not-found', name: '' };
         }
@@ -133,8 +193,10 @@
       return { kind: 'internal', name: 'newtab' };
     }
     /*
-     * o: { target, active = true, openerId, origin = 'user', name, index, history }
-     *   history: a tab history snapshot to start from (duplicate)
+     * o: { target, active = true, openerId, origin = 'user', name, index,
+     *      history, favicon, faviconSource, title }
+     *   history: a tab history snapshot to start from (duplicate); favicon
+     *   and title are what the duplicate shows until its page loads
      * Returns the tab, or null when MAX_TABS is reached.
      */
     function createTab(o) {
@@ -155,11 +217,31 @@
 
       emit('tabs');
       navigate(tab, validateTarget(o.target || { kind: 'internal', name: 'newtab' }));
+      if (tab.pendingKind === 'web') {
+        if (typeof o.favicon === 'string' && /^data:image\//i.test(o.favicon) &&
+            o.favicon.length <= C.MAX_FAVICON_DATA_URL) {
+          tab.favicon = o.favicon;
+          tab.faviconSource = typeof o.faviconSource === 'string' &&
+            o.faviconSource.length <= C.MAX_BRIDGE_URL ? o.faviconSource : null;
+        }
+        if (typeof o.title === 'string' && o.title) {
+          tab.title = Y.text.truncate(o.title, C.MAX_TAB_TITLE);
+          tab.iframe.title = tab.title;
+          if (tab.pending) tab.pendingTitle = tab.title;
+        }
+      }
       if (o.active !== false) activate(id);
       return tab;
     }
 
     /* -------------------------------------------------------- navigating */
+    /* How long one async web navigation may hold the tab's chain. Resolving
+     * the controller host is normally quick; past this the slot is released
+     * and the navigation fails, so a stuck host cannot stop every later
+     * navigation of the tab (or keep a closed tab's iframe out of the pool)
+     * for good. */
+    var WEB_NAV_TIMEOUT_MS = 15000;
+
     var navCtx = {
       nextToken: function () { return ++navSeq; },
       /* Web navigations resolve the controller host asynchronously. They run
@@ -168,20 +250,57 @@
       navigateWeb: function (tab, url, token) {
         var run = function () {
           if (tab.closed || tab.navToken !== token) return null;
-          return opts.scramjet.navigate(tab, url);
+          return new Promise(function (resolve, reject) {
+            var timer = setTimeout(function () {
+              reject(new Error('proxy navigation timed out'));
+            }, WEB_NAV_TIMEOUT_MS);
+            var started;
+            try {
+              started = opts.scramjet.navigate(tab, url, function () {
+                return !tab.closed && tab.navToken === token;
+              });
+            } catch (err) {
+              clearTimeout(timer);
+              reject(err);
+              return;
+            }
+            Promise.resolve(started).then(function (value) {
+              clearTimeout(timer);
+              resolve(value);
+            }, function (err) {
+              clearTimeout(timer);
+              reject(err);
+            });
+          });
         };
         var chain = (tab.webNavChain || Promise.resolve()).then(run, run);
         tab.webNavChain = chain.then(function () {}, function () {});
         return chain;
       },
-      refresh: function (tab) { return Poller.refresh(tab); },
+      refresh: function (tab) { return Poller.refresh(tab, registry.rename); },
+      /* A fragment step fires no load event, so it is recorded here. An
+       * unchanged fragment records nothing unless a traversal is waiting to
+       * settle on it. The step is remembered briefly so the navigation
+       * event / poll reporting it does not record it again. */
+      recordSameDocument: function (tab, changed) {
+        if (!changed && tab.history.pendingIndex() === -1) return;
+        Poller.recordNavigation(tab, 'push', 'note');
+        try {
+          var href = tab.iframe.contentWindow.location.href;
+          tab.fragmentRecorded = { url: Poller.displayUrl(href), at: Date.now() };
+        } catch (err) { /* ignore */ }
+      },
       emit: emit
     };
 
     function navigate(tab, target) {
+      if (!tab || tab.closed) return;
+      /* No target, or a descriptor that resolved to nothing, navigates
+       * nowhere; anything else is normalised at this boundary. */
+      if (!target || target.kind === 'none') return;
       tab.replaceNext = false;
-      tab.history.cancelTraversal();
-      Nav.navigate(tab, target, navCtx);
+      if (traversal) traversal.cancel(tab);
+      Nav.navigate(tab, validateTarget(target), navCtx);
     }
 
     function onFaviconChange(tab) {
@@ -212,11 +331,17 @@
        * browser cannot tell. */
       var replaceAsked = tab.replaceNext;
       tab.replaceNext = false;
+      var late = startedByShell ? null : tab.lateLoad;
+      tab.lateLoad = null;
+      tab.fragmentRecorded = null;
 
       tab.awaiting = false;
       tab.wantBlank = false;
       tab.loading = false;
       tab.pending = null;
+      tab.pendingKind = null;
+      tab.pendingTitle = null;
+      tab.pendingInternal = null;
 
       var doc = null;
       try { doc = win ? win.document : null; } catch (err) { /* ignore */ }
@@ -235,8 +360,32 @@
         watchNavigation(tab, win);
       }
 
-      Poller.recordNavigation(tab, startedByShell ? 'push' : (replaceAsked ? 'replace' : undefined), 'load');
-      Poller.refresh(tab);
+      var recordType = startedByShell ? 'push' : (replaceAsked ? 'replace' : undefined);
+      var displayUrl = Poller.displayUrl(href);
+      if (!startedByShell && tab.history.pendingIndex() !== -1 &&
+          displayUrl !== tab.history.pendingUrl()) {
+        /* The page started this load itself while a same-document Back /
+         * Forward step was still waiting to settle (the shell had not
+         * loaded anything for the step yet). The step is abandoned and the
+         * load is the new entry it is, not the step's outcome. A load of
+         * the step's own URL is left to settle the step. */
+        if (traversal) traversal.cancel(tab);
+        recordType = 'push';
+      } else if (late && late.url && !replaceAsked) {
+        /* The load of a navigation that already timed out (see the poller):
+         * it is still that navigation, so it pushes a new entry - or, when
+         * it lands on the traversal target it was heading for, settles on
+         * that entry, forward entries intact. */
+        if (displayUrl === late.url && late.targetIndex !== -1 &&
+            tab.history.resumeTraversal(late.targetIndex)) {
+          recordType = undefined;
+        } else {
+          recordType = 'push';
+        }
+      }
+      Poller.recordNavigation(tab, recordType, 'load');
+      if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
+      Poller.refresh(tab, registry.rename);
       Favicon.updateFaviconWithRetry(tab, onFaviconChange);
       emit('update', tab);
     }
@@ -253,39 +402,55 @@
       nav.addEventListener('currententrychange', function (event) {
         if (tab.closed) return;
         Poller.recordNavigation(tab, event.navigationType, 'event');
-        if (Poller.refresh(tab)) emit('update', tab);
+        if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
+        if (Poller.refresh(tab, registry.rename)) emit('update', tab);
       });
     }
 
     var pollerTimer = Poller.startSyncPoller(
       function () { return tabs; },
       function () { return activeId; },
-      function (tab) { emit('update', tab); }
+      function (tab) { emit('update', tab); },
+      registry.rename
     );
 
     /* --------------------------------------------------------- operations */
     function activate(id) {
       var tab = find(id);
       if (!tab) return;
+      var previous = find(activeId);
       activeId = id;
-      tabs.forEach(function (t) {
-        t.iframe.classList.toggle('is-active', t.id === id);
-      });
-      Poller.refresh(tab);
+      if (previous && previous !== tab) previous.iframe.classList.remove('is-active');
+      tab.iframe.classList.add('is-active');
+      Poller.refresh(tab, registry.rename);
       emit('active', tab);
     }
 
-    function close(id) {
+    function focusTab(tab) {
+      if (!tab || tab.closed) return;
+      if (tab.internalName === 'newtab' || tab.pendingInternal === 'newtab') {
+        emit('focusAddress');
+        return;
+      }
+      try { tab.iframe.focus(); } catch (err) { /* ignore */ }
+    }
+
+    /* focusOpts.focus === false: the caller moves focus itself (closeOthers). */
+    function close(id, focusOpts) {
       var tab = find(id);
       if (!tab) return;
       var wasActive = tab.id === activeId;
       var i = registry.remove(id);
       tab.closed = true;
       tab.navToken = ++navSeq; // invalidate any queued web navigation
-      clearNativeTraverse(tab);
+      tab.lateLoad = null;
+      tab.fragmentRecorded = null;
+      if (traversal) traversal.cancel(tab);
+      Favicon.cancelFavicon(tab);
       if (tab.webNavChain) {
         /* An in-flight navigation may still load into the element; pool it
-         * only once that has settled (releaseIframe resets it). */
+         * only once that has settled (releaseIframe resets it). The chain
+         * is time-bounded, so this cannot wait for good. */
         var iframe = tab.iframe;
         if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
         iframe.__yoroxyTab = null;
@@ -297,10 +462,17 @@
       if (tabs.length === 0) {
         activeId = null;
         createTab({ target: { kind: 'internal', name: 'newtab' }, active: true, origin: 'user' });
+        emit('focusAddress');
         return;
       }
       emit('tabs');
-      if (wasActive) activate(tabs[Math.min(i, tabs.length - 1)].id);
+      if (wasActive) {
+        /* Focus was in the closed tab's frame; hand it to the tab that
+         * takes its place instead of dropping it on the shell document. */
+        var next = tabs[Math.min(i, tabs.length - 1)];
+        activate(next.id);
+        if (!focusOpts || focusOpts.focus !== false) focusTab(next);
+      }
     }
 
     function move(id, toIndex) {
@@ -310,14 +482,35 @@
     function duplicate(id) {
       var src = find(id);
       if (!src) return null;
-      var desc = Y.tabTraversal.describeUrl(src.url);
+      /* While a step is in flight the copy starts at its target, matching
+       * the snapshot's effective position. */
+      var desc = Y.tabTraversal.describeUrl(src.history.pendingUrl() || src.url);
       if (desc.kind === 'none') desc = { kind: 'internal', name: 'newtab' };
-      return createTab({ target: desc, active: true, origin: 'user', index: indexOf(id) + 1, history: src.history.snapshot() });
+      /* The copy starts from the source's history (at its effective
+       * position, document groupings intact) and shows its title and icon
+       * until the page loads. */
+      return createTab({
+        target: desc,
+        active: true,
+        origin: 'user',
+        index: indexOf(id) + 1,
+        history: src.history.snapshot(),
+        favicon: src.favicon,
+        faviconSource: src.faviconSource,
+        title: src.title
+      });
     }
 
     function closeOthers(id) {
-      tabs.slice().forEach(function (t) { if (t.id !== id) close(t.id); });
-      if (find(id)) activate(id);
+      /* Without this check an unknown id would close every tab. */
+      if (!find(id)) return;
+      var wasActiveId = activeId;
+      tabs.slice().forEach(function (t) { if (t.id !== id) close(t.id, { focus: false }); });
+      var tab = find(id);
+      if (tab) {
+        activate(id);
+        if (wasActiveId !== id) focusTab(tab);
+      }
     }
 
     function closeAfter(id) {
@@ -327,8 +520,15 @@
     }
 
     function reload(tab) {
+      if (!tab || tab.closed) return;
       var win = frameWindow(tab);
       if (!win) return;
+      if (traversal) traversal.cancel(tab); // reloading supersedes a waiting step
+      /* A web navigation still resolving the controller host must not
+       * load over the reload: advancing the token invalidates it. */
+      tab.navToken = ++navSeq;
+      tab.lateLoad = null;
+      tab.fragmentRecorded = null;
       tab.loading = true;
       tab.loadStarted = Date.now();
       try {
@@ -338,13 +538,25 @@
     }
 
     function stop(tab) {
+      if (!tab || tab.closed) return;
       var win = frameWindow(tab);
       try { if (win) win.stop(); } catch (err) { /* ignore */ }
+      /* A web navigation still resolving the controller host must not load
+       * after Stop: advancing the token makes the queued run a no-op and
+       * its completion stale. */
+      tab.navToken = ++navSeq;
       tab.loading = false;
       tab.pending = null;
+      tab.pendingKind = null;
+      tab.pendingTitle = null;
+      tab.pendingInternal = null;
       tab.awaiting = false;
-      tab.history.cancelTraversal();
-      Poller.refresh(tab);
+      tab.wantBlank = false;
+      tab.replaceNext = false;
+      tab.lateLoad = null;
+      tab.fragmentRecorded = null;
+      if (traversal) traversal.cancel(tab);
+      Poller.refresh(tab, registry.rename);
       emit('update', tab);
     }
 
@@ -377,16 +589,16 @@
       }
     }
 
-    var traversal = Y.tabTraversal.create({
+    traversal = Y.tabTraversal.create({
       navigate: function (tab, desc) { Nav.navigate(tab, desc, navCtx); },
-      refresh: function (tab) { return Poller.refresh(tab); },
+      refresh: function (tab) { return Poller.refresh(tab, registry.rename); },
       emitUpdate: function (tab) { emit('update', tab); },
       markNativeTraverse: markNativeTraverse,
       clearNativeTraverse: clearNativeTraverse,
       settle: function (tab, expectedUrl) {
         try {
           var href = tab.iframe.contentWindow.location.href;
-          if (Y.url.fromLocation(href).url === expectedUrl) {
+          if (Poller.displayUrl(href) === expectedUrl) {
             Poller.recordNavigation(tab, undefined, 'poll');
           }
         } catch (err) { /* ignore */ }
@@ -417,13 +629,15 @@
       getActive: getActive,
       framePrefix: function (tab) { return opts.scramjet.ensureFrame(tab); },
       findByName: findByName,
+      rename: registry.rename,
       findInternal: findInternal,
       tabForWindow: tabForWindow,
       consumeNativeTraverse: consumeNativeTraverse,
       noteHistory: function (tab, type) {
         if (!tab || tab.closed) return;
         Poller.noteHistory(tab, type);
-        if (Poller.refresh(tab)) emit('update', tab);
+        if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
+        if (Poller.refresh(tab, registry.rename)) emit('update', tab);
       },
       /* Stops the background poller. The tabs themselves are left as they are
        * (close them first if they should go): for a manager that is discarded,

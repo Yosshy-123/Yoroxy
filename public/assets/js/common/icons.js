@@ -40,7 +40,8 @@
   };
 
   function svg(name) {
-    return ICONS[name] || '';
+    /* Own properties only: a name like "constructor" is not an icon. */
+    return Object.prototype.hasOwnProperty.call(ICONS, name) ? ICONS[name] : '';
   }
 
   function hydrate(root) {

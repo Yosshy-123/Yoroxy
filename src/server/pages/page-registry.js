@@ -31,6 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { transformHtml, scriptHashesIn } from './html-transform.js';
 import { buildCsp } from './csp.js';
+import { isUnderStaticRoot } from '../static-dirs.js';
 
 /*
  * The launcher (index.html) fetches container.html and document.write()s it
@@ -73,15 +74,27 @@ const PAGE_NEEDS = Object.freeze({
   'internal/settings.html': { framed: true },
 });
 
-/* Directories served as plain static files, never as pages. */
-const STATIC_DIRS = /^(?:assets|scramjet)\//;
-
+/*
+ * Every .html page under public/. Dotfiles and dot-directories are not
+ * pages, and symlinks are never followed: a link could point outside
+ * public/ and turn a file the static allow-list would never serve into
+ * a page. A symlinked .html is a start-up error, not a silent skip, so
+ * the mistake is visible where it was made.
+ */
 function listHtml(dir, base = dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) continue;
     const full = path.join(dir, entry.name);
+    const rel = path.relative(base, full).split(path.sep).join('/');
+    if (entry.isSymbolicLink()) {
+      if (/\.html$/i.test(entry.name)) {
+        throw new Error(`${rel}: symlinked HTML pages are not allowed`);
+      }
+      continue;
+    }
     if (entry.isDirectory()) out.push(...listHtml(full, base));
-    else if (/\.html$/i.test(entry.name)) out.push(path.relative(base, full).split(path.sep).join('/'));
+    else if (entry.isFile() && /\.html$/i.test(entry.name)) out.push(rel);
   }
   return out.sort();
 }
@@ -119,7 +132,7 @@ export function buildShellPages({ publicDir, exposeTestHooks = false }) {
   const root = path.resolve(publicDir);
   const built = new Map();
   for (const rel of listHtml(root)) {
-    if (STATIC_DIRS.test(rel)) {
+    if (isUnderStaticRoot(rel)) {
       throw new Error(`${rel}: HTML files are not allowed under assets/ or scramjet/ (those directories are served as static files)`);
     }
     const { html, hashes } = transformHtml(fs.readFileSync(path.join(root, rel), 'utf8'), root, rel, {

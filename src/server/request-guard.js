@@ -12,30 +12,14 @@
  * The first two do not stop a non-browser client, which can send any headers
  * it likes. isLocalUser decides who may use the proxy to reach this machine's
  * own addresses (see wisp-gateway.js).
+ *
+ * Address spellings are normalized (ip-address.js) before any comparison:
+ * 127.000.0.1, 0177.0.0.1, ::ffff:0:7f00:1 and 0:0:0:0:0:0:0:1 are the
+ * same identities as their canonical forms, for rate limits and for the
+ * loopback decision alike.
  */
-import net from 'node:net';
+import { isLoopbackAddress, normalizeIp } from './ip-address.js';
 
-/*
- * Rate-limit key for an IP. IPv4-mapped IPv6 collapses to the IPv4 address;
- * an IPv6 client is keyed by its /64, because one subscriber normally owns a
- * whole /64 and could otherwise rotate through addresses to dodge the limit.
- */
-export function normalizeIp(address) {
-  if (!address) return 'unknown';
-  let ip = String(address).trim();
-  const zone = ip.indexOf('%');
-  if (zone !== -1) ip = ip.slice(0, zone);
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-  if (mapped) return mapped[1];
-  if (net.isIPv4(ip)) return ip;
-  if (!net.isIPv6(ip)) return ip.toLowerCase();
-
-  const halves = ip.toLowerCase().split('::');
-  const head = halves[0] ? halves[0].split(':') : [];
-  const tail = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
-  const groups = halves.length > 1 ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
-  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
-}
 
 /*
  * trustedProxy = number of reverse proxies in front of this server (0: none).
@@ -65,12 +49,32 @@ function expectedHost(req, trustedProxy) {
       // Same position rule as X-Forwarded-For: the entry the outermost
       // trusted proxy appended. Entries further left are client-supplied.
       const chain = forwarded.split(',').map((s) => s.trim()).filter(Boolean);
-      if (chain.length >= trustedProxy) return chain[chain.length - trustedProxy].toLowerCase();
+      if (chain.length >= trustedProxy) return chain[chain.length - trustedProxy];
     }
   }
   const host = req.headers.host;
-  return typeof host === 'string' ? host.toLowerCase() : '';
+  return typeof host === 'string' ? host : '';
 }
+
+/*
+ * Splits a Host header value into hostname and port (null when absent).
+ * Returns null for a value that cannot be a host at all.
+ */
+function splitHost(value) {
+  const text = String(value).trim().toLowerCase();
+  if (text === '' || /[\s/@]/.test(text)) return null;
+  const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(text);
+  if (bracketed) return { hostname: bracketed[1], port: bracketed[2] ? Number(bracketed[2]) : null };
+  const colon = text.lastIndexOf(':');
+  if (colon !== -1) {
+    const port = text.slice(colon + 1);
+    if (!/^\d+$/.test(port)) return null;
+    return { hostname: text.slice(0, colon), port: Number(port) };
+  }
+  return { hostname: text, port: null };
+}
+
+const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'ws:': 80, 'wss:': 443 };
 
 /*
  * True unless a browser says the request comes from another site:
@@ -78,22 +82,41 @@ function expectedHost(req, trustedProxy) {
  *   - an Origin whose host differs from the host being requested (this
  *     includes the opaque origin "null").
  * A request without Origin is allowed: same-origin GETs do not send one.
+ *
+ * Host comparison is by hostname and effective port: an Origin of
+ * https://example.com and a Host of example.com:443 are the same host,
+ * as are http://example.com and example.com. The scheme itself is not
+ * compared - behind a TLS-terminating proxy the Origin scheme is https
+ * while this server sees plain HTTP - but a non-web scheme is refused.
+ * Hostnames compare after trailing-dot removal; address spellings
+ * compare after normalization, so [0:0:0:0:0:0:0:1] matches [::1].
  */
 export function isSameSiteRequest(req, trustedProxy = 0) {
   if (req.headers['sec-fetch-site'] === 'cross-site') return false;
   const origin = req.headers.origin;
   if (origin === undefined) return true;
   if (typeof origin !== 'string') return false;
+  let url;
   try {
-    const host = expectedHost(req, trustedProxy);
-    return host !== '' && new URL(origin).host.toLowerCase() === host;
+    url = new URL(origin);
   } catch {
     return false;
   }
+  const defaultPort = DEFAULT_PORTS[url.protocol];
+  if (defaultPort === undefined) return false;
+  const expected = splitHost(expectedHost(req, trustedProxy));
+  if (!expected) return false;
+  const originPort = url.port === '' ? defaultPort : Number(url.port);
+  const expectedPort = expected.port === null ? defaultPort : expected.port;
+  if (originPort !== expectedPort) return false;
+  const originName = url.hostname.replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+  const expectedName = expected.hostname.replace(/\.$/, '');
+  if (originName === expectedName) return true;
+  // Same address, different spelling (mapped / expanded / leading zeros).
+  return normalizeIp(originName) === normalizeIp(expectedName) &&
+    (isLoopbackAddress(originName) || originName.includes(':') || /^\d/.test(originName));
 }
 
-const LOOPBACK_ADDRESS = /^(?:127(?:\.\d{1,3}){3}|::1|::ffff:127(?:\.\d{1,3}){3})$/i;
-const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$/i;
 const FORWARDING_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'forwarded', 'x-real-ip'];
 
 /*
@@ -106,12 +129,19 @@ const FORWARDING_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-
  * the request carries a forwarding header, or the Host is not a loopback
  * name. A proxy on the same machine otherwise makes every visitor look like
  * a loopback client, which is what TRUSTED_PROXY (see config.js) is for.
+ * Loopback is judged on the normalized address, so alternate spellings
+ * (0177.0.0.1, [0:0:0:0:0:0:0:1], localhost.) count the same as the
+ * canonical forms - and only those.
  */
 export function isLocalUser(req, trustedProxy = 0) {
   if (trustedProxy > 0) return false;
   if (FORWARDING_HEADERS.some((name) => req.headers[name] !== undefined)) return false;
   const host = req.headers.host;
-  if (typeof host !== 'string' || !LOOPBACK_HOST.test(host)) return false;
+  if (typeof host !== 'string') return false;
+  const split = splitHost(host);
+  if (!split) return false;
+  const name = split.hostname.replace(/\.$/, '');
+  if (name !== 'localhost' && !isLoopbackAddress(name)) return false;
   const address = req.socket && req.socket.remoteAddress;
-  return typeof address === 'string' && LOOPBACK_ADDRESS.test(address);
+  return typeof address === 'string' && isLoopbackAddress(address);
 }

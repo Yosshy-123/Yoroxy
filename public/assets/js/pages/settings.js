@@ -50,8 +50,18 @@
 
   var addForm = $('add-form');
   var addName = $('add-name');
-  addName.maxLength = C.MAX_ENGINE_NAME; /* same limit the schema enforces */
+  addName.maxLength = C.MAX_ENGINE_NAME; /* same limits the schema enforces */
   var addUrl = $('add-url');
+  addUrl.maxLength = C.MAX_ENGINE_TEMPLATE;
+
+  /* http / credential-bearing templates are allowed, but flagged as typed. */
+  function refreshAddWarning() {
+    var warning = S.templateWarning(addUrl.value);
+    var node = $('add-url-warning');
+    node.textContent = warning ? 'Warning: ' + warning : '';
+    node.hidden = !warning;
+  }
+  addUrl.addEventListener('input', refreshAddWarning);
 
   addForm.addEventListener('submit', function (ev) {
     ev.preventDefault();
@@ -63,12 +73,15 @@
     setInvalid(addUrl, !!(res.errors && res.errors.template));
     if (res.ok) {
       addForm.reset();
+      refreshAddWarning();
       showNotice('');
       addName.focus();
     } else if (res.errors.name) {
       addName.focus();
     } else if (res.errors.template) {
       addUrl.focus();
+    } else if (res.errors.general) {
+      $('add-general-error').focus();
     }
   });
 
@@ -77,6 +90,10 @@
   var dialog = $('reset-dialog');
 
   $('reset-btn').addEventListener('click', function () {
+    if (dialog.open) return;
+    /* returnValue survives closing: clear it, or dismissing the dialog
+     * (Escape) after an earlier reset would read as another reset. */
+    dialog.returnValue = '';
     dialog.showModal();
   });
 
@@ -87,11 +104,24 @@
   function doReset() {
     engineView.stopEditing();
     showNotice('');
+    addForm.reset();
+    refreshAddWarning();
+    showError($('add-name-error'), '');
+    showError($('add-url-error'), '');
+    showError($('add-general-error'), '');
+    setInvalid(addName, false);
+    setInvalid(addUrl, false);
     S.reset();
   }
 
   /* -------------------------------------------------------------- render */
 
+  /*
+   * Only the engine list is rebuilt (it preserves focus and edit drafts
+   * itself); the layout radios are updated in place and the add form is
+   * left alone, so a re-render never loses focus or typed input elsewhere
+   * on the page either.
+   */
   function render() {
     var settings = S.load();
     renderLayout(settings);
@@ -103,7 +133,10 @@
     var id = global.location.hash.replace(/^#/, '');
     if (id !== 'appearance' && id !== 'search' && id !== 'about') return;
     var target = document.getElementById(id);
-    if (target) target.scrollIntoView({ block: 'start' });
+    if (!target) return;
+    target.scrollIntoView({ block: 'start' });
+    /* Keyboard and assistive-technology focus follows the jump. */
+    target.focus({ preventScroll: true });
   }
 
   Y.pages.initDiscordLink($('discord-link'));

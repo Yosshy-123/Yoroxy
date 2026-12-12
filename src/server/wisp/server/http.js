@@ -8,7 +8,6 @@
 import { WebSocketServer } from "ws";
 import * as logging from "../logging.js";
 import { options } from "./options.js";
-import { AccessDeniedError } from "./filter.js";
 import { ServerConnection, HandshakeError } from "./connection.js";
 
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
@@ -41,8 +40,9 @@ async function create_connection(ws, path, conn_options) {
     await wisp_conn.run();
   } catch (error) {
     ws.close();
+    // A failed handshake is the client's doing and is already counted
+    // there; it never earns a stack trace in the log.
     if (error instanceof HandshakeError) return;
-    if (error instanceof AccessDeniedError) return;
     logging.error("Uncaught server error:\n" + (error.stack || error));
   }
 }

@@ -15,6 +15,14 @@
   var Y = global.Yoroxy;
   var C = Y.config;
   var FRAME_URL = '/container.html';
+  var FETCH_TIMEOUT_MS = 10000;
+  /*
+   * How long fetched frame HTML may be reused for a retry. It names the
+   * current asset bundles, so an old copy would open an old shell (or one
+   * whose bundles are gone); past this age the button fetches it again
+   * instead of writing the stale copy.
+   */
+  var FRAME_HTML_TTL_MS = 60 * 1000;
 
   var doc = global.document;
   var message = doc.getElementById('message');
@@ -26,19 +34,30 @@
     notice.hidden = false;
   }
 
-  /* Opens the shell in a new tab and injects the frame HTML. Returns true on success. */
+  /*
+   * Opens the shell in a new tab and injects the frame HTML. Returns true on
+   * success. The new tab keeps no opener reference back to this page, and a
+   * tab whose document could not be written is closed again rather than left
+   * behind as a blank page.
+   */
   function openNewShellTab(frameHtml) {
+    var tab = null;
     try {
-      var tab = global.open('about:blank', '_blank');
+      tab = global.open('about:blank', '_blank');
       if (!tab) return false;
+      try { tab.opener = null; } catch (err) { /* the write below still decides */ }
       var base = '<base href="' + global.location.origin + '">';
       var withBase = frameHtml.replace(/<head\b[^>]*>/i, function (open) { return open + base; });
       tab.document.open();
       tab.document.write(withBase);
       tab.document.close();
+      if (!tab.document.getElementById('ui')) throw new Error('shell document was not written');
       return true;
     } catch (err) {
       console.error('openNewShellTab error', err);
+      if (tab) {
+        try { tab.close(); } catch (closeErr) { /* nothing more to do */ }
+      }
       return false;
     }
   }
@@ -64,10 +83,18 @@
     button.focus();
   }
 
-  function handlePopupBlocked(frameHtml) {
+  function handlePopupBlocked(frameHtml, fetchedAt) {
     message.textContent = 'Popup was blocked. Please click the button to open the new tab.';
     showButton(function () {
       button.disabled = true;
+      if (Date.now() - fetchedAt > FRAME_HTML_TTL_MS) {
+        /* Too old to write: fetch a current copy. Opening then happens
+         * outside this click, so it may be blocked again - in which case
+         * the button is offered again with the fresh copy. */
+        notice.hidden = true;
+        start();
+        return;
+      }
       if (openNewShellTab(frameHtml)) {
         cloakOriginalTab();
       } else {
@@ -87,17 +114,32 @@
     });
   }
 
+  var starting = false;
+
   function start() {
-    global.fetch(FRAME_URL)
+    if (starting) return;
+    starting = true;
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = controller
+      ? setTimeout(function () { controller.abort(); }, FETCH_TIMEOUT_MS)
+      : null;
+    var fetchedAt = Date.now();
+    var fetchOpts = { cache: 'no-store' };
+    if (controller) fetchOpts.signal = controller.signal;
+    global.fetch(FRAME_URL, fetchOpts)
       .then(function (res) {
         if (!res.ok) throw new Error('fetch failed: ' + res.status);
         return res.text();
       })
       .then(function (html) {
         if (openNewShellTab(html)) cloakOriginalTab();
-        else handlePopupBlocked(html);
+        else handlePopupBlocked(html, fetchedAt);
       })
-      .catch(handleLoadFailure);
+      .catch(handleLoadFailure)
+      .then(function () {
+        clearTimeout(timer);
+        starting = false;
+      });
   }
 
   /* Register the proxy service worker from this real document, before the

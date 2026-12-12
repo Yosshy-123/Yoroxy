@@ -45,8 +45,19 @@ function readScriptBytes(publicDir, htmlRel, src) {
     throw new Error(`${htmlRel}: script "${src}" resolves outside public/`);
   }
   try {
+    // Every component below public/ is checked, not only the file: a
+    // symlinked directory would smuggle in a script from outside the
+    // tree the path check above approved.
+    let current = publicDir;
+    for (const part of path.relative(publicDir, resolved).split(path.sep)) {
+      current = path.join(current, part);
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        throw new Error(`${htmlRel}: script "${src}" is a symlink; symlinked scripts are not allowed`);
+      }
+    }
     return fs.readFileSync(resolved);
   } catch (err) {
+    if (err.message.includes('symlink')) throw err;
     throw new Error(`${htmlRel}: cannot read script "${src}" (${err.code || err.message})`);
   }
 }
@@ -82,6 +93,16 @@ export function transformHtml(html, publicDir, htmlRel, { inline = false } = {})
     }
     const bytes = readScriptBytes(publicDir, htmlRel, src.value);
     if (inline) {
+      // Attributes other than src (type, defer, ...) change how the
+      // script runs; inlining would silently drop them, so refuse
+      // instead of serving a page that behaves differently.
+      const extra = attrs.filter((a) => a.name !== 'src');
+      if (extra.length > 0) {
+        throw new Error(
+          `${htmlRel}: <script src="${src.value}"> has attributes (${extra.map((a) => a.name).join(', ')}) ` +
+          'that cannot be preserved when the script is inlined',
+        );
+      }
       const text = bytes.toString('utf8');
       if (/<\/script|<script|<!--/i.test(text)) {
         throw new Error(`${htmlRel}: script "${src.value}" contains markup that cannot be written inline`);

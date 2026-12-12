@@ -45,18 +45,3 @@ export function isIgnorableNetworkError(err, depth = 0) {
 
   return isIgnorableNetworkError(err.cause, depth + 1);
 }
-
-/* True when the error (or its cause chain) is a timeout. */
-function isTimeout(err, depth = 0) {
-  if (!isObject(err) || depth > MAX_CAUSE_DEPTH) return false;
-  return err.code === 'ETIMEDOUT' || isTimeout(err.cause, depth + 1);
-}
-
-/*
- * HTTP status to answer an ignorable error with, if a response can still be
- * sent. 499 is the de-facto "client closed request"; a timeout is not the
- * client's doing, so it is reported as 504 Gateway Timeout instead.
- */
-export function statusForIgnorableError(err) {
-  return isTimeout(err) ? 504 : 499;
-}

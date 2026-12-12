@@ -14,7 +14,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { covers } from '../support/traceability.mjs';
-import { activeFrame, sleep, tabsInfo, waitForTabCount, withShellTest } from '../support/shell.mjs';
+import { activeFrame, tabsInfo, waitForTabCount, withShellTest } from '../support/shell.mjs';
+import { assertStable } from '../support/stable.mjs';
 
 const LAYOUTS = ['horizontal', 'vertical'];
 
@@ -34,12 +35,16 @@ async function wheelOverPage(page) {
   const c = await contentCenter(page);
   await page.mouse.move(c.x, c.y);
   await page.mouse.wheel(0, 300);
-  const deadline = Date.now() + 3000;
-  while (Date.now() < deadline) {
-    const y = await scrollY(page);
-    if (y > 0) return y;
-    await sleep(50);
-  }
+  // Condition wait: resolve as soon as the wheel has scrolled the page.
+  // A timeout means it never did, which the caller asserts on via the
+  // returned scroll position.
+  await page
+    .waitForFunction(() => window.Yoroxy.shell.tabs.getActive().iframe.contentWindow.scrollY > 0, null, {
+      timeout: 3000,
+    })
+    .catch(() => {
+      /* no scroll within the window: reported by the return value below */
+    });
   return scrollY(page);
 }
 
@@ -130,8 +135,14 @@ describe('shell: toasts', () => {
       await withFailureArtifacts('TOAST-T1b', page, async () => {
         await provokeToast(page);
         await page.hover('#toasts .toast-text');
-        // A toast that is not hovered goes after its timeout; this one is held while the pointer is on it.
-        await sleep(1500);
+        // A toast that is not hovered goes after its timeout; this one is
+        // held while the pointer is on it, so its count must stay at 1
+        // throughout the window.
+        await assertStable(() => page.locator('#toasts .toast').count(), {
+          windowMs: 1500,
+          expected: 1,
+          message: 'a hovered toast must stay',
+        });
         assert.equal(await page.locator('#toasts .toast').count(), 1);
       });
     });

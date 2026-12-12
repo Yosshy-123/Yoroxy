@@ -3,10 +3,7 @@
 ========================= */
 
 body {
-  /* height:100dvh alone fully determines this page's size (it's designed
-     to always fit one screen, never scroll); min-height:100% would be
-     ineffective anyway - see the comment on the equivalent rule in
-     settings.css - so it's omitted rather than left in as dead weight. */
+  /* Designed to fit one screen without scrolling. */
   height: 100dvh;
   background: linear-gradient(
     180deg,
@@ -104,8 +101,24 @@ body {
   border: 1px solid color-mix(in srgb, var(--color-accent) 20%, transparent);
 }
 
+/* The input itself has no outline; the bar carries the focus ring. */
 .searchbar:focus-within {
-  border-color: var(--color-accent);
+  border-color: var(--color-accent-strong);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 25%, transparent);
+}
+
+.searchbar:has(.search-input[aria-invalid="true"]) {
+  border-color: var(--color-danger);
+}
+
+.search-error {
+  margin: 10px 4px 0;
+  color: var(--color-danger);
+  font-size: 0.875rem;
+}
+
+.search-error[hidden] {
+  display: none;
 }
 
 .search-icon {
@@ -135,13 +148,10 @@ body {
   outline: none;
 
   font: inherit;
-  font-size: clamp(15px, 2.5vw, 20px);
+  /* at least 16px: smaller text makes iOS zoom in on focus */
+  font-size: clamp(16px, 2.5vw, 20px);
   color: var(--color-text-primary);
   min-width: 0;
-}
-
-.search-input:focus-visible {
-  outline: none;
 }
 
 .search-input::placeholder {
@@ -176,5 +186,49 @@ body {
 
   .search-area {
     flex: 1;
+  }
+}
+
+/* Short screens: the card and the footer no longer fit one fixed screen,
+ * so the page scrolls and the footer follows the card instead of
+ * overlapping it. */
+@media (max-height: 480px) {
+  body {
+    height: auto;
+    min-height: 100dvh;
+  }
+
+  .app-root {
+    height: auto;
+    min-height: 100dvh;
+    flex-direction: column;
+  }
+
+  .layout {
+    height: auto;
+    flex: 1;
+    padding: 16px 0;
+  }
+
+  .card {
+    gap: 10px;
+    padding: 14px 16px;
+  }
+
+  .page-footer {
+    position: static;
+    padding-bottom: 4px;
+  }
+}
+
+@media (forced-colors: active) {
+  .card,
+  .searchbar {
+    border: 1px solid CanvasText;
+  }
+
+  .searchbar:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
   }
 }

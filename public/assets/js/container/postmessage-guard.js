@@ -38,7 +38,7 @@
 
   function createPostMessageGuard(deps) {
     var tabs = deps.tabs;
-    var trusted = {}; // tab.id -> { allowed: { origin: true }, order: [origin], learned: boolean }
+    var trusted = Object.create(null); // tab.id -> { allowed, order, learned, learnable }
 
     function originOf(url) {
       try {
@@ -70,7 +70,14 @@
 
     function trustState(tab) {
       return trusted[tab.id] ||
-        (trusted[tab.id] = { allowed: {}, order: [], learned: false });
+        (trusted[tab.id] = { allowed: Object.create(null), order: [], learned: false, learnable: true });
+    }
+
+    /* A tab reached by name reuse may already hold another site: its
+     * committed origin must not become trusted for a later handle. Only
+     * origins the opener itself named are trusted for such a tab. */
+    function markUnlearnable(tab) {
+      trustState(tab).learnable = false;
     }
 
     function addTrusted(st, origin) {
@@ -92,7 +99,7 @@
         var st = trusted[tab.id];
         if (!st) return;
         if (tab.closed) { delete trusted[tab.id]; return; }
-        if (st.learned) return;
+        if (st.learned || !st.learnable) return;
         var r = receiver(tab);
         if (r && r.kind === 'web') { addTrusted(st, r.origin); st.learned = true; }
       } catch (err) { /* tracking failure only means fewer trusted origins */ }
@@ -101,29 +108,39 @@
     /* A closed tab emits no 'update'; sweep its trusted origins when the
      * tab set changes so they cannot outlive the tab (tab ids are never
      * reused, but the entries would accumulate). */
-    if (typeof tabs.on === 'function') {
-      tabs.on('tabs', function () {
-        try {
-          if (typeof tabs.getTabs !== 'function') return;
-          var live = {};
-          tabs.getTabs().forEach(function (t) { live[t.id] = true; });
-          Object.keys(trusted).forEach(function (id) {
-            if (!live[id]) delete trusted[id];
-          });
-        } catch (err) { /* sweeping failure only leaves stale entries */ }
-      });
+    tabs.on('tabs', function () {
+      try {
+        var live = Object.create(null);
+        tabs.getTabs().forEach(function (t) { live[t.id] = true; });
+        Object.keys(trusted).forEach(function (id) {
+          if (!live[id]) delete trusted[id];
+        });
+      } catch (err) { /* sweeping failure only leaves stale entries */ }
+    });
+
+    /* targetOrigin as given to postMessage(message, targetOrigin |
+     * { targetOrigin }). Returns the string, undefined for omitted, or
+     * null for a value of the wrong type (rejected, never coerced). */
+    function requestedTarget(arg) {
+      if (arg === undefined) return undefined;
+      if (arg && typeof arg === 'object') arg = arg.targetOrigin;
+      if (arg === undefined) return undefined;
+      return typeof arg === 'string' ? arg : null;
     }
 
-    /* targetOrigin as given to postMessage(message, targetOrigin | { targetOrigin }) */
-    function requestedTarget(arg) {
-      if (arg && typeof arg === 'object') arg = arg.targetOrigin;
-      return typeof arg === 'string' ? arg : undefined;
+    /* The receiving document, re-read at delivery time so a navigation
+     * between the check and the send cannot redirect the message. */
+    function deliver(tab, openerTab, targetArg, send) {
+      if (!mayDeliver(tab, openerTab, targetArg)) return false;
+      send();
+      return true;
     }
 
     function mayDeliver(tab, openerTab, targetArg) {
       try {
         if (tab.closed) return false;
         var target = requestedTarget(targetArg);
+        if (target === null) return false;
         var r = receiver(tab);
         if (!r) return false;
 
@@ -143,7 +160,7 @@
       }
     }
 
-    return { trustOrigin: trustOrigin, mayDeliver: mayDeliver };
+    return { trustOrigin: trustOrigin, markUnlearnable: markUnlearnable, mayDeliver: mayDeliver, deliver: deliver };
   }
 
   Y.createPostMessageGuard = createPostMessageGuard;

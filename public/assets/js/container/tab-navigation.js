@@ -6,8 +6,10 @@
  * into the tab manager:
  *   ctx = {
  *     nextToken():    () => number   next navigation token (race control)
- *     navigateWeb(tab, url): Promise load a real URL through the proxy
+ *     navigateWeb(tab, url, token): Promise load a real URL through the proxy
  *     refresh(tab):   recompute displayed fields from the iframe
+ *     recordSameDocument(tab, changed): record the frame's URL as a same-document
+ *                       entry (a fragment step fires no load event to do it)
  *     emit(type, payload)
  *   }
  */
@@ -15,35 +17,49 @@
   'use strict';
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
+  var C = Y.config;
   var INTERNAL_TITLES = Y.tabModel.INTERNAL_TITLES;
 
   function displayFor(desc) {
     switch (desc.kind) {
       case 'internal':
-        return { kind: 'internal', url: 'yoroxy://' + desc.name + (desc.hash || ''), title: INTERNAL_TITLES[desc.name] };
+        return { kind: 'internal', url: 'yoroxy://' + desc.name + (desc.search || '') + (desc.hash || ''), title: INTERNAL_TITLES[desc.name] || 'Untitled' };
       case 'error':
         return { kind: 'internal', url: 'yoroxy://error', title: INTERNAL_TITLES.error };
       case 'blank':
         return { kind: 'blank', url: 'about:blank', title: 'Untitled' };
       default:
-        return { kind: 'web', url: desc.url, title: 'Loading…' };
+        /* The displayed URL is capped; the full URL is what gets loaded. */
+        return { kind: 'web', url: Y.text.truncate(desc.url, C.MAX_BRIDGE_URL), title: 'Loading…' };
     }
   }
 
-  /* True when navigating to `absUrl` only changes the fragment of the
-   * current document: the browser then fires no load event. */
-  function isFragmentNavigation(win, absUrl) {
+  /*
+   * How navigating from `curUrl` to `nextUrl` relates to the current
+   * document: 'changed' when only the fragment differs (including removing
+   * it), 'same' when the URLs are identical down to a non-empty fragment,
+   * and null otherwise. The first two fire no load event - the browser
+   * stays in the document - so nothing may wait for one; a fragment-free
+   * identical URL does load again, hence null.
+   */
+  function fragmentStep(curUrl, nextUrl) {
     try {
-      var cur = new URL(win.location.href);
-      var next = new URL(absUrl);
-      return next.hash !== '' && cur.origin === next.origin &&
-        cur.pathname === next.pathname && cur.search === next.search;
+      var cur = new URL(curUrl);
+      var next = new URL(nextUrl);
+      if (cur.origin !== next.origin || cur.pathname !== next.pathname ||
+          cur.search !== next.search) return null;
+      if (cur.hash !== next.hash) return 'changed';
+      return next.hash !== '' ? 'same' : null;
     } catch (err) {
-      return false;
+      return null;
     }
   }
 
-  /* Returns true when the navigation was a same-document (fragment) one. */
+  /*
+   * Loads `absUrl` into the tab's frame. Returns the fragmentStep() result
+   * when the frame stays in its document (no load event follows), else
+   * false.
+   */
   function load(tab, absUrl) {
     var frame = tab.iframe;
     var win = null;
@@ -51,10 +67,10 @@
     var fresh = true;
     try { fresh = !win || win.location.href === 'about:blank'; } catch (err) { fresh = false; }
     if (!fresh && win) {
-      var fragment = isFragmentNavigation(win, absUrl);
+      var fragment = fragmentStep(win.location.href, absUrl);
       try {
         win.location.assign(absUrl);
-        return fragment;
+        return fragment || false;
       } catch (err) { /* fall back to src */ }
     }
     frame.src = absUrl;
@@ -72,8 +88,18 @@
     var desc = normalize(target);
     if (!desc || desc.kind === 'none' || tab.closed) return;
 
+    /* A web navigation that only changes the fragment of the page showing
+     * (or removes it, or repeats it) stays in the document: the proxy load
+     * fires no load event, so completion settles it instead of waiting. */
+    var webFragment = null;
+    if (desc.kind === 'web' && !tab.loading && tab.kind === 'web' && tab.url) {
+      webFragment = fragmentStep(tab.url, desc.url);
+    }
+
     var disp = displayFor(desc);
     var token = ctx.nextToken();
+    tab.lateLoad = null; // this navigation supersedes any timed-out one
+    tab.fragmentRecorded = null;
     tab.navToken = token;
     tab.awaiting = true;
     tab.wantBlank = desc.kind === 'blank';
@@ -85,11 +111,16 @@
     tab.pendingInternal = disp.kind === 'internal' ? (desc.kind === 'error' ? 'error' : desc.name) : null;
 
     if (desc.kind === 'internal' || desc.kind === 'error') {
-      if (load(tab, Y.url.abs(Y.url.internalPath(desc)))) {
+      var step = load(tab, Y.url.abs(Y.url.internalPath(desc)));
+      if (step) {
         /* same-document navigation: no load event will follow */
         tab.awaiting = false;
         tab.loading = false;
         tab.pending = null;
+        tab.pendingKind = null;
+        tab.pendingTitle = null;
+        tab.pendingInternal = null;
+        if (ctx.recordSameDocument) ctx.recordSameDocument(tab, step === 'changed');
       }
     } else if (desc.kind === 'blank') {
       load(tab, 'about:blank');
@@ -109,6 +140,17 @@
         /* The load itself is guarded where it happens; here a completion for
          * a tab that closed or navigated elsewhere must not touch state. */
         if (tab.closed || tab.navToken !== token) return;
+        if (webFragment && tab.pending) {
+          /* No load event is coming (see webFragment above). If one did
+           * fire, pending is already clear and the entry is recorded. */
+          tab.awaiting = false;
+          tab.loading = false;
+          tab.pending = null;
+          tab.pendingKind = null;
+          tab.pendingTitle = null;
+          tab.pendingInternal = null;
+          if (ctx.recordSameDocument) ctx.recordSameDocument(tab, webFragment === 'changed');
+        }
         if (ctx.refresh(tab)) ctx.emit('update', tab);
       }, function (err) {
         if (global.console) global.console.warn('[Yoroxy] proxy navigation failed', err);

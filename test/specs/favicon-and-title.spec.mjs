@@ -7,7 +7,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { covers } from '../support/traceability.mjs';
-import { loadFixturePath, tabsInfo, waitForActiveTab, sleep, withShellTest } from '../support/shell.mjs';
+import { loadFixturePath, tabsInfo, waitForActiveTab, withShellTest } from '../support/shell.mjs';
+import { assertStable } from '../support/stable.mjs';
 
 const LIMIT = 256 * 1024;
 
@@ -30,8 +31,13 @@ describe('favicon size limit and title length', () => {
         await withShellTest({}, async (page, { fixtureBase }) => {
           await withFailureArtifacts(`SEC-T8-over-${mode}-${bytes}`, page, async () => {
             await loadFixturePath(page, fixtureBase, `/favicon-page?bytes=${bytes}&mode=${mode}`);
-            // No positive signal exists for "gave up"; the larger icon takes a moment to be cut off.
-            await sleep(3000);
+            // No positive signal exists for "gave up", so poll the favicon
+            // state for the window the larger icon needs to be cut off: it
+            // must stay the globe (no favicon, no <img>) throughout.
+            await assertStable(
+              async () => [(await tabsInfo(page))[0].favicon, !!(await page.$('.tab.is-active .tab-favicon img'))],
+              { windowMs: 3000, expected: [null, false], message: 'an over-limit icon must never be shown' }
+            );
             assert.equal((await tabsInfo(page))[0].favicon, null);
             assert.equal(await page.$('.tab.is-active .tab-favicon img'), null, 'the globe, not an image');
           });

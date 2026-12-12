@@ -3,19 +3,29 @@
  *
  * STRUCT-T1    No import cycle among the ES modules; no cycle among the
  *              browser scripts' use of the shared Yoroxy namespace.
- * STRUCT-T2    Mechanisms that are not part of the design do not appear
- *              in the code (a bridge version handshake, another proxy
- *              engine, test-only environment switches, ...).
- * STRUCT-T3    Every page ends with boot-seal.js; error.html loads no
- *              settings scripts; no script is both unused and exported.
+ * STRUCT-T2    Mechanisms outside the design do not appear in the code:
+ *              the bridge has no version handshake, Scramjet is the only
+ *              proxy engine, and there are no test-only environment
+ *              switches.
+ * STRUCT-T3    Every page's bundle ends with boot-seal.js (manifest and
+ *              bundle content); error.html loads no settings scripts.
+ * STRUCT-T4    public/assets/dist/ matches the sources: rebuilding a
+ *              bundle reproduces the committed file byte for byte, and
+ *              each page references it by its content hash.
+ * STRUCT-T5    The asset build fails on a page whose tags match neither
+ *              its source list nor its bundle, and on a source file that
+ *              belongs to no bundle.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { covers } from '../../support/traceability.mjs';
 import { scanBrowserScripts } from '../../support/namespace-scan.mjs';
+import { PAGES, bundleCss, bundleJs, hashOf } from '../../../scripts/build-assets.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -74,38 +84,150 @@ describe('structure', () => {
     const self = 'test/specs/static/docs-and-structure.spec.mjs';
     const files = walk('.', (f) => /\.(m?js|html|json|yml|md)$/.test(f) && f !== self && f !== 'package-lock.json' && !f.startsWith('test/visual/baselines'));
     const banned = {
-      'API_VERSION': 'bridge version handshake',
-      's.version ===': 'bridge version handshake',
-      'legacySupport': 'a second proxy engine',
-      '@tomphttp/bare-server-node': 'a second proxy engine',
-      'x-bare-url': 'a second proxy protocol',
-      'blockLocal': 'a second SSRF guard',
-      '__uv$config': 'a second proxy engine config',
-      'encodeProxy': 'a second proxy URL codec',
-      'existingTests': 'a split test list',
-      'newTests': 'a split test list',
-      'YOROXY_PLAYWRIGHT_REQUIRE_PATH': 'Playwright lookup switch',
-      'YOROXY_TEST_ALLOW_LOCAL_BARE': 'test-only environment switch',
+      'API_VERSION': 'the bridge has no version handshake',
+      's.version ===': 'the bridge has no version handshake',
+      'legacySupport': 'Scramjet is the only proxy engine',
+      '@tomphttp/bare-server-node': 'Scramjet is the only proxy engine',
+      'x-bare-url': 'Wisp is the only proxy protocol',
+      'blockLocal': 'the SSRF guard is the allow-list in the Wisp filter',
+      '__uv$config': 'Scramjet is the only proxy engine',
+      'encodeProxy': 'proxied URLs are Scramjet controller URLs',
+      'existingTests': 'the test list is not split',
+      'newTests': 'the test list is not split',
+      'YOROXY_PLAYWRIGHT_REQUIRE_PATH': 'Playwright is a pinned devDependency',
+      'YOROXY_TEST_ALLOW_LOCAL_BARE': 'test-only switches are createServer options, not environment variables',
     };
     for (const f of files) {
       if (f.startsWith('public/scramjet/') || f.startsWith('src/server/wisp/')) continue; // vendored bundles
       const text = read(f);
-      for (const [needle, what] of Object.entries(banned)) assert.ok(!text.includes(needle), `${f} still contains ${needle} (${what})`);
+      for (const [needle, what] of Object.entries(banned)) assert.ok(!text.includes(needle), `${f} contains ${needle}: ${what}`);
     }
-    assert.ok(!fs.existsSync(path.join(root, 'public/uv')), 'no second proxy bundle under public/');
-    assert.ok(!fs.existsSync(path.join(root, 'vendor/uv')), 'no second proxy vendor record');
+    assert.ok(!fs.existsSync(path.join(root, 'public/uv')), 'public/ holds no proxy bundle besides scramjet/');
+    assert.ok(!fs.existsSync(path.join(root, 'vendor/uv')), 'vendor/ records only the Scramjet/Wisp files');
     assert.ok(!fs.existsSync(path.join(root, 'lib')), 'server code lives in src/server/, not lib/');
     assert.ok(!('main' in JSON.parse(read('package.json'))), 'package.json has no main');
   });
 
-  it('STRUCT-T3: boot-seal.js is the last script of every page; error.html has no settings scripts', () => {
+  it('STRUCT-T3: every page bundle ends with boot-seal.js; error.html has no settings scripts', () => {
     covers('STRUCT-T3', ['STRUCTURE']);
     const pages = walk('public', (f) => f.endsWith('.html'));
-    assert.ok(pages.length >= 5);
-    for (const page of pages) {
-      const scripts = [...read(page).matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1]);
-      assert.equal(scripts.at(-1), '/assets/js/common/boot-seal.js', `${page}: the last script`);
+    assert.deepEqual(
+      pages.map((f) => f.slice('public/'.length)).sort(),
+      PAGES.map((p) => p.html).sort(),
+      'every page under public/ is in the build manifest'
+    );
+    for (const page of PAGES) {
+      // The manifest: boot-seal.js closes the source list, so it is the
+      // last code the bundle runs.
+      assert.equal(page.js.at(-1), 'assets/js/common/boot-seal.js', `${page.html}: boot-seal.js last in the manifest`);
+      // The page: its bundle is the last script; anything before it is a
+      // vendored script (controller-host), never a loose source file.
+      const bundle = fs.readFileSync(path.join(root, `public/assets/dist/${page.name}.js`));
+      const scripts = [...read(`public/${page.html}`).matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1]);
+      assert.equal(scripts.at(-1), `/assets/dist/${page.name}.js?v=${hashOf(bundle)}`, `${page.html}: the bundle, by content hash, is the last script`);
+      for (const src of scripts.slice(0, -1)) {
+        assert.ok(src.startsWith('/scramjet/'), `${page.html}: only vendored scripts precede the bundle, got ${src}`);
+      }
+      // The bundle itself: boot-seal's namespace deletion is its tail.
+      const tail = bundle.subarray(-300).toString('utf8');
+      assert.match(tail, /data-yoroxy-test/, `${page.name}.js: boot-seal test-mode check at the end`);
+      assert.match(tail, /delete [\w$]+\.Yoroxy/, `${page.name}.js: boot-seal namespace deletion at the end`);
     }
+    const error = PAGES.find((p) => p.html === 'internal/error.html');
+    assert.ok(![...error.js, ...error.css].some((rel) => rel.includes('settings')), 'error bundle has no settings sources');
     assert.doesNotMatch(read('public/internal/error.html'), /settings-/);
+  });
+
+  it('STRUCT-T4: public/assets/dist/ matches the sources (npm run build is a no-op)', () => {
+    covers('STRUCT-T4', ['STRUCTURE']);
+    const expectedFiles = new Set();
+    for (const page of PAGES) {
+      const html = read(`public/${page.html}`);
+      for (const [kind, files, build] of [['js', page.js, bundleJs], ['css', page.css, bundleCss]]) {
+        if (files.length === 0) continue;
+        const fileName = `${page.name}.${kind}`;
+        expectedFiles.add(fileName);
+        const rebuilt = build(files);
+        const committed = fs.readFileSync(path.join(root, 'public/assets/dist', fileName));
+        assert.ok(
+          committed.equals(rebuilt),
+          `public/assets/dist/${fileName} differs from its sources; run npm run build`
+        );
+        const reference = `/assets/dist/${fileName}?v=${hashOf(rebuilt)}`;
+        assert.equal(html.split(reference).length - 1, 1, `${page.html} references ${reference} exactly once`);
+      }
+    }
+    assert.deepEqual(
+      fs.readdirSync(path.join(root, 'public/assets/dist')).sort(),
+      [...expectedFiles].sort(),
+      'dist/ holds exactly the bundles the manifest produces'
+    );
+  });
+
+  it('STRUCT-T5: the asset build fails on mismatched page tags and on a source in no bundle', () => {
+    covers('STRUCT-T5', ['STRUCTURE']);
+    // A scratch copy of the build inputs: the script resolves its root
+    // from its own location, so copying scripts/ + public/ (assets and
+    // pages) into a temp tree runs the real build against the copy.
+    // node_modules is symlinked for esbuild.
+    const scratch = () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-build-'));
+      fs.mkdirSync(path.join(dir, 'scripts'));
+      fs.copyFileSync(path.join(root, 'scripts/build-assets.mjs'), path.join(dir, 'scripts/build-assets.mjs'));
+      fs.cpSync(path.join(root, 'public/assets/js'), path.join(dir, 'public/assets/js'), { recursive: true });
+      fs.cpSync(path.join(root, 'public/assets/css'), path.join(dir, 'public/assets/css'), { recursive: true });
+      // The vendored scripts the pages reference (the build checks
+      // they exist); the base64 wasm sources are not build inputs.
+      fs.cpSync(path.join(root, 'public/scramjet'), path.join(dir, 'public/scramjet'), {
+        recursive: true,
+        filter: (src) => !src.endsWith('.b64'),
+      });
+      for (const page of PAGES) {
+        const dest = path.join(dir, 'public', page.html);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(path.join(root, 'public', page.html), dest);
+      }
+      fs.symlinkSync(path.join(root, 'node_modules'), path.join(dir, 'node_modules'), 'dir');
+      return dir;
+    };
+    const build = (dir) =>
+      spawnSync(process.execPath, [path.join(dir, 'scripts/build-assets.mjs')], { encoding: 'utf8' });
+
+    // The unmodified copy builds: the failures below are the mutations,
+    // not the harness.
+    {
+      const dir = scratch();
+      const run = build(dir);
+      assert.equal(run.status, 0, run.stderr || run.stdout);
+    }
+
+    // A page edited to load a script outside its manifest: the tags
+    // match neither the source list nor the bundle, and the build
+    // refuses instead of silently dropping the extra script.
+    {
+      const dir = scratch();
+      const pagePath = path.join(dir, 'public/container.html');
+      const html = fs.readFileSync(pagePath, 'utf8');
+      assert.match(html, /<script src="\/assets\/dist\/container\.js[^"]*"><\/script>/);
+      fs.writeFileSync(
+        pagePath,
+        html.replace(
+          /<script src="\/assets\/dist\/container\.js[^"]*"><\/script>/,
+          '<script src="/assets/js/common/config.js"></script>'
+        )
+      );
+      const run = build(dir);
+      assert.notEqual(run.status, 0, 'mismatched tags must fail the build');
+      assert.match(run.stderr + run.stdout, /container\.html: script tags .* do not match/);
+    }
+
+    // A source file in no bundle would ship unminified or not at all.
+    {
+      const dir = scratch();
+      fs.writeFileSync(path.join(dir, 'public/assets/js/common/unlisted.js'), 'var unlisted = 1;\n');
+      const run = build(dir);
+      assert.notEqual(run.status, 0, 'an unlisted source must fail the build');
+      assert.match(run.stderr + run.stdout, /sources in no bundle: assets\/js\/common\/unlisted\.js/);
+    }
   });
 });

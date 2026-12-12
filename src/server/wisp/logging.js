@@ -1,6 +1,7 @@
 // Leveled logging for the vendored Wisp server. The gateway sets the
 // level to WARN: destinations are the visitor's browsing history and are
 // only ever logged at info/debug.
+import { createLogLimiter } from "../log-limit.js";
 
 export const DEBUG = 0;
 export const INFO = 1;
@@ -30,6 +31,20 @@ export function info(...messages) {
 
 export function warn(...messages) {
   if (log_level > WARN) return;
+  console.warn(timestamp() + " warn:", ...messages);
+}
+
+// Rate-limited warning for events a client can trigger at will,
+// using the same limiter as the rest of the server (log-limit.js):
+// a burst, then one line per refill interval, suppressed lines
+// counted on the next line that goes out.
+const warn_limiter = createLogLimiter();
+
+export function warn_limited(key, ...messages) {
+  if (log_level > WARN) return;
+  const suppressed = warn_limiter.take(key);
+  if (suppressed < 0) return;
+  if (suppressed > 0) messages.push(`(${suppressed} similar suppressed)`);
   console.warn(timestamp() + " warn:", ...messages);
 }
 

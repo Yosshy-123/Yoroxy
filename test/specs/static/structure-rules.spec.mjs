@@ -1,8 +1,11 @@
 /*
- * Static checks that need no browser, for the rules the refactoring set.
+ * Static checks that need no browser: script load order and directory
+ * dependencies, documentation references, vendored checksums, and the
+ * production entry point's defaults.
  *
- * R-STR-01  On every page each script is loaded after the scripts whose
- *           members it uses while loading, and boot-seal.js is last.
+ * R-STR-01  In every page's bundle (scripts/build-assets.mjs manifest)
+ *           each source comes after the sources whose members it uses
+ *           while loading, and boot-seal.js is last.
  * R-STR-02  A browser script depends only on the directories its own may:
  *           common <- protocol <- container / ui; pages use common only.
  * R-DOC-01  Every *.md file named in the code exists.
@@ -16,6 +19,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { covers } from '../../support/traceability.mjs';
 import { root, scanBrowserScripts } from '../../support/namespace-scan.mjs';
+import { PAGES } from '../../../scripts/build-assets.mjs';
 
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 
@@ -29,31 +33,27 @@ function walk(dir, filter, out = []) {
   return out;
 }
 
-/* The script files a page loads, in order, as paths relative to the repository. */
-function scriptsOf(page) {
-  return [...read(page).matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g)].map((m) => 'public' + m[1]);
-}
-
-describe('refactoring rules', () => {
-  it('R-STR-01: every page loads a script after the scripts it uses while loading', () => {
-    covers('R-STR-01', ['REFACTOR-STRUCTURE']);
+describe('structure rules', () => {
+  it('R-STR-01: every bundle lists a source after the sources it uses while loading', () => {
+    covers('R-STR-01', ['SCRIPT-DEPENDENCIES']);
     const { loadTimeUsesOf, files } = scanBrowserScripts();
-    const pages = walk('public', (f) => f.endsWith('.html'));
-    assert.ok(pages.length >= 6);
-    for (const page of pages) {
-      const order = scriptsOf(page);
-      assert.equal(order.at(-1), 'public/assets/js/common/boot-seal.js', `${page}: boot-seal.js is last`);
+    assert.ok(PAGES.length >= 6);
+    for (const page of PAGES) {
+      // The bundle runs its sources concatenated in manifest order, so
+      // the manifest is the load order.
+      const order = page.js.map((rel) => `public/${rel}`);
+      assert.equal(order.at(-1), 'public/assets/js/common/boot-seal.js', `${page.html}: boot-seal.js is last`);
       for (const [i, script] of order.entries()) {
-        if (!files.includes(script)) continue; // vendored bundles: not part of the Yoroxy namespace
+        assert.ok(files.includes(script), `${page.html}: ${script} is a browser source`);
         for (const dep of loadTimeUsesOf(script)) {
-          assert.ok(order.indexOf(dep) !== -1 && order.indexOf(dep) < i, `${page}: ${script} needs ${dep} loaded before it`);
+          assert.ok(order.indexOf(dep) !== -1 && order.indexOf(dep) < i, `${page.html}: ${script} needs ${dep} before it in the bundle`);
         }
       }
     }
   });
 
   it('R-STR-02: browser scripts depend only on the directories their own may', () => {
-    covers('R-STR-02', ['REFACTOR-STRUCTURE']);
+    covers('R-STR-02', ['SCRIPT-DEPENDENCIES']);
     const { files, usesOf } = scanBrowserScripts();
     const allowed = {
       common: ['common'],
@@ -72,7 +72,7 @@ describe('refactoring rules', () => {
   });
 
   it('R-DOC-01: every *.md file named in the code exists', () => {
-    covers('R-DOC-01', ['REFACTOR-DOCS']);
+    covers('R-DOC-01', ['DOC-REFERENCES']);
     const skipped = new Set(['package-lock.json']);
     const isVendored = (f) => f.startsWith('public/scramjet/') || f.startsWith('src/server/wisp/');
     const files = walk('.', (f) => /\.(m?js|html|css|json)$/.test(f) && !skipped.has(f) && !isVendored(f) && !f.startsWith('test/visual/baselines'));
@@ -84,13 +84,13 @@ describe('refactoring rules', () => {
   });
 
   it('R-SUP-01: the vendored Scramjet / Wisp files match vendor/scramjet/checksums.json', () => {
-    covers('R-SUP-01', ['REFACTOR-VENDOR']);
+    covers('R-SUP-01', ['VENDOR-CHECKSUMS']);
     const run = spawnSync(process.execPath, [path.join(root, 'scripts/verify-vendor.mjs')], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr || run.stdout);
   });
 
   it('R-SEC-04: index.js passes no test-only switch and the factory blocks local targets by default', () => {
-    covers('R-SEC-04', ['REFACTOR-SSRF-DEFAULT']);
+    covers('R-SEC-04', ['SSRF-DEFAULT-DENY']);
     const entry = read('index.js');
     assert.doesNotMatch(entry, /testOnly|allowLocalTargets|disableRateLimit|exposeTestHooks/);
     const factory = read('src/server/create-server.js');

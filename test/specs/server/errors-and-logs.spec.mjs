@@ -39,7 +39,7 @@ function silenced(fn) {
 
 describe('server errors, logs and configuration', () => {
   it('R-ERR-01: a routing error is a JSON 500; a dropped connection gets no answer; a started response is destroyed', () => {
-    covers('R-ERR-01', ['REFACTOR-ERROR-FORMAT']);
+    covers('R-ERR-01', ['ERROR-RESPONSE-FORMAT']);
     const res = fakeResponse();
     silenced(() => handleRoutingError(new Error('boom'), res));
     assert.equal(res.statusCode, 500);
@@ -59,7 +59,7 @@ describe('server errors, logs and configuration', () => {
   });
 
   it('R-LOG-01: a malformed request does not leak its raw bytes into the log', async () => {
-    covers('R-LOG-01', ['REFACTOR-LOG-SECRETS']);
+    covers('R-LOG-01', ['LOG-REDACTION']);
     const app = createServer({ testOnly: { disableRateLimit: true } });
     await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
     const port = app.server.address().port;
@@ -91,7 +91,7 @@ describe('server errors, logs and configuration', () => {
   });
 
   it('R-VAL-01: PORT, TRUSTED_PROXY and HOST are validated at their boundaries', () => {
-    covers('R-VAL-01', ['REFACTOR-CONFIG-VALIDATION']);
+    covers('R-VAL-01', ['CONFIG-VALIDATION']);
     assert.equal(readConfig({}).port, 8080);
     assert.equal(readConfig({ PORT: '0' }).port, 0);
     assert.equal(readConfig({ PORT: '65535' }).port, 65535);

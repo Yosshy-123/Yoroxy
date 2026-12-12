@@ -12,9 +12,9 @@ import {
   frameOf,
   waitForTabCount,
   loadFixturePath,
-  sleep,
   withShellTest,
 } from '../support/shell.mjs';
+import { assertStable } from '../support/stable.mjs';
 
 describe('tab lifecycle', () => {
   it('T-08: switching away and back preserves in-page state (no reload of background tabs)', async () => {
@@ -97,9 +97,14 @@ describe('tab lifecycle', () => {
         await frame.click('#open'); // one user-activated window.open()
         // We were already at 30 before navigating this tab away from
         // newtab, so the fixture page itself occupies one of the 30 slots;
-        // the click above must therefore be rejected. Proving that absence
-        // has no positive DOM condition to wait on, hence the fixed delay.
-        await sleep(300);
+        // the click above must therefore be rejected. Proving that
+        // absence has no positive DOM condition to wait on, so poll the
+        // count unchanged over the window.
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 300,
+          expected: 30,
+          message: 'window.open() must not exceed the tab limit',
+        });
         assert.equal((await tabsInfo(page)).length, 30, 'must not exceed the limit via window.open()');
       });
     });
@@ -112,9 +117,15 @@ describe('tab lifecycle', () => {
         await loadFixturePath(page, fixtureBase, '/');
         const frame = await activeFrame(page);
         await frame.click('#spawn'); // fires window.open() 50 times synchronously
-        // Proving "only one tab" needs to wait out the whole loop; there's
-        // no single positive signal for "the loop is done".
-        await sleep(800);
+        // Proving "only one tab": wait for the one tab the click may
+        // open, then poll the count unchanged while the rest of the loop
+        // and its rejections play out.
+        await waitForTabCount(page, 2);
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 800,
+          expected: 2,
+          message: 'one click must open at most one tab',
+        });
         const tabs = await tabsInfo(page);
         assert.equal(tabs.length, 2, 'only one tab should be opened for the whole click, well under the 30 limit');
       });
@@ -175,11 +186,13 @@ describe('tab lifecycle', () => {
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-58', page, async () => {
         await loadFixturePath(page, fixtureBase, '/xss-favicon'); // <link rel=icon href="/large-favicon.bin">
-        // Give the (failing) favicon fetch a moment to resolve, then assert
-        // the tab never ends up with a favicon at all (i.e. it fell back).
         // No positive signal is exposed for "the fetch attempt gave up",
-        // hence the fixed delay rather than a waitFor condition.
-        await sleep(1200);
+        // so poll the favicon state over the window the failing fetch
+        // needs to resolve: the tab must never end up with a favicon.
+        await assertStable(
+          async () => [(await tabsInfo(page))[0].favicon, !!(await page.$('.tab.is-active .tab-favicon img'))],
+          { windowMs: 1200, expected: [null, false], message: 'a non-image favicon must fall back to the globe' }
+        );
         const tabs = await tabsInfo(page);
         assert.equal(tabs[0].favicon, null);
         // And the tab strip must show the generic globe icon, not an <img>.

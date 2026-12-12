@@ -11,10 +11,9 @@
 // that does not parse at all.
 
 import ipaddr from "ipaddr.js";
+import { domainToASCII } from "node:url";
 import { close_reasons, stream_types } from "../packet.js";
 import { options } from "./options.js";
-
-export class AccessDeniedError extends Error {}
 
 // Destination ports that are never proxied: SMTP submission would turn
 // the server into a spam relay.
@@ -23,12 +22,23 @@ const BLOCKED_PORTS = new Set([25, 587]);
 const LOOPBACK_RANGES = new Set(["loopback", "unspecified"]);
 const PRIVATE_RANGES = new Set(["private", "uniqueLocal", "linkLocal", "carrierGradeNat"]);
 
-// Test if a hostname is valid under RFC 1123 (a trailing dot is allowed).
+/*
+ * Test if a hostname may be resolved. IDN names are converted to
+ * punycode first (the Unicode and ASCII spellings are the same name),
+ * a trailing dot is allowed, and underscores are accepted in labels:
+ * resolvers handle them, internal names use them, and refusing them
+ * would only break legitimate destinations - the SSRF decision is made
+ * on the resolved addresses, not on the name's shape.
+ */
 export function is_valid_hostname(hostname) {
   if (typeof hostname !== "string" || hostname.length === 0) return false;
-  const name = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+  let name = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+  if (!/^[\x00-\x7f]*$/.test(name)) {
+    name = domainToASCII(name);
+    if (!name) return false;
+  }
   if (name.length === 0 || name.length > 253) return false;
-  const label = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i;
+  const label = /^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$/i;
   return name.split(".").every((part) => label.test(part));
 }
 

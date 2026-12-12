@@ -11,7 +11,7 @@ npm install
 npm start          # http://localhost:8080
 ```
 
-To use it only for yourself on your own machine, run it in local mode.
+To run it only for yourself on your own machine, use local mode.
 
 ```sh
 npm run start:local
@@ -19,7 +19,7 @@ npm run start:local
 
 | | `npm start` | `npm run start:local` |
 | --- | --- | --- |
-| Listen address | All interfaces (changeable with `HOST`) | `127.0.0.1` (refuses to start on anything but loopback) |
+| Listen address | All interfaces (set with `HOST`) | `127.0.0.1` (refuses to start on anything but loopback) |
 | Proxy destinations | Public addresses only | Loopback and private addresses also allowed |
 | Rate limiting | Yes | No |
 
@@ -32,9 +32,8 @@ In local mode, sites running locally can also be opened through the proxy. Use `
 | `PORT` | `8080` | Listen port. `0` lets the OS pick a free port |
 | `HOST` | All interfaces | Listen address. In local mode the default is `127.0.0.1`, and only loopback addresses may be specified |
 | `TRUSTED_PROXY` | `0` | Number of reverse proxies in front of the server. `X-Forwarded-For` / `X-Forwarded-Host` are trusted only when this is set |
-| `LOCAL` | Unset | `1` enables local mode. Any other value is a startup error |
 
-Invalid values cause startup to fail with an error.
+Invalid values cause startup to fail with an error. Local mode is enabled only by `npm run start:local`.
 
 ## Architecture
 
@@ -44,7 +43,7 @@ The shell has a two-layer structure.
 - **UI** (`public/shell-ui.html`): the tab bar, address bar, and other chrome. It runs in a `sandbox="allow-scripts"` iframe with an opaque origin and talks to the container only through validated `postMessage`.
 - **controller-host** (`public/internal/controller-host.html`): a hidden document holding the Scramjet controller and the libcurl transport. The controller lives in a real document so it can talk to the service worker even when the shell runs inside `about:blank`. Proxied pages work only while the shell tab is alive.
 - **Patch plugin** (`public/assets/js/container/scramjet-patch.js`): enters proxied pages and routes `window.open`, link and form targets, history operations, and the like into the shell's tabs.
-- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and SRI; static files are loaded at startup and served pre-compressed with gzip / brotli.
+- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and SRI; static files are loaded at startup, compressed with gzip / brotli on first request, and the wasm modules are decoded from their base64 sources at startup.
 
 Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>` and cannot be used for reloading or sharing. Cookies and storage are virtualized by Scramjet.
 
@@ -52,27 +51,39 @@ Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>
 
 ```text
 public/            Shell pages and static files
-  assets/js/       Scripts for the shell, UI, and internal pages
+  assets/js/       Scripts for the shell, UI, and internal pages (sources)
+  assets/css/      Stylesheets (sources)
+  assets/dist/     Per-page minified bundles built from the sources
   internal/        controller-host, new tab, error, and settings pages
   scramjet/        Vendored Scramjet / controller / libcurl (see vendor/scramjet/UPSTREAM.md)
 src/server/        HTTP server and Wisp gateway
   wisp/            Vendored Wisp server (see above)
-scripts/           start:local and vendored-file checksum verification
+scripts/           Asset bundling, start:local, vendored-file checksum verification
 test/              Unit / E2E / visual / a11y tests
 vendor/scramjet/   Provenance and checksums of the vendored files
 ```
 
 ## Development
 
+Each page loads its minified script bundle (and stylesheet bundle, where it has styles) from `public/assets/dist/`, referenced by content hash (`?v=<hash>`); the UI page's script bundle is inlined into its HTML, and the controller-host page loads the vendored scripts before its bundle. The bundles are built from the sources under `public/assets/js/` and `public/assets/css/` (the per-page source lists live in `scripts/build-assets.mjs`), and the sources themselves are not served. After changing a source, regenerate the bundles and commit the result:
+
 ```sh
+npm run build       # Rebuild public/assets/dist/ and the pages' bundle references
+```
+
+```sh
+npx playwright install chromium  # First-time setup for the E2E tests
 npm test            # All tests (including Playwright E2E)
 npm run test:unit   # Unit tests only
 npm run lint        # eslint
 npm run check       # lint + unit
 npm run verify:vendor  # Verify vendored-file checksums
+npm run audit       # Audit production dependencies
 ```
 
-Restart the server after changing scripts (CSP hashes and static files are loaded at startup).
+Restart the server after changing scripts or bundles (CSP hashes and static files are loaded at startup).
+
+A single spec file runs standalone, with its own servers: `node --test test/specs/newwindow-links.spec.mjs`. The visual tests compare screenshots against committed baselines and are sensitive to the local font environment, so a small diff there is not by itself a layout change.
 
 ## License
 

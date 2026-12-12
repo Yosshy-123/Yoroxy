@@ -1,27 +1,89 @@
 /* The launcher page (index.html): a message, a notice and one button. */
 
+:root {
+  color-scheme: light dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
 body {
-  font-family: sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  height: 100vh;
+  justify-content: safe center;
+  /* min-height, not height: content taller than the viewport scrolls
+     instead of being clipped. */
+  min-height: 100dvh;
+  margin: 0;
+  padding: 24px 16px;
+  background: #f6f9fc;
+  color: #0b1220;
 }
 
 button {
   padding: 0.5em 1em;
-  font-size: 1em;
+  font: inherit;
+  font-size: 1rem;
   cursor: pointer;
   margin-top: 1em;
+  border: 1px solid rgba(11, 18, 32, 0.25);
+  border-radius: 10px;
+  background: #ffffff;
+  color: inherit;
+}
+
+button:hover:not(:disabled) {
+  filter: brightness(0.97);
+}
+
+button:focus-visible {
+  outline: 2px solid #2d7be6;
+  outline-offset: 2px;
 }
 
 #message,
 #popup-blocked-notice {
   max-width: 34rem;
   text-align: center;
+  overflow-wrap: anywhere;
 }
 
-#popup-blocked-notice[hidden] {
+#popup-blocked-notice[hidden],
+button[hidden] {
   display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  body {
+    background: #071026;
+    color: #e6eef8;
+  }
+
+  button {
+    border-color: rgba(230, 238, 248, 0.3);
+    background: #0b162f;
+  }
+
+  button:hover:not(:disabled) {
+    filter: brightness(1.25);
+  }
+
+  button:focus-visible {
+    outline-color: #3f8cff;
+  }
+}
+
+@media (forced-colors: active) {
+  button {
+    border-color: ButtonText;
+  }
+
+  button:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }

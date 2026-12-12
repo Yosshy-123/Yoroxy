@@ -4,9 +4,11 @@
  *   npm run lint
  *
  * Three kinds of source live in this repo, each with different globals:
- *   - public/assets/js/**  classic browser <script>s (not modules), no bundler
+ *   - public/assets/js/**  classic browser <script>s (not modules); the
+ *                          bundles under public/assets/dist/ are generated
+ *                          from them and carry their own eslint-disable
  *   - index.js, src/**, scripts/**
- *                          Node ES modules (the Express server, maintenance scripts)
+ *                          Node ES modules (the HTTP server, maintenance scripts)
  *   - test/**              Node ES modules that also embed browser code inside
  *                          page.evaluate(), hence both sets of globals
  * public/scramjet/** and src/server/wisp/** are vendored Scramjet / wisp-js
@@ -24,8 +26,8 @@ export default [
     rules: {
       // Unused `catch (err)` bindings are intentional throughout (best-effort
       // cross-origin / storage access); unused variables and arguments are not,
-      // except arguments prefixed with `_` (e.g. Express's 4-argument error
-      // handler signature, which needs `_next` to be recognised as one).
+      // except arguments prefixed with `_`, which mark a parameter that
+      // exists only to keep a signature's shape.
       'no-unused-vars': ['error', { caughtErrors: 'none', args: 'after-used', argsIgnorePattern: '^_' }],
     },
   },

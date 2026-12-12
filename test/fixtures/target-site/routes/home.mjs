@@ -11,6 +11,8 @@ const HOME_BODY = `
   <a id="mailto" href="mailto:a@b.c" target="_blank">mailto</a><br>
   <a id="top" href="/p2" target="_top">top</a><br>
   <a id="onclick" href="/p2" target="_blank" onclick="window.open(this.href); return false">onclick</a><br>
+  <a id="prevented-blank" href="/p2" target="_blank" onclick="return false" onauxclick="return false">prevented blank</a><br>
+  <a id="prevented-self" href="/p2" onclick="event.preventDefault()">prevented self</a><br>
   <a id="ext" href="/p2" target="_blank" rel="noopener noreferrer">noopener</a><br>
   <button id="open" onclick="window.open('/p2','_blank','width=400,height=300')">open</button>
   <button id="open-ret" onclick="var w=window.open('/p2'); window.__ret = (w===null?'null':(typeof w)); window.__w = w;">open-ret</button>

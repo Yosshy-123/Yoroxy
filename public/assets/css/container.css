@@ -26,6 +26,22 @@ body {
   background: var(--color-bg-base);
 }
 
+/*
+ * Before the first geometry report places it, #content still has its
+ * full-window default box above the interface: keep it invisible and
+ * click-through until container.js marks it placed. Opacity, not
+ * visibility: .tab-frame.is-active sets visibility:visible, and a child's
+ * visibility would win over the parent's hidden.
+ */
+.content:not(.is-placed) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.content:not(.is-placed) .tab-frame {
+  pointer-events: none;
+}
+
 /* Hidden with visibility, never display:none: pages keep their layout. */
 .tab-frame {
   position: absolute;

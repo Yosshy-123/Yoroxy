@@ -57,6 +57,14 @@ export class WispPacket {
     if (packet.payload_bytes.size < payload_class.min_payload_size) {
       throw new TypeError("payload too small");
     }
+    // Fixed-size payloads must be exact: trailing bytes are a malformed
+    // packet, not something to silently ignore.
+    if (
+      payload_class.exact_payload_size !== undefined &&
+      packet.payload_bytes.size !== payload_class.exact_payload_size
+    ) {
+      throw new TypeError("payload has trailing bytes");
+    }
     packet.payload = payload_class.parse(packet.payload_bytes);
     return packet;
   }
@@ -113,6 +121,7 @@ export class DataPayload {
 
 export class ContinuePayload {
   static min_payload_size = 4;
+  static exact_payload_size = 4;
   static type = 0x03;
   constructor({ buffer_remaining }) {
     this.buffer_remaining = buffer_remaining;
@@ -131,6 +140,7 @@ export class ContinuePayload {
 
 export class ClosePayload {
   static min_payload_size = 1;
+  static exact_payload_size = 1;
   static type = 0x04;
   constructor({ reason }) {
     this.reason = reason;

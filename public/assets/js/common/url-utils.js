@@ -22,7 +22,42 @@
   });
 
   var UNSUPPORTED_SCHEME_RE = /^(javascript|data|file|ftp|blob|vbscript|view-source|chrome):/i;
-  var HOST_RE = /^((\d{1,3}\.){3}\d{1,3}|([a-z0-9-]+\.)+[a-z]{2,})(:\d+)?([/?#].*)?$/i;
+  /*
+   * Host-like input: a dotted domain (internationalised labels and a trailing
+   * dot included), an IPv4 address, a bracketed IPv6 address, or localhost
+   * (with subdomains), each with an optional port and path/query/fragment.
+   * The URL constructor has the final say, so a shape that merely looks like
+   * a host but is not one falls through to search.
+   */
+  var LABEL = '[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?';
+  var HOST_RE = new RegExp(
+    '^(?:' +
+      '(?:\\d{1,3}\\.){3}\\d{1,3}' +
+      '|\\[[0-9a-fA-F:]+\\]' +
+      '|(?:' + LABEL + '\\.)*localhost\\.?' +
+      '|(?:' + LABEL + '\\.)+[\\p{L}]{2,}\\.?' +
+    ')(:\\d+)?([/?#].*)?$',
+    'iu'
+  );
+  /* Loopback hosts are served over plain http in practice. */
+  var LOOPBACK_RE = /^(?:localhost\.?|(?:[\p{L}\p{N}-]+\.)+localhost\.?|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/iu;
+  /*
+   * Credential-shaped input without a scheme: user:password@host. It must
+   * never fall through to search, which would send the password to the
+   * search engine; it is read as the address it looks like instead. The
+   * host part may also be a single label (an intranet name), with the same
+   * optional port and path/query/fragment as HOST_RE.
+   */
+  var CREDENTIALS_RE = new RegExp(
+    '^[^\\s/@:?#]+:[^\\s/@?#]*@(' +
+      '(?:\\d{1,3}\\.){3}\\d{1,3}' +
+      '|\\[[0-9a-fA-F:]+\\]' +
+      '|(?:' + LABEL + '\\.)*localhost\\.?' +
+      '|(?:' + LABEL + '\\.)+\\p{L}{2,}\\.?' +
+      '|' + LABEL +
+    ')(:\\d+)?([/?#].*)?$',
+    'iu'
+  );
 
   /* Absolute URL for a site-relative path (works inside about:blank + <base>). */
   function abs(path) {
@@ -47,7 +82,7 @@
    * Returns one of
    *   { kind: 'none' }
    *   { kind: 'internal', name, search, hash }
-   *   { kind: 'error', type: 'not-found' | 'unsupported-scheme', name?, scheme? }
+   *   { kind: 'error', type: 'not-found' | 'unsupported-scheme' | 'credentials', name?, scheme? }
    *   { kind: 'blank' }
    *   { kind: 'web', url, via: 'url' | 'host' | 'search' }
    */
@@ -87,15 +122,30 @@
       var sm = UNSUPPORTED_SCHEME_RE.exec(text);
       if (sm) return { kind: 'error', type: 'unsupported-scheme', scheme: sm[1].toLowerCase() };
 
-      /* 7. host-like input */
+      /* 7. credential-shaped input (user:password@host): an address, never
+       * a search, so the password cannot leak to the search engine. */
+      if (!/\s/.test(text) && CREDENTIALS_RE.test(text)) {
+        try {
+          var hostPart = text.slice(text.indexOf('@') + 1);
+          var credScheme = LOOPBACK_RE.test(hostPart) ? 'http://' : 'https://';
+          var credUrl = new URL(credScheme + text);
+          if (credUrl.username && credUrl.hostname) {
+            return { kind: 'web', url: credUrl.href, via: 'host' };
+          }
+        } catch (err) { /* fall through to the error below */ }
+        return { kind: 'error', type: 'credentials' };
+      }
+
+      /* 8. host-like input */
       if (!/\s/.test(text) && HOST_RE.test(text)) {
         try {
-          return { kind: 'web', url: new URL('https://' + text).href, via: 'host' };
+          var scheme = LOOPBACK_RE.test(text) ? 'http://' : 'https://';
+          return { kind: 'web', url: new URL(scheme + text).href, via: 'host' };
         } catch (err) { /* fall through to search */ }
       }
     }
 
-    /* 8. search */
+    /* 9. search */
     var engine = Y.settings.getDefaultEngine(settings);
     return { kind: 'web', url: Y.settings.buildSearchUrl(engine, text), via: 'search', engine: engine };
   }
@@ -103,7 +153,8 @@
   /* ----------------------------------------------------- internal / proxy */
 
   function internalPath(desc) {
-    if (desc.kind === 'internal') {
+    if (!desc || typeof desc !== 'object') return INTERNAL_PAGES.newtab;
+    if (desc.kind === 'internal' && isInternalName(desc.name)) {
       return INTERNAL_PAGES[desc.name] + (desc.search || '') + (desc.hash || '');
     }
     if (desc.kind === 'error') {
@@ -147,17 +198,35 @@
       var decoded = decodeURIComponent(m[1]);
       // Scramjet appends its own parameters ($io and friends) to the
       // proxied URL's query; they are not part of the real URL.
-      var extra = '';
+      var kept = [];
       if (search) {
-        var params = new URLSearchParams(search);
-        var kept = new URLSearchParams();
-        params.forEach(function (value, key) {
-          if (key !== '$io' && key.indexOf('$scram') !== 0) kept.append(key, value);
+        new URLSearchParams(search).forEach(function (value, key) {
+          if (key !== '$io' && key.indexOf('$scram') !== 0) kept.push([key, value]);
         });
-        var keptText = kept.toString();
-        if (keptText) extra = '?' + keptText;
       }
-      return decoded + extra + (hash || '');
+      if (!kept.length) return decoded + (hash || '');
+      /*
+       * The decoded URL may already carry a query of its own: the kept
+       * parameters merge into it (never a second "?"), and a parameter that
+       * is already there is not repeated.
+       */
+      var u = new URL(decoded);
+      var present = Object.create(null);
+      u.searchParams.forEach(function (value, key) {
+        var pair = key + '\0' + value;
+        present[pair] = (present[pair] || 0) + 1;
+      });
+      kept.forEach(function (pair) {
+        var key = pair[0] + '\0' + pair[1];
+        if (present[key]) {
+          present[key] -= 1;
+        } else {
+          u.searchParams.append(pair[0], pair[1]);
+        }
+      });
+      var decodedHash = u.hash;
+      u.hash = '';
+      return u.href + (hash || decodedHash);
     } catch (err) {
       return null;
     }
@@ -175,18 +244,24 @@
     } catch (err) {
       return { kind: 'web', url: String(href) };
     }
-    var name;
-    for (name in INTERNAL_PAGES) {
-      if (Object.prototype.hasOwnProperty.call(INTERNAL_PAGES, name) && u.pathname === INTERNAL_PAGES[name]) {
-        return {
-          kind: 'internal',
-          name: name,
-          url: 'yoroxy://' + name + (name === 'error' ? u.search : '') + u.hash
-        };
+    /*
+     * Only this app's own origin can be an internal page or a proxied page:
+     * another origin serving the same paths is just a web page.
+     */
+    if (u.origin === appOrigin()) {
+      var name;
+      for (name in INTERNAL_PAGES) {
+        if (Object.prototype.hasOwnProperty.call(INTERNAL_PAGES, name) && u.pathname === INTERNAL_PAGES[name]) {
+          return {
+            kind: 'internal',
+            name: name,
+            url: 'yoroxy://' + name + (name === 'error' ? u.search : '') + u.hash
+          };
+        }
       }
+      var decoded = decodeProxyPath(u.pathname, u.search, u.hash);
+      if (decoded) return { kind: 'web', url: decoded };
     }
-    var decoded = decodeProxyPath(u.pathname, u.search, u.hash);
-    if (decoded) return { kind: 'web', url: decoded };
     return { kind: 'web', url: href };
   }
 

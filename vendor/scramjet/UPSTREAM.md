@@ -8,10 +8,12 @@ The proxy engine consists of Scramjet + the libcurl transport on the browser sid
 | --- | --- | --- |
 | `scramjet.js`, `scramjet.wasm.b64` | `@mercuryworkshop/scramjet@2.1.0` (`dist/`) | AGPL-3.0-only |
 | `controller.api.js`, `controller.inject.js`, `controller.sw.js` | `@mercuryworkshop/scramjet-controller@0.1.0` (`dist/`) | AGPL-3.0-only |
-| `libcurl.js` | `@mercuryworkshop/libcurl-transport@2.0.6` (`dist/index.js`) | AGPL-3.0-only |
+| `libcurl.js`, `libcurl.wasm.b64` | `@mercuryworkshop/libcurl-transport@2.0.6` (`dist/index.js`) | AGPL-3.0-only |
 | `sw.js` | This repository (service worker entry point, served as `/sw.js`) | AGPL-3.0-only |
 
-Each bundle is the published build as-is, with only the `sourceMappingURL` comment removed. The wasm is vendored base64-encoded; the server decodes it at startup and serves it as `/scramjet/scramjet.wasm` (the repository contains text files only).
+Each bundle is the published build as-is, with only the `sourceMappingURL` comment removed and the libcurl patch below applied. Both wasm modules are vendored base64-encoded; the server decodes them at startup and serves them as `/scramjet/scramjet.wasm` and `/scramjet/libcurl.wasm` (the repository contains text files only, and the `.b64` sources themselves are not served).
+
+Patches applied to `libcurl.js` (each marked with a `Yoroxy patch` comment): the published build embeds its wasm module as a base64 `data:` URL assigned to `wasmBinaryFile`. That string is extracted to `libcurl.wasm.b64` and the assignment is changed to `libcurl.wasm` - a bare name, because the loader resolves it against the script's own directory (`/scramjet/`) - so the module transfers as binary and compiles while it streams in. The build only starts loading its module on its own when `wasmBinaryFile` is a `data:` URL, and otherwise waits for a `load_wasm(url)` call that the transport never makes; two further patches make it start loading the file module immediately and keep `load_wasm` from restarting a load already under way. A third patch records the load outcome on `globalThis.__yoroxyLibcurlState` (`loaded` / `aborted`): the `libcurl_load` / `libcurl_abort` document events can fire before the controller host registers its listeners, so the host needs a state it can query and poll instead of relying on the events alone.
 
 ## Wisp server (`src/server/wisp/`)
 
@@ -20,18 +22,18 @@ Source: `@mercuryworkshop/wisp-js@0.5.4`, license **LGPL-3.0-or-later**. Copied 
 - `packet.js`, `logging.js`, `websocket.js`
 - `server/connection.js`, `server/filter.js`, `server/net.js`, `server/options.js`, `server/http.js`
 
-The client implementation, CLI, wsproxy mode, extension classes, and browser compatibility shims are not included. The server answers only the Wisp endpoint (`/wisp/`, query string allowed), offers no extensions, and rejects UDP streams. Runtime dependencies are the npm packages `ws` and `ipaddr.js`.
+The client implementation, CLI, wsproxy mode, extension classes, and browser compatibility shims are not included. The server answers only the Wisp endpoint (`/wisp/`, query string allowed), advertises no extensions, and rejects UDP streams. Runtime dependencies are the npm packages `ws` and `ipaddr.js`.
 
 Patches applied (each marked with a `Yoroxy patch` comment):
 
-- `server/filter.js` / `server/connection.js`: reachability of local destinations is a per-connection setting (`allowPrivateIps` / `allowLoopbackIps`, both defaulting to `false`), decided by `src/server/wisp-gateway.js`. Destination judging is allow-list based: global unicast for everyone, loopback / unspecified with loopback permission, private / linkLocal / carrierGradeNat with private permission only, and every other range (reserved, multicast, 6to4, Teredo, NAT64/SIIT-embedded, and so on) plus unparseable addresses denied for everyone. Destination ports 25 and 587 are denied, and streams are capped at 256 per connection and 32 per host.
-- `server/connection.js`: requests are validated before the hostname is logged or resolved. Invalid packets are counted and the connection is disconnected at the limit. Streams are tracked by object identity, so a reused stream_id cannot be closed by the previous stream's processing. Clients that do not answer pings are disconnected.
-- `server/net.js`: all DNS answers are fetched (`all: true`), cached under the normalized hostname, coalesced for the same host, and limited in concurrency. The caller filters them through the allow-list and connects in order, with a deadline. Upstream sockets pause when the receive queue exceeds its byte cap and are destroyed on close.
-- `websocket.js`: the send buffer is capped in bytes, and sends to a closed socket return immediately. The queue is a head-index FIFO that counts bytes.
-- `packet.js`: the payload is a view into the received frame, and serialization writes into a single buffer. Invalid input throws `TypeError`.
-- `server/http.js`: frames are at most 1 MiB, permessage-deflate is disabled, and only the `/wisp/` path is handled.
-- `server/options.js`: holds only the settings the server actually reads, including the stream limits above.
-
+- `server/filter.js` / `server/connection.js`: reachability of local destinations is a per-connection setting (`allowPrivateIps` / `allowLoopbackIps`, both defaulting to `false`), decided by `src/server/wisp-gateway.js`. Destination judging is allow-list based: global unicast for everyone, loopback / unspecified with loopback permission, private / linkLocal / carrierGradeNat with private permission only, and every other range (reserved, multicast, 6to4, Teredo, NAT64/SIIT-embedded, and so on) plus unparseable addresses denied for everyone. Destination ports 25 and 587 are denied. Streams are capped at 256 per connection and 32 per host, and aggregate budgets from the gateway cap them at 512 per client and 4096 overall. Hostnames are validated with IDN names converted to punycode and underscores accepted in labels.
+- `server/connection.js`: requests are validated before the hostname is logged or resolved. Invalid packets are counted (including CLOSE for a stream that does not exist) and the connection is disconnected at the limit. Streams are tracked by object identity, so a reused stream_id cannot be closed by the previous stream's processing. Every queue on a connection shares one byte budget (16 MiB). Clients that do not answer pings are disconnected, and a connection or stream that moves no bytes for 10 minutes is closed; ping replies do not count as activity. Warnings a client can trigger at will are rate-limited.
+- `server/net.js`: all DNS answers are fetched (`all: true`), cached under the normalized hostname (answers 120 s, failures 10 s), coalesced for the same host, and bounded in concurrency, wait-queue length and per-lookup deadline. The caller filters answers through the allow-list; connection attempts to the survivors start staggered and the first to connect wins. Upstream sockets pause when the receive queue or the connection byte budget says so and are destroyed on close.
+- `websocket.js`: send-buffer space is reserved before a frame is handed over, so the 2 MiB cap holds across concurrent senders; waiting is event-driven. Inbound frames count against the connection byte budget. Sends to a closed socket return immediately. The queue is a head-index FIFO that counts bytes.
+- `packet.js`: the payload is a view into the received frame, and serialization writes into a single buffer. Fixed-size payloads (CONTINUE, CLOSE) must be exact; trailing bytes are malformed. Invalid input throws `TypeError`.
+- `server/http.js`: frames are at most 1 MiB, permessage-deflate is disabled, and only the `/wisp/` path is handled. A failed handshake is not logged with a stack trace.
+- `server/options.js`: holds only the settings the server actually reads, including the limits above.
+- `logging.js`: leveled logging with a rate-limited warning variant for client-triggerable events.
 ## Checksum verification
 
 ```sh
@@ -42,7 +44,7 @@ This compares the SHA-256 of every file under `public/scramjet/**` and `src/serv
 
 ## Updating
 
-1. Fetch the new package versions and replace the files in the layout above. Remove the bundles' `sourceMappingURL` comments and base64-encode the wasm.
+1. Fetch the new package versions and replace the files in the layout above. Remove the bundles' `sourceMappingURL` comments and base64-encode the wasm. For `libcurl.js`, extract the base64 `data:` URL assigned to `wasmBinaryFile` into `libcurl.wasm.b64` (76-column lines) and set the assignment to `libcurl.wasm` (a bare name: the loader prepends the script's directory), and re-apply the load-start and load-state patches described above, each with its `Yoroxy patch` comment.
 2. Re-apply the Wisp server patches to the new copy (the `Yoroxy patch` comments mark them).
 3. Re-record the checksums.
 

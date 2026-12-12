@@ -42,18 +42,39 @@
       navToken: 0,
       faviconSource: null,
       faviconToken: 0,
+      /* in-flight favicon fetch: its AbortController, retry timer, attempt count */
+      faviconAbort: null,
+      faviconRetryTimer: null,
+      faviconAttemptSource: null,
+      faviconAttempts: 0,
       popupTimes: [],
       closed: false,
       /* document the load listeners were last attached to (identity guard) */
       listenedDocument: null,
-      /* last favicon value sent to the interface, and its short id */
+      /* last favicon value sent to the interface, and its short id;
+       * faviconSent is undefined when the next view must send the icon again */
       faviconSent: null,
       faviconId: null,
-      /* last href the poller parsed, for skipping unchanged background tabs */
+      /* change-detection keys of the last href the poller / refresh saw
+       * (tab-sync-poller.js hrefKey), for skipping unchanged tabs */
       lastPolledHref: null,
       lastRefreshHref: null,
+      /* last window.name the poller saw in the frame; a change is the
+       * page renaming itself, which the registry must follow */
+      lastWindowName: null,
       /* serialises async web navigations; see tab-manager navCtx */
-      webNavChain: null
+      webNavChain: null,
+      /* generation of the latest Back / Forward step; stale native-traversal
+       * timers and fallbacks check it before acting */
+      traversalToken: 0,
+      /* a shell-started navigation that timed out while still pending:
+       * { url, targetIndex }, so its late load is recorded as the
+       * navigation it was; null otherwise */
+      lateLoad: null,
+      /* the fragment step the shell just recorded itself, { url, at }: the
+       * navigation event / poll reporting the same step must not record it
+       * a second time */
+      fragmentRecorded: null
     };
   }
 

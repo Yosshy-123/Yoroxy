@@ -11,9 +11,9 @@ import {
   tabsInfo,
   activeFrame,
   waitForTabCount,
-  sleep,
   withShellTest,
 } from '../support/shell.mjs';
+import { assertStable } from '../support/stable.mjs';
 
 describe('new-window: pop-up blocking', () => {
   it('T-23: a script-initiated open with no user activation is blocked, with a recoverable toast', async () => {
@@ -32,10 +32,15 @@ describe('new-window: pop-up blocking', () => {
           window.__r = window.open('/p2');
           Object.defineProperty(proto, 'isActive', original);
         });
-        // Confirming a block (no tab, __r === null) has no positive DOM
-        // condition to wait on - a short fixed delay then a direct check
-        // is the straightforward way to verify the rejection took effect.
-        await sleep(400);
+        // The blocked pop-up's toast is the positive signal the rejection
+        // happened; after it, the tab count must stay at 1 (no tab sneaks
+        // open behind the toast) for the whole window.
+        await page.waitForSelector('#toasts .toast');
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 400,
+          expected: 1,
+          message: 'a blocked pop-up must not open a tab',
+        });
         assert.equal((await tabsInfo(page)).length, 1);
         assert.equal(await frame.evaluate(() => window.__r), null);
 
@@ -55,10 +60,15 @@ describe('new-window: pop-up blocking', () => {
       await withFailureArtifacts('T-24', page, async () => {
         const frame = await activeFrame(page);
         await frame.click('#spawn'); // onclick loops window.open() 50 times
-        // Proving "at most one tab" needs to wait out the whole 50-call
-        // loop and its rejections; there's no single positive signal for
-        // "the loop is done and nothing more will happen".
-        await sleep(800);
+        // Proving "at most one tab": wait for the one tab the click may
+        // open, then poll the count unchanged while the rest of the
+        // 50-call loop and its rejections play out.
+        await waitForTabCount(page, 2);
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 800,
+          expected: 2,
+          message: 'one click must open at most one tab',
+        });
         assert.equal((await tabsInfo(page)).length, 2, 'one real click => at most one tab, regardless of loop size');
       });
     });

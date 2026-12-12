@@ -27,26 +27,24 @@
   --color-bg-subtle: #eef4fb;
   --color-bg-elevated: #ffffff;
 
-  /* text */
+  /* text (secondary reaches 4.5:1 on the subtle and hover backgrounds) */
   --color-text-primary: #0b1220;
-  --color-text-secondary: #6b7280;
-  /* --color-text-secondary doesn't quite reach 4.5:1 against the lightest
-   * subtle-background surfaces (e.g. an unselected segmented-control
-   * option); this variant does, verified against that specific bg. */
-  --color-text-tertiary-on-subtle: #5d6675;
+  --color-text-secondary: #596273;
+  --color-text-tertiary-on-subtle: #596273;
 
-  /* brand */
+  /* brand (accent-strong reaches 4.5:1 as text on the light backgrounds;
+   * accent-solid is the fill under white text, accent-text-on-tint is
+   * colored text on a tinted chip) */
   --color-accent: #4f9cff;
-  --color-accent-strong: #2d7be6;
-  /* Darker, WCAG-AA-safe variants for text/fill combinations that
-   * --color-accent-strong itself doesn't have enough contrast for (white
-   * text on a solid fill; colored text on a light tinted chip). Verified
-   * against their actual use sites: >=4.5:1 for normal-size text. */
+  --color-accent-strong: #1f68c8;
   --color-accent-solid: #1f5aa8;
   --color-accent-text-on-tint: #1f5aa8;
 
-  /* status */
-  --color-danger: #d92d20;
+  /* status (danger is text/border on the page background; danger-solid
+   * is the fill under white text; warning is text on the page background) */
+  --color-danger: #c81e1e;
+  --color-danger-solid: #c81e1e;
+  --color-warning: #8a5a00;
 
   /* glass */
   --color-glass-bg: rgba(255, 255, 255, 0.72);
@@ -79,16 +77,18 @@
     /* text */
     --color-text-primary: #e6eef8;
     --color-text-secondary: #9aa3b2;
-    --color-text-tertiary-on-subtle: #9aa3b2; /* dark mode wasn't found to need a separate value */
+    --color-text-tertiary-on-subtle: #9aa3b2;
 
     /* brand */
     --color-accent: #6aa8ff;
     --color-accent-strong: #3f8cff;
     --color-accent-solid: #1f68d6;
-    --color-accent-text-on-tint: #3f8cff; /* unchanged from --color-accent-strong: dark mode wasn't found to need a separate value */
+    --color-accent-text-on-tint: #7ab3ff;
 
     /* status */
     --color-danger: #f97066;
+    --color-danger-solid: #c81e1e;
+    --color-warning: #f0b429;
 
     /* glass */
     --color-glass-bg: rgba(12, 16, 24, 0.6);
@@ -109,17 +109,9 @@
   box-sizing: border-box;
 }
 
-/* Deliberately no shared html/body height:100% rule here: the browser
-   shell (shell.css) is a fixed, non-scrolling single-viewport app and
-   declares its own height:100% + overflow:hidden. Internal pages like
-   Settings have normal, potentially-scrolling content and must NOT
-   inherit a hard height:100% on body — with an explicit height (rather
-   than min-height), body's own painted background is clipped to exactly
-   one viewport and then visibly repeats/tiles as the page scrolls past
-   that point (this was a real, shipped bug: the settings page's
-   background gradient had a visible seam at the one-viewport mark).
-   Pages that want a full-bleed background use `min-height: 100%` on
-   their own body rule instead, which they already do. */
+/* No shared html/body height rule: the shell is a fixed single-viewport
+   app and declares its own height; internal pages scroll normally and
+   size their backgrounds with min-height. */
 
 body {
   margin: 0;
@@ -135,6 +127,22 @@ button {
 :focus-visible {
   outline: var(--focus-ring);
   outline-offset: 2px;
+}
+
+/* Touch browsers zoom the page when a focused field's text is smaller
+ * than 16px; keep every field at or above that size on coarse pointers. */
+@media (pointer: coarse) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+}
+
+/* Solid danger buttons carry white text on the danger-solid fill in both
+ * themes; the plain danger color is for text on the page background. */
+.btn.btn-danger-solid {
+  background: var(--color-danger-solid);
 }
 
 /* =========================
@@ -201,5 +209,23 @@ button {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* =========================
+   Forced colors (Windows High Contrast and friends)
+   Author colours and shadows are replaced by the system palette, so state
+   that was carried by a tint or a shadow alone gets an outline or border
+   in a system colour instead.
+========================= */
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .discord-btn {
+    border-color: ButtonText;
   }
 }

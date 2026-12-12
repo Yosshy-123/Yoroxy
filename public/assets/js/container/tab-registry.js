@@ -5,7 +5,10 @@
  *
  *   var registry = Y.tabRegistry.create();
  *   registry.list()               the live array, in tab-bar order
- *   registry.indexOf(id) / find(id) / findByName(name) / findInternal(name)
+ *   registry.indexOf(id) / find(id) / findByName(name, groupId) /
+ *   findInternal(name)
+ *   A window name only resolves inside the opener group that created it:
+ *   an unrelated site guessing the name cannot reuse the tab.
  *   registry.tabForWindow(win)    the tab whose iframe contains `win`
  *   registry.insert(tab, opts)    at opts.index, after the opener's tabs, or last
  *   registry.remove(id)           -> the index it had, or -1
@@ -23,7 +26,11 @@
 
   function create() {
     var tabs = [];
-    var names = {}; // window-name -> tab id
+    var names = Object.create(null); // groupId + '\0' + window-name -> tab id
+
+    function nameKey(name, groupId) {
+      return (groupId || '') + '\0' + name;
+    }
 
     function indexOf(id) {
       for (var i = 0; i < tabs.length; i++) if (tabs[i].id === id) return i;
@@ -33,8 +40,10 @@
       var i = indexOf(id);
       return i === -1 ? null : tabs[i];
     }
-    function findByName(name) {
-      return names[name] ? find(names[name]) : null;
+    function findByName(name, groupId) {
+      if (!name || !groupId) return null;
+      var id = names[nameKey(name, groupId)];
+      return id ? find(id) : null;
     }
     function findInternal(name) {
       for (var i = 0; i < tabs.length; i++) {
@@ -74,17 +83,54 @@
       return tabs.length;
     }
 
-    /* o: { index, openerId } as given to createTab */
+    /* o: { index, openerId, groupId } as given to createTab */
     function insert(tab, o) {
-      tabs.splice(insertIndex(o || {}), 0, tab);
-      if (tab.name) names[tab.name] = tab.id;
+      o = o || {};
+      if (o.groupId) tab.groupId = o.groupId;
+      tabs.splice(insertIndex(o), 0, tab);
+      if (tab.name && tab.groupId && !names[nameKey(tab.name, tab.groupId)]) {
+        names[nameKey(tab.name, tab.groupId)] = tab.id;
+      }
+    }
+
+    /* After the tab holding a name gives it up (renamed away or closed),
+     * another tab in the group carrying the same name takes the mapping
+     * over instead of the name going dead while a bearer remains. */
+    function promoteName(name, groupId) {
+      if (!name || !groupId || names[nameKey(name, groupId)]) return;
+      for (var i = 0; i < tabs.length; i++) {
+        if (tabs[i].name === name && tabs[i].groupId === groupId) {
+          names[nameKey(name, groupId)] = tabs[i].id;
+          return;
+        }
+      }
+    }
+
+    /* The tab's window name changed (w.name = ...): keep the scoped
+     * mapping in step. A name already taken in the group keeps pointing
+     * at its first tab. Names are capped at 200 characters, the same cap
+     * the bridge applies to window.open / target names. */
+    function rename(tab, name) {
+      var oldName = tab.name;
+      var groupId = tab.groupId;
+      if (oldName && groupId && names[nameKey(oldName, groupId)] === tab.id) {
+        delete names[nameKey(oldName, groupId)];
+      }
+      tab.name = name ? String(name).slice(0, 200) : null;
+      if (tab.name && tab.groupId && !names[nameKey(tab.name, tab.groupId)]) {
+        names[nameKey(tab.name, tab.groupId)] = tab.id;
+      }
+      if (oldName && oldName !== tab.name) promoteName(oldName, groupId);
     }
 
     function remove(id) {
       var i = indexOf(id);
       if (i === -1) return -1;
       var tab = tabs.splice(i, 1)[0];
-      if (tab.name && names[tab.name] === id) delete names[tab.name];
+      if (tab.name && tab.groupId && names[nameKey(tab.name, tab.groupId)] === id) {
+        delete names[nameKey(tab.name, tab.groupId)];
+        promoteName(tab.name, tab.groupId);
+      }
       return i;
     }
 
@@ -104,6 +150,7 @@
       findInternal: findInternal,
       tabForWindow: tabForWindow,
       insert: insert,
+      rename: rename,
       remove: remove,
       move: move
     };

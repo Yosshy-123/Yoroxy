@@ -1,7 +1,7 @@
 /*
  * Process lifecycle: signals, last-resort error handling and shutdown.
- * Only the entry point (index.js) and test/support/start-app.mjs install
- * this; createServer() itself never touches the process.
+ * Only start.js (through the entry points) and test/support/start-app.mjs
+ * install this; createServer() itself never touches the process.
  */
 import { isIgnorableNetworkError } from './network-errors.js';
 
@@ -19,7 +19,13 @@ export function installLifecycle(app, { proc = process, forceExitMs = FORCE_EXIT
   let shuttingDown = false;
 
   function shutdown(exitCode = 0) {
-    if (shuttingDown) return;
+    if (shuttingDown) {
+      // A second signal while shutdown is in progress means "now": the
+      // graceful path has had its chance.
+      console.error('Forced exit on second signal');
+      proc.exit(exitCode || 1);
+      return;
+    }
     shuttingDown = true;
 
     console.log('Shutting down...');

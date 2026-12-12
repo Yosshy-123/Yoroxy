@@ -21,13 +21,13 @@ import {
   activeFrame,
   loadFixturePath,
   openInjectedShell,
-  sleep,
   tabsInfo,
   typeAddress,
   waitForActiveTab,
   waitForTabCount,
   withShellTest,
 } from '../support/shell.mjs';
+import { assertStable } from '../support/stable.mjs';
 
 /* Runs `fn(page, env)` in the real container and in the launcher's injected window. */
 const MODES = [
@@ -195,7 +195,19 @@ describe('tab history in a real shell', () => {
       await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().loading);
       await clickBack(page);
       await atUrl(page, fixtureBase + '/p2');
-      await sleep(4500); // the slow answer must not bring its page back
+      // The slow answer (4000ms) must not bring its page back: poll the
+      // history position unchanged for longer than it takes to arrive.
+      await assertStable(
+        async () => {
+          const s = await state(page);
+          return { url: s.url, forward: s.forward };
+        },
+        {
+          windowMs: 4500,
+          expected: { url: fixtureBase + '/p2', forward: true },
+          message: 'the slow answer must not bring its page back',
+        }
+      );
       assert.equal((await state(page)).url, fixtureBase + '/p2');
       assert.equal((await state(page)).forward, true);
 

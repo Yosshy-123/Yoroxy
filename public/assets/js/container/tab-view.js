@@ -10,8 +10,12 @@
  *
  * The icon itself (a data URL, up to MAX_FAVICON_DATA_URL) is sent only when
  * it changed since the last view of this tab; every view carries faviconId,
- * a short hash the interface resolves against the icons it already holds.
- * resetFavicons(tabs) forgets what was sent (a fresh interface).
+ * a short 64-bit hash the interface resolves against the icons it already
+ * holds. The hash is computed once, when the icon changes, and kept on the
+ * tab (tab.faviconId, next to tab.faviconSent). The id only has to agree
+ * within the session: the interface's icon cache is in memory, and a fresh
+ * interface is sent every icon again. resetFavicons(tabs) forgets what was
+ * sent (a fresh interface).
  */
 (function (global) {
   'use strict';
@@ -20,46 +24,55 @@
   var C = Y.config;
   var truncate = Y.text.truncate;
 
-  function addressFor(tab) {
-    if (tab.kind === 'internal' && tab.internalName === 'newtab') return '';
-    return tab.url;
-  }
-
   /* Tab icons are data: URLs (see tab-favicon.js); anything else is not shown. */
   function iconFor(tab) {
     var icon = tab.favicon;
     return typeof icon === 'string' && /^data:image\//i.test(icon) && icon.length <= C.MAX_FAVICON_DATA_URL ? icon : null;
   }
 
-  /* Short stable id for an icon: length + FNV-1a hash, hex. */
+  /*
+   * Short stable id for an icon: the 64-bit FNV-1a hash of the whole data
+   * URL, as its two 32-bit halves in base 36 ("<high>-<low>"). Two icons
+   * sharing an id would show each other's picture, so the hash is wide
+   * enough that distinct icons do not collide in practice. The multiply
+   * by the FNV prime (0x100000001b3) is done in 32-bit halves because
+   * JavaScript numbers cannot hold a 64-bit product exactly.
+   */
   function faviconId(icon) {
     if (!icon) return null;
-    var hash = 0x811c9dc5;
+    var high = 0xcbf29ce4; // offset basis 0xcbf29ce484222325, high half
+    var low = 0x84222325; // ... and low half
     for (var i = 0; i < icon.length; i++) {
-      hash ^= icon.charCodeAt(i);
-      hash = Math.imul(hash, 0x01000193) >>> 0;
+      low = (low ^ icon.charCodeAt(i)) >>> 0;
+      /* (high, low) *= 0x100000001b3, modulo 2^64: the low half's product
+       * with 0x1b3 carries into the high half, which also gains low << 8
+       * (the prime's 0x100 high half) and high * 0x1b3. */
+      var product = low * 0x1b3;
+      high = (Math.imul(high, 0x1b3) + Math.imul(low, 0x100) +
+        Math.floor(product / 0x100000000)) >>> 0;
+      low = product >>> 0;
     }
-    return icon.length.toString(36) + '-' + hash.toString(36);
+    return high.toString(36) + '-' + low.toString(36);
   }
 
   function viewOf(tab) {
     var icon = iconFor(tab);
-    var id = faviconId(icon);
     var sendIcon = icon !== tab.faviconSent;
     if (sendIcon) {
       tab.faviconSent = icon;
-      tab.faviconId = id;
+      tab.faviconId = faviconId(icon);
     }
+    var url = truncate(tab.url, C.MAX_BRIDGE_URL);
     return {
       id: tab.id,
-      url: truncate(tab.url, C.MAX_BRIDGE_URL),
+      url: url,
       title: truncate(tab.title, C.MAX_TAB_TITLE),
       favicon: sendIcon ? icon : null,
-      faviconId: id,
+      faviconId: tab.faviconId || null,
       loading: !!tab.loading,
       canGoBack: !!tab.canGoBack,
       canGoForward: !!tab.canGoForward,
-      address: truncate(addressFor(tab), C.MAX_BRIDGE_URL)
+      address: tab.kind === 'internal' && tab.internalName === 'newtab' ? '' : url
     };
   }
 

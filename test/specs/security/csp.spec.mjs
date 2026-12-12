@@ -88,14 +88,14 @@ describe('security: Content-Security-Policy', () => {
         // Scramjet core and the libcurl transport.
         if (kind === 'controller-host') {
           assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+ 'wasm-unsafe-eval'$/, `${p}: hashes plus wasm-unsafe-eval`);
-          assert.equal(directive('connect-src'), "connect-src 'self' data:", `${p}: the transport fetches its wasm from a data: URL`);
+          assert.equal(directive('connect-src'), "connect-src 'self'", `${p}: the transport fetches its wasm from the same origin`);
         } else {
           assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+$/, `${p}: script-src lists hashes only`);
           assert.ok(!csp.includes('wasm-unsafe-eval'), `${p}: no wasm allowance on a page that compiles no wasm`);
           if (kind === 'sandboxed-ui') {
             assert.equal(directive('connect-src'), "connect-src 'none'", `${p}: the interface has no network`);
           } else {
-            assert.equal(directive('connect-src'), "connect-src 'self'", `${p}: no data: connect-src outside the controller host`);
+            assert.equal(directive('connect-src'), "connect-src 'self'", `${p}: same-origin connect-src only`);
           }
         }
         assert.doesNotMatch(csp, /'unsafe-eval'|unsafe-hashes|\*/, `${p}: no unsafe-eval / wildcards`);
@@ -123,11 +123,15 @@ describe('security: Content-Security-Policy', () => {
       assert.ok(hashes(policies['/']).includes(h), `the launcher's CSP is missing a shell script hash ${h}`);
     }
 
-    // Not only pages: assets and errors carry the headers too.
-    for (const p of ['/assets/js/common/config.js', '/scramjet/scramjet.js', '/sw.js', '/nope']) {
+    // Assets and errors carry nosniff and CORP; the document-only
+    // headers (Referrer-Policy, Permissions-Policy, COOP) stay on pages.
+    for (const p of ['/assets/dist/container.js', '/scramjet/scramjet.js', '/sw.js', '/nope']) {
       const res = await fetch(appBase + p);
       assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
-      assert.equal(res.headers.get('referrer-policy'), 'no-referrer', p);
+      assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin', p);
+      assert.equal(res.headers.get('referrer-policy'), null, p);
+      assert.equal(res.headers.get('permissions-policy'), null, p);
+      assert.equal(res.headers.get('cross-origin-opener-policy'), null, p);
     }
   });
 

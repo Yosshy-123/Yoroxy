@@ -209,6 +209,12 @@ html[data-tab-layout="vertical"] .tab {
   border-radius: 4px;
 }
 
+/* Inside the tab, so the scrolling tablist cannot clip the ring. */
+.tab-hit:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .tab:hover {
   background: var(--color-hover);
 }
@@ -309,6 +315,9 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   color: inherit;
   cursor: pointer;
   opacity: 0;
+  /* An invisible close button must not swallow clicks meant for the tab;
+   * it becomes clickable exactly when it becomes visible. */
+  pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
@@ -321,6 +330,7 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 .tab.is-active .tab-close,
 .tab:focus-within .tab-close {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .tab-close:hover {
@@ -328,13 +338,13 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 }
 
 @media (hover: none) {
-  .tab-close { opacity: 1; }
+  .tab-close { opacity: 1; pointer-events: auto; }
 }
 
 /* very narrow tabs: favicon only, close button only on the active one */
 @container (max-width: 92px) {
   .tab-title { display: none; }
-  .tab { justify-content: center; padding: 0 4px; gap: 4px; }
+  .tab-hit { justify-content: center; }
   .tab:not(.is-active) .tab-close { display: none; }
 }
 
@@ -436,21 +446,32 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   background: var(--color-bg-subtle);
   color: var(--color-text-primary);
   font: inherit;
-  font-size: 14px;
+  /* 16px keeps touch browsers from zooming the page on focus. */
+  font-size: 16px;
   outline: none;
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
 .address::placeholder {
   color: var(--color-text-secondary);
+  opacity: 1;
 }
 
-.address:focus,
-.address:focus-visible {
+.address[aria-invalid="true"] {
+  border-color: var(--color-danger);
+}
+
+.address:focus {
   outline: none;
   border-color: var(--color-accent);
   background: var(--color-bg-elevated);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 25%, transparent);
+}
+
+/* Keyboard focus gets the shared outline as well as the tinted ring. */
+.address:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 1px;
 }
 
 /* =========================
@@ -571,31 +592,34 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--color-text-secondary, inherit);
+  color: var(--color-text-secondary);
   font-size: 18px;
   line-height: 1;
   cursor: pointer;
 }
 
-.toast-close:hover,
+.toast-close:hover {
+  background: var(--color-hover);
+}
+
 .toast-close:focus-visible {
   background: var(--color-hover);
-  outline: none;
+  outline: var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .ctxmenu {
   position: fixed;
   z-index: 70;
-  min-width: 200px;
+  min-width: min(200px, calc(100vw - 8px));
+  max-width: calc(100vw - 8px);
+  max-height: calc(100dvh - 8px);
+  overflow-y: auto;
   padding: 6px;
   border: 1px solid var(--color-border);
   border-radius: 12px;
   background: var(--color-bg-elevated);
   box-shadow: var(--shadow-pop);
-}
-
-.ctxmenu[hidden] {
-  display: none;
 }
 
 .ctxmenu button {
@@ -610,10 +634,14 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   cursor: pointer;
 }
 
-.ctxmenu button:hover:not(:disabled),
+.ctxmenu button:hover:not(:disabled) {
+  background: var(--color-hover);
+}
+
 .ctxmenu button:focus-visible {
   background: var(--color-hover);
-  outline: none;
+  outline: var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .ctxmenu button:disabled {
@@ -627,6 +655,8 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 
 /* =========================
    Narrow viewports
+   The 639px breakpoint is shared with shell-ui.js (its matchMedia query
+   decides whether the drawer exists); keep the two in sync.
 ========================= */
 
 @media (max-width: 639px) {
@@ -675,5 +705,34 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
     inset: 0;
     z-index: 20;
     background: rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* =========================
+   Forced colors
+   Tints and shadows are replaced by the system palette; the active tab,
+   the load bar and the floating surfaces keep a system-colour edge.
+========================= */
+
+@media (forced-colors: active) {
+  .tab.is-active {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .tab-close,
+  .badge,
+  .address,
+  .ctxmenu,
+  .toast-action {
+    border: 1px solid ButtonText;
+  }
+
+  .loadbar::after {
+    background: Highlight;
+  }
+
+  .drawer-backdrop {
+    background: Canvas;
   }
 }

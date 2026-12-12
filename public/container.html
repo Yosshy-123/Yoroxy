@@ -4,8 +4,15 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy</title>
-  <link rel="stylesheet" href="/assets/css/tokens.css" />
-  <link rel="stylesheet" href="/assets/css/container.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/assets/dist/container.css?v=d140846bcee2" />
+  <!-- The interface document, fetched while this page's own bundle loads
+       instead of only once container.js sets the frame's src. Its script is
+       inlined into the document by the server, so prefetching the document
+       prefetches the bundle; there is no hashed asset URL to keep in sync
+       and no integrity attribute a document fetch could carry. The
+       container CSP's default-src 'self' covers the prefetch. -->
+  <link rel="prefetch" href="/shell-ui.html" />
 </head>
 <body>
   <!-- The tab pages (proxied sites, same origin). Placed by container.js over the hole the interface leaves. -->
@@ -17,33 +24,6 @@
        the interface announces itself as soon as it starts and an announcement nobody hears is lost. -->
   <iframe id="ui" name="ui" class="ui-frame" title="Browser interface" sandbox="allow-scripts"></iframe>
 
-  <script src="/assets/js/common/config.js"></script>
-  <script src="/assets/js/common/text.js"></script>
-  <script src="/assets/js/common/settings/schema.js"></script>
-  <script src="/assets/js/common/settings/persistence.js"></script>
-  <script src="/assets/js/common/settings/engines.js"></script>
-  <script src="/assets/js/common/settings/store.js"></script>
-  <script src="/assets/js/common/url-utils.js"></script>
-  <script src="/assets/js/common/sw-register.js"></script>
-  <script src="/assets/js/protocol/validators.js"></script>
-  <script src="/assets/js/protocol/ui-messages.js"></script>
-  <script src="/assets/js/protocol/ui-channel.js"></script>
-  <script src="/assets/js/container/tab-history.js"></script>
-  <script src="/assets/js/container/tab-model.js"></script>
-  <script src="/assets/js/container/tab-favicon.js"></script>
-  <script src="/assets/js/container/tab-sync-poller.js"></script>
-  <script src="/assets/js/container/tab-navigation.js"></script>
-  <script src="/assets/js/container/tab-registry.js"></script>
-  <script src="/assets/js/container/tab-traversal.js"></script>
-  <script src="/assets/js/container/tab-manager.js"></script>
-  <script src="/assets/js/container/postmessage-guard.js"></script>
-  <script src="/assets/js/container/window-handle.js"></script>
-  <script src="/assets/js/container/bridge-proxy.js"></script>
-  <script src="/assets/js/container/bridge-internal.js"></script>
-  <script src="/assets/js/container/container-scramjet.js"></script>
-  <script src="/assets/js/container/tab-view.js"></script>
-  <script src="/assets/js/container/toast-registry.js"></script>
-  <script src="/assets/js/container/container.js"></script>
-  <script src="/assets/js/common/boot-seal.js"></script>
+  <script src="/assets/dist/container.js?v=c543a6bc9f1d"></script>
 </body>
 </html>

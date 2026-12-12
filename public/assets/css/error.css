@@ -1,7 +1,6 @@
 body {
-  /* 100dvh, not 100%: see the comment on the equivalent rule in
-     settings.css - a percentage here resolves against html's own
-     (auto, i.e. content-based) height and silently does nothing. */
+  /* 100dvh, not 100%: a percentage would resolve against html's height,
+     which is auto, so it would not cover the viewport. */
   min-height: 100dvh;
   display: grid;
   place-items: center;
@@ -58,3 +57,18 @@ button.primary {
   font-weight: 600;
 }
 button:hover { filter: brightness(1.05); }
+.action-error {
+  color: var(--color-danger);
+  font-size: 0.875rem;
+}
+.action-error[hidden] {
+  display: none;
+}
+@media (forced-colors: active) {
+  .panel {
+    border: 1px solid CanvasText;
+  }
+  button.primary {
+    border: 1px solid ButtonText;
+  }
+}

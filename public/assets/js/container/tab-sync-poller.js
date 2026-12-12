@@ -4,10 +4,22 @@
  * (document.title edits - and, in browsers without a Navigation API,
  * pushState / hashchange).
  *
- * refresh() only reads: the tab's history is written by recordNavigation(),
- * which the tab manager calls from the frame's load and navigation events.
+ * refresh() recomputes the displayed fields and returns whether they
+ * changed. It writes no history - recordNavigation() does, called by the tab
+ * manager from the frame's load and navigation events - but it does end a
+ * load that has run past LOADING_TIMEOUT_MS (clearing the pending state and
+ * cancelling a traversal in flight; see tab.lateLoad in tab-model.js).
  * Back / forward availability comes from the history's effective position
  * alone (see tab-history.js), never from the loading state.
+ *
+ * Displayed URLs are capped at MAX_BRIDGE_URL characters, and the hrefs kept
+ * for change detection are capped the same way: a longer href is kept as a
+ * cheap key (its length and a hash of sampled slices, see hrefKey), so a
+ * page with an enormous URL cannot pin it on the tab several times over,
+ * and polling it never hashes or compares the whole string.
+ *
+ * The tab's iframe title follows the page title, so assistive technology
+ * names the frame after the page in it.
  */
 (function (global) {
   'use strict';
@@ -15,9 +27,72 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
   var C = Y.config;
   var INTERNAL_TITLES = Y.tabModel.INTERNAL_TITLES;
+  var truncate = Y.text.truncate;
+  var hash32 = Y.tabHistory.hash32;
 
-  /* Recomputes the displayed fields from the iframe. Returns true if changed. */
-  function refresh(tab) {
+  /* How long a fragment step the shell recorded itself suppresses the same
+   * step reported back by the navigation event or the poll. */
+  var FRAGMENT_RECORDED_MS = 2000;
+  var HREF_SAMPLE_CHARS = 64;
+
+  /*
+   * The form of an href kept for change detection: itself when short, else
+   * a cheap key - its length and the FNV-1a hash of slices sampled at the
+   * start, the quarter points and the end. Polling runs several times a
+   * second, so a long href is never hashed or compared in full; the price
+   * is that a same-document change confined to an unsampled stretch can be
+   * missed by the poll. Loads, navigation events and the patch's own
+   * pushState reports still record such a step.
+   */
+  function hrefKey(href) {
+    if (typeof href !== 'string' || href.length <= C.MAX_BRIDGE_URL) return href;
+    var len = href.length;
+    var sample = len + '\n' +
+      href.slice(0, HREF_SAMPLE_CHARS) + '\n' +
+      href.slice(len >> 2, (len >> 2) + HREF_SAMPLE_CHARS) + '\n' +
+      href.slice(len >> 1, (len >> 1) + HREF_SAMPLE_CHARS) + '\n' +
+      href.slice((len >> 2) * 3, (len >> 2) * 3 + HREF_SAMPLE_CHARS) + '\n' +
+      href.slice(len - HREF_SAMPLE_CHARS);
+    return len.toString(36) + '-' + hash32(sample).toString(36);
+  }
+
+  /* The frame is named after the page in it. */
+  function syncFrameTitle(tab) {
+    var title = tab.title || 'Tab content';
+    if (tab.iframe && tab.iframe.title !== title) tab.iframe.title = title;
+  }
+
+  /* A document title, capped before it is trimmed and stored: titles come
+   * from the page and can be arbitrarily long. */
+  function titleOf(win) {
+    var doc = '';
+    try { doc = (win.document.title || '').slice(0, C.MAX_TAB_TITLE + 512).trim(); } catch (err) { /* ignore */ }
+    return truncate(doc, C.MAX_TAB_TITLE);
+  }
+
+  /*
+   * The URL a frame location is shown and recorded as, capped. Internal
+   * pages keep their search and fragment for every page name, so the
+   * address shown, the history entry and a duplicate all agree.
+   */
+  function displayUrl(href) {
+    var loc = Y.url.fromLocation(href);
+    if (loc.kind === 'internal') {
+      try {
+        var parsed = new URL(href);
+        return truncate('yoroxy://' + loc.name + parsed.search + parsed.hash, C.MAX_BRIDGE_URL);
+      } catch (err) { /* keep the mapped URL */ }
+    }
+    return truncate(loc.url, C.MAX_BRIDGE_URL);
+  }
+
+  /* Recomputes the displayed fields from the iframe. Returns true if
+   * changed. `onNameChanged(tab, name)`, when given, is told when the
+   * page renamed its own window (window.name = ...): the frame's
+   * browsing-context name starts as the iframe's name attribute, which
+   * is not the tab's window name, so only a change from the last seen
+   * value counts as a rename. */
+  function refresh(tab, onNameChanged) {
     var win, href;
     try {
       win = tab.iframe.contentWindow;
@@ -26,32 +101,57 @@
       return false;
     }
 
+    var nameChanged = false;
+    try {
+      var winName = win.name;
+      if (typeof winName === 'string') {
+        if (tab.lastWindowName === null) {
+          tab.lastWindowName = winName;
+        } else if (winName !== tab.lastWindowName) {
+          tab.lastWindowName = winName;
+          nameChanged = true;
+          if (onNameChanged) onNameChanged(tab, winName);
+        }
+      }
+    } catch (err) { /* ignore */ }
+
     var kind, url, title, internalName = null;
 
     /* Unchanged href, nothing pending: kind / url / internalName cannot have
      * moved, so only the title and back / forward state are re-read. */
-    if (!tab.pending && !tab.loading && href === tab.lastRefreshHref && tab.url) {
+    if (!tab.pending && !tab.loading && hrefKey(href) === tab.lastRefreshHref && tab.url) {
       var lightTitle = tab.title;
       if (tab.kind === 'web') {
-        var lightDoc = '';
-        try { lightDoc = (win.document.title || '').trim(); } catch (err) { /* ignore */ }
-        lightTitle = Y.text.truncate(lightDoc, C.MAX_TAB_TITLE) || (Y.url.hostOf(tab.url) || 'Untitled');
+        lightTitle = titleOf(win) || (Y.url.hostOf(tab.url) || 'Untitled');
       }
       var lightBack = tab.history.canGoBack();
       var lightForward = tab.history.canGoForward();
-      var lightChanged = tab.title !== lightTitle || tab.canGoBack !== lightBack ||
+      var lightChanged = nameChanged || tab.title !== lightTitle || tab.canGoBack !== lightBack ||
         tab.canGoForward !== lightForward;
       tab.title = lightTitle;
       tab.canGoBack = lightBack;
       tab.canGoForward = lightForward;
+      syncFrameTitle(tab);
       return lightChanged;
     }
 
     var loadingTimedOut = false;
     if (tab.loading && Date.now() - tab.loadStarted > C.LOADING_TIMEOUT_MS) {
+      /* Give up waiting, but remember what was pending: if the load does
+       * arrive later, the manager records it as this navigation (a new
+       * entry, or the traversal target it was heading for) instead of
+       * guessing from the browser's report. */
+      tab.lateLoad = tab.pending ? {
+        url: tab.pending,
+        targetIndex: tab.history.pendingIndex()
+      } : null;
       tab.loading = false;
       tab.pending = null;
+      tab.pendingKind = null;
+      tab.pendingTitle = null;
+      tab.pendingInternal = null;
       tab.history.cancelTraversal();
+      tab.traversalToken = (tab.traversalToken || 0) + 1;
       loadingTimedOut = true;
     }
 
@@ -63,24 +163,21 @@
     } else {
       var loc = Y.url.fromLocation(href);
       kind = loc.kind;
-      url = loc.url;
+      url = displayUrl(href);
       if (kind === 'internal') {
         internalName = loc.name;
         title = INTERNAL_TITLES[loc.name] || 'Untitled';
       } else if (kind === 'blank') {
         title = 'Untitled';
       } else {
-        var doc = '';
-        try { doc = (win.document.title || '').trim(); } catch (err) { /* ignore */ }
-        // Page titles come from the proxied site: cap them.
-        title = Y.text.truncate(doc, C.MAX_TAB_TITLE) || (tab.loading ? 'Loading…' : (Y.url.hostOf(url) || 'Untitled'));
+        title = titleOf(win) || (tab.loading ? 'Loading…' : (Y.url.hostOf(url) || 'Untitled'));
       }
     }
 
     var canBack = tab.history.canGoBack();
     var canForward = tab.history.canGoForward();
 
-    var changed = loadingTimedOut || tab.kind !== kind || tab.url !== url || tab.title !== title ||
+    var changed = nameChanged || loadingTimedOut || tab.kind !== kind || tab.url !== url || tab.title !== title ||
       tab.internalName !== internalName || tab.canGoBack !== canBack ||
       tab.canGoForward !== canForward;
     tab.kind = kind;
@@ -89,7 +186,8 @@
     tab.internalName = internalName;
     tab.canGoBack = canBack;
     tab.canGoForward = canForward;
-    tab.lastRefreshHref = tab.pending ? null : href;
+    tab.lastRefreshHref = tab.pending ? null : hrefKey(href);
+    syncFrameTitle(tab);
     return changed;
   }
 
@@ -141,12 +239,41 @@
       win = tab.iframe.contentWindow;
       href = win.location.href;
     } catch (err) { return; }
-    var url = Y.url.fromLocation(href).url;
-    // While a Back / Forward step is in flight, a poll that still sees the
-    // old URL must not settle the step on it; the step's own fallback
-    // decides when the native move did not take.
+    var loc = Y.url.fromLocation(href);
+    var url = loc.kind === 'internal' ? displayUrl(href) : loc.url;
+    var shown = truncate(url, C.MAX_BRIDGE_URL);
+    /* A fragment step the shell recorded itself is also reported by the
+     * navigation event or seen by the poll; recording it again would add a
+     * duplicate entry. A pushState report ('note') is a distinct entry even
+     * for the same URL, so it is never suppressed this way. */
+    if ((source === 'event' || source === 'poll') && tab.fragmentRecorded &&
+        shown === tab.fragmentRecorded.url &&
+        Date.now() - tab.fragmentRecorded.at < FRAGMENT_RECORDED_MS) {
+      tab.fragmentRecorded = null;
+      return;
+    }
+    /* While a Back / Forward step is in flight, a report of another URL is
+     * the page navigating on its own (pushState, replaceState, its own
+     * history move, a poll seeing a new URL): the step is abandoned and the
+     * report is recorded as the navigation it is, not as the step's
+     * outcome. The step's timer is made stale with its generation. A report
+     * of the step's own URL settles it below. */
     if (source !== 'load' && tab.history.pendingIndex() !== -1 &&
-        url !== tab.history.pendingUrl()) return;
+        shown !== tab.history.pendingUrl()) {
+      /* A poll still seeing the committed entry's URL is the step not
+       * having landed yet, not a navigation: the step's own fallback
+       * decides when the native move did not take. */
+      if (source === 'poll' && shown === tab.history.currentUrl()) return;
+      tab.history.cancelTraversal();
+      tab.traversalToken = (tab.traversalToken || 0) + 1;
+    }
+    /* A poll that sees the URL already current records nothing: the poll
+     * only notices that the raw href moved, and a pushState to that URL was
+     * already reported synchronously by the patch ('note'), which is the
+     * report that makes a same-URL entry. Recording the poll as well would
+     * duplicate the entry. */
+    if (source === 'poll' && tab.history.pendingIndex() === -1 &&
+        shown === tab.history.currentUrl()) return;
     var sameDocument = source === 'event' || source === 'poll' || source === 'note';
     tab.history.observe(url, {
       type: source === 'load' && type === undefined ? loadType(win) : type,
@@ -170,7 +297,7 @@
    * others every SYNC_BACKGROUND_MS. `onChanged(tab)` runs when a refresh
    * changed something. Returns the interval id (pass to clearInterval).
    */
-  function startSyncPoller(getTabs, getActiveId, onChanged) {
+  function startSyncPoller(getTabs, getActiveId, onChanged, onNameChanged) {
     var tickCount = 0;
     var ratio = Math.max(1, Math.round(C.SYNC_BACKGROUND_MS / C.SYNC_ACTIVE_MS));
     return setInterval(function () {
@@ -186,18 +313,20 @@
            * Internal and blank pages never gain entries this way. */
           var href = null;
           try { href = tab.iframe.contentWindow.location.href; } catch (err) { /* ignore */ }
-          if (href !== null && href !== tab.lastPolledHref && href !== 'about:blank') {
+          var key = hrefKey(href);
+          if (href !== null && key !== tab.lastPolledHref && href !== 'about:blank') {
             recordNavigation(tab, undefined, 'poll');
           }
-          tab.lastPolledHref = href;
+          tab.lastPolledHref = key;
         }
-        if (refresh(tab)) onChanged(tab);
+        if (refresh(tab, onNameChanged)) onChanged(tab);
       });
     }, C.SYNC_ACTIVE_MS);
   }
 
   Y.tabSyncPoller = {
     refresh: refresh,
+    displayUrl: displayUrl,
     recordNavigation: recordNavigation,
     noteHistory: noteHistory,
     startSyncPoller: startSyncPoller

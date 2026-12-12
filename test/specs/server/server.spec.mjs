@@ -20,7 +20,8 @@ import { createServer } from '../../../src/server/create-server.js';
 import { readConfig } from '../../../src/server/config.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
 import { createRateLimiter } from '../../../src/server/rate-limit.js';
-import { normalizeIp, clientIp, isLocalUser } from '../../../src/server/request-guard.js';
+import { clientIp, isLocalUser } from '../../../src/server/request-guard.js';
+import { normalizeIp } from '../../../src/server/ip-address.js';
 
 async function start({ trustedProxy, local = false, testOnly = {} } = {}) {
   // Rate limiting is off unless a test supplies its own limit.
@@ -87,7 +88,7 @@ describe('server: createServer', () => {
     }
   });
 
-  it('SRV-T1: behind a trusted reverse proxy nobody may reach local addresses', async () => {
+  it('SRV-T1b: behind a trusted reverse proxy nobody may reach local addresses', async () => {
     covers('SRV-T1b', ['SERVER-CREATE']);
     const target = await startTarget();
     const app = await start({ trustedProxy: 1 });
@@ -102,7 +103,7 @@ describe('server: createServer', () => {
     }
   });
 
-  it('SRV-T1: the test-only switch and local mode let everyone reach local addresses', async () => {
+  it('SRV-T1d-switch: the test-only switch and local mode let everyone reach local addresses', async () => {
     covers('SRV-T1d-switch', ['SERVER-CREATE']);
     const target = await startTarget();
     const open = await start({ testOnly: { allowLocalTargets: true } });
@@ -112,13 +113,13 @@ describe('server: createServer', () => {
       const res = await wispFetch(open.port, '127.0.0.1', target.port, asStranger);
       assert.match(res.body, /hello/, 'testOnly.allowLocalTargets');
       const localRes = await wispFetch(local.port, '127.0.0.1', target.port, asStranger);
-      assert.match(localRes.body, /hello/, 'local mode (LOCAL=1 / start:local)');
+      assert.match(localRes.body, /hello/, 'local mode (start:local)');
     } finally {
       await Promise.all([open.close(), local.close(), target.close()]);
     }
   });
 
-  it('SRV-T1: isLocalUser needs a loopback connection, a loopback Host and no sign of a reverse proxy', () => {
+  it('SRV-T1e: isLocalUser needs a loopback connection, a loopback Host and no sign of a reverse proxy', () => {
     covers('SRV-T1e', ['SERVER-CREATE']);
     const req = (address, host, headers = {}) => ({ socket: { remoteAddress: address }, headers: { ...(host === undefined ? {} : { host }), ...headers } });
     for (const address of ['127.0.0.1', '127.1.2.3', '::1', '::ffff:127.0.0.1', '::FFFF:127.0.0.1']) {
@@ -140,7 +141,7 @@ describe('server: createServer', () => {
     assert.equal(isLocalUser({ headers: { host: 'localhost' } }), false, 'no socket');
   });
 
-  it('SRV-T1: the proxy endpoint is the /wisp/ upgrade only; plain HTTP and /bare/ are 404', async () => {
+  it('SRV-T1c: the proxy endpoint is the /wisp/ upgrade only; plain HTTP and /bare/ are 404', async () => {
     covers('SRV-T1c', ['SERVER-CREATE']);
     const app = await start();
     try {
@@ -162,7 +163,7 @@ describe('server: createServer', () => {
     }
   });
 
-  it('SRV-T1: error responses do not carry server-side stack traces or file paths', async () => {
+  it('SRV-T1d: error responses do not carry server-side stack traces or file paths', async () => {
     covers('SRV-T1d', ['SERVER-CREATE']);
     const app = await start();
     try {
@@ -225,21 +226,25 @@ describe('server: configuration', () => {
     }
   });
 
-  it('SRV-T3: LOCAL=1 is local mode with a loopback HOST; any other LOCAL value is refused', () => {
+  it('SRV-T3: local mode comes from the argument, never the environment', () => {
     covers('SRV-T3c', ['SERVER-CONFIG']);
     assert.equal(readConfig({}).local, false);
     assert.equal(readConfig({}).host, undefined, 'no HOST and not local: every interface');
     assert.deepEqual(
-      (({ local, host }) => ({ local, host }))(readConfig({ LOCAL: '1' })),
+      (({ local, host }) => ({ local, host }))(readConfig({}, { local: true })),
       { local: true, host: '127.0.0.1' },
       'start:local binds loopback by default'
     );
-    assert.equal(readConfig({ LOCAL: '1', HOST: '::1' }).host, '::1', 'an explicit loopback HOST is honoured');
+    assert.equal(readConfig({ HOST: '::1' }, { local: true }).host, '::1', 'an explicit loopback HOST is honoured');
     for (const host of ['0.0.0.0', '192.168.1.5', 'example.com']) {
-      assert.throws(() => readConfig({ LOCAL: '1', HOST: host }), /loopback/, `LOCAL=1 with HOST=${host} is refused`);
+      assert.throws(() => readConfig({ HOST: host }, { local: true }), /loopback/, `local mode with HOST=${host} is refused`);
     }
-    for (const off of ['0', '', 'true', 'yes']) {
-      assert.throws(() => readConfig({ LOCAL: off }), /LOCAL/, `LOCAL=${JSON.stringify(off)} is refused, not silently off`);
+    // A LOCAL variable in the environment is ignored entirely: it neither
+    // enables local mode nor changes the listen address.
+    for (const value of ['1', '0', '', 'true', 'yes']) {
+      const config = readConfig({ LOCAL: value });
+      assert.equal(config.local, false, `LOCAL=${JSON.stringify(value)} does not enable local mode`);
+      assert.equal(config.host, undefined, `LOCAL=${JSON.stringify(value)} does not change HOST`);
     }
   });
 });
@@ -247,7 +252,7 @@ describe('server: configuration', () => {
 describe('server: routing', () => {
   it('SRV-T4: unknown paths are a JSON 404 and source files are not exposed', async () => {
     covers('SRV-T4', ['SERVER-ROUTES']);
-    covers('S-01b', ['SERVER-NO-LEGACY-ROUTE']);
+    covers('S-01b', ['SERVER-UNKNOWN-ROUTE-404']);
     const app = await start();
     try {
       for (const p of ['/nope', '/proxy.html', '/package.json', '/index.js', '/src/server/create-server.js', '/../index.js', '/%2e%2e/index.js', '/%2e%2e%2fpackage.json', '/..%2findex.js', '/internal/%2e%2e/%2e%2e/index.js']) {
@@ -264,15 +269,18 @@ describe('server: routing', () => {
     covers('SRV-T4b', ['SERVER-ROUTES']);
     const app = await start();
     try {
-      for (const p of ['/container.html', '/CONTAINER.HTML', '/internal/newtab.html', '/']) {
+      for (const p of ['/container.html', '/internal/newtab.html', '/']) {
         const res = await rawGet(app.port, p);
         assert.equal(res.status, 200, p);
         assert.ok(res.headers['content-security-policy'], `${p} must carry the CSP`);
       }
-      for (const p of ['/contain%65r.html', '/internal/newtab%2ehtml', '/internal/missing.html']) {
+      for (const p of ['/CONTAINER.HTML', '/contain%65r.html', '/internal/newtab%2ehtml', '/internal/missing.html']) {
         assert.equal((await rawGet(app.port, p)).status, 404, p);
       }
-      assert.equal((await rawGet(app.port, '/assets/js/common/config.js')).status, 200);
+      assert.equal((await rawGet(app.port, '/assets/dist/container.js')).status, 200);
+      // The asset sources are not served; pages load the bundles.
+      assert.equal((await rawGet(app.port, '/assets/js/common/config.js')).status, 404);
+      assert.equal((await rawGet(app.port, '/assets/css/shell.css')).status, 404);
     } finally {
       await app.close();
     }
@@ -401,7 +409,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: another site\'s Origin gets 403; the same site and no Origin are served', async () => {
+  it('SEC-T6b: another site\'s Origin gets 403; the same site and no Origin are served', async () => {
     covers('SEC-T6b', ['SECURITY-WISP-GUARD']);
     const app = await start();
     try {
@@ -424,7 +432,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: a refused upgrade does not spend a rate-limit token', async () => {
+  it('SEC-T6c: a refused upgrade does not spend a rate-limit token', async () => {
     covers('SEC-T6c', ['SECURITY-WISP-GUARD']);
     const app = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.1 } } });
     try {
@@ -439,7 +447,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: simultaneous connections per client are capped at 8', async () => {
+  it('SEC-T6f: simultaneous connections per client are capped at 8', async () => {
     covers('SEC-T6f', ['SECURITY-WISP-GUARD']);
     const app = await start();
     const open = [];
@@ -467,7 +475,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: X-Forwarded-For is believed only behind a trusted proxy', async () => {
+  it('SEC-T6d: X-Forwarded-For is believed only behind a trusted proxy', async () => {
     covers('SEC-T6d', ['SECURITY-WISP-GUARD']);
     const direct = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } } });
     const proxied = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } }, trustedProxy: 1 });
@@ -487,7 +495,7 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6: limiter and address helpers', () => {
+  it('SEC-T6e: limiter and address helpers', () => {
     covers('SEC-T6e', ['SECURITY-WISP-GUARD']);
     let now = 0;
     const limiter = createRateLimiter({ capacity: 2, refillPerSecond: 1, now: () => now, sweepIntervalMs: 1e9 });

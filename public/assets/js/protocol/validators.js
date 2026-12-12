@@ -10,7 +10,10 @@
  *                                     data's own keys are exactly shape's keys
  *   Y.validators.validate(table, data)
  *                                     -> clean copy of the message, or null.
- *                                     table: { 'type': shape }
+ *                                     table: { 'type': shape | entry }
+ *   Y.validators.entry(shape, check)  a table entry whose clean message must
+ *                                     also pass check(clean) -> boolean, for
+ *                                     rules spanning several fields
  *   Y.validators.isPlainObject / hasOwn / ok / NO
  *
  * A message is accepted only if it is a plain object whose `type` is a key of
@@ -53,11 +56,14 @@
     nullable: function (inner) {
       return function (v) { return v === null ? ok(null) : inner(v); };
     },
-    /* object with exactly these keys (all required) */
-    obj: function (shape) {
+    /* object with exactly these keys (all required); the optional check
+     * sees the clean object and may reject it on cross-field rules */
+    obj: function (shape, check) {
       return function (v) {
         if (!isPlainObject(v)) return NO;
-        return checkShape(shape, v);
+        var r = checkShape(shape, v);
+        if (!r.ok || (check && !check(r.value))) return NO;
+        return r;
       };
     },
     list: function (inner, max) {
@@ -80,9 +86,15 @@
    * keys are compared directly: copying them into another object first would
    * let a key such as "__proto__" disappear on the way and pass unnoticed.
    */
+  var shapeKeys = new WeakMap();
+
   function checkShape(shape, data, ignore) {
     var keys = Object.keys(data).filter(function (k) { return k !== ignore; });
-    var wanted = Object.keys(shape);
+    var wanted = shapeKeys.get(shape);
+    if (!wanted) {
+      wanted = Object.keys(shape);
+      shapeKeys.set(shape, wanted);
+    }
     if (keys.length !== wanted.length) return NO;
     var out = {};
     for (var i = 0; i < wanted.length; i++) {
@@ -95,11 +107,19 @@
     return ok(out);
   }
 
+  function entry(shape, check) {
+    return { shape: shape, check: check };
+  }
+
   /* -> clean copy of the message, or null */
   function validate(table, data) {
     if (!isPlainObject(data) || typeof data.type !== 'string' || !hasOwn(table, data.type)) return null;
-    var r = checkShape(table[data.type], data, 'type');
+    var spec = table[data.type];
+    var isEntry = spec && typeof spec === 'object' && typeof spec.check === 'function' &&
+      spec.shape && typeof spec.shape === 'object';
+    var r = checkShape(isEntry ? spec.shape : spec, data, 'type');
     if (!r.ok) return null;
+    if (isEntry && !spec.check(r.value)) return null;
     r.value.type = data.type;
     return r.value;
   }
@@ -111,6 +131,7 @@
     isPlainObject: isPlainObject,
     hasOwn: hasOwn,
     checkShape: checkShape,
+    entry: entry,
     validate: validate
   });
 })(window);
