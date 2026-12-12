@@ -353,7 +353,7 @@
     },
     {
       "id": "SERVER-CONFIG",
-      "description": "PORT/TRUSTED_PROXY/LOCALの検証",
+      "description": "PORT/TRUSTED_PROXYの検証とlocal引数（環境変数では有効化されない）",
       "tests": [
         "SRV-T3",
         "SRV-T3b",
@@ -908,9 +908,10 @@
     },
     {
       "id": "SERVER-START-LOCAL",
-      "description": "start:local本体（loopbackバインド・ローカル宛到達・SIGTERM終了）",
+      "description": "start:local本体（loopbackバインド・ローカル宛到達・SIGTERM終了）とLOCAL環境変数の無効性",
       "tests": [
-        "SRV-T7"
+        "SRV-T7",
+        "SRV-T7b"
       ]
     },
     {

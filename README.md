@@ -32,9 +32,8 @@ In local mode, sites running locally can also be opened through the proxy. Use `
 | `PORT` | `8080` | Listen port. `0` lets the OS pick a free port |
 | `HOST` | All interfaces | Listen address. In local mode the default is `127.0.0.1`, and only loopback addresses may be specified |
 | `TRUSTED_PROXY` | `0` | Number of reverse proxies in front of the server. `X-Forwarded-For` / `X-Forwarded-Host` are trusted only when this is set |
-| `LOCAL` | Unset | `1` enables local mode. Any other value is a startup error |
 
-Invalid values cause startup to fail with an error.
+Invalid values cause startup to fail with an error. Local mode is not an environment variable: it is enabled only by `npm run start:local`, so a stray variable in a deployment environment cannot turn a public server into a local one.
 
 ## Architecture
 

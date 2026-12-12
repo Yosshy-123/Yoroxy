@@ -10,7 +10,7 @@
  *   publicDir      directory served (default: ../../public)
  *   trustedProxy   reverse proxies in front (see config.js)
  *   local          true: run for the person on this machine only
- *                  (config.js LOCAL): every proxied connection may reach
+ *                  (start.js argument): every proxied connection may reach
  *                  loopback / private addresses and there is no rate
  *                  limit. The caller binds the listen address.
  *   testOnly       switches that exist for the test suite and must never be

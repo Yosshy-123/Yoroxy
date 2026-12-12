@@ -112,7 +112,7 @@ describe('server: createServer', () => {
       const res = await wispFetch(open.port, '127.0.0.1', target.port, asStranger);
       assert.match(res.body, /hello/, 'testOnly.allowLocalTargets');
       const localRes = await wispFetch(local.port, '127.0.0.1', target.port, asStranger);
-      assert.match(localRes.body, /hello/, 'local mode (LOCAL=1 / start:local)');
+      assert.match(localRes.body, /hello/, 'local mode (start:local)');
     } finally {
       await Promise.all([open.close(), local.close(), target.close()]);
     }
@@ -225,21 +225,25 @@ describe('server: configuration', () => {
     }
   });
 
-  it('SRV-T3: LOCAL=1 is local mode with a loopback HOST; any other LOCAL value is refused', () => {
+  it('SRV-T3: local mode comes from the argument, never the environment', () => {
     covers('SRV-T3c', ['SERVER-CONFIG']);
     assert.equal(readConfig({}).local, false);
     assert.equal(readConfig({}).host, undefined, 'no HOST and not local: every interface');
     assert.deepEqual(
-      (({ local, host }) => ({ local, host }))(readConfig({ LOCAL: '1' })),
+      (({ local, host }) => ({ local, host }))(readConfig({}, { local: true })),
       { local: true, host: '127.0.0.1' },
       'start:local binds loopback by default'
     );
-    assert.equal(readConfig({ LOCAL: '1', HOST: '::1' }).host, '::1', 'an explicit loopback HOST is honoured');
+    assert.equal(readConfig({ HOST: '::1' }, { local: true }).host, '::1', 'an explicit loopback HOST is honoured');
     for (const host of ['0.0.0.0', '192.168.1.5', 'example.com']) {
-      assert.throws(() => readConfig({ LOCAL: '1', HOST: host }), /loopback/, `LOCAL=1 with HOST=${host} is refused`);
+      assert.throws(() => readConfig({ HOST: host }, { local: true }), /loopback/, `local mode with HOST=${host} is refused`);
     }
-    for (const off of ['0', '', 'true', 'yes']) {
-      assert.throws(() => readConfig({ LOCAL: off }), /LOCAL/, `LOCAL=${JSON.stringify(off)} is refused, not silently off`);
+    // A LOCAL variable in the environment is ignored entirely: it neither
+    // enables local mode nor changes the listen address.
+    for (const value of ['1', '0', '', 'true', 'yes']) {
+      const config = readConfig({ LOCAL: value });
+      assert.equal(config.local, false, `LOCAL=${JSON.stringify(value)} does not enable local mode`);
+      assert.equal(config.host, undefined, `LOCAL=${JSON.stringify(value)} does not change HOST`);
     }
   });
 });

@@ -65,7 +65,7 @@ Destination restrictions (SSRF guard):
 
 The local-destination exception is decided per connection. Loopback / private destinations are allowed for a connection when either of these holds:
 
-- The server is running in local mode (`LOCAL=1`). This applies to every connection, and rate limiting is also disabled. Listening is restricted to loopback addresses; specifying anything else refuses startup.
+- The server was started in local mode (`npm run start:local`). Local mode is an argument the entry point passes, not an environment variable, so it cannot be enabled by a stray variable in a deployment environment. This applies to every connection, and rate limiting is also disabled. Listening is restricted to loopback addresses; specifying anything else refuses startup.
 - The client is the person on this machine: the source address is loopback, the Host is a loopback name, there are no forwarding headers, and `TRUSTED_PROXY` is unset. Visitors arriving through a reverse proxy do not meet this condition.
 
 ## TLS and logging

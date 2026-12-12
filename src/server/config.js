@@ -12,14 +12,15 @@
  *                  could pick their own address.
  *   HOST           address to listen on (default: every interface). A host
  *                  name or IP address without spaces.
- *   LOCAL          "1" runs the server for the person on this machine only
- *                  (npm run start:local): HOST defaults to 127.0.0.1 and
- *                  must be a loopback address when set, proxied
- *                  connections may reach loopback / private addresses,
- *                  and there is no rate limit. Any other set value is an
- *                  error, so a typo cannot silently run the open server.
  *
- * An invalid value throws; index.js reports it and exits.
+ * Local mode is not an environment variable: the entry point passes it
+ * as an argument (readConfig(env, { local: true }), see start.js), so a
+ * stray variable in a deployment environment cannot enable it. In local
+ * mode HOST defaults to 127.0.0.1 and must be a loopback address when
+ * set, proxied connections may reach loopback / private addresses, and
+ * there is no rate limit.
+ *
+ * An invalid value throws; start.js reports it and exits.
  */
 import net from 'node:net';
 
@@ -45,17 +46,13 @@ function isLoopbackHost(host) {
   return net.isIPv4(host) && host.startsWith('127.');
 }
 
-export function readConfig(env) {
-  if (env.LOCAL !== undefined && env.LOCAL !== '1') {
-    throw new Error(`LOCAL must be "1" or unset (got ${JSON.stringify(env.LOCAL)})`);
-  }
-  const local = env.LOCAL === '1';
+export function readConfig(env, { local = false } = {}) {
   const host = env.HOST === undefined ? (local ? '127.0.0.1' : undefined) : hostName('HOST', env.HOST);
   // Local mode lets every proxied connection reach this machine's own
   // addresses; bound to a network interface it would hand that to the
   // whole network, so refuse to start.
   if (local && !isLoopbackHost(host)) {
-    throw new Error(`HOST must be a loopback address when LOCAL=1 (got ${JSON.stringify(host)})`);
+    throw new Error(`HOST must be a loopback address in local mode (got ${JSON.stringify(host)})`);
   }
   return {
     port: env.PORT === undefined ? DEFAULT_PORT : integerIn('PORT', env.PORT, 0, 65535),
