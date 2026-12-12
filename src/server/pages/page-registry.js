@@ -121,10 +121,13 @@ function assertCspCoversScripts(rel, page) {
 
 /**
  * Reads every page under publicDir. Returns
- *   { pages: Map<relPath, { html, csp, metaCsp, framed, hashes }>,
+ *   { pages: Map<relPath, { html, csp, metaCsp, framed, hashes, render }>,
  *     routes: Map<urlPath, relPath> }
  * `csp` is the header policy, `metaCsp` the <meta> copy inside `html`,
- * and `framed` whether this origin may embed the page.
+ * and `framed` whether this origin may embed the page. Those three are
+ * the origin-less rendering; `render(selfOrigin)` returns the same
+ * { html, csp } with the requested origin spelled into the policy
+ * next to 'self' (see csp.js for why the explicit spelling exists).
  * `routes` maps URL paths ('/', '/container.html', '/internal/newtab.html'...)
  * to the page served there.
  */
@@ -150,19 +153,24 @@ export function buildShellPages({ publicDir, exposeTestHooks = false }) {
       for (const h of extra.hashes) if (!all.includes(h)) all.push(h);
     }
     const needs = PAGE_NEEDS[rel] || {};
-    const { header, meta } = buildCsp(all, {
+    const cspOptions = {
       sandboxedUi: SANDBOXED_UI_PAGES.includes(rel),
       wasm: Boolean(needs.wasm),
       worker: Boolean(needs.worker),
       frames: Boolean(needs.frames),
       frameAncestors: needs.framed ? "'self'" : "'none'",
-    });
+    };
+    const { header, meta } = buildCsp(all, cspOptions);
     const finished = {
       html: withMetaCsp(page.html, meta),
       hashes: all,
       csp: header,
       metaCsp: meta,
       framed: Boolean(needs.framed),
+      render(selfOrigin) {
+        const rendered = buildCsp(all, { ...cspOptions, selfOrigin });
+        return { html: withMetaCsp(page.html, rendered.meta), csp: rendered.header };
+      },
     };
     assertCspCoversScripts(rel, finished);
     pages.set(rel, finished);

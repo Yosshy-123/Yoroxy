@@ -8,6 +8,7 @@
  * R-UNIT-04  toast-registry.js
  * R-UNIT-05  settings/engines.js  ids of custom search engines
  * R-UNIT-08  url-utils.js         credential-shaped input never reaches search
+ * R-UNIT-09  url-codec.js         proxied-URL codec round-trip and obfuscation
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -227,6 +228,45 @@ describe('browser units', () => {
       const out = resolve(input);
       assert.equal(out.kind, 'web', JSON.stringify(input));
       assert.equal(out.via, 'search', JSON.stringify(input));
+    }
+  });
+
+  it('R-UNIT-09: the proxied-URL codec round-trips and leaves no readable text', () => {
+    covers('R-UNIT-09', ['BROWSER-UNITS', 'PROXY-URL-OBFUSCATION']);
+    const { encode, decode } = load('common/url-codec.js').urlCodec;
+    // The controller serialises both functions into other realms, so the
+    // serialised forms alone must work, with no closure to lean on.
+    const enc = eval('(' + encode.toString() + ')');
+    const dec = eval('(' + decode.toString() + ')');
+    for (const url of [
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42',
+      'https://example.com/' + 'a'.repeat(5000),
+      'http://127.0.0.1:8080/blockedkeyword?next=/login',
+      'https://xn--r8jz45g.example/%E3%83%91%E3%82%B9?q=%E3%82%AD%E3%83%BC',
+      'http://a',
+      'https://ab',
+    ]) {
+      const encoded = enc(url);
+      assert.match(encoded, /^~[A-Za-z0-9_-]+$/, 'marker plus URL-safe alphabet only');
+      assert.equal(dec(encoded), url, 'round-trip: ' + url.slice(0, 60));
+      for (const word of ['youtube', 'blockedkeyword', 'example', 'http', '127.0.0.1']) {
+        assert.ok(!encoded.includes(word), word + ' must not appear in ' + encoded);
+      }
+      // A plain base64 decode of the encoded form is not readable either.
+      const plain = Buffer.from(encoded.slice(1).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('latin1');
+      assert.ok(!plain.includes('http') && !plain.includes('youtube'), 'no readable text under base64');
+    }
+    // Unicode outside percent-encoding (the codec is not URL-only input).
+    assert.equal(dec(enc('https://\u4f8b\u3048.\u30c6\u30b9\u30c8/\u30d1\u30b9')), 'https://\u4f8b\u3048.\u30c6\u30b9\u30c8/\u30d1\u30b9');
+    assert.equal(enc(''), '');
+    assert.equal(dec(''), '');
+    // Fragments (anything that is not an http(s) URL) stay percent-encoded,
+    // so the browser still scrolls to them and reports them as location.hash.
+    assert.equal(enc('section'), 'section');
+    assert.equal(dec('section'), 'section');
+    assert.equal(dec(enc('a b&c')), 'a b&c');
+    for (const bad of ['~a', '~ab=c', '~ab c', '%zz']) {
+      assert.throws(() => dec(bad), URIError, 'malformed input throws: ' + bad);
     }
   });
 });

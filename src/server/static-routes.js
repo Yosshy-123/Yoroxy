@@ -57,6 +57,7 @@ import zlib from 'node:zlib';
 import { notFound, sendJsonError } from './error-handlers.js';
 import { applyAssetHeaders, applyPageHeaders } from './security-headers.js';
 import { SERVED_DIRS, VERSION_HASH_LENGTH } from './static-dirs.js';
+import { requestOrigin } from './request-guard.js';
 // Below this, compression costs more in headers and CPU than it saves.
 const COMPRESS_MIN_BYTES = 1024;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
@@ -251,7 +252,10 @@ async function sendEntry(req, res, entry, version, secure) {
     version === hashOfEntry(entry).slice(0, VERSION_HASH_LENGTH);
   res.setHeader('Cache-Control', immutable ? IMMUTABLE_CACHE_CONTROL : 'no-cache');
   res.setHeader('ETag', etag);
-  if (entry.compressible) res.setHeader('Vary', 'Accept-Encoding');
+  const vary = [];
+  if (entry.compressible) vary.push('Accept-Encoding');
+  if (entry.page) vary.push('Host', 'X-Forwarded-Host', 'X-Forwarded-Proto');
+  if (vary.length) res.setHeader('Vary', vary.join(', '));
   if (encoding !== 'identity') res.setHeader('Content-Encoding', encoding);
   const ifNoneMatch = req.headers['if-none-match'];
   if (typeof ifNoneMatch === 'string') {
@@ -345,26 +349,45 @@ function parseTarget(url) {
 export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
   const routes = new Map();
 
-  const pageEntries = new Map(); // rel -> entry, shared by its routes
-  for (const [urlPath, rel] of pages.routes) {
-    let entry = pageEntries.get(rel);
-    if (!entry) {
-      const page = pages.pages.get(rel);
-      entry = createEntry(Buffer.from(page.html, 'utf8'), 'text/html; charset=utf-8', {
-        compressible: true,
-        page: true,
-        container: rel === 'container.html',
-        headers: [
-          ['Content-Security-Policy', page.csp],
-          // The header twin of frame-ancestors, for browsers that
-          // honour only X-Frame-Options.
-          ['X-Frame-Options', page.framed ? 'SAMEORIGIN' : 'DENY'],
-        ],
-      });
-      pageEntries.set(rel, entry);
+  /*
+   * A page body depends on the origin it was requested from: the CSP
+   * spells that origin next to 'self' (pages/csp.js). Entries are
+   * therefore built per (page, origin) and cached; the cache is
+   * bounded because the origin comes from the Host header, which a
+   * client can vary at will. The origin-less rendering is the entry
+   * for a request whose host cannot be spelled (requestOrigin null).
+   */
+  const pageEntries = new Map(); // `${rel}\n${origin}` -> entry
+  const PAGE_ENTRY_LIMIT = 64;
+  function pageEntry(rel, origin) {
+    const key = `${rel}\n${origin ?? ''}`;
+    let entry = pageEntries.get(key);
+    if (entry) {
+      pageEntries.delete(key);
+      pageEntries.set(key, entry); // most recently used last
+      return entry;
     }
-    routes.set(urlPath, entry);
+    const page = pages.pages.get(rel);
+    const rendered = origin ? page.render(origin) : { html: page.html, csp: page.csp };
+    entry = createEntry(Buffer.from(rendered.html, 'utf8'), 'text/html; charset=utf-8', {
+      compressible: true,
+      page: true,
+      container: rel === 'container.html',
+      headers: [
+        ['Content-Security-Policy', rendered.csp],
+        // The header twin of frame-ancestors, for browsers that
+        // honour only X-Frame-Options.
+        ['X-Frame-Options', page.framed ? 'SAMEORIGIN' : 'DENY'],
+      ],
+    });
+    pageEntries.set(key, entry);
+    if (pageEntries.size > PAGE_ENTRY_LIMIT) {
+      pageEntries.delete(pageEntries.keys().next().value);
+    }
+    return entry;
   }
+  const pageRoutes = new Map(); // urlPath -> rel
+  for (const [urlPath, rel] of pages.routes) pageRoutes.set(urlPath, rel);
 
   for (const name of ['scramjet', 'libcurl']) {
     const wasm = loadWasm(publicDir, name);
@@ -427,7 +450,10 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
 
   function handleRequest(req, res) {
     const { pathname, version } = parseTarget(req.url);
-    const entry = routes.get(pathname);
+    const pageRel = pageRoutes.get(pathname);
+    const entry = pageRel !== undefined
+      ? pageEntry(pageRel, requestOrigin(req, trustedProxy))
+      : routes.get(pathname);
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       // A known resource with a wrong method is a 405 naming the
       // methods it does take; an unknown path is a 404 whatever the

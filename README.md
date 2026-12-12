@@ -45,7 +45,7 @@ The shell has a two-layer structure.
 - **Patch plugin** (`public/assets/js/container/scramjet-patch.js`): enters proxied pages and routes `window.open`, link and form targets, history operations, and the like into the shell's tabs. It also intercepts requests for powerful features and asks the shell for permission before the page's API runs (see Site permissions below).
 - **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and SRI; static files are loaded at startup, compressed with gzip / brotli on first request, and the wasm modules are decoded from their base64 sources at startup.
 
-Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>` and cannot be used for reloading or sharing. Cookies and storage are virtualized by Scramjet.
+Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>` and cannot be used for reloading or sharing. The encoded part is the real URL's UTF-8 bytes XORed with a fixed keystream and written as unpadded base64url behind a `~` marker (`public/assets/js/common/url-codec.js`), so no readable part of the real URL - host, path, or query - appears in the proxied URL, and a plain base64 decode of it yields no readable text either. The fragment stays percent-encoded, as the browser needs it for anchor scrolling and `location.hash`. This is obfuscation against keyword scanning of request URLs, not encryption: the keystream is fixed and ships in the client. Cookies and storage are virtualized by Scramjet.
 
 ## Site permissions
 
@@ -90,7 +90,7 @@ Restart the server after changing scripts or bundles (CSP hashes and static file
 
 A single spec file runs standalone, with its own servers: `node --test test/specs/newwindow-links.spec.mjs`. The full run executes spec files in parallel worker processes, each with its own app and fixture server pair; `YOROXY_TEST_JOBS` caps the parallelism (`1` is fully serial) and `YOROXY_TEST_SERIAL_FILES` (comma-separated path substrings) pins individual files to a serial tail. `node test/run-coverage.mjs` runs the server unit tests with Node's built-in coverage and writes `test/reports/lcov.info` (report only, no thresholds). CI (`.github/workflows/ci.yml`) runs lint, unit tests, and coverage, the full suite on Chromium, and the injected-shell / internal-page / permission subset on Firefox.
 
-The visual tests compare screenshots against committed baselines with the fonts pinned to the bundled subsets under `test/fonts/`, so they do not depend on the host's installed fonts. Recapture a baseline only for an intentional layout change: `YOROXY_UPDATE_BASELINES=1 node test/run-all.mjs layout.visual`, then review the new images before committing.
+The visual tests compare screenshots against committed baselines (`test/visual/baselines/*.png.b64`, base64 text like the bundled fonts) with the fonts pinned to the bundled subsets under `test/fonts/`, so they do not depend on the host's installed fonts. Recapture a baseline only for an intentional layout change: `YOROXY_UPDATE_BASELINES=1 node test/run-all.mjs layout.visual`, then review the new images before committing.
 
 ## License
 

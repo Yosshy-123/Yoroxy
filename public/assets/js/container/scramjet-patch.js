@@ -44,7 +44,9 @@
    * Runs inside the proxied document. `boot` is
    *   { shell, framePrefix, tabTop, isTopLevel, permissionFeatures,
    *     nativeSetAttribute, nativeGetAttribute, getLocation,
-   *     getParent, nativeAssign, setHash }
+   *     getParent, nativeAssign, setHash, codecEncode, codecDecode }
+   * codecEncode / codecDecode are the proxied-URL codec
+   * (common/url-codec.js), handed over like the other host functions.
    * permissionFeatures is the shell's permission feature list
    * (common/config.js PERMISSION_FEATURES) as plain data.
    * shell may be null (no shell: everything navigates the current frame and
@@ -73,8 +75,19 @@
     var nativeAssign = boot.nativeAssign
       ? function (w, url) { return callHost(boot.nativeAssign, null, [w, url]); }
       : null;
+    var codecEncode = function (url) { return callHost(boot.codecEncode, null, [url]); };
+    var codecDecode = function (encoded) { return callHost(boot.codecDecode, null, [encoded]); };
+    /* Setting the real location's hash directly bypasses Scramjet's
+     * rewriting, so the value written must already be in proxied form:
+     * '#' plus the fragment through the codec, as Scramjet writes it.
+     * Callers pass the real fragment, with or without its '#'. */
     var bootSetHash = boot.setHash
-      ? function (w, hash) { return callHost(boot.setHash, null, [w, hash]); }
+      ? function (w, hash) {
+          var u = new URL('http://hash.invalid/');
+          u.hash = hash;
+          var encoded = u.hash ? '#' + codecEncode(u.hash.slice(1)) : '';
+          return callHost(boot.setHash, null, [w, encoded]);
+        }
       : null;
     var nativeSetTimeout = o.setTimeout;
     /* Captured before page scripts run: a page replacing an element's
@@ -237,15 +250,19 @@
         a.pathname === b.pathname && a.search === b.search;
     }
 
-    /* The proxied path for a real URL under this tab's frame prefix:
-     * encodeURIComponent of the whole URL without its fragment, the
-     * fragment literal. Building it directly keeps a navigation inside
-     * this tab's frame prefix whichever frame it targets. */
+    /* The proxied path for a real URL under this tab's frame prefix: the
+     * codec (common/url-codec.js) over the whole URL without its
+     * fragment, and the fragment through the same codec after the '#',
+     * exactly as Scramjet's own rewriting writes it. Building it
+     * directly keeps a
+     * navigation inside this tab's frame prefix whichever frame it
+     * targets. */
     function proxiedTarget(url, prefix) {
       var u = new URL(url);
       var hash = u.hash;
       u.hash = '';
-      return (prefix || framePrefix) + encodeURIComponent(u.href) + hash;
+      return (prefix || framePrefix) + codecEncode(u.href) +
+        (hash ? '#' + codecEncode(hash.slice(1)) : '');
     }
 
     /* The real URL inside a proxied location href, or null when the
@@ -253,7 +270,8 @@
     function decodeProxied(href) {
       var u = new URL(href);
       if (!framePrefix || u.pathname.indexOf(framePrefix) !== 0) return null;
-      return new URL(decodeURIComponent(u.pathname.slice(framePrefix.length)) + u.hash);
+      return new URL(codecDecode(u.pathname.slice(framePrefix.length)) +
+        (u.hash ? '#' + codecDecode(u.hash.slice(1)) : ''));
     }
 
     // Navigate a frame of this tab to a real URL.
@@ -1762,7 +1780,7 @@
             ? rawUrl.slice(rawUrl.indexOf(framePrefix) + framePrefix.length)
             : null;
           if (proxied) {
-            try { target = toAbsolute(decodeURIComponent(proxied.split('?')[0])); } catch (err) { /* ignore */ }
+            try { target = toAbsolute(codecDecode(proxied.split('?')[0])); } catch (err) { /* ignore */ }
           }
           if (!target) target = toAbsolute(rawUrl);
         } else {
@@ -3484,6 +3502,8 @@
              * realm, and the shell's list must not be reachable or
              * mutable through it. */
             permissionFeatures: Y.config.PERMISSION_FEATURES.slice(),
+            codecEncode: Y.urlCodec.encode,
+            codecDecode: Y.urlCodec.decode,
             tabTop: frame.element ? frame.element.contentWindow : win,
             getLocation: function (obj) { return obj.location; },
             getParent: function (obj) { return obj.parent; },

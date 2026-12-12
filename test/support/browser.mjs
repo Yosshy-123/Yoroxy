@@ -85,4 +85,9 @@ export async function launchBrowserStrictCsp(options) {
   return withContextDefaults(browser, { bypassCSP: false });
 }
 
+/** The engine name this run uses: 'chromium' or 'firefox'. */
+export function browserEngineName() {
+  return engine().name;
+}
+
 export { chromium, firefox };

@@ -13,11 +13,20 @@
  *   - worker-src 'self' for pages that register the service worker;
  *     script-src (hashes only) would otherwise also govern the worker
  *     script. Pages that never register one get worker-src 'none'.
- * connect-src is 'self' on every page: the WebAssembly modules are
- * fetched from this origin like everything else.
- * style-src is 'self' only: no page uses inline <style> or style="..."
- * markup (styles set from script go through the CSSOM, which the CSP
- * does not govern).
+ * connect-src is this origin on every page: the WebAssembly modules
+ * are fetched from this origin like everything else.
+ * style-src is this origin only: no page uses inline <style> or
+ * style="..." markup (styles set from script go through the CSSOM,
+ * which the CSP does not govern).
+ *
+ * "This origin" is spelled 'self' plus, when the caller knows it, the
+ * explicit origin the page was requested from (selfOrigin). The
+ * explicit spelling is not redundant: the shell document the launcher
+ * writes into an about:blank window inherits this policy, and in
+ * Firefox that document does not match its own origin against 'self'
+ * - its frames and styles are refused - while the explicit origin
+ * matches. It grants nothing 'self' would not: it names the very
+ * origin the response was requested from.
  *
  * buildCsp returns { header, meta }: the header policy carries
  * frame-ancestors (who may embed the page), which a <meta> policy
@@ -31,6 +40,8 @@
  *   worker          registers the service worker
  *   frames          embeds same-origin frames (the shell's tabs)
  *   frameAncestors  "'none'" or "'self'": who may embed this page
+ *   selfOrigin      the explicit origin spelling to add next to 'self',
+ *                   or null to leave 'self' alone
  */
 export function buildCsp(hashes, {
   sandboxedUi = false,
@@ -38,15 +49,18 @@ export function buildCsp(hashes, {
   worker = false,
   frames = false,
   frameAncestors = "'none'",
+  selfOrigin = null,
 } = {}) {
   const hashList = hashes.map((h) => `'${h}'`).join(' ');
+  const self = selfOrigin ? `'self' ${selfOrigin}` : "'self'";
+  const ancestors = frameAncestors === "'self'" ? self : frameAncestors;
   if (sandboxedUi) {
     // The interface talks to its parent with postMessage only: no
     // network, no frames, no forms. Tab icons arrive as blob:/data: URLs.
     const directives = [
       "default-src 'none'",
       'script-src ' + (hashes.length ? hashList : "'none'"),
-      "style-src 'self'",
+      `style-src ${self}`,
       'img-src blob: data:',
       "connect-src 'none'",
       "frame-src 'none'",
@@ -56,7 +70,7 @@ export function buildCsp(hashes, {
       "form-action 'none'",
     ];
     return {
-      header: [...directives, `frame-ancestors ${frameAncestors}`].join('; '),
+      header: [...directives, `frame-ancestors ${ancestors}`].join('; '),
       meta: directives.join('; '),
     };
   }
@@ -64,19 +78,19 @@ export function buildCsp(hashes, {
     'script-src ' +
     (hashes.length ? hashList + (wasm ? " 'wasm-unsafe-eval'" : '') : "'none'");
   const directives = [
-    "default-src 'self'",
+    `default-src ${self}`,
     scriptSrc,
-    "style-src 'self'",
-    "img-src 'self' data: blob:",
-    "connect-src 'self'",
-    frames ? "frame-src 'self'" : "frame-src 'none'",
-    worker ? "worker-src 'self'" : "worker-src 'none'",
+    `style-src ${self}`,
+    `img-src ${self} data: blob:`,
+    `connect-src ${self}`,
+    frames ? `frame-src ${self}` : "frame-src 'none'",
+    worker ? `worker-src ${self}` : "worker-src 'none'",
     "object-src 'none'",
-    "base-uri 'self'",
-    "form-action 'self'",
+    `base-uri ${self}`,
+    `form-action ${self}`,
   ];
   return {
-    header: [...directives, `frame-ancestors ${frameAncestors}`].join('; '),
+    header: [...directives, `frame-ancestors ${ancestors}`].join('; '),
     meta: directives.join('; '),
   };
 }

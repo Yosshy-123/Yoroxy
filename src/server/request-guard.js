@@ -80,6 +80,45 @@ function splitHost(value) {
 const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'ws:': 80, 'wss:': 443 };
 
 /*
+ * The origin this request was made to, as "scheme://host[:port]", or
+ * null when the host cannot be spelled safely. The page CSP names this
+ * origin explicitly next to 'self' (pages/csp.js): in Firefox the
+ * shell document the launcher writes into an about:blank window does
+ * not match its own origin against 'self', so same-origin frames and
+ * styles are refused there without the explicit spelling.
+ *
+ * The host comes from the same place isSameSiteRequest trusts (the
+ * forwarded host only behind a trusted proxy) and is rebuilt from
+ * validated parts, never copied raw: a Host header is client input,
+ * and nothing of it may reach a response header unexamined. Naming
+ * the requested host grants nothing 'self' would not - a spoofed Host
+ * only changes the policy in the response to that same request.
+ */
+export function requestOrigin(req, trustedProxy = 0) {
+  const parts = splitHost(expectedHost(req, trustedProxy));
+  if (!parts) return null;
+  const { hostname, port } = parts;
+  if (port !== null && (port < 1 || port > 65535)) return null;
+  const isIpv6 = hostname.includes(':');
+  const name = hostname.replace(/\.$/, '');
+  const valid = isIpv6
+    ? /^[0-9a-f:.]+$/.test(name)
+    : /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(name);
+  if (!valid) return null;
+  let scheme = 'http';
+  if (req.socket && req.socket.encrypted) {
+    scheme = 'https';
+  } else if (trustedProxy > 0) {
+    const proto = req.headers['x-forwarded-proto'];
+    if (typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https') {
+      scheme = 'https';
+    }
+  }
+  const host = isIpv6 ? `[${name}]` : name;
+  return `${scheme}://${host}${port === null ? '' : `:${port}`}`;
+}
+
+/*
  * True unless a browser says the request comes from another site:
  *   - Sec-Fetch-Site: cross-site, or
  *   - an Origin whose host differs from the host being requested (this

@@ -9,10 +9,13 @@
  * 1% diff allowance meaningful across machines and CI.
  *
  * Every screenshot must match a committed baseline under
- * test/visual/baselines/<name>.png within `maxDiffRatio` of pixels. A
- * missing baseline, a size change, or a larger difference fails the check
- * and writes the actual screenshot (plus a diff image, when one can be
- * computed) under test/reports/visual-diffs/ for inspection.
+ * test/visual/baselines/<name>.png.b64 within `maxDiffRatio` of pixels.
+ * Baselines are stored as base64 text (like the test fonts), so the
+ * repository holds text only and a baseline update is an ordinary text
+ * change. A missing baseline, a size change, or a larger difference
+ * fails the check and writes the actual screenshot (plus a diff image,
+ * when one can be computed) under test/reports/visual-diffs/ for
+ * inspection.
  *
  * Baselines are only written when YOROXY_UPDATE_BASELINES=1 is set in the
  * environment: that run saves each screenshot as its baseline and passes.
@@ -95,13 +98,14 @@ function writeActual(safeName, buffer) {
  */
 export async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}) {
   const safeName = slug(name);
-  const baselinePath = path.join(baselineDir, `${safeName}.png`);
+  const baselinePath = path.join(baselineDir, `${safeName}.png.b64`);
   await pinFonts(page);
   const buffer = await page.screenshot();
 
   if (updatingBaselines()) {
     fs.mkdirSync(baselineDir, { recursive: true });
-    fs.writeFileSync(baselinePath, buffer);
+    const encoded = buffer.toString('base64').replace(/(.{76})/g, '$1\n');
+    fs.writeFileSync(baselinePath, encoded.endsWith('\n') ? encoded : `${encoded}\n`);
     return { updated: true, diffRatio: 0 };
   }
 
@@ -113,7 +117,8 @@ export async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}
   }
 
   const actual = PNG.sync.read(buffer);
-  const expected = PNG.sync.read(fs.readFileSync(baselinePath));
+  const baselinePng = Buffer.from(fs.readFileSync(baselinePath, 'utf8').replace(/\s+/g, ''), 'base64');
+  const expected = PNG.sync.read(baselinePng);
 
   if (actual.width !== expected.width || actual.height !== expected.height) {
     const actualPath = writeActual(safeName, buffer);

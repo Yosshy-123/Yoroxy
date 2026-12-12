@@ -20,7 +20,7 @@ import { createServer } from '../../../src/server/create-server.js';
 import { readConfig } from '../../../src/server/config.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
 import { createRateLimiter } from '../../../src/server/rate-limit.js';
-import { clientIp, isLocalUser } from '../../../src/server/request-guard.js';
+import { clientIp, isLocalUser, requestOrigin } from '../../../src/server/request-guard.js';
 import { normalizeIp } from '../../../src/server/ip-address.js';
 
 async function start({ trustedProxy, local = false, testOnly = {} } = {}) {
@@ -511,5 +511,17 @@ describe('server: /wisp/ guard', () => {
     assert.notEqual(normalizeIp('2001:db8:1:3::1'), normalizeIp('2001:db8:1:2::1'));
     assert.equal(clientIp({ socket: { remoteAddress: '10.0.0.1' }, headers: { 'x-forwarded-for': '9.9.9.9' } }, 0), '10.0.0.1');
     assert.equal(clientIp({ socket: { remoteAddress: '10.0.0.1' }, headers: { 'x-forwarded-for': '9.9.9.9' } }, 2), '10.0.0.1', 'chain shorter than the trusted hops');
+
+    // The origin spelled into the page CSP: rebuilt from validated
+    // parts, so a hostile Host header cannot inject policy text.
+    const req = (headers, socket = {}) => ({ socket, headers });
+    assert.equal(requestOrigin(req({ host: 'example.com:8080' })), 'http://example.com:8080');
+    assert.equal(requestOrigin(req({ host: 'Example.COM.' })), 'http://example.com');
+    assert.equal(requestOrigin(req({ host: '[2001:db8::1]:8443' }, { encrypted: true })), 'https://[2001:db8::1]:8443');
+    assert.equal(requestOrigin(req({ host: 'internal:3000', 'x-forwarded-host': 'proxy.example', 'x-forwarded-proto': 'https' }), 1), 'https://proxy.example');
+    assert.equal(requestOrigin(req({ host: 'internal:3000', 'x-forwarded-host': 'proxy.example', 'x-forwarded-proto': 'https' }), 0), 'http://internal:3000', 'forwarded headers ignored without a trusted proxy');
+    for (const host of ['evil.example; script-src *', 'a b.example', 'user@evil.example', 'evil.example:99999', 'evil.example:0', '-bad-.example', '']) {
+      assert.equal(requestOrigin(req({ host })), null, `unspellable host refused: ${JSON.stringify(host)}`);
+    }
   });
 });

@@ -18,6 +18,9 @@
  *   NEW-T11  closing and reopening tabs reuses pooled tab iframes, so the
  *            number of tab frame elements (and the controller frames bound
  *            to them) does not grow with the number of cycles
+ *   NEW-T13  the proxied URL of a loaded page contains no readable part of
+ *            the real URL - host, path or query keyword - and neither does
+ *            a plain base64 decode of its encoded part
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -359,6 +362,34 @@ describe('proxied-page behaviour', () => {
           tokens.size <= 2,
           `five close/open cycles must reuse the pooled element, saw ${tokens.size} distinct tab iframe elements`
         );
+      });
+    });
+  });
+
+  it('NEW-T13: the proxied URL contains no readable part of the real URL', async () => {
+    covers('NEW-T13', ['PROXY-URL-OBFUSCATION']);
+    await withShellTest({}, async (page, { appBase, fixtureBase }) => {
+      await withFailureArtifacts('NEW-T13', page, async () => {
+        const real = fixtureBase + '/p2?blockedkeyword=youtube';
+        await typeAddress(page, real);
+        await atUrl(page, real);
+        const frame = await activeFrame(page);
+        const proxied = frame.url();
+        assert.ok(proxied.startsWith(appBase + '/sj/'), 'proxied under /sj/: ' + proxied);
+        const host = new URL(fixtureBase).host;
+        const proxiedPath = new URL(proxied).pathname;
+        for (const word of [host, 'blockedkeyword', 'youtube', 'http%3A']) {
+          assert.ok(!proxiedPath.includes(word), word + ' must not appear in ' + proxiedPath);
+        }
+        // The encoded part alone, plain-base64-decoded, is not readable.
+        const encoded = new URL(proxied).pathname.split('/').pop();
+        assert.match(encoded, /^~[A-Za-z0-9_-]+$/);
+        const plain = Buffer.from(encoded.slice(1).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('latin1');
+        for (const word of ['blockedkeyword', 'youtube', 'http', host]) {
+          assert.ok(!plain.includes(word), word + ' must not appear under base64');
+        }
+        // The shell still displays the real URL.
+        assert.equal((await tabsInfo(page))[0].url, real);
       });
     });
   });

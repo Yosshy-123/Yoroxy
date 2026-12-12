@@ -19,7 +19,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ensureServers } from '../../support/ensure-servers.mjs';
-import { launchBrowser, launchBrowserStrictCsp } from '../../support/browser.mjs';
+import { browserEngineName, launchBrowser, launchBrowserStrictCsp } from '../../support/browser.mjs';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { covers } from '../../support/traceability.mjs';
 import { activeFrame, loadFixturePath, openShell, withShellTest, wrapShellPage, waitForInterface } from '../../support/shell.mjs';
@@ -87,16 +87,20 @@ describe('security: Content-Security-Policy', () => {
         // (it does not permit eval() or inline scripts) and belongs to the
         // controller host alone: it is the only page that runs the
         // Scramjet core and the libcurl transport.
+        // This origin is spelled 'self' plus the explicit origin the
+        // page was requested from: the shell document the launcher
+        // writes into about:blank does not match 'self' in Firefox.
+        const self = `'self' ${appBase}`;
         if (kind === 'controller-host') {
           assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+ 'wasm-unsafe-eval'$/, `${p}: hashes plus wasm-unsafe-eval`);
-          assert.equal(directive('connect-src'), "connect-src 'self'", `${p}: the transport fetches its wasm from the same origin`);
+          assert.equal(directive('connect-src'), `connect-src ${self}`, `${p}: the transport fetches its wasm from the same origin`);
         } else {
           assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+$/, `${p}: script-src lists hashes only`);
           assert.ok(!csp.includes('wasm-unsafe-eval'), `${p}: no wasm allowance on a page that compiles no wasm`);
           if (kind === 'sandboxed-ui') {
             assert.equal(directive('connect-src'), "connect-src 'none'", `${p}: the interface has no network`);
           } else {
-            assert.equal(directive('connect-src'), "connect-src 'self'", `${p}: same-origin connect-src only`);
+            assert.equal(directive('connect-src'), `connect-src ${self}`, `${p}: same-origin connect-src only`);
           }
         }
         assert.doesNotMatch(csp, /'unsafe-eval'|unsafe-hashes|\*/, `${p}: no unsafe-eval / wildcards`);
@@ -104,11 +108,11 @@ describe('security: Content-Security-Policy', () => {
         assert.ok(csp.includes("object-src 'none'"), `${p}: object-src 'none'`);
         assert.equal(
           directive('frame-ancestors'),
-          framed ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
+          framed ? `frame-ancestors ${self}` : "frame-ancestors 'none'",
           `${p}: only the shell may frame its own pages; the launcher and shell may not be framed at all`
         );
         if (kind !== 'sandboxed-ui') {
-          for (const d of ["default-src 'self'", "base-uri 'self'"]) {
+          for (const d of [`default-src ${self}`, `base-uri ${self}`]) {
             assert.ok(csp.includes(d), `${p}: ${d}`);
           }
         }
@@ -165,7 +169,14 @@ describe('security: Content-Security-Policy', () => {
       // The shell booting at all proves its scripts pass the inherited policy and SRI.
       // (The tab bar is in the interface frame; the container itself is the about:blank page.)
       await waitForInterface(shell);
-      assert.equal(shell.url(), 'about:blank', 'this must be the injected copy, not a real shell page');
+      // The injected copy, not a real shell page: Chromium keeps the
+      // about:blank URL, Firefox reports the launcher URL it was
+      // written from. Either way it is the popup the launcher opened,
+      // never /container.html.
+      assert.ok(
+        shell.url() === 'about:blank' || shell.url() === appBase + '/',
+        `this must be the injected copy, not a real shell page: ${shell.url()}`
+      );
 
       const outcome = await shell.evaluate(async () => {
         const violations = [];
@@ -214,6 +225,16 @@ describe('security: Content-Security-Policy', () => {
              'accelerometer', 'gyroscope', 'magnetometer'].map((f) => [f, policy.allowsFeature(f)])
           );
         });
+        if (browserEngineName() === 'firefox') {
+          // Firefox does not implement document.featurePolicy /
+          // document.permissionsPolicy, so there is nothing to read
+          // back there. The delegation itself is asserted above via
+          // the tab iframe's allow attribute, and that a request
+          // reaches the prompt (rather than being refused by the
+          // browser first) is SEC-T7d, which runs on both engines.
+          assert.equal(allowed, null, 'Firefox exposes no feature policy object');
+          return;
+        }
         assert.ok(allowed, 'the proxied document exposes its feature policy');
         for (const feature of ['camera', 'microphone', 'geolocation', 'payment', 'display-capture']) {
           assert.equal(allowed[feature], true, `${feature} reaches the permission prompt inside a proxied page`);

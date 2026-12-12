@@ -98,6 +98,7 @@ export const PAGES = [
       'assets/js/common/settings/persistence.js',
       'assets/js/common/settings/engines.js',
       'assets/js/common/settings/store.js',
+      'assets/js/common/url-codec.js',
       'assets/js/common/url-utils.js',
       'assets/js/common/sw-register.js',
       'assets/js/protocol/validators.js',
@@ -154,6 +155,7 @@ export const PAGES = [
     js: [
       'assets/js/common/config.js',
       'assets/js/common/sw-register.js',
+      'assets/js/common/url-codec.js',
       'assets/js/container/scramjet-patch.js',
       'assets/js/container/controller-host.js',
       'assets/js/common/boot-seal.js',
@@ -171,6 +173,7 @@ export const PAGES = [
       'assets/js/common/settings/persistence.js',
       'assets/js/common/settings/engines.js',
       'assets/js/common/settings/store.js',
+      'assets/js/common/url-codec.js',
       'assets/js/common/url-utils.js',
       'assets/js/common/sw-register.js',
       'assets/js/pages/discord-link.js',

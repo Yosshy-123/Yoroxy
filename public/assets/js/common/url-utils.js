@@ -220,14 +220,19 @@
   /*
    * Proxied URLs are {PROXY_PREFIX}{controllerId}/{frameId}/{encoded URL}:
    * the ids name the shell tab that owns the request (see
-   * container/container-scramjet.js). The codec is encodeURIComponent of the
-   * whole URL without its fragment; the fragment stays literal.
+   * container/container-scramjet.js). The codec is common/url-codec.js
+   * over the whole URL without its fragment, and the fragment goes
+   * through the same codec after the '#', exactly as Scramjet's own URL
+   * rewriting writes it (the codec leaves fragments percent-encoded, so
+   * the browser still scrolls to them). No readable part of the real
+   * URL's host, path or query appears in the proxied path.
    */
   function proxyPath(framePrefix, url) {
     var u = new URL(url);
     var hash = u.hash;
     u.hash = '';
-    return framePrefix + encodeURIComponent(u.href) + hash;
+    return framePrefix + Y.urlCodec.encode(u.href) +
+      (hash ? '#' + Y.urlCodec.encode(hash.slice(1)) : '');
   }
 
   var PROXY_PATH_RE = null;
@@ -244,7 +249,10 @@
     var m = proxyPathRe().exec(pathname);
     if (!m) return null;
     try {
-      var decoded = decodeURIComponent(m[1]);
+      var decoded = Y.urlCodec.decode(m[1]);
+      /* The fragment in a proxied URL went through the codec, as
+       * Scramjet writes it; the real fragment is its decoding. */
+      var realHash = hash ? '#' + Y.urlCodec.decode(hash.slice(1)) : '';
       // Scramjet appends its own parameters ($io and friends) to the
       // proxied URL's query; they are not part of the real URL.
       var kept = [];
@@ -253,7 +261,7 @@
           if (key !== '$io' && key.indexOf('$scram') !== 0) kept.push([key, value]);
         });
       }
-      if (!kept.length) return decoded + (hash || '');
+      if (!kept.length) return decoded + realHash;
       /*
        * The decoded URL may already carry a query of its own: the kept
        * parameters merge into it (never a second "?"), and a parameter that
@@ -275,7 +283,7 @@
       });
       var decodedHash = u.hash;
       u.hash = '';
-      return u.href + (hash || decodedHash);
+      return u.href + (realHash || decodedHash);
     } catch (err) {
       return null;
     }

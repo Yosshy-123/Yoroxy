@@ -265,6 +265,22 @@
       invalidate(tab); // the frame moved on; its icon fetch is stale
       return;
     }
+    /*
+     * The tab's kind already says web while a web navigation is still
+     * pending, but the frame may still show the previous document - an
+     * internal page, whose declared icon is this app's own. Reading
+     * candidates from it would put that icon on the web tab until the
+     * real page's icon settles. Only a web document declares the tab's
+     * icon; anything else clears it, exactly as a non-web tab does.
+     */
+    if (!Y.url || Y.url.fromLocation(win.location.href).kind !== 'web') {
+      cancelFavicon(tab);
+      tab.faviconSource = null;
+      tab.faviconCandidateKey = null;
+      tab.faviconFailed = null;
+      setFavicon(tab, null, onChange);
+      return;
+    }
     var candidates = collectCandidates(doc, tab);
     if (!candidates.length) {
       invalidate(tab);
