@@ -27,7 +27,8 @@
  * a login host). "*" declares no recipient, so without this check a
  * message could reach whatever site the tab was later navigated to.
  *
- *   Y.createPostMessageGuard({ tabs }) -> { trustOrigin(tab, url), mayDeliver(tab, openerTab, targetArg) }
+ *   Y.createPostMessageGuard({ tabs }) -> { trustOrigin(tab, url), markUnlearnable(tab),
+ *                                           deliver(tab, openerTab, targetArg, send) }
  */
 (function (global) {
   'use strict';
@@ -160,7 +161,7 @@
       }
     }
 
-    return { trustOrigin: trustOrigin, markUnlearnable: markUnlearnable, mayDeliver: mayDeliver, deliver: deliver };
+    return { trustOrigin: trustOrigin, markUnlearnable: markUnlearnable, deliver: deliver };
   }
 
   Y.createPostMessageGuard = createPostMessageGuard;

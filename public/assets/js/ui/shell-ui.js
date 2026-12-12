@@ -8,7 +8,8 @@
  * above this document, exactly over the empty #content slot, so it sends
  *   content  the rectangle of the #content slot (where the pages go)
  *   modal    whether this document must cover the pages right now (a context
- *            menu or the drawer backdrop is shown over the slot)
+ *            menu, the drawer backdrop or a permission prompt is shown over
+ *            the slot)
  * whenever they change. Toasts are not overlays: they are a bar in the layout
  * (above the slot), so the slot simply gets smaller while one is shown.
  */
@@ -64,7 +65,9 @@
       'ui:update': updateTab,
       'ui:toast': showToast,
       'ui:focusAddress': function () { closeDrawer(); toolbar.focusAddress(); },
-      'ui:closeDrawer': closeDrawer
+      'ui:closeDrawer': closeDrawer,
+      'ui:permissionRequest': requestPermission,
+      'ui:permissionCancel': function (m) { if (permissionPrompt) permissionPrompt.cancel(m.id); }
     }
   });
 
@@ -72,6 +75,26 @@
     var msg = fields || {};
     msg.type = type;
     channel.send(msg);
+  }
+
+  /* ------------------------------------------------- permission prompt */
+
+  var permissionPrompt = Y.ui.createPermissionDialog ? Y.ui.createPermissionDialog({
+    onDecision: function (id, decision) {
+      send('ui:permissionDecision', { id: id, decision: decision });
+    }
+  }) : null;
+
+  function requestPermission(m) {
+    /* Without the prompt there is nobody to ask: block rather than leave
+     * the request hanging. */
+    if (!permissionPrompt) {
+      send('ui:permissionDecision', { id: m.id, decision: 'block' });
+      return;
+    }
+    closeDrawer();
+    Y.ui.hideContextMenu();
+    permissionPrompt.request(m);
   }
 
   /* ----------------------------------------------------------- wiring */
@@ -107,11 +130,14 @@
     onTabsToggle: function () { toggleDrawer(); },
     maxLength: C.MAX_BRIDGE_URL,
     onSubmit: function (text, opts) {
-      if (text.length > C.MAX_BRIDGE_URL) {
+      /* The limit, and the message that carries the text, apply to the
+       * trimmed address: surrounding whitespace is not part of it. */
+      var trimmed = text.trim();
+      if (trimmed.length > C.MAX_BRIDGE_URL) {
         Y.ui.toast({ message: 'That address is too long to open.' });
         return false; // keep the typed text so it can be shortened
       }
-      send('ui:submit', { text: text, newTab: !!(opts && opts.newTab) });
+      send('ui:submit', { text: trimmed, newTab: !!(opts && opts.newTab) });
     }
   });
 
@@ -141,6 +167,7 @@
   /* The narrow breakpoint; shell.css uses the same 639px in its media query. */
   var narrowQuery = global.matchMedia ? global.matchMedia('(max-width: 639px)') : null;
   var drawerReturnFocus = null;
+  var drawerReturnSelection = null;
 
   function drawerAvailable() {
     return root.getAttribute('data-tab-layout') === 'vertical' &&
@@ -175,6 +202,15 @@
     if (open) {
       if (!drawerAvailable()) return;
       drawerReturnFocus = document.activeElement;
+      /* The address bar selects all on focus; keep the selection the user
+       * had so closing the drawer restores it instead. */
+      drawerReturnSelection = null;
+      try {
+        if (drawerReturnFocus && typeof drawerReturnFocus.selectionStart === 'number') {
+          drawerReturnSelection = [drawerReturnFocus.selectionStart,
+            drawerReturnFocus.selectionEnd, drawerReturnFocus.selectionDirection];
+        }
+      } catch (err) { /* not a text field */ }
       root.setAttribute('data-drawer-open', '');
       bar.setAttribute('role', 'dialog');
       bar.setAttribute('aria-modal', 'true');
@@ -191,14 +227,26 @@
       main.inert = false;
       main.removeAttribute('inert');
       /* Restore focus only when it is inside the closing drawer (or was
-       * dropped); a control elsewhere keeps the focus it already has. */
+       * dropped); a control elsewhere keeps the focus it already has. When
+       * the drawer closed because the layout left the narrow vertical form,
+       * the tab bar stays on screen as the ordinary sidebar, so focus
+       * inside it is left where it is. */
       var focus = document.activeElement;
-      if (!focus || focus === document.body || bar.contains(focus)) {
+      if ((!focus || focus === document.body || bar.contains(focus)) &&
+          (drawerAvailable() || !bar.contains(focus))) {
         var target = drawerReturnFocus && drawerReturnFocus !== document.body &&
-          drawerReturnFocus.isConnected ? drawerReturnFocus : $('tabs-btn');
-        try { target.focus(); } catch (err) { /* ignore */ }
+          drawerReturnFocus.isConnected && !bar.contains(drawerReturnFocus)
+          ? drawerReturnFocus : $('tabs-btn');
+        try {
+          target.focus();
+          if (target === drawerReturnFocus && drawerReturnSelection) {
+            target.setSelectionRange(drawerReturnSelection[0],
+              drawerReturnSelection[1], drawerReturnSelection[2]);
+          }
+        } catch (err) { /* ignore */ }
       }
       drawerReturnFocus = null;
+      drawerReturnSelection = null;
     }
     $('tabs-btn').setAttribute('aria-expanded', open ? 'true' : 'false');
   }
@@ -370,13 +418,14 @@
   }
 
   function visible(el) {
-    return !el.hidden && global.getComputedStyle(el).display !== 'none';
+    return !!el && !el.hidden && global.getComputedStyle(el).display !== 'none';
   }
 
   function report() {
     frameRequested = false;
     if (!layoutKnown) return;
-    var modal = visible($('ctxmenu')) || visible($('drawer-backdrop'));
+    var modal = visible($('ctxmenu')) || visible($('drawer-backdrop')) ||
+      visible($('permission-backdrop'));
     var content = rectOf($('content'));
     var key = JSON.stringify([content, modal]);
     if (key === lastReport) return;
@@ -391,7 +440,7 @@
   }
 
   /* Geometry can only change with the slot's size, the layout / drawer state
-   * on the root, or the menu / backdrop showing. Observe exactly those;
+   * on the root, or the menu / a backdrop showing. Observe exactly those;
    * toasts resize the slot, which the ResizeObserver already covers. */
   if (global.ResizeObserver) {
     var resizeObserver = new global.ResizeObserver(scheduleReport);
@@ -404,6 +453,9 @@
     attributeFilter: ['data-drawer-open', 'data-tab-layout', 'style']
   });
   geometryObserver.observe($('ctxmenu'), { attributes: true, attributeFilter: ['hidden'] });
+  if ($('permission-backdrop')) {
+    geometryObserver.observe($('permission-backdrop'), { attributes: true, attributeFilter: ['hidden'] });
+  }
   geometryObserver.observe($('drawer-backdrop'), { attributes: true, attributeFilter: ['hidden', 'class', 'style'] });
   global.addEventListener('resize', scheduleReport);
 

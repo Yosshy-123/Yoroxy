@@ -17,6 +17,13 @@
  * server memory at loopback speed. Resuming the client must then
  * deliver every byte, proving the stall was flow control, not a
  * dropped or truncated stream.
+ *
+ * BP-T2 covers the connection-wide byte budget (16 MiB shared by every
+ * queue on the connection): with several fast streams on one connection
+ * and a client that stops reading, the budget — not any single stream's
+ * caps — is what pauses the upstreams, and every stream must resume and
+ * deliver in full once the client reads again. A pause that never lifts
+ * would leave the streams stalled forever after the client resumes.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -145,6 +152,106 @@ describe('server: Wisp backpressure', () => {
       ws._socket?.resume();
       await closeWs(ws);
       await Promise.all([app.close(), upstream.close()]);
+    }
+  });
+
+  it('BP-T2: the connection byte budget pauses many streams together and every one resumes', async () => {
+    covers('BP-T2', ['SERVER-WISP-BACKPRESSURE']);
+    const STREAMS = 8;
+    const PER_STREAM = 16 * 1024 * 1024;
+    const offered = STREAMS * PER_STREAM;
+
+    // One upstream port; each accepted socket offers PER_STREAM bytes.
+    const sockets = new Set();
+    let queued = 0;
+    const upstreamServer = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.on('close', () => sockets.delete(socket));
+      let sent = 0;
+      const pump = () => {
+        while (sent < PER_STREAM) {
+          const n = Math.min(CHUNK.length, PER_STREAM - sent);
+          sent += n;
+          queued += n;
+          if (!socket.write(n === CHUNK.length ? CHUNK : CHUNK.subarray(0, n))) {
+            socket.once('drain', pump);
+            return;
+          }
+        }
+        socket.end();
+      };
+      pump();
+    });
+    await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = upstreamServer.address().port;
+
+    const app = createServer({ testOnly: { disableRateLimit: true } });
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    const port = app.server.address().port;
+
+    const attempt = await wispAttempt(port);
+    assert.equal(attempt.status, 101);
+    const ws = attempt.ws;
+    const received = new Map();
+    const closeReasons = new Map();
+    ws.on('message', (data) => {
+      const packet = Buffer.from(data);
+      const streamId = packet.readUInt32LE(1);
+      if (streamId < 1 || streamId > STREAMS) return;
+      if (packet[0] === WISP.DATA) received.set(streamId, (received.get(streamId) || 0) + packet.length - 5);
+      else if (packet[0] === WISP.CLOSE) closeReasons.set(streamId, packet[5]);
+    });
+
+    try {
+      for (let id = 1; id <= STREAMS; id++) ws.send(connectPacket(id, '127.0.0.1', upstreamPort));
+      ws._socket.pause();
+
+      // The upstreams stall far below the offered total: the shared byte
+      // budget bounds what the connection holds across all streams.
+      const deadline = Date.now() + 20000;
+      let plateau = queued;
+      let stableSince = Date.now();
+      while (Date.now() - stableSince < 600) {
+        assert.ok(Date.now() < deadline, `upstreams never stalled (queued ${mib(queued)} of ${mib(offered)})`);
+        await sleep(100);
+        if (queued !== plateau) {
+          plateau = queued;
+          stableSince = Date.now();
+        }
+      }
+      assert.ok(plateau > 0, 'the upstreams did start sending');
+      assert.ok(
+        plateau < offered / 2,
+        `upstreams stalled at ${mib(plateau)} of ${mib(offered)} offered across ${STREAMS} streams`
+      );
+
+      // Resume: the budget drains, paused sockets read again, and every
+      // stream delivers its full body and closes normally.
+      ws._socket.resume();
+      const resumeDeadline = Date.now() + 60000;
+      const totalReceived = () => [...received.values()].reduce((a, b) => a + b, 0);
+      while (totalReceived() < offered) {
+        assert.ok(
+          Date.now() < resumeDeadline,
+          `after resuming, only ${mib(totalReceived())} of ${mib(offered)} arrived ` +
+            `(per stream: ${[...received.values()].map(mib).join(', ')})`
+        );
+        await sleep(100);
+      }
+      for (let id = 1; id <= STREAMS; id++) {
+        assert.equal(received.get(id), PER_STREAM, `stream ${id} delivered in full`);
+      }
+      const closeDeadline = Date.now() + 5000;
+      while (closeReasons.size < STREAMS && Date.now() < closeDeadline) await sleep(50);
+      for (let id = 1; id <= STREAMS; id++) {
+        assert.equal(closeReasons.get(id), VOLUNTARY, `stream ${id} closed because its upstream ended`);
+      }
+    } finally {
+      ws._socket?.resume();
+      await closeWs(ws);
+      for (const socket of sockets) socket.destroy();
+      await Promise.all([app.close(), new Promise((resolve) => upstreamServer.close(resolve))]);
     }
   });
 });

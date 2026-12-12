@@ -38,7 +38,7 @@ function silenced(fn) {
 }
 
 describe('server errors, logs and configuration', () => {
-  it('R-ERR-01: a routing error is a JSON 500; a dropped connection gets no answer; a started response is destroyed', () => {
+  it('R-ERR-01: a routing error is a JSON 500; a dropped connection is destroyed; a started response is destroyed', () => {
     covers('R-ERR-01', ['ERROR-RESPONSE-FORMAT']);
     const res = fakeResponse();
     silenced(() => handleRoutingError(new Error('boom'), res));
@@ -50,7 +50,7 @@ describe('server errors, logs and configuration', () => {
     const dropped = fakeResponse();
     handleRoutingError(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }), dropped);
     assert.equal(dropped.body, null);
-    assert.equal(dropped.destroyed, false);
+    assert.equal(dropped.destroyed, true, 'a dropped connection is destroyed, not left open');
 
     const started = fakeResponse({ headersSent: true });
     silenced(() => handleRoutingError(new Error('late'), started));

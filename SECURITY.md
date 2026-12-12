@@ -18,7 +18,7 @@ Yoroxy's threat model and defenses. There are three adversaries: arbitrary proxi
 
 ## Bridge
 
-The only route for a proxied page to ask the shell for anything is the bridge object (frozen, 7 functions) that the patch holds in a closure.
+The only route for a proxied page to ask the shell for anything is the bridge object (frozen, 9 functions) that the patch holds in a closure.
 
 | Function | Purpose |
 | --- | --- |
@@ -29,22 +29,35 @@ The only route for a proxied page to ask the shell for anything is the bridge ob
 | `consumeNativeTraverse` | Confirm a shell-initiated history move |
 | `noteHistory` | Record pushState / replaceState |
 | `prepareFormTarget` | Prepare the tab a form submits into |
+| `noteTempWindowName` | Note a temporary `window.name` set by a form submission |
+| `requestPermission` | Ask whether a powerful feature may be used (see Site permissions) |
 
 Validation:
 
 - URLs must be `about:blank` or an absolute http(s) URL, at most 8192 characters. Names are at most 200 characters; reserved names are rejected.
-- `closeTabOf` / `traverse` / `replaceNext` / `consumeNativeTraverse` / `noteHistory` are valid only from a tab's top document. The `traverse` delta must be a non-zero integer with absolute value at most 1000.
+- `closeTabOf` / `traverse` / `replaceNext` / `consumeNativeTraverse` / `noteHistory` / `noteTempWindowName` are valid only from a tab's top document. The `traverse` delta must be a non-zero integer with absolute value at most 1000.
+- `requestPermission` takes only a feature list, checked against the allow-list of 26 powerful features. The origin is derived by the shell from the requesting document itself, never taken from the caller, so a nested frame's request is attributed to that frame's site. Every failure is a denial: an unknown feature, a caller the shell cannot place in a tab, or the requesting document navigating away or its tab closing while the prompt is up. In-flight requests are capped (64 overall, 32 per tab).
 - Script-created tabs are gated on user activation. The page's own claim is not trusted; the shell checks the browser's `navigator.userActivation`. Where that is unavailable, a rate limit of 3 per 10 seconds applies instead. Blocked popups are reported with a toast, and only a copy of the validated URL is kept.
+
+## Site permissions
+
+Every proxied page shares this app's origin, so the browser's own permission state cannot tell sites apart. Powerful-feature requests are therefore gated by the shell, per site:
+
+- The patch intercepts the request APIs for 26 powerful features: `camera`, `microphone`, `display-capture`, `geolocation`, `clipboard-read`, `payment`, `notifications`, `publickey-credentials-get`, `publickey-credentials-create`, `credential-management`, `midi`, `usb`, `serial`, `hid`, `bluetooth`, `idle-detection`, `device-motion`, `device-orientation`, `window-management`, `local-fonts`, `storage-access`, `screen-wake-lock`, `xr-spatial-tracking`, `encrypted-media`, `speaker-selection`, and `persistent-storage`. Before the page's API runs, the patch asks the shell through the bridge, and the shell UI shows a dialog naming the requesting site's real origin and the feature, with **Block**, **Always allow**, and **Allow** choices. The dialog lives in the UI document, where no proxied page can draw over it, read it, or click it. Only an allowed request proceeds to the native API, and the browser's own prompt or device picker may still follow. A blocked request fails with the usual denial error for that API (such as `NotAllowedError`). Dismissing the dialog (Escape or a backdrop click) blocks the request.
+- **Always allow** is stored per origin and feature in the settings. Stored grants are listed under **Settings → Site permissions** and can be removed there individually or all at once; removal takes effect on the site's next request.
+- `fullscreen`, `clipboard-write`, `picture-in-picture`, and `autoplay` are delegated without the dialog. The browser's own gesture and autoplay rules still apply.
+- `accelerometer`, `gyroscope`, `magnetometer`, `browsing-topics`, and `interest-cohort` are denied outright; they have no request API to prompt on.
+- The container document's `Permissions-Policy` header allows the delegated features for `(self)` and denies the five features above with `()`, and each tab iframe's `allow` attribute spells out the same delegation. The injected shell document carries no `Permissions-Policy` header, so on that route the frame delegation alone governs, with the same result. Every other document the server serves denies all of these features with `()` except `clipboard-write`, `fullscreen`, and `picture-in-picture`, which stay `(self)` for ordinary shell actions. Five prompted features (`notifications`, `credential-management`, `device-motion`, `device-orientation`, `persistent-storage`) have no `Permissions-Policy` name and are controlled by the prompt alone. Proxied documents themselves carry no denial header; the prompt is the gate.
 
 ## CSP / SRI
 
 Every HTML page the server serves carries a CSP (both as an HTTP header and a `<meta>`; `frame-ancestors` is header-only).
 
 - `script-src` lists only the hashes of that page's scripts. `'self'` is not allowed. External scripts carry SRI, and the UI page inlines its script bundle into the HTML and allows it by hash.
-- `'wasm-unsafe-eval'` and `connect-src 'self' data:` are granted to the controller-host page only. `worker-src 'self'` goes only to pages that register the service worker; everywhere else it is `'none'`. `frame-src 'self'` goes only to the launcher and the container.
+- `'wasm-unsafe-eval'` is granted to the controller-host page only. `connect-src` is `'self'` on every page except the UI, where it is `'none'`. `worker-src 'self'` goes only to pages that register the service worker; everywhere else it is `'none'`. `frame-src 'self'` goes only to the launcher and the container.
 - The UI page has `default-src 'none'` and no network, frames, or forms.
 - `frame-ancestors` is `'self'` for the UI and internal pages and `'none'` for the launcher and container (clickjacking protection for the shell). `X-Frame-Options` is sent alongside.
-- HTML pages are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin-allow-popups`, `Cross-Origin-Resource-Policy: same-origin`, and a minimized `Permissions-Policy` (camera, microphone, geolocation, payment, and the like are denied). Static assets and error responses carry `nosniff` and CORP only (stylesheets are `cross-origin`, because the sandboxed UI document fetches them from an opaque origin); the document-only headers are not repeated on subresource responses. No CORS headers are sent.
+- HTML pages are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin-allow-popups`, `Cross-Origin-Resource-Policy: same-origin`, and a `Permissions-Policy` (the container delegates the prompted and unprompted features to `(self)` for its tab frames; every other page denies them all except `clipboard-write`, `fullscreen`, and `picture-in-picture` — see Site permissions). Static assets and error responses carry `nosniff` and CORP only (stylesheets are `cross-origin`, because the sandboxed UI document fetches them from an opaque origin); the document-only headers are not repeated on subresource responses. No CORS headers are sent.
 - Static serving is an allow-list of exactly two directories, `/assets/dist` (the bundles) and `/scramjet` (the vendored files). The asset sources under `assets/js/` and `assets/css/` are not served. Two routes sit outside the allow-list: the HTML pages, served from memory with their CSP, and `/sw.js`, the service worker script at the root path its scope requires. Dotfiles and the base64-encoded wasm sources (`.b64`) are not served. HTML cannot live under `assets/` or `scramjet/`; putting it there fails startup.
 - Each page loads one minified script bundle (and, where it has styles, one stylesheet bundle) from `/assets/dist/`, referenced by content hash (`?v=` plus the first 12 hex digits of the bundle's SHA-256); the UI page's script bundle is inlined into its HTML instead, and the controller-host page loads the vendored scripts before its bundle. A static asset is served `Cache-Control: public, max-age=31536000, immutable` only when the `v` value matches the body's hash; any other `v`, and everything else (pages and `/sw.js` included), gets `no-cache` with ETag revalidation, so no URL can make a cache keep a body it does not identify.
 - The wasm modules are stored base64-encoded (`public/scramjet/scramjet.wasm.b64` and `libcurl.wasm.b64`), decoded and validated at startup, and served as `/scramjet/scramjet.wasm` and `/scramjet/libcurl.wasm` with `application/wasm`. A corrupt source fails startup.
@@ -63,11 +76,11 @@ Destination restrictions (SSRF guard):
 - Destination IPs are checked against an allow-list. Globally routable unicast is allowed for everyone; loopback / unspecified only for connections with loopback permission, and private / uniqueLocal / linkLocal / carrierGradeNat only for connections with private permission. Reserved, multicast, broadcast, 6to4, Teredo, NAT64/SIIT-embedded, every other range, and unparseable addresses are denied for everyone. IPv4-mapped IPv6 is unwrapped before judging.
 - All DNS answers are fetched, filtered through the allow-list, and connected to directly by IP (no re-resolution by hostname, so answers cannot be swapped).
 - UDP streams are disabled. Destination ports 25 and 587 are denied.
-- Streams are capped at 256 per connection and 32 per host. WebSocket frames are at most 1 MiB and permessage-deflate is disabled. Send buffers and receive queues are capped in bytes, so a slow client cannot make the server use unbounded memory. TCP connects have a 10-second deadline, and clients that do not answer pings are disconnected.
+- Streams are capped at 256 per connection and 32 per host, with aggregate budgets of 512 streams per client and 4096 overall. WebSocket frames are at most 1 MiB and permessage-deflate is disabled. Every queue on a connection shares one 16 MiB byte budget, so a slow client cannot make the server use unbounded memory. TCP connects have a 10-second deadline, clients that do not answer pings are disconnected, and a connection or stream that moves no bytes for 10 minutes is closed; ping replies do not count as activity.
 
 The local-destination exception is decided per connection. Loopback / private destinations are allowed for a connection when either of these holds:
 
-- The server was started in local mode (`npm run start:local`). This applies to every connection, and rate limiting is also disabled. Listening is restricted to loopback addresses; specifying anything else refuses startup.
+- The server was started in local mode (`npm run start:local`). This applies to every connection, and rate limiting is also disabled. Listening is restricted to loopback addresses; startup fails if any other address is specified.
 - The client is the person on this machine: the source address is loopback, the Host is a loopback name, there are no forwarding headers, and `TRUSTED_PROXY` is unset. Visitors arriving through a reverse proxy do not meet this condition.
 
 ## TLS and logging

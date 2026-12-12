@@ -17,9 +17,9 @@ To run it only for yourself on your own machine, use local mode.
 npm run start:local
 ```
 
-| | `npm start` | `npm run start:local` |
+| Mode | `npm start` | `npm run start:local` |
 | --- | --- | --- |
-| Listen address | All interfaces (set with `HOST`) | `127.0.0.1` (refuses to start on anything but loopback) |
+| Listen address | All interfaces (set with `HOST`) | `127.0.0.1` (loopback only; startup fails on any other address) |
 | Proxy destinations | Public addresses only | Loopback and private addresses also allowed |
 | Rate limiting | Yes | No |
 
@@ -42,10 +42,18 @@ The shell has a two-layer structure.
 - **Container** (`public/container.html`): the core holding tabs, history, and state. Tabs sit side by side as same-origin iframes (30 at most). The launcher (`public/index.html`) injects the shell into an `about:blank` window and opens it.
 - **UI** (`public/shell-ui.html`): the tab bar, address bar, and other chrome. It runs in a `sandbox="allow-scripts"` iframe with an opaque origin and talks to the container only through validated `postMessage`.
 - **controller-host** (`public/internal/controller-host.html`): a hidden document holding the Scramjet controller and the libcurl transport. The controller lives in a real document so it can talk to the service worker even when the shell runs inside `about:blank`. Proxied pages work only while the shell tab is alive.
-- **Patch plugin** (`public/assets/js/container/scramjet-patch.js`): enters proxied pages and routes `window.open`, link and form targets, history operations, and the like into the shell's tabs.
+- **Patch plugin** (`public/assets/js/container/scramjet-patch.js`): enters proxied pages and routes `window.open`, link and form targets, history operations, and the like into the shell's tabs. It also intercepts requests for powerful features and asks the shell for permission before the page's API runs (see Site permissions below).
 - **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and SRI; static files are loaded at startup, compressed with gzip / brotli on first request, and the wasm modules are decoded from their base64 sources at startup.
 
 Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>` and cannot be used for reloading or sharing. Cookies and storage are virtualized by Scramjet.
+
+## Site permissions
+
+When a proxied site asks for a powerful feature — camera, microphone, screen sharing, location, clipboard reading, payments, notifications, passkeys, USB / Serial / HID / Bluetooth devices, MIDI, idle detection, device motion and orientation, window management, local fonts, storage access, screen wake lock, XR, DRM playback, speaker selection, persistent storage, or saved credentials — the shell shows a dialog naming the site's real origin and the feature, with **Block**, **Always allow**, and **Allow** choices. The site's request runs only if you allow it, and the browser's own prompt or device picker may still follow. Blocking gives the site the usual denial error (such as `NotAllowedError`).
+
+**Always allow** is remembered per origin and feature. Grants are listed under **Settings → Site permissions**, where each one can be removed individually or all at once; a removed grant makes the site ask again next time.
+
+Fullscreen, clipboard writing, picture-in-picture, and autoplay work without the dialog, subject to the browser's own gesture and autoplay rules. Accelerometer, gyroscope, magnetometer, browsing-topics, and interest-cohort are always denied.
 
 ## Directory layout
 

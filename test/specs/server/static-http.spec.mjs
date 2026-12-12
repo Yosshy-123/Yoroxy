@@ -68,7 +68,10 @@ describe('server: security headers by response kind', () => {
           return [name, value];
         })
       );
-      // Denied for everyone, including this origin.
+      // The container delegates the prompted features to this origin so
+      // its tab frames can be delegated them; the shell's permission
+      // prompt decides per site (see the comment in
+      // security-headers.js).
       for (const feature of [
         'camera',
         'microphone',
@@ -79,15 +82,36 @@ describe('server: security headers by response kind', () => {
         'midi',
         'screen-wake-lock',
         'publickey-credentials-get',
+        'publickey-credentials-create',
         'clipboard-read',
+        'clipboard-write',
+        'fullscreen',
+        'picture-in-picture',
         'autoplay',
+      ]) {
+        assert.equal(directives.get(feature), '(self)', `${feature} is delegated on the container`);
+      }
+      // The sensor/topics features have no request API to prompt on
+      // and stay denied for everyone, including this origin.
+      for (const feature of [
+        'accelerometer',
+        'gyroscope',
+        'magnetometer',
+        'browsing-topics',
+        'interest-cohort',
       ]) {
         assert.equal(directives.get(feature), '()', `${feature} is denied`);
       }
-      // The shell actions that stay available to this origin only
-      // (see the comment in security-headers.js).
-      for (const feature of ['clipboard-write', 'fullscreen', 'picture-in-picture']) {
-        assert.equal(directives.get(feature), '(self)', `${feature} is self-only`);
+      // Every other document denies the prompted features outright.
+      const other = await get(app.port, '/internal/newtab.html');
+      const otherDirectives = new Map(
+        other.headers['permissions-policy'].split(',').map((part) => {
+          const [name, value] = part.trim().split('=');
+          return [name, value];
+        })
+      );
+      for (const feature of ['camera', 'microphone', 'geolocation', 'payment', 'autoplay']) {
+        assert.equal(otherDirectives.get(feature), '()', `${feature} is denied outside the container`);
       }
       // Nothing is granted to every origin.
       for (const [feature, value] of directives) {

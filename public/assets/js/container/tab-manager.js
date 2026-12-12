@@ -77,6 +77,52 @@
      */
     var iframePool = [];
 
+    /*
+     * The tab frame's Permissions-Policy delegation. A proxied page is a
+     * same-origin document, so every feature whose default delegation is
+     * 'self' would be available to it unless denied here; and the injected
+     * shell document carries no Permissions-Policy header for the frame to
+     * inherit, so the delegation is spelled out on the frame itself, on
+     * both shell routes. On the direct route the container document's
+     * Permissions-Policy header (src/server/security-headers.js) must
+     * allow the same features for 'self', or the frame could not be
+     * delegated them.
+     *
+     * Every powerful feature the Scramjet patch intercepts and asks the
+     * shell about (the settings schema's PERMISSION_FEATURES) is
+     * delegated to this origin ('self': the proxied document's origin),
+     * because the browser would otherwise refuse it before the page could
+     * ask; whether a given site may actually use one is decided per
+     * request by the shell's permission prompt (the patch intercepts the
+     * APIs and asks through the bridge; see container.js), and the
+     * browser's own prompt or picker may still follow. Five of the
+     * intercepted features have no Permissions-Policy name -
+     * notifications, credential-management, device-motion,
+     * device-orientation and persistent-storage - so they are not
+     * written here at all and are controlled by the patch's prompt
+     * alone. Fullscreen, clipboard-write, picture-in-picture and
+     * autoplay are ordinary page behaviour and are delegated without a
+     * prompt (the browser's own gesture and autoplay rules still apply).
+     * Everything else named here - the sensor readings and topics
+     * features, which have no intercepted request API to prompt on - is
+     * denied outright.
+     */
+    var TAB_ALLOW = [
+      "accelerometer 'none'", "autoplay 'self'", "bluetooth 'self'",
+      "browsing-topics 'none'", "camera 'self'", "clipboard-read 'self'",
+      "clipboard-write 'self'", "display-capture 'self'",
+      "encrypted-media 'self'", "fullscreen 'self'", "geolocation 'self'",
+      "gyroscope 'none'", "hid 'self'", "idle-detection 'self'",
+      "interest-cohort 'none'", "local-fonts 'self'",
+      "magnetometer 'none'", "microphone 'self'", "midi 'self'",
+      "payment 'self'", "picture-in-picture 'self'",
+      "publickey-credentials-create 'self'",
+      "publickey-credentials-get 'self'", "screen-wake-lock 'self'",
+      "serial 'self'", "speaker-selection 'self'",
+      "storage-access 'self'", "usb 'self'", "window-management 'self'",
+      "xr-spatial-tracking 'self'"
+    ].join('; ');
+
     function obtainIframe(id) {
       var iframe = iframePool.pop() || document.createElement('iframe');
       iframe.className = 'tab-frame';
@@ -84,7 +130,7 @@
       /* Named after the page once it is known (tab-sync-poller.js). */
       iframe.title = 'Tab content';
       /* Deliberately not sandboxed: same-origin access is required. */
-      iframe.setAttribute('allow', 'fullscreen; autoplay; clipboard-write; picture-in-picture');
+      iframe.setAttribute('allow', TAB_ALLOW);
       iframe.setAttribute('data-tab-id', id);
       iframe.removeAttribute('src');
       if (!iframe.__yoroxyLoadWired) {
@@ -235,12 +281,14 @@
     }
 
     /* -------------------------------------------------------- navigating */
-    /* How long one async web navigation may hold the tab's chain. Resolving
-     * the controller host is normally quick; past this the slot is released
-     * and the navigation fails, so a stuck host cannot stop every later
-     * navigation of the tab (or keep a closed tab's iframe out of the pool)
-     * for good. */
-    var WEB_NAV_TIMEOUT_MS = 15000;
+    /* How long one async web navigation may hold the tab's chain. The
+     * controller start behind it has its own budget
+     * (container-scramjet.js CONTROLLER_TIMEOUT_MS) and fails first, with
+     * the host discarded; this is the backstop behind that, so a stuck
+     * start cannot stop every later navigation of the tab (or keep a
+     * closed tab's iframe out of the pool) for good. */
+    var WEB_NAV_TIMEOUT_MS =
+      ((Y.containerScramjet && Y.containerScramjet.CONTROLLER_TIMEOUT_MS) || 15000) + 5000;
 
     var navCtx = {
       nextToken: function () { return ++navSeq; },
@@ -266,6 +314,14 @@
             }
             Promise.resolve(started).then(function (value) {
               clearTimeout(timer);
+              /* The load has been handed to the frame. Until this point a
+               * load or same-document step in the tab is the page's own
+               * navigation, and it supersedes this delayed one (onLoad,
+               * watchNavigation, tab-sync-poller.js); from here, loads are
+               * this navigation's outcome. This runs in a microtask after
+               * the load starts, before any load or navigation event for
+               * it can be delivered. */
+              if (!tab.closed && tab.navToken === token) tab.navStartedToken = token;
               resolve(value);
             }, function (err) {
               clearTimeout(timer);
@@ -320,12 +376,23 @@
       /* the initial about:blank load that precedes our first navigation */
       if (tab.awaiting && href === 'about:blank' && !tab.wantBlank) return;
 
+      /* A web navigation whose load has not been handed to the frame yet
+       * (the controller is still starting) has not caused this load: the
+       * page navigated itself, or a native traversal landed. That
+       * navigation is the tab's current one, so the delayed shell
+       * navigation is superseded - advancing the token makes its eventual
+       * load a no-op instead of overwriting the page the user is now on -
+       * and this load is recorded as the page-started load it is. */
+      var delayedWebNav = tab.pending && tab.pendingKind === 'web' &&
+        tab.navStartedToken !== tab.navToken;
+      if (delayedWebNav) tab.navToken = ++navSeq;
+
       /* A load the shell itself started (address bar, Back / Forward, ...) is the
        * entry that navigation was for, even if the page then redirected itself
        * with location.replace before the load event: the browser calls that a
        * replacement, but of an entry the shell has not recorded yet. Only a
        * load the page started on its own is believed when it says "replace". */
-      var startedByShell = !!tab.pending;
+      var startedByShell = !!tab.pending && !delayedWebNav;
       /* The page said its next load replaces it (a meta refresh, see
        * scramjet-patch.js): in a window that records no session history the
        * browser cannot tell. */
@@ -401,6 +468,11 @@
       if (!tab.navigationEvents) return;
       nav.addEventListener('currententrychange', function (event) {
         if (tab.closed) return;
+        /* A same-document step confirmed while a shell web navigation is
+         * still waiting for the controller (pushState, a hash link, a
+         * native traversal landing) is not that navigation's doing: it
+         * supersedes the delayed load, which must not overwrite it.
+         * recordNavigation clears the pending state and records the step. */
         Poller.recordNavigation(tab, event.navigationType, 'event');
         if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
         if (Poller.refresh(tab, registry.rename)) emit('update', tab);

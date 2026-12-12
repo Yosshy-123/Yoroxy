@@ -20,7 +20,6 @@ import { covers } from '../support/traceability.mjs';
 import {
   activeFrame,
   loadFixturePath,
-  openInjectedShell,
   tabsInfo,
   typeAddress,
   waitForActiveTab,
@@ -31,14 +30,13 @@ import { assertStable } from '../support/stable.mjs';
 
 /* Runs `fn(page, env)` in the real container and in the launcher's injected window. */
 const MODES = [
-  { name: 'container', open: async (page) => ({ page }) },
-  { name: 'injected', open: async (_page, { context, appBase }) => openInjectedShell(context, appBase) },
+  { name: 'container', injected: false },
+  { name: 'injected', injected: true },
 ];
 
 async function inEachMode(testId, fn, opts = {}) {
   for (const mode of MODES) {
-    await withShellTest({ blockExternalNetwork: true, ...opts }, async (firstPage, env) => {
-      const { page } = await mode.open(firstPage, env);
+    await withShellTest({ injected: mode.injected, ...opts }, async (page, env) => {
       await withFailureArtifacts(`${testId}-${mode.name}`, page, () => fn(page, env, mode.name));
     });
   }

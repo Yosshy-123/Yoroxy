@@ -40,6 +40,8 @@
       wantBlank: false,
       loadStarted: 0,
       navToken: 0,
+      /* token of the navigation that actually started loading, if any */
+      navStartedToken: -1,
       faviconSource: null,
       faviconToken: 0,
       /* in-flight favicon fetch: its AbortController, retry timer, attempt count */
@@ -60,7 +62,10 @@
       lastPolledHref: null,
       lastRefreshHref: null,
       /* last window.name the poller saw in the frame; a change is the
-       * page renaming itself, which the registry must follow */
+       * page renaming itself, which the registry must follow. Null
+       * means the next name seen is adopted without a rename: the
+       * initial iframe name, and a POST form's temporary window.name
+       * and its restoration (bridge-proxy.js noteTempWindowName) */
       lastWindowName: null,
       /* serialises async web navigations; see tab-manager navCtx */
       webNavChain: null,

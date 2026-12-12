@@ -13,6 +13,49 @@
   var LAYOUTS = ['horizontal', 'vertical'];
   var CUSTOM_ID_RE = /^custom-[a-z0-9]{8}$/;
 
+  /*
+   * Permanent site permissions: one entry per origin and feature the user
+   * chose "Always allow" for. The feature names are every powerful
+   * feature the Scramjet patch intercepts and asks the shell about
+   * (container/scramjet-patch.js, validated again in
+   * container/bridge-proxy.js); protocol/ui-messages.js carries the
+   * same list on the wire, and the container reads this list directly,
+   * so all of them must agree.
+   * An origin is stored exactly as a URL serialises it (scheme, host and
+   * port, nothing else), so a grant can only ever match that one origin.
+   */
+  var PERMISSION_FEATURES = Object.freeze([
+    'camera', 'microphone', 'display-capture', 'geolocation',
+    'clipboard-read', 'payment', 'notifications',
+    'publickey-credentials-get', 'publickey-credentials-create',
+    'credential-management', 'midi', 'usb', 'serial', 'hid', 'bluetooth',
+    'idle-detection', 'device-motion', 'device-orientation',
+    'window-management', 'local-fonts', 'storage-access',
+    'screen-wake-lock', 'xr-spatial-tracking', 'encrypted-media',
+    'speaker-selection', 'persistent-storage'
+  ]);
+  var MAX_PERMISSIONS = 200;
+  var MAX_PERMISSION_ORIGIN = C.MAX_PERMISSION_ORIGIN;
+  /* The longest feature name, for the known-fields reserve below. */
+  var MAX_PERMISSION_FEATURE_LENGTH = PERMISSION_FEATURES.reduce(
+    function (max, feature) { return Math.max(max, feature.length); }, 0);
+  /* How many stored permission entries are examined at most. */
+  var MAX_SCANNED_PERMISSIONS = 1000;
+
+  function isPermissionFeature(v) {
+    return PERMISSION_FEATURES.indexOf(v) !== -1;
+  }
+
+  function isPermissionOrigin(v) {
+    if (typeof v !== 'string' || v.length > MAX_PERMISSION_ORIGIN) return false;
+    try {
+      var u = new URL(v);
+      return (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === v;
+    } catch (err) {
+      return false;
+    }
+  }
+
   /* Built-in engines live in code (not in storage) so that a corrected
    * template reaches existing users too. Order matters: it is the UI order. */
   var BUILTIN_ENGINES = Object.freeze([
@@ -24,14 +67,42 @@
     Object.freeze({ id: 'brave', name: 'Brave', template: 'https://search.brave.com/search?q=%s', builtin: true })
   ]);
 
+  /*
+   * Control characters, bidi overrides / isolates, zero-width characters and
+   * unpaired surrogates have no place in an engine name or a search URL: they
+   * are invisible or reorder what is shown, and in JSON an unpaired
+   * surrogate or a control character escapes to six characters, which the
+   * unknown-field budget below does not allow for in the known fields.
+   */
+  function hasForbiddenChars(text) {
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i);
+      if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
+          (code >= 0x200b && code <= 0x200f) ||
+          (code >= 0x202a && code <= 0x202e) ||
+          code === 0x2060 || (code >= 0x2066 && code <= 0x2069) ||
+          code === 0xfeff) return true;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        var next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) return true;
+        i++; // a paired surrogate: both halves are ordinary text
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function nameError(name, takenLower) {
     if (!name) return 'Name is required.';
     if (name.length > C.MAX_ENGINE_NAME) return 'Name must be ' + C.MAX_ENGINE_NAME + ' characters or fewer.';
+    if (hasForbiddenChars(name)) return 'Name must not contain control or invisible characters.';
     if (takenLower[name.toLowerCase()]) return 'A search engine with this name already exists.';
     return null;
   }
 
   function templateError(template) {
+    if (hasForbiddenChars(template)) return 'URL must not contain control or invisible characters.';
     if (!/^https?:\/\//i.test(template)) return 'URL must start with http:// or https://.';
     if (template.indexOf('%s') === -1) return 'URL must contain %s where the search terms go.';
     if (/\s/.test(template) || template.length > C.MAX_ENGINE_TEMPLATE) return 'URL is not valid.';
@@ -83,7 +154,8 @@
   function defaults() {
     return {
       tabLayout: 'horizontal',
-      search: { defaultEngineId: DEFAULT_ENGINE_ID, customEngines: [] }
+      search: { defaultEngineId: DEFAULT_ENGINE_ID, customEngines: [] },
+      permissions: []
     };
   }
 
@@ -104,16 +176,30 @@
    *
    * The character budget is what the kept fields may add to the saved JSON,
    * counted as JSON text (quotes and escapes included). Together with the
-   * reserve for the known fields - at most MAX_CUSTOM_ENGINES engines whose
-   * names and templates are length-capped, so their JSON stays well under
-   * the reserve even fully escaped - the saved value always stays below
+   * reserve for the known fields, the saved value always stays below
    * MAX_SETTINGS_LENGTH, the limit past which stored settings are not read
    * back at all. Without it, kept fields could grow the saved value past
    * that limit and the next load would discard everything, known fields
    * included.
+   *
+   * The reserve is the known fields' worst case, derived from the caps: at
+   * most MAX_CUSTOM_ENGINES engines, each with 44 structural characters
+   * (braces, keys, the fixed-length id) plus its name and template as JSON,
+   * and at most MAX_PERMISSIONS permission entries, each with 32 structural
+   * characters plus its origin and feature. A name or template character
+   * costs at most two JSON characters (a quote or backslash escapes;
+   * control characters and unpaired surrogates, which would escape to six,
+   * are rejected by nameError / templateError), so each such string costs
+   * at most twice its cap plus its two quotes. A canonical origin and a
+   * feature name contain no character JSON escapes, so they cost their
+   * length plus two quotes. The remaining 1024 covers the structure around
+   * the known fields.
    */
   var UNKNOWN_NODE_BUDGET = 500;
-  var KNOWN_FIELDS_RESERVE = 90 * 1024;
+  var KNOWN_FIELDS_RESERVE = 1024 + C.MAX_CUSTOM_ENGINES *
+      (44 + 2 * (C.MAX_ENGINE_NAME + 1) + 2 * (C.MAX_ENGINE_TEMPLATE + 1)) +
+    MAX_PERMISSIONS * (32 + (MAX_PERMISSION_ORIGIN + 2) +
+      (MAX_PERMISSION_FEATURE_LENGTH + 2));
   var UNKNOWN_CHAR_BUDGET = Math.max(0, C.MAX_SETTINGS_LENGTH - KNOWN_FIELDS_RESERVE);
 
   function newUnknownBudget() {
@@ -187,7 +273,22 @@
     var budget = newUnknownBudget();
 
     if (LAYOUTS.indexOf(raw.tabLayout) !== -1) out.tabLayout = raw.tabLayout;
-    keepUnknown(raw, out, ['tabLayout', 'search'], budget);
+    keepUnknown(raw, out, ['tabLayout', 'search', 'permissions'], budget);
+
+    /* Permission entries keep exactly their two fields: anything else on an
+     * entry is dropped, never carried along. Duplicates collapse to one. */
+    var grants = Array.isArray(raw.permissions) ? raw.permissions : [];
+    var granted = Object.create(null);
+    var scannedGrants = Math.min(grants.length, MAX_SCANNED_PERMISSIONS);
+    for (var g = 0; g < scannedGrants && out.permissions.length < MAX_PERMISSIONS; g++) {
+      var grant = grants[g];
+      if (!grant || typeof grant !== 'object' || Array.isArray(grant)) continue;
+      if (!isPermissionOrigin(grant.origin) || !isPermissionFeature(grant.feature)) continue;
+      var grantKey = grant.origin + '\n' + grant.feature;
+      if (granted[grantKey]) continue;
+      granted[grantKey] = true;
+      out.permissions.push({ origin: grant.origin, feature: grant.feature });
+    }
 
     var search = raw.search;
     if (search && typeof search === 'object' && !Array.isArray(search)) {
@@ -220,6 +321,11 @@
     BUILTIN_ENGINES: BUILTIN_ENGINES,
     DEFAULT_ENGINE_ID: DEFAULT_ENGINE_ID,
     LAYOUTS: LAYOUTS,
+    PERMISSION_FEATURES: PERMISSION_FEATURES,
+    MAX_PERMISSIONS: MAX_PERMISSIONS,
+    MAX_PERMISSION_ORIGIN: MAX_PERMISSION_ORIGIN,
+    isPermissionOrigin: isPermissionOrigin,
+    isPermissionFeature: isPermissionFeature,
     defaults: defaults,
     sanitize: sanitize,
     engineExists: engineExists,

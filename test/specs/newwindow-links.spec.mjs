@@ -249,6 +249,40 @@ it('T-31b: renaming a named tab moves the name; the new name reuses it and the o
     });
   });
 
+  it('T-82: setting handle.name after the tab closed does not claim the name', async () => {
+    covers('T-82', ['FR-NEW-05']);
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('T-82', page, async () => {
+        let frame = await activeFrame(page);
+        await frame.click('#open-ret'); // window.__w is the handle to the new tab
+        await waitForTabCount(page, 2);
+        await waitForTabTitle(page, 'Page 2');
+
+        // Close the opened tab, then rename through the stale handle. The
+        // name must stay unclaimed: a later target="revived" link opens a
+        // fresh tab instead of resolving to the closed one.
+        await page.click('.tab:nth-child(2) .tab-close');
+        await waitForTabCount(page, 1);
+        frame = await activeFrame(page);
+        await frame.evaluate(() => { window.__w.name = 'revived'; });
+        await frame.evaluate(() => {
+          const a = document.createElement('a');
+          a.href = '/p3';
+          a.target = 'revived';
+          a.id = 'to-revived';
+          a.textContent = 'to revived';
+          document.body.appendChild(a);
+        });
+        await frame.click('#to-revived');
+        await waitForTabCount(page, 2);
+        await waitForTabTitle(page, 'Page 3');
+        const tabs = await tabsInfo(page);
+        assert.equal(tabs[1].name, 'revived');
+        assert.ok(tabs[1].active, 'the fresh tab is the one that opened');
+      });
+    });
+  });
+
   it('T-25b: a link whose click the page cancels with preventDefault opens nothing and navigates nowhere', async () => {
     covers('T-25b', ['FR-NEW-02']);
     await withShellTest({ loadPath: '/' }, async (page, { context }) => {

@@ -17,23 +17,21 @@ import { covers } from '../support/traceability.mjs';
 import {
   activeFrame,
   loadFixturePath,
-  openInjectedShell,
   waitForTabCount,
   waitForTabTitle,
   withShellTest,
 } from '../support/shell.mjs';
 
 const MODES = [
-  { name: 'container', open: async (page) => ({ page }) },
-  { name: 'injected', open: async (_page, { context, appBase }) => openInjectedShell(context, appBase) },
+  { name: 'container', injected: false },
+  { name: 'injected', injected: true },
 ];
 
 describe('new-window: window.open handle in both shell modes', () => {
   it('R-INT-01: handle.postMessage reaches the opened tab in the container and in the injected window', async () => {
     covers('R-INT-01', ['HANDLE-POSTMESSAGE-ORIGIN']);
     for (const mode of MODES) {
-      await withShellTest({ blockExternalNetwork: true }, async (firstPage, env) => {
-        const { page } = await mode.open(firstPage, env);
+      await withShellTest({ injected: mode.injected }, async (page, env) => {
         await withFailureArtifacts(`R-INT-01-${mode.name}`, page, async () => {
           await loadFixturePath(page, env.fixtureBase, '/');
           const opener = await activeFrame(page);

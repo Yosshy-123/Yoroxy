@@ -6,8 +6,9 @@
 // are bounded, each lookup has a deadline, and failures are cached for
 // far less time than answers. Connection attempts to the surviving
 // addresses start staggered (Happy Eyeballs style) instead of waiting
-// for each to fail in turn. The socket keeps the connection alive and
-// pauses when the connection's byte budget says so.
+// for each to fail in turn. The socket keeps the connection alive,
+// pauses when its queue or the connection's byte budget says so, and
+// resumes when the reason that paused it clears.
 
 import dns from "node:dns/promises";
 import net from "node:net";
@@ -48,6 +49,16 @@ export function normalize_hostname(hostname) {
   const name = String(hostname).trim().toLowerCase().replace(/\.$/, "");
   if (/^[\x00-\x7f]*$/.test(name)) return name;
   return domainToASCII(name) || name;
+}
+
+// A failure caused by this process (the wait queue is full, or the
+// lookup deadline passed) says nothing about the name, so it is marked
+// and lookup_ip does not cache it: the next caller retries at once
+// instead of inheriting a local overload for the failure TTL.
+function local_lookup_failure(message) {
+  const error = new Error(message);
+  error.local_failure = true;
+  return error;
 }
 
 function acquire_lookup_slot(deadline) {
@@ -91,7 +102,7 @@ function sweep_dns_cache(now) {
 async function perform_lookup(hostname) {
   const deadline = performance.now() + options.dns_lookup_timeout_ms;
   if (!(await acquire_lookup_slot(deadline))) {
-    throw new Error("DNS lookup queue full or timed out");
+    throw local_lookup_failure("DNS lookup queue full or timed out");
   }
   // The slot is held until the resolver actually answers, even when the
   // caller has already timed out: releasing it early would let timed-out
@@ -104,7 +115,7 @@ async function perform_lookup(hostname) {
       lookup,
       new Promise((_resolve, reject) => {
         timer = setTimeout(
-          () => reject(new Error(`DNS lookup for ${hostname} timed out`)),
+          () => reject(local_lookup_failure(`DNS lookup for ${hostname} timed out`)),
           Math.max(0, deadline - performance.now()),
         );
         timer.unref();
@@ -143,7 +154,9 @@ export async function lookup_ip(hostname) {
         store_dns(key, { expires: performance.now() + options.dns_ttl * 1000, addresses });
         return addresses;
       } catch (error) {
-        store_dns(key, { expires: performance.now() + options.dns_failure_ttl * 1000, error });
+        if (!error.local_failure) {
+          store_dns(key, { expires: performance.now() + options.dns_failure_ttl * 1000, error });
+        }
         throw error;
       } finally {
         dns_inflight.delete(key);
@@ -173,6 +186,9 @@ function select_addresses(addresses) {
   if (addresses.length <= MAX_CONNECT_ADDRESSES) return addresses;
   const queues = [[], []];
   for (const address of addresses) queues[net.isIPv6(address) ? 1 : 0].push(address);
+  // The resolver's first answer leads: its family is attempted first,
+  // then the families alternate.
+  if (net.isIPv6(addresses[0])) queues.reverse();
   const selected = [];
   while (selected.length < MAX_CONNECT_ADDRESSES && (queues[0].length || queues[1].length)) {
     for (const queue of queues) {
@@ -198,6 +214,9 @@ export class NodeTCPSocket {
     // queue, so bytes received before an attempt wins already count.
     this.on_queue_bytes = null;
     this.attempts = new Set();
+    // The attempt that won connect(); its pause state is the one recv()
+    // and budget_cleared() act on.
+    this.current_attempt = null;
   }
 
   /*
@@ -240,6 +259,7 @@ export class NodeTCPSocket {
             }
             settled = true;
             clearTimeout(stagger_timer);
+            this.current_attempt = attempt;
             this.socket = attempt.socket;
             this.data_queue = attempt.data_queue;
             this.connected = true;
@@ -295,7 +315,11 @@ export class NodeTCPSocket {
     const socket = new net.Socket();
     const data_queue = new AsyncQueue();
     data_queue.on_bytes_change = this.on_queue_bytes;
-    const attempt = { socket, data_queue, promise: null };
+    // Why reading is paused, tracked separately: the per-stream queue
+    // limit clears as recv() drains, the connection byte budget clears
+    // when the connection says so (budget_cleared), and reading resumes
+    // only when neither holds.
+    const attempt = { socket, data_queue, promise: null, queue_paused: false, budget_paused: false };
     attempt.promise = new Promise((resolve, reject) => {
       let connected = false;
       socket.setNoDelay(true);
@@ -311,12 +335,9 @@ export class NodeTCPSocket {
       });
       socket.on("data", (data) => {
         data_queue.put(data);
-        if (
-          data_queue.bytes >= RECV_QUEUE_LIMIT_BYTES ||
-          (this.over_byte_budget && this.over_byte_budget())
-        ) {
-          socket.pause();
-        }
+        if (data_queue.bytes >= RECV_QUEUE_LIMIT_BYTES) attempt.queue_paused = true;
+        if (this.over_byte_budget && this.over_byte_budget()) attempt.budget_paused = true;
+        if (attempt.queue_paused || attempt.budget_paused) socket.pause();
       });
       socket.on("error", (error) => {
         clearTimeout(timer);
@@ -348,14 +369,35 @@ export class NodeTCPSocket {
 
   async recv() {
     const data = await this.data_queue.get();
-    if (
-      this.socket &&
-      this.data_queue.bytes < RECV_QUEUE_LIMIT_BYTES / 2 &&
-      !(this.over_byte_budget && this.over_byte_budget())
-    ) {
-      this.socket.resume();
+    const attempt = this.current_attempt;
+    if (attempt && this.data_queue.bytes < RECV_QUEUE_LIMIT_BYTES / 2) {
+      attempt.queue_paused = false;
+      // The budget may have cleared while this stream was parked in
+      // recv() with an empty queue and no data event to re-check it.
+      if (!(this.over_byte_budget && this.over_byte_budget())) attempt.budget_paused = false;
+      this.maybe_resume(attempt);
     }
     return data;
+  }
+
+  // The connection's byte budget is back under its limit: a socket
+  // paused for the budget alone reads again, without waiting for a
+  // recv() that may never come because the client is waiting for the
+  // very bytes this socket stopped reading.
+  budget_cleared() {
+    for (const attempt of this.attempts) {
+      attempt.budget_paused = false;
+      this.maybe_resume(attempt);
+    }
+    if (this.current_attempt) {
+      this.current_attempt.budget_paused = false;
+      this.maybe_resume(this.current_attempt);
+    }
+  }
+
+  maybe_resume(attempt) {
+    if (this.destroyed || attempt.queue_paused || attempt.budget_paused) return;
+    if (!attempt.socket.destroyed) attempt.socket.resume();
   }
 
   // Resolves once the chunk is flushed (or the socket is gone, in which
@@ -381,6 +423,7 @@ export class NodeTCPSocket {
 
   close() {
     this.destroyed = true;
+    this.current_attempt = null;
     this.data_queue.discard();
     for (const attempt of this.attempts) {
       attempt.socket.destroy();

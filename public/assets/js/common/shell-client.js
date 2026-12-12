@@ -53,22 +53,30 @@
     }
     if (href !== 'about:blank') {
       try {
-        var u = new URL(href);
-        /* The launcher writes the shell into an about:blank window, whose
-         * document URL is the launcher's own ('/') in some browsers and
-         * 'about:blank' in others; the container page is '/container.html'.
-         * The landmarks below are what actually identify the shell. */
-        if (u.origin !== global.location.origin ||
-            (u.pathname !== '/container.html' && u.pathname !== '/')) return false;
+        /* The shell document's URL is not an identifier: the container page
+         * is '/container.html', but the launcher writes the same document
+         * into an about:blank window whose URL is the launcher's own, under
+         * whichever spelling the launcher was opened ('/', '/index.html',
+         * ...), or 'about:blank' itself. Same origin plus the landmarks
+         * below are what identify it, on every route. */
+        if (new URL(href).origin !== global.location.origin) return false;
       } catch (err) {
         return false;
       }
     }
     try {
-      /* The shell document's own landmarks, so a same-origin about:blank
-       * page that merely frames this page does not count as the shell. */
+      /* The shell document's own landmarks: the interface frame and the
+       * tab-pages container, so a same-origin page that merely frames this
+       * page does not count as the shell. The landmarks identify the shell;
+       * they are not a security boundary, and none is needed here: a
+       * same-origin page framing this one can already read its document,
+       * and the shell itself validates every message's origin, source tab
+       * and sending page before acting on it, so a message delivered to a
+       * page imitating these landmarks cannot act on a real shell. */
       var doc = parent.document;
-      return !!(doc && doc.getElementById('ui') && doc.getElementById('content'));
+      var ui = doc && doc.getElementById('ui');
+      var content = doc && doc.getElementById('content');
+      return !!(ui && ui.tagName === 'IFRAME' && content);
     } catch (err) {
       return false;
     }

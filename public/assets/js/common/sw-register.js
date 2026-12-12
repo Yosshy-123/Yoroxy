@@ -4,7 +4,10 @@
  * Idempotent and safe to call from several documents (the launcher, the
  * shell and the New Tab page all do): the registration itself is shared, and
  * every caller simply waits for the worker to become active. Concurrent
- * calls in one document share a single registration attempt.
+ * calls in one document share a single registration attempt; a settled
+ * attempt is not cached, so a later call registers again and re-checks that
+ * a worker is actually active then, instead of trusting an earlier success
+ * for the life of the document.
  */
 (function (global) {
   'use strict';
@@ -93,14 +96,28 @@
     var pending = attempts.get(win);
     if (pending) return pending;
     var base = win.document.baseURI;
-    var attempt = win.navigator.serviceWorker
-      .register(new URL(SCRIPT, base).href, { scope: new URL(scope(), base).href })
-      .then(whenActivated);
+    /* The whole attempt is time-bounded, registration included: a register()
+     * call that never settles must not block every later caller behind the
+     * shared attempt. */
+    var timer = null;
+    var attempt = Promise.race([
+      win.navigator.serviceWorker
+        .register(new URL(SCRIPT, base).href, { scope: new URL(scope(), base).href })
+        .then(whenActivated),
+      new Promise(function (resolve, reject) {
+        timer = setTimeout(function () {
+          reject(new Error('Service worker registration timed out'));
+        }, TIMEOUT);
+      })
+    ]);
     attempts.set(win, attempt);
-    /* A failed attempt is not cached: the next caller may retry. */
-    attempt.catch(function () {
+    /* A settled attempt is not cached (see the note at the top): the next
+     * caller registers again, whether this attempt succeeded or failed. */
+    function forget() {
+      clearTimeout(timer);
       if (attempts.get(win) === attempt) attempts.delete(win);
-    });
+    }
+    attempt.then(forget, forget);
     return attempt;
   }
 

@@ -10,6 +10,8 @@
  *        to the error page and the poisoned host is discarded; once the
  *        wasm is reachable again, the next navigation builds a fresh
  *        host and succeeds.
+ * PW-T5  A wasm fetch that never answers times out instead of hanging the
+ *        navigation; the next navigation recovers with a fresh host.
  *
  * The idle callback is captured instead of run (an init script replaces
  * requestIdleCallback), so each test decides when "idle time" happens
@@ -191,6 +193,51 @@ describe('controller prewarm', () => {
           // With the wasm reachable again, the next navigation builds
           // another fresh host and the page loads.
           await context.unroute('**/scramjet/libcurl.wasm*');
+          await loadFixturePath(page, fixtureBase, '/');
+          const tabs = await tabsInfo(page);
+          assert.equal(tabs[0].kind, 'web');
+          assert.equal(tabs[0].title, 'Target Home');
+          await waitForHost(page);
+          assert.equal(await hostCount(page), 1, 'one live host after recovery');
+        });
+      }
+    );
+  });
+
+  it('PW-T5: a wasm fetch that never answers fails the navigation instead of hanging it', async () => {
+    covers('PW-T5', ['CONTROLLER-HOST-RECOVERY']);
+    let releaseHang;
+    const hang = new Promise((resolve) => { releaseHang = resolve; });
+    let hanging = true;
+    await withShellTest(
+      {
+        beforeShell: async (context) => {
+          await context.route('**/scramjet/*.wasm*', async (route) => {
+            if (hanging) await hang;
+            // The fetch may already have been aborted by its timeout.
+            await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not here' }).catch(() => {});
+          });
+        },
+      },
+      async (page, { context, fixtureBase }) => {
+        await withFailureArtifacts('PW-T5', page, async () => {
+          // The prewarm's wasm fetch hangs; navigating must still reach
+          // the error page within a bounded time, not wait forever.
+          await typeAddress(page, fixtureBase + '/');
+          await page.waitForFunction(
+            () => {
+              const tab = window.Yoroxy.shell.tabs.getActive();
+              return tab && !tab.loading && tab.url.startsWith('yoroxy://error');
+            },
+            null,
+            { timeout: 60000 }
+          );
+
+          // With the wasm reachable again, the next navigation builds a
+          // fresh host and the page loads.
+          hanging = false;
+          releaseHang();
+          await context.unroute('**/scramjet/*.wasm*');
           await loadFixturePath(page, fixtureBase, '/');
           const tabs = await tabsInfo(page);
           assert.equal(tabs[0].kind, 'web');

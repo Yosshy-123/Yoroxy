@@ -29,7 +29,7 @@ describe('address bar resolution', () => {
 
   it('T-04: javascript: is rejected as an unsupported scheme', async () => {
     covers('T-04', ['URL-RULE-6']);
-    await withShellTest({}, async (page) => {
+    await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-04', page, async () => {
         await typeAddress(page, 'javascript:alert(1)');
         await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
@@ -42,7 +42,7 @@ describe('address bar resolution', () => {
 
   it('T-05: yoroxy://foo (unknown internal page) shows a not-found error', async () => {
     covers('T-05', []);
-    await withShellTest({}, async (page) => {
+    await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-05', page, async () => {
         await typeAddress(page, 'yoroxy://foo');
         await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
@@ -151,6 +151,36 @@ describe('address bar resolution', () => {
         await waitForActiveTab(page, (t) => t.kind === 'web' && !t.loading);
         const tabs = await tabsInfo(page);
         assert.equal(tabs[0].url, fixtureBase + '/search?q=zed&r=zed');
+      });
+    });
+  });
+
+  it('T-81: credential-shaped input is an address or an error, never a search', async () => {
+    covers('T-81', ['URL-CREDENTIALS']);
+    await withShellTest({}, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('T-81', page, async () => {
+        const host = new URL(fixtureBase).host;
+        // user:password@host with a real host: opens that address (the
+        // credentials belong in the URL authority), or is refused with
+        // the credentials error. Either way it is never a search, so the
+        // password cannot reach a search engine in a query string.
+        await typeAddress(page, `alice:s3cret@${host}/p2`);
+        await waitForActiveTab(page, (t) => !t.loading && (t.kind === 'web' || t.url.startsWith('yoroxy://error')));
+        let tabs = await tabsInfo(page);
+        assert.ok(!tabs[0].url.includes('query='), `the password must not reach a search engine: ${tabs[0].url}`);
+        if (tabs[0].kind === 'web') {
+          const opened = new URL(tabs[0].url);
+          assert.equal(opened.host, host);
+          assert.equal(opened.pathname, '/p2');
+        }
+
+        // Credential-shaped but unusable as an address: an error page, and
+        // still no search navigation carrying the password.
+        await typeAddress(page, 'alice:s3cret@');
+        await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
+        tabs = await tabsInfo(page);
+        assert.ok(tabs[0].url.startsWith('yoroxy://error'), `expected an error page, got ${tabs[0].url}`);
+        assert.ok(!tabs[0].url.includes('s3cret'), 'the error page URL must not carry the password');
       });
     });
   });

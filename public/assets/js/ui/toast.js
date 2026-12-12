@@ -10,7 +10,9 @@
  * The #toasts host is the live region; a toast itself carries no live role,
  * so each message is announced once. A toast never takes focus on its own;
  * if it goes away while it has the focus, focus returns to the element that
- * had it when the toast appeared.
+ * had it when the toast appeared - resolved through any toast that held it
+ * then, since that toast may be gone (pushed out by this one, say) by the
+ * time this one goes.
  *
  *   Y.ui.toast({ message, actionLabel?, onAction?, onClose?, timeout? }) -> { dismiss, element } | null
  *
@@ -31,6 +33,14 @@
     var el = document.createElement('div');
     el.className = 'toast';
     var returnFocus = document.activeElement;
+    /* Focus inside another toast resolves to that toast's own return
+     * target, so the chain never points into a toast that has gone. */
+    while (returnFocus && returnFocus !== document.body) {
+      var holder = returnFocus.closest ? returnFocus.closest('.toast') : null;
+      if (!holder || !host.contains(holder) || !holder.__returnFocus) break;
+      returnFocus = holder.__returnFocus;
+    }
+    el.__returnFocus = returnFocus;
 
     var text = document.createElement('span');
     text.className = 'toast-text';
@@ -68,8 +78,15 @@
       stopTimer();
       var hadFocus = el.contains(document.activeElement);
       if (el.parentNode) el.parentNode.removeChild(el);
-      if (hadFocus && returnFocus && returnFocus !== document.body && returnFocus.isConnected) {
-        try { returnFocus.focus(); } catch (err) { /* ignore */ }
+      if (hadFocus) {
+        /* A return target that has since left the document falls back to
+         * the address bar; focus that was on the body stays there. */
+        var target = returnFocus && returnFocus !== document.body
+          ? (returnFocus.isConnected ? returnFocus : document.getElementById('address'))
+          : null;
+        if (target) {
+          try { target.focus(); } catch (err) { /* ignore */ }
+        }
       }
       if (opts.onClose) opts.onClose();
     }

@@ -17,14 +17,11 @@
   'use strict';
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
+  var C = Y.config;
   var truncate = Y.text.truncate;
 
   var MAX_ACTIONS = 8;
   var DEDUPE_MS = 4000;
-  /* The interface protocol's caps (ui-messages.js). */
-  var MAX_MESSAGE_CHARS = 300;
-  var MAX_ACTION_LABEL_CHARS = 60;
-  var MAX_TIMEOUT_MS = 60000;
 
   function create(send) {
     var seq = 0;
@@ -35,8 +32,8 @@
 
     function toast(opts) {
       if (!opts || typeof opts.message !== 'string') return;
-      var message = truncate(opts.message, MAX_MESSAGE_CHARS);
-      var actionLabel = opts.actionLabel ? truncate(opts.actionLabel, MAX_ACTION_LABEL_CHARS) : null;
+      var message = truncate(opts.message, C.MAX_TOAST_MESSAGE);
+      var actionLabel = opts.actionLabel ? truncate(opts.actionLabel, C.MAX_TOAST_ACTION_LABEL) : null;
       var key = message + '\n' + (actionLabel || '');
       var now = Date.now();
       if (typeof opts.onAction !== 'function' && key === lastKey && now - lastAt < DEDUPE_MS) return;
@@ -49,7 +46,7 @@
         while (order.length > MAX_ACTIONS) delete actions[order.shift()];
       }
       var timeout = typeof opts.timeout === 'number' && isFinite(opts.timeout)
-        ? Math.max(0, Math.min(MAX_TIMEOUT_MS, Math.floor(opts.timeout))) : 0;
+        ? Math.max(0, Math.min(C.MAX_TOAST_TIMEOUT_MS, Math.floor(opts.timeout))) : 0;
       send({
         type: 'ui:toast',
         id: id,

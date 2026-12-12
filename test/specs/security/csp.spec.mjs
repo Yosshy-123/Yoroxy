@@ -22,7 +22,7 @@ import { ensureServers } from '../../support/ensure-servers.mjs';
 import { launchBrowser, launchBrowserStrictCsp } from '../../support/browser.mjs';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { covers } from '../../support/traceability.mjs';
-import { openShell, wrapShellPage, waitForInterface } from '../../support/shell.mjs';
+import { activeFrame, loadFixturePath, openShell, withShellTest, wrapShellPage, waitForInterface } from '../../support/shell.mjs';
 import { appPages } from '../../support/pages.mjs';
 
 const FLAGS = ['__csp_fn', '__csp_timer', '__csp_inline', '__csp_onerror'];
@@ -111,6 +111,22 @@ describe('security: Content-Security-Policy', () => {
             assert.ok(csp.includes(d), `${p}: ${d}`);
           }
         }
+        const permissionsPolicy = res.headers.get('permissions-policy');
+        assert.ok(permissionsPolicy, `${p}: Permissions-Policy`);
+        if (rel === 'container.html') {
+          // The container delegates the prompted features to its tab
+          // frames; the sensor/topics features stay denied.
+          for (const f of ['camera', 'microphone', 'geolocation', 'payment', 'display-capture']) {
+            assert.ok(permissionsPolicy.includes(`${f}=(self)`), `${p}: ${f} delegated to tab frames`);
+          }
+          for (const f of ['accelerometer', 'gyroscope', 'magnetometer', 'browsing-topics', 'interest-cohort']) {
+            assert.ok(permissionsPolicy.includes(`${f}=()`), `${p}: ${f} denied`);
+          }
+        } else {
+          for (const f of ['camera', 'microphone', 'geolocation', 'payment', 'display-capture']) {
+            assert.ok(permissionsPolicy.includes(`${f}=()`), `${p}: ${f} denied outside the container`);
+          }
+        }
         assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
         assert.equal(res.headers.get('referrer-policy'), 'no-referrer', p);
         assert.match(res.headers.get('cache-control'), /no-cache/, p);
@@ -166,5 +182,128 @@ describe('security: Content-Security-Policy', () => {
     } finally {
       await browser.close();
     }
+  });
+
+  it('SEC-T7c: powerful features are delegated to tab frames for the permission prompt', async () => {
+    covers('SEC-T7c', ['SECURITY-HEADERS']);
+    // The tab iframe delegates the prompted features to this origin, so
+    // the browser does not refuse them before the page can ask; whether
+    // a site may use one is decided by the shell's permission prompt
+    // (SEC-T7d). The sensor/topics features, which have no request API
+    // to prompt on, are denied on the frame itself.
+    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('SEC-T7c', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const allow = await page.evaluate(() => {
+          const frame = document.querySelector('.tab-frame.is-active');
+          return frame ? frame.getAttribute('allow') : null;
+        });
+        for (const feature of ['camera', 'microphone', 'geolocation', 'payment', 'display-capture']) {
+          assert.ok((allow || '').includes(`${feature} 'self'`), `the tab iframe delegates ${feature}: ${allow}`);
+        }
+        for (const feature of ['accelerometer', 'gyroscope', 'magnetometer', 'browsing-topics', 'interest-cohort']) {
+          assert.ok((allow || '').includes(`${feature} 'none'`), `the tab iframe denies ${feature}: ${allow}`);
+        }
+        const frame = await activeFrame(page);
+        const allowed = await frame.evaluate(() => {
+          const policy = document.featurePolicy || document.permissionsPolicy;
+          if (!policy || typeof policy.allowsFeature !== 'function') return null;
+          return Object.fromEntries(
+            ['camera', 'microphone', 'geolocation', 'payment', 'display-capture',
+             'accelerometer', 'gyroscope', 'magnetometer'].map((f) => [f, policy.allowsFeature(f)])
+          );
+        });
+        assert.ok(allowed, 'the proxied document exposes its feature policy');
+        for (const feature of ['camera', 'microphone', 'geolocation', 'payment', 'display-capture']) {
+          assert.equal(allowed[feature], true, `${feature} reaches the permission prompt inside a proxied page`);
+        }
+        for (const feature of ['accelerometer', 'gyroscope', 'magnetometer']) {
+          assert.equal(allowed[feature], false, `${feature} is denied inside a proxied page`);
+        }
+      });
+    });
+  });
+
+  it('SEC-T7d: a site permission request prompts per site; Always allow persists until removed in Settings', async () => {
+    covers('SEC-T7d', ['SECURITY-HEADERS']);
+    await withShellTest({
+      injected: true,
+      contextOptions: {
+        permissions: ['geolocation'],
+        geolocation: { latitude: 35.68, longitude: 139.69 },
+      },
+    }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('SEC-T7d', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const frame = await activeFrame(page);
+        const askCamera = () => frame.evaluate(() => {
+          window.__perm = 'pending';
+          navigator.mediaDevices.getUserMedia({ video: true }).then(
+            () => { window.__perm = 'granted'; },
+            (err) => { window.__perm = err && err.name; },
+          );
+        });
+        const askLocation = () => frame.evaluate(() => {
+          window.__perm = 'pending';
+          navigator.geolocation.getCurrentPosition(
+            () => { window.__perm = 'granted'; },
+            (err) => { window.__perm = 'error:' + err.code; },
+          );
+        });
+        const result = () => frame.evaluate(() => window.__perm);
+        const waitResult = (want) => frame.waitForFunction(
+          (w) => window.__perm === w, want, { timeout: 15000 },
+        );
+
+        // Block: the prompt names the real origin, and the page gets
+        // the ordinary denial error without the API ever running.
+        await askCamera();
+        await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
+        const title = await page.ui.textContent('#permission-title');
+        assert.ok(title.includes(new URL(fixtureBase).host), `prompt names the site: ${title}`);
+        assert.ok(title.includes('camera'), `prompt names the feature: ${title}`);
+        await page.ui.click('#permission-block');
+        await waitResult('NotAllowedError');
+        assert.equal(await result(), 'NotAllowedError');
+
+        // Always allow: the request proceeds, and the next one for the
+        // same origin and feature does not prompt again.
+        await askLocation();
+        await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
+        await page.ui.click('#permission-always');
+        await waitResult('granted');
+        await askLocation();
+        await waitResult('granted');
+        assert.equal(
+          await page.ui.evaluate(() => document.getElementById('permission-backdrop').hidden),
+          true,
+          'no prompt for a permanently allowed site',
+        );
+
+        // The grant is listed in Settings and removing it makes the
+        // site ask again.
+        await page.click('#settings-btn');
+        const settings = await activeFrame(page);
+        await settings.waitForSelector('.permission-row', { timeout: 15000 });
+        const rowText = await settings.textContent('.permission-row');
+        assert.ok(rowText.includes(new URL(fixtureBase).host), `grant listed: ${rowText}`);
+        assert.ok(rowText.includes('Location'), `grant feature listed: ${rowText}`);
+        await settings.click('.permission-remove');
+        await settings.waitForSelector('#permission-empty:not([hidden])', { timeout: 15000 });
+
+        await page.click('.tab:nth-child(1)');
+        const back = await activeFrame(page);
+        await back.evaluate(() => {
+          window.__perm = 'pending';
+          navigator.geolocation.getCurrentPosition(
+            () => { window.__perm = 'granted'; },
+            (err) => { window.__perm = 'error:' + err.code; },
+          );
+        });
+        await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
+        await page.ui.click('#permission-block');
+        await back.waitForFunction(() => window.__perm === 'error:1', null, { timeout: 15000 });
+      });
+    });
   });
 });

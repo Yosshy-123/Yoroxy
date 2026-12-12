@@ -55,10 +55,21 @@
     els.input.addEventListener('mousedown', function (ev) {
       downX = ev.clientX;
       if (document.activeElement !== els.input) els.input.setAttribute('data-just-focused', '1');
+      else els.input.removeAttribute('data-just-focused');
+    });
+    /* The flag belongs to one press: a release outside the input (a drag
+     * that ends elsewhere) must not leave it set for the next click, which
+     * would then keep a select-all the user did not ask for. This runs
+     * after the input's own mouseup handler when the release is on it. */
+    document.addEventListener('mouseup', function () {
+      els.input.removeAttribute('data-just-focused');
+      downX = null;
     });
 
     function markValidity() {
-      if (maxLength && els.input.value.length > maxLength) {
+      /* The limit applies to the trimmed text: surrounding whitespace is
+       * not part of the address that gets opened. */
+      if (maxLength && els.input.value.trim().length > maxLength) {
         els.input.setAttribute('aria-invalid', 'true');
       } else {
         els.input.removeAttribute('aria-invalid');

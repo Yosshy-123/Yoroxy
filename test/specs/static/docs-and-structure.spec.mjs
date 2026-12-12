@@ -174,6 +174,9 @@ describe('structure', () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-build-'));
       fs.mkdirSync(path.join(dir, 'scripts'));
       fs.copyFileSync(path.join(root, 'scripts/build-assets.mjs'), path.join(dir, 'scripts/build-assets.mjs'));
+      // The build imports the shared version-hash definition from the server.
+      fs.mkdirSync(path.join(dir, 'src/server'), { recursive: true });
+      fs.copyFileSync(path.join(root, 'src/server/static-dirs.js'), path.join(dir, 'src/server/static-dirs.js'));
       fs.cpSync(path.join(root, 'public/assets/js'), path.join(dir, 'public/assets/js'), { recursive: true });
       fs.cpSync(path.join(root, 'public/assets/css'), path.join(dir, 'public/assets/css'), { recursive: true });
       // The vendored scripts the pages reference (the build checks

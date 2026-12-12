@@ -17,7 +17,20 @@
  *   consumeNativeTraverse(win)    -> boolean   the shell started this traversal itself
  *   noteHistory(win, type)        -> boolean   pushState / replaceState in the tab
  *   prepareFormTarget({ opener, name, noopener, source, userActivated })
- *                                 -> { frameName, tabId, framePrefix } | { abort } | null
+ *                                 -> { frameName, tabId, framePrefix } | { abort }
+ *   noteTempWindowName(win)       -> boolean   a POST form is about to set
+ *                                              (or has restored) a temporary
+ *                                              window.name on the tab's top
+ *                                              document
+ *   requestPermission({ opener, features }, respond)
+ *                                 -> boolean   a powerful-feature request
+ *                                              from the opener document;
+ *                                              respond(allowed) is called
+ *                                              exactly once, asynchronously.
+ *                                              The real origin is derived
+ *                                              here from the requesting
+ *                                              document, never taken from
+ *                                              the caller.
  *
  * Nothing returned contains a Window, Document or Element of the shell.
  */
@@ -38,13 +51,49 @@
   }
 
   /*
-   * deps: { tabs, activation?, toast?(options) }
+   * The powerful features the patch may ask about. The names are the
+   * Permissions-Policy feature names where one exists, so the shell's
+   * prompt, its stored always-allow entries and the tab frame's allow
+   * delegation all name the same thing. The patch's list
+   * (scramjet-patch.js) must agree with this one.
+   */
+  var PERMISSION_FEATURES = Object.create(null);
+  [
+    'camera', 'microphone', 'display-capture', 'geolocation',
+    'clipboard-read', 'payment', 'notifications',
+    'publickey-credentials-get', 'publickey-credentials-create',
+    'credential-management', 'midi', 'usb', 'serial', 'hid', 'bluetooth',
+    'idle-detection', 'device-motion', 'device-orientation',
+    'window-management', 'local-fonts', 'storage-access',
+    'screen-wake-lock', 'xr-spatial-tracking', 'encrypted-media',
+    'speaker-selection', 'persistent-storage'
+  ].forEach(function (feature) { PERMISSION_FEATURES[feature] = 1; });
+  var MAX_PERMISSION_FEATURES = C.MAX_PERMISSION_FEATURES;
+  var MAX_PERMISSION_ORIGIN = C.MAX_PERMISSION_ORIGIN;
+  /* In-flight caps: the shell queues and joins identical requests, so
+   * these only bound how many page calls may wait on an answer. */
+  var MAX_PERMISSION_IN_FLIGHT = 64;
+  var MAX_PERMISSION_PER_TAB = 32;
+  /* A safety net only: the shell's own dialog timeout and queue bound
+   * answer far sooner. A request still unanswered after this is denied
+   * rather than left pending for the life of the document. */
+  var PERMISSION_TIMEOUT_MS = 20 * 60 * 1000;
+
+  /*
+   * deps: { tabs, activation?, toast?(options), requestPermission? }
    *   activation: () => true | false | null  (replaceable for tests)
+   *   requestPermission: ({ tab, origin, features }) -> Promise<boolean>
+   *     the shell's prompt; it owns the dialog queue, the joining of
+   *     identical requests and any stored always-allow decision, and
+   *     is asked on every request. Without it every request is denied.
    */
   function createBridgeProxy(deps) {
     var tabs = deps.tabs;
     var activation = deps.activation || browserActivation;
     var toast = deps.toast || function () {};
+    var shellRequestPermission = typeof deps.requestPermission === 'function'
+      ? deps.requestPermission
+      : (typeof deps.confirmPermission === 'function' ? deps.confirmPermission : null);
     var guard = Y.createPostMessageGuard({ tabs: tabs });
     var makeHandle = Y.createWindowHandleFactory({ tabs: tabs, guard: guard });
     var isValidUrl = Y.windowHandle.isValidUrl;
@@ -66,8 +115,8 @@
      * browsers trim the target attribute), window.open names are not. */
     function normalizeName(name) {
       if (typeof name !== 'string') return null;
-      /* The same 200-character cap the registry applies to w.name =. */
-      name = name.slice(0, 200);
+      /* The same cap the registry applies to w.name =. */
+      name = name.slice(0, C.MAX_WINDOW_NAME);
       if (RESERVED_NAMES[name.toLowerCase()]) return null;
       return name;
     }
@@ -220,10 +269,23 @@
       return true;
     }
 
+    /* Every failure to prepare a form target is an abort with a notice
+     * (or a notice the shell already showed, for the tab limit): the
+     * patch stops the submission instead of letting it fall back to the
+     * current frame, which would navigate the opener away and submit
+     * into a browsing context the form did not name. */
+    function abortFormTarget() {
+      toast({
+        message: 'Form submission blocked: the target tab could not be prepared.',
+        timeout: 10000
+      });
+      return { abort: true };
+    }
+
     function prepareFormTarget(options) {
       options = options || {};
       var openerTab = options.opener ? tabs.tabForWindow(options.opener) : null;
-      if (!openerTab || openerTab.closed) return null;
+      if (!openerTab || openerTab.closed) return abortFormTarget();
       var source = options.source === 'script' ? 'script' : 'link';
       var noopener = !!(options.noopener || options.noreferrer);
       var name = noopener ? null : normalizeName(options.name);
@@ -233,17 +295,25 @@
        * form gets a notice without an action: opening the action URL as
        * a plain navigation would not submit anything. */
       var existing = name ? tabs.findByName(name, groupOf(openerTab)) : null;
+      if (existing && existing.closed) existing = null;
       if (!existing && source === 'script' &&
           (!isActiveTab(openerTab) || !allowScriptOpen(openerTab, options.userActivated))) {
         toast({
           message: 'Pop-up blocked: a form submission to a new tab was blocked.',
           timeout: 10000
         });
-        return null;
+        return { abort: true };
       }
       if (existing) {
+        /* The receiving tab needs its Scramjet frame before the form
+         * posts into it, so the request is owned by that tab. Check the
+         * prefix before bringing the tab forward: a submission that
+         * cannot be owned by it stops here, with the opener still in
+         * front. */
+        var existingPrefix = tabs.framePrefix(existing);
+        if (!existingPrefix) return abortFormTarget();
         tabs.activate(existing.id);
-        return { frameName: existing.iframe.name, tabId: existing.id, framePrefix: tabs.framePrefix(existing) };
+        return { frameName: existing.iframe.name, tabId: existing.id, framePrefix: existingPrefix };
       }
       var tab = tabs.createTab({
         target: 'about:blank',
@@ -253,21 +323,134 @@
         name: name,
         groupId: groupOf(openerTab)
       });
-      if (!tab) return null;
-      /* The receiving tab needs its Scramjet frame before the form posts
-       * into it, so the request is owned by that tab. Without a prefix
-       * the submission cannot be owned by it: close the tab just created
-       * for it instead of leaving a stray blank tab, and tell the patch
-       * to stop the submission. */
+      if (!tab) return { abort: true }; /* MAX_TABS (toast shown by the shell) */
       var framePrefix = tabs.framePrefix(tab);
       if (!framePrefix) {
+        /* Close the tab just created for this submission instead of
+         * leaving a stray blank tab. */
         tabs.close(tab.id);
-        return { abort: true };
+        return abortFormTarget();
       }
       return { frameName: tab.iframe.name, tabId: tab.id, framePrefix: framePrefix };
     }
 
-    return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, prepareFormTarget: prepareFormTarget });
+    /* A POST form targeting the tab's own top document by a temporary
+     * window.name (scramjet-patch.js) is not the page renaming itself.
+     * Resetting the poller's last-seen name makes it adopt the temporary
+     * name, and then the restored one, without a registry rename either
+     * way. Only the tab's top document may ask. */
+    function noteTempWindowName(win) {
+      var tab = topTabOf(win);
+      if (!tab) return false;
+      tab.lastWindowName = null;
+      return true;
+    }
+
+    /* The real origin of the document in `win` right now, decoded from
+     * its proxied location, or null when it is not a proxied web page.
+     * A nested frame answers for itself, so a subframe's request is
+     * attributed to the subframe's site, not the tab's top site. */
+    function requestingOrigin(win) {
+      try {
+        var loc = Y.url.fromLocation(win.location.href);
+        if (loc.kind !== 'web') return null;
+        var u = new URL(loc.url);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        return u.origin.length <= MAX_PERMISSION_ORIGIN ? u.origin : null;
+      } catch (err) {
+        return null;
+      }
+    }
+
+    /* The canonical form of a feature list, or null: a non-empty list
+     * of known features, deduplicated, within the size cap. */
+    function normalizeFeatures(features) {
+      if (!Array.isArray(features) || !features.length ||
+          features.length > MAX_PERMISSION_FEATURES) return null;
+      var seen = Object.create(null);
+      var out = [];
+      for (var i = 0; i < features.length; i++) {
+        var feature = features[i];
+        if (typeof feature !== 'string' || !PERMISSION_FEATURES[feature]) return null;
+        if (!seen[feature]) {
+          seen[feature] = 1;
+          out.push(feature);
+        }
+      }
+      return out.length ? out : null;
+    }
+
+    var permissionInFlight = 0;
+    var permissionPerTab = Object.create(null); // tab id -> waiting count
+
+    /*
+     * A powerful-feature request from a proxied document. The caller is
+     * placed in its tab and the origin derived from the document that
+     * is actually asking; the shell is then asked on every request
+     * (any always-allow decision is the shell's to make and store, so
+     * revoking it takes effect on the next request). The answer is
+     * delivered only if the same document is still there to receive
+     * it: a tab that closed, or a frame that navigated to another
+     * document or origin while the prompt was up, is denied. Every
+     * failure is a denial, and respond is called exactly once.
+     */
+    function requestPermission(req, respond) {
+      if (typeof respond !== 'function') return false;
+      var settled = false;
+      function answer(allowed) {
+        if (settled) return;
+        settled = true;
+        try { respond(allowed === true); } catch (err) { /* the page's callback */ }
+      }
+      function deny() {
+        setTimeout(function () { answer(false); }, 0);
+        return false;
+      }
+      req = req || {};
+      var opener = req.opener || null;
+      var tab = opener ? tabs.tabForWindow(opener) : null;
+      var features = normalizeFeatures(req.features);
+      if (!tab || tab.closed || !features || !shellRequestPermission) return deny();
+      var origin = requestingOrigin(opener);
+      var doc = null;
+      try { doc = opener.document; } catch (err) { /* unreadable: denied below */ }
+      if (!origin || !doc) return deny();
+      if (permissionInFlight >= MAX_PERMISSION_IN_FLIGHT ||
+          (permissionPerTab[tab.id] || 0) >= MAX_PERMISSION_PER_TAB) return deny();
+
+      permissionInFlight++;
+      permissionPerTab[tab.id] = (permissionPerTab[tab.id] || 0) + 1;
+      var timer = setTimeout(function () { finish(false); }, PERMISSION_TIMEOUT_MS);
+      function finish(allowed) {
+        if (settled) return;
+        clearTimeout(timer);
+        permissionInFlight--;
+        if (permissionPerTab[tab.id] > 1) permissionPerTab[tab.id]--;
+        else delete permissionPerTab[tab.id];
+        /* The requesting document must still be the one that asked. */
+        var current = allowed === true && !tab.closed &&
+          (!tabs.find || tabs.find(tab.id) === tab);
+        if (current) {
+          try { current = opener.document === doc; } catch (err) { current = false; }
+        }
+        if (current) current = requestingOrigin(opener) === origin;
+        answer(current);
+      }
+      var decision;
+      try {
+        decision = shellRequestPermission({ tab: tab, origin: origin, features: features });
+      } catch (err) {
+        finish(false);
+        return false;
+      }
+      Promise.resolve(decision).then(
+        function (allowed) { finish(allowed === true); },
+        function () { finish(false); }
+      );
+      return true;
+    }
+
+    return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, requestPermission: requestPermission });
   }
 
   Y.createBridgeProxy = createBridgeProxy;

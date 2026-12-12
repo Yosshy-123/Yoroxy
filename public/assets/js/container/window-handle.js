@@ -78,12 +78,9 @@
           tabs.navigate(tab, abs);
           return;
         }
-        var u = new URL(abs);
-        var hash = u.hash;
-        u.hash = '';
         tabs.replaceNext(tab);
         try {
-          win.location.assign(prefix + encodeURIComponent(u.href) + hash);
+          win.location.assign(Y.url.proxyPath(prefix, abs));
         } catch (err) {
           tabs.navigate(tab, abs);
         }
@@ -138,9 +135,10 @@
                proxied site is served under the proxy prefix), so that origin
                is the only targetOrigin the browser will accept. Do NOT derive
                it from tab.url: that is the proxied site's URL, which never
-               matches and makes the browser drop every message. Nor use
-               location.origin: in the launcher's about:blank window it is
-               "null". */
+               matches and makes the browser drop every message. The
+               origin comes from the base URL (Y.url.appOrigin): in the
+               launcher's about:blank window the document's own URL
+               names no origin. */
             win.postMessage(message, Y.url.appOrigin(), transfer);
           };
           try {
@@ -160,7 +158,10 @@
       Object.defineProperty(handle, 'name', {
         get: function () { return tab.name || ''; },
         set: function (value) {
-          tabs.rename(tab, String(value));
+          /* A closed tab keeps the name it had: renaming it would claim
+           * the name for a tab that no longer exists. */
+          if (tab.closed) return;
+          tabs.rename(tab, String(value).slice(0, C.MAX_WINDOW_NAME));
         }
       });
       Object.defineProperty(handle, 'length', { get: function () { return 0; } });

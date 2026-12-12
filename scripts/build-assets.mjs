@@ -22,13 +22,19 @@
  * does not match what the bundles assume: duplicate page names, page
  * paths or sources; a page under public/ missing from the manifest; a
  * .js/.css source in no bundle; a <script> or <link> tag in a page
- * other than the manifest's bundle (or its source list), the page's
- * vendored scripts and an inline data: favicon; an empty stylesheet
- * list on a page that links a stylesheet; url() or @import in a
- * stylesheet; a script source, or the generated bundle, that does not
- * parse as a classic script (import/export included); or any esbuild
- * warning. Every page is generated and checked in memory first, so a
- * failed build leaves the previous bundles and pages untouched.
+ * (outside comments and <template> content) other than the manifest's
+ * bundle (or its source list), the page's vendored scripts and an
+ * inline data: favicon; a prefetch that is not a manifest page; an
+ * empty stylesheet list on a page that links a stylesheet; a reference
+ * out of a stylesheet (url(), @import, image-set(), image(),
+ * cross-fade()); a script source with a top-level var or function
+ * declaration, which would escape its try/catch into the bundle scope
+ * instead of staying inside its IIFE; a script source, or the
+ * generated bundle, that does not parse as a classic script
+ * (import/export included); or any esbuild warning. Every page is
+ * generated and checked in memory first, and outputs are staged to
+ * temporary files and renamed into place, so a failed build leaves
+ * the previous bundles and pages untouched.
  *
  * Bundles carry no source map and no preserved function names; a load
  * failure names its source file.
@@ -40,22 +46,22 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { transformSync } from 'esbuild';
+import { VERSION_HASH_LENGTH, versionHashOf } from '../src/server/static-dirs.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = path.join(ROOT, 'public');
 const DIST = path.join(PUBLIC, 'assets', 'dist');
 const BOOT_SEAL = 'assets/js/common/boot-seal.js';
 
-/* Browser floor for the generated code. The stylesheets use color-mix(),
- * so the CSS target is the first releases that support it; esbuild
- * prefixes or rewrites newer syntax for them (for example
- * -webkit-backdrop-filter for Safari 16.2). */
+/* Browser floor for the generated code. The stylesheets use color-mix()
+ * and :has(), so the CSS target is the first releases that support
+ * both; esbuild prefixes or rewrites newer syntax for them (for
+ * example -webkit-backdrop-filter for Safari 16.2). */
 const JS_TARGET = 'es2022';
-const CSS_TARGET = ['chrome111', 'firefox113', 'safari16.2'];
+const CSS_TARGET = ['chrome111', 'firefox121', 'safari16.2'];
 
 /* Page composition: the sources each page loads, in load order. Paths are
  * relative to public/. Vendored scripts (public/scramjet/) are not part
@@ -79,7 +85,7 @@ export const PAGES = [
   {
     html: 'container.html',
     name: 'container',
-    prefetch: ['/shell-ui.html'],
+    prefetch: ['/shell-ui.html', '/assets/dist/shell-ui.css'],
     css: ['assets/css/tokens.css', 'assets/css/container.css'],
     js: [
       'assets/js/common/config.js',
@@ -127,6 +133,7 @@ export const PAGES = [
       'assets/js/ui/tab-bar.js',
       'assets/js/ui/toolbar.js',
       'assets/js/ui/shortcuts.js',
+      'assets/js/ui/permission-dialog.js',
       'assets/js/ui/shell-ui.js',
       'assets/js/common/boot-seal.js',
     ],
@@ -225,9 +232,133 @@ function assertNoWarnings(result, label) {
   throw new Error(`${label}: esbuild warnings:\n${lines.join('\n')}`);
 }
 
+/*
+ * A source's declarations stay inside its IIFE: a top-level var or
+ * function declaration would hoist out of the try/catch wrapper into
+ * the bundle scope, where it can collide with another source's. This
+ * scans the source with strings, comments, template text and regex
+ * literals blanked by the lexer below, tracking brace depth; var at
+ * depth 0 (a for-loop's included) and a function declaration at
+ * depth 0 are refused. let/const/class at depth 0 stay inside the
+ * try block and are fine.
+ */
+function assertNoTopLevelDeclarations(code, label) {
+  const isWordChar = (ch) => /[A-Za-z0-9_$]/.test(ch);
+  let braceDepth = 0;
+  // Template literal nesting: each entry is the brace depth at which
+  // the matching } returns to template text (null while in the text).
+  const templates = [];
+  let prev = ''; // previous significant token: a word, or one punctuator
+  let prevPrev = '';
+  const note = (token) => {
+    prevPrev = prev;
+    prev = token;
+  };
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1] ?? '';
+    if (templates.length > 0 && templates[templates.length - 1] === null) {
+      // Template text: only an escape, the closing backtick or a ${
+      // substitution is significant.
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '`') { templates.pop(); note('`'); i += 1; continue; }
+      if (ch === '$' && next === '{') {
+        templates[templates.length - 1] = braceDepth;
+        braceDepth += 1;
+        note('{');
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < code.length && code[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? code.length : end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      i += 1;
+      while (i < code.length && code[i] !== ch && code[i] !== '\n') {
+        if (code[i] === '\\') i += 1;
+        i += 1;
+      }
+      i += 1;
+      note(ch);
+      continue;
+    }
+    if (ch === '`') { templates.push(null); i += 1; continue; }
+    if (ch === '/') {
+      // A regex literal where a value cannot precede it; division
+      // after a value (identifier, number, string, ) ] }).
+      const regexAllowed = prev === '' ||
+        (!isWordChar(prev[prev.length - 1]) && ![')', ']', '}', "'", '"', '`'].includes(prev)) ||
+        ['return', 'typeof', 'case', 'in', 'of', 'new', 'delete', 'void', 'instanceof', 'yield', 'await', 'do', 'else'].includes(prev);
+      if (regexAllowed) {
+        i += 1;
+        let inClass = false;
+        while (i < code.length && code[i] !== '\n') {
+          if (code[i] === '\\') { i += 2; continue; }
+          if (code[i] === '[') inClass = true;
+          else if (code[i] === ']') inClass = false;
+          else if (code[i] === '/' && !inClass) break;
+          i += 1;
+        }
+        i += 1; // closing slash
+        while (i < code.length && /[a-z]/i.test(code[i])) i += 1; // flags
+        note('/');
+        continue;
+      }
+      note('/');
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i;
+      while (j < code.length && isWordChar(code[j])) j += 1;
+      const word = code.slice(i, j);
+      if (braceDepth === 0 && prev !== '.') {
+        if (word === 'var') {
+          throw new Error(
+            `${label}: top-level var declaration escapes the bundle try/catch; ` +
+            'keep declarations inside the IIFE',
+          );
+        }
+        if (word === 'function' &&
+            (prev === '' || prev === ';' || prev === '}' ||
+             (prev === 'async' && (prevPrev === '' || prevPrev === ';' || prevPrev === '}')))) {
+          throw new Error(
+            `${label}: top-level function declaration escapes the bundle try/catch; ` +
+            'keep declarations inside the IIFE',
+          );
+        }
+      }
+      note(word);
+      i = j;
+      continue;
+    }
+    if (/\s/.test(ch)) { i += 1; continue; }
+    if (ch === '{') braceDepth += 1;
+    if (ch === '}') {
+      braceDepth -= 1;
+      if (templates.length > 0 && templates[templates.length - 1] === braceDepth) {
+        templates[templates.length - 1] = null;
+      }
+    }
+    note(ch);
+    i += 1;
+  }
+}
+
 export function bundleJs(files) {
   const joined = readSources(files).map(([rel, code]) => {
     assertClassicScript(code, rel);
+    assertNoTopLevelDeclarations(code, rel);
     const label = JSON.stringify(`[yoroxy] ${rel} failed to load`);
     return `try {\n${code}\n} catch (error) {\n  console.error(${label}, error);\n}`;
   }).join('\n');
@@ -244,16 +375,27 @@ export function bundleJs(files) {
   return Buffer.from(result.code, 'utf8');
 }
 
+/* A reference out of the stylesheet: url(), @import, and the image
+ * functions that take a URL without url() (image-set(), image(),
+ * cross-fade()). Strings and comments are blanked first so that
+ * mentioning one in either is not a reference; the function name
+ * itself sits outside the string it wraps, so blanking cannot hide
+ * image-set("...") or @import "...". */
+const CSS_REFERENCE =
+  /(?<![\w-])url\s*\(|@import\b|(?<![\w-])(?:-webkit-)?image-set\s*\(|(?<![\w-])image\s*\(|(?<![\w-])cross-fade\s*\(/i;
+
+function cssReference(code) {
+  const bare = code.replace(
+    /\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '',
+  );
+  return bare.match(CSS_REFERENCE);
+}
+
 export function bundleCss(files) {
   const joined = readSources(files).map(([rel, code]) => {
-    /* A url() or @import would reference a file the bundle does not
-     * contain (or an external origin); the stylesheets are
-     * self-contained. Comments and strings are blanked first so that
-     * mentioning url() in either is not a reference. */
-    const bare = code.replace(
-      /\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '',
-    );
-    const reference = bare.match(/\burl\s*\(|@import\b/i);
+    /* The stylesheets are self-contained: a reference would name a
+     * file the bundle does not contain, or an external origin. */
+    const reference = cssReference(code);
     if (reference) {
       throw new Error(
         `${rel}: ${reference[0]} references a file outside the bundle; ` +
@@ -270,11 +412,65 @@ export function bundleCss(files) {
     legalComments: 'none',
   });
   assertNoWarnings(result, `CSS bundle of ${files.join(', ')}`);
+  /* Checked again on the transformed CSS: esbuild normalizes escapes
+   * (an @\69mport in a source is an @import here), so a spelling the
+   * source check cannot see does not ship. */
+  const reference = cssReference(result.code);
+  if (reference) {
+    throw new Error(
+      `CSS bundle of ${files.join(', ')}: ${reference[0]} references a file ` +
+      'outside the bundle; stylesheets must be self-contained',
+    );
+  }
   return Buffer.from(result.code, 'utf8');
 }
 
+/* The ?v= hash: the same computation the server verifies against
+ * (static-dirs.js), shared so the two cannot drift apart. */
 export function hashOf(body) {
-  return crypto.createHash('sha256').update(body).digest('hex').slice(0, 12);
+  return versionHashOf(body);
+}
+
+/*
+ * The page with comments and <template> content blanked to spaces
+ * (length and newlines preserved, so offsets still address the
+ * original): tags in either are inert text, not loads, and must not
+ * be counted as the page's script/link tags. Nested templates are
+ * blanked with their parent.
+ */
+function maskInertHtml(html) {
+  const chars = html.split(''); // UTF-16 units: offsets match html's
+  const blank = (from, to) => {
+    for (let i = from; i < to && i < chars.length; i += 1) {
+      if (chars[i] !== '\n') chars[i] = ' ';
+    }
+  };
+  let i = 0;
+  while (i < html.length) {
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      const stop = end === -1 ? html.length : end + 3;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    const open = /^<template\b[^>]*>/i.exec(html.slice(i));
+    if (open) {
+      let depth = 1;
+      let j = i + open[0].length;
+      while (j < html.length && depth > 0) {
+        const tag = /<\/?template\b[^>]*>/i.exec(html.slice(j));
+        if (!tag) { j = html.length; break; }
+        depth += tag[0].startsWith('</') ? -1 : 1;
+        j += tag.index + tag[0].length;
+      }
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    i += 1;
+  }
+  return chars.join('');
 }
 
 /*
@@ -288,7 +484,7 @@ function rewriteTags(html, page, kind, bundleUrl) {
   const tagRe = isJs
     ? /<script src="(\/assets\/(?:js|dist)\/[^"]+)"><\/script>/g
     : /<link rel="stylesheet" href="(\/assets\/(?:css|dist)\/[^"]+)" \/>/g;
-  const found = [...html.matchAll(tagRe)];
+  const found = [...maskInertHtml(html).matchAll(tagRe)];
   const expected = (isJs ? page.js : page.css).map((rel) => '/' + rel);
   const urls = found.map((m) => m[1].split('?')[0]);
   const isSourceRun = urls.length === expected.length && urls.every((u, i) => u === expected[i]);
@@ -306,7 +502,7 @@ function rewriteTags(html, page, kind, bundleUrl) {
    * indentation of the first tag and everything around it stays. */
   const first = found[0];
   const last = found[found.length - 1];
-  const between = html.slice(first.index, last.index + last[0].length);
+  const between = maskInertHtml(html).slice(first.index, last.index + last[0].length);
   if (between.replace(tagRe, '').trim() !== '') {
     throw new Error(`${page.html}: ${kind} tags are not a contiguous run`);
   }
@@ -316,8 +512,11 @@ function rewriteTags(html, page, kind, bundleUrl) {
 function walkFiles(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) return entry.name === 'dist' ? [] : walkFiles(full);
-    return [path.relative(PUBLIC, full).split(path.sep).join('/')];
+    const rel = path.relative(PUBLIC, full).split(path.sep).join('/');
+    // Only the bundle output directory is build output; a directory
+    // named dist anywhere else holds sources like any other.
+    if (entry.isDirectory()) return rel === 'assets/dist' ? [] : walkFiles(full);
+    return [rel];
   });
 }
 
@@ -361,11 +560,18 @@ function assertManifest() {
     const prefetch = page.prefetch ?? [];
     assertNoDuplicates(prefetch, `prefetch in ${page.html}`);
     for (const url of prefetch) {
-      if (!/^\/[a-z0-9./-]+\.html$/.test(url) || url.split('/').includes('..')) {
-        throw new Error(`${page.html}: prefetch is not a plain same-origin .html path: ${url}`);
-      }
-      if (!fs.existsSync(path.join(PUBLIC, url))) {
-        throw new Error(`${page.html}: prefetched document does not exist: ${url}`);
+      if (/^\/[a-z0-9./-]+\.html$/.test(url) && !url.split('/').includes('..')) {
+        if (!PAGES.some((p) => '/' + p.html === url)) {
+          throw new Error(`${page.html}: prefetched document is not a manifest page: ${url}`);
+        }
+      } else if (/^\/assets\/dist\/[a-z0-9-]+\.(?:js|css)$/.test(url)) {
+        const [name, kind] = url.slice('/assets/dist/'.length).split('.');
+        const owner = PAGES.find((p) => p.name === name);
+        if (!owner || owner[kind].length === 0) {
+          throw new Error(`${page.html}: prefetched bundle is not a manifest bundle: ${url}`);
+        }
+      } else {
+        throw new Error(`${page.html}: prefetch is not a manifest page or bundle path: ${url}`);
       }
     }
     const vendored = page.vendored ?? [];
@@ -380,7 +586,9 @@ function assertManifest() {
     }
   }
   const listed = new Set(PAGES.map((p) => p.html));
-  const unlisted = walkFiles(PUBLIC).filter((rel) => rel.endsWith('.html') && !listed.has(rel));
+  const unlisted = walkFiles(PUBLIC).filter(
+    (rel) => rel.toLowerCase().endsWith('.html') && !listed.has(rel),
+  );
   if (unlisted.length > 0) {
     throw new Error(`pages in no manifest entry: ${unlisted.join(', ')} (add them above)`);
   }
@@ -393,8 +601,8 @@ function assertManifest() {
 function assertAllSourcesUsed() {
   const used = new Set(PAGES.flatMap((p) => [...p.js, ...p.css]));
   const unused = [
-    ...walkFiles(path.join(PUBLIC, 'assets', 'js')).filter((rel) => rel.endsWith('.js')),
-    ...walkFiles(path.join(PUBLIC, 'assets', 'css')).filter((rel) => rel.endsWith('.css')),
+    ...walkFiles(path.join(PUBLIC, 'assets', 'js')).filter((rel) => rel.toLowerCase().endsWith('.js')),
+    ...walkFiles(path.join(PUBLIC, 'assets', 'css')).filter((rel) => rel.toLowerCase().endsWith('.css')),
   ].filter((rel) => !used.has(rel));
   if (unused.length > 0) {
     throw new Error(`sources in no bundle: ${unused.join(', ')} (add them to a page above)`);
@@ -415,8 +623,9 @@ function assertAllSourcesUsed() {
  * rewrite, whose ?v= hash is whatever the last build wrote).
  */
 function assertKnownTags(html, page, expected) {
-  const tags = [...html.matchAll(/<script\b[^>]*>[\s\S]*?<\/script\s*>|<link\b[^>]*>/gi)];
-  const openings = (html.match(/<(?:script|link)\b/gi) ?? []).length;
+  const masked = maskInertHtml(html);
+  const tags = [...masked.matchAll(/<script\b[^>]*>[\s\S]*?<\/script\s*>|<link\b[^>]*>/gi)];
+  const openings = (masked.match(/<(?:script|link)\b/gi) ?? []).length;
   if (tags.length !== openings) {
     throw new Error(`${page.html}: a <script> or <link> tag is malformed or unclosed`);
   }
@@ -458,18 +667,27 @@ function assertKnownTags(html, page, expected) {
 /* The tag sequences a page may carry: before the rewrite its source
  * lists or its previous bundle tags, after it exactly the new bundle
  * tags (and no stylesheet tag for an empty CSS list). */
-function expectedTags(page, bundles, phase) {
+function expectedTags(page, bundles, phase, bundlesByName = {}) {
   const vendored = page.vendored ?? [];
   const sequence = (kind, files) => {
     if (files.length === 0) return [[]];
     if (phase === 'output') return [[bundles[kind].url]];
-    const previous = new RegExp(`^/assets/dist/${page.name}\\.${kind}(\\?v=[0-9a-f]{12})?$`);
+    const previous = new RegExp(
+      `^/assets/dist/${page.name}\\.${kind}(\\?v=[0-9a-f]{${VERSION_HASH_LENGTH}})?$`,
+    );
     return [files.map((rel) => `/${rel}`), [previous]];
   };
   return {
     scripts: sequence('js', page.js).map((urls) => [...vendored, ...urls]),
     stylesheets: sequence('css', page.css),
-    prefetches: [page.prefetch ?? []],
+    prefetches: [(page.prefetch ?? []).map((url) => {
+      const match = url.match(/^\/assets\/dist\/([a-z0-9-]+)\.(js|css)$/);
+      if (!match) return url;
+      if (phase === 'output') return bundlesByName[match[1]][match[2]].url;
+      return new RegExp(
+        `^/assets/dist/${match[1]}\\.${match[2]}(\\?v=[0-9a-f]{${VERSION_HASH_LENGTH}})?$`,
+      );
+    })],
   };
 }
 
@@ -480,8 +698,10 @@ function main() {
   const bundleOutputs = [];
   const htmlOutputs = [];
   const logs = [];
+  /* Bundles first, all of them: a page may prefetch another page's
+   * bundle, whose hashed URL the prefetch tag must carry. */
+  const bundlesByName = {};
   for (const page of PAGES) {
-    const html = fs.readFileSync(path.join(PUBLIC, page.html), 'utf8');
     const bundles = {};
     for (const [kind, files, build] of [
       ['js', page.js, bundleJs],
@@ -496,23 +716,73 @@ function main() {
       );
       logs.push(`${fileName}: ${files.length} files, ${sourceBytes} -> ${body.length} bytes`);
     }
-    assertKnownTags(html, page, expectedTags(page, bundles, 'input'));
+    bundlesByName[page.name] = bundles;
+    for (const bundle of Object.values(bundles)) bundleOutputs.push(bundle);
+  }
+  for (const page of PAGES) {
+    const html = fs.readFileSync(path.join(PUBLIC, page.html), 'utf8');
+    const bundles = bundlesByName[page.name];
+    assertKnownTags(html, page, expectedTags(page, bundles, 'input', bundlesByName));
     let rewritten = html;
     for (const kind of ['js', 'css']) {
       if (bundles[kind]) rewritten = rewriteTags(rewritten, page, kind, bundles[kind].url);
     }
-    assertKnownTags(rewritten, page, expectedTags(page, bundles, 'output'));
-    for (const bundle of Object.values(bundles)) bundleOutputs.push(bundle);
+    for (const url of page.prefetch ?? []) {
+      const match = url.match(/^\/assets\/dist\/([a-z0-9-]+)\.(js|css)$/);
+      if (!match) continue;
+      const hashed = bundlesByName[match[1]][match[2]].url;
+      rewritten = rewritten.replace(
+        new RegExp(`<link rel="prefetch" href="${url.replaceAll('.', '\\.')}(\\?v=[0-9a-f]+)?" />`),
+        `<link rel="prefetch" href="${hashed}" />`,
+      );
+    }
+    assertKnownTags(rewritten, page, expectedTags(page, bundles, 'output', bundlesByName));
     htmlOutputs.push({ html: page.html, body: rewritten });
   }
   fs.mkdirSync(DIST, { recursive: true });
-  const written = new Set();
-  for (const bundle of bundleOutputs) {
-    fs.writeFileSync(path.join(DIST, bundle.fileName), bundle.body);
-    written.add(bundle.fileName);
-  }
-  for (const output of htmlOutputs) {
-    fs.writeFileSync(path.join(PUBLIC, output.html), output.body);
+  const written = new Set(bundleOutputs.map((bundle) => bundle.fileName));
+  /* Outputs whose bytes already match are left alone (no mtime churn
+   * on an unchanged build). The rest are staged to temporary files
+   * beside their destinations and renamed into place only once every
+   * stage succeeded; a failure before or during the renames restores
+   * whatever was already renamed, so pages and bundles never mix old
+   * and new. */
+  const outputs = [
+    ...bundleOutputs.map((bundle) => ({
+      dest: path.join(DIST, bundle.fileName),
+      body: bundle.body,
+    })),
+    ...htmlOutputs.map((output) => ({
+      dest: path.join(PUBLIC, output.html),
+      body: Buffer.from(output.body, 'utf8'),
+    })),
+  ].map((output) => ({
+    ...output,
+    previous: fs.existsSync(output.dest) ? fs.readFileSync(output.dest) : null,
+  })).filter((output) => !output.previous?.equals(output.body));
+  const staged = [];
+  try {
+    for (const output of outputs) {
+      const temp = `${output.dest}.yoroxy-build-${process.pid}.tmp`;
+      fs.writeFileSync(temp, output.body);
+      staged.push({ ...output, temp, renamed: false });
+    }
+    for (const output of staged) {
+      fs.renameSync(output.temp, output.dest);
+      output.renamed = true;
+    }
+  } catch (err) {
+    for (const output of staged) {
+      try {
+        if (output.renamed) {
+          if (output.previous) fs.writeFileSync(output.dest, output.previous);
+          else fs.rmSync(output.dest, { force: true });
+        } else {
+          fs.rmSync(output.temp, { force: true });
+        }
+      } catch { /* the original failure is the one to report */ }
+    }
+    throw err;
   }
   /* Drop bundles no page produces any more. */
   for (const entry of fs.readdirSync(DIST)) {

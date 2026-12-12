@@ -4,7 +4,7 @@
  * Inside the shell the search box posts its text to the shell (see
  * common/shell-client.js) so that the address bar rules apply. When the page
  * is opened on its own it resolves the input itself and hands the
- * destination to a shell window (?goto=), because a proxied page only works
+ * destination to a shell window (#goto=), because a proxied page only works
  * while a shell owns it.
  *
  * Input the shell would refuse (too long) is refused here too, in both
@@ -47,7 +47,7 @@
     if (desc.kind === 'none') return true;
     if (desc.kind === 'web') {
       if (desc.url.length > Y.shellClient.maxSubmitLength) return false;
-      global.location.href = '/container.html?goto=' + encodeURIComponent(desc.url);
+      global.location.href = '/container.html#goto=' + encodeURIComponent(desc.url);
     } else if (desc.kind === 'blank') {
       global.location.href = 'about:blank';
     } else {
@@ -58,8 +58,10 @@
 
   form.addEventListener('submit', function (ev) {
     ev.preventDefault();
-    var text = input.value;
-    if (!text.trim()) {
+    /* The limit, and what is sent, apply to the trimmed text: surrounding
+     * whitespace is not part of the address. */
+    var text = input.value.trim();
+    if (!text) {
       input.value = '';
       showError('');
       return;

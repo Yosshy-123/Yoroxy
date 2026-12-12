@@ -61,7 +61,8 @@ button:hover { filter: brightness(1.05); }
   color: var(--color-danger);
   font-size: 0.875rem;
 }
-.action-error[hidden] {
+.action-error[hidden],
+button[hidden] {
   display: none;
 }
 @media (forced-colors: active) {

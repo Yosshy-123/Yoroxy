@@ -11,8 +11,10 @@
        inlined into the document by the server, so prefetching the document
        prefetches the bundle; there is no hashed asset URL to keep in sync
        and no integrity attribute a document fetch could carry. The
-       container CSP's default-src 'self' covers the prefetch. -->
+       container CSP's default-src 'self' covers the prefetch. Its
+       stylesheet is a separate hashed asset, prefetched alongside. -->
   <link rel="prefetch" href="/shell-ui.html" />
+  <link rel="prefetch" href="/assets/dist/shell-ui.css?v=b9fed3cf63a8" />
 </head>
 <body>
   <!-- The tab pages (proxied sites, same origin). Placed by container.js over the hole the interface leaves. -->
@@ -21,9 +23,11 @@
   <!-- The browser interface. sandbox without allow-same-origin: an opaque origin that no page of this app's
        origin can reach into (see SECURITY.md). Everything it shows or does goes through postMessage.
        It has no src here on purpose: container.js loads it (/shell-ui.html) once it is listening, because
-       the interface announces itself as soon as it starts and an announcement nobody hears is lost. -->
-  <iframe id="ui" name="ui" class="ui-frame" title="Browser interface" sandbox="allow-scripts"></iframe>
+       the interface announces itself as soon as it starts and an announcement nobody hears is lost.
+       The allow list denies every powerful feature explicitly: the injected shell document carries no
+       Permissions-Policy header for this frame to inherit, and the interface needs none of them. -->
+  <iframe id="ui" name="ui" class="ui-frame" title="Browser interface" sandbox="allow-scripts" allow="accelerometer 'none'; autoplay 'none'; bluetooth 'none'; browsing-topics 'none'; camera 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'; encrypted-media 'none'; fullscreen 'none'; geolocation 'none'; gyroscope 'none'; hid 'none'; idle-detection 'none'; interest-cohort 'none'; local-fonts 'none'; magnetometer 'none'; microphone 'none'; midi 'none'; payment 'none'; picture-in-picture 'none'; publickey-credentials-create 'none'; publickey-credentials-get 'none'; screen-wake-lock 'none'; serial 'none'; speaker-selection 'none'; storage-access 'none'; usb 'none'; window-management 'none'; xr-spatial-tracking 'none'"></iframe>
 
-  <script src="/assets/dist/container.js?v=c543a6bc9f1d"></script>
+  <script src="/assets/dist/container.js?v=4462cd81774e"></script>
 </body>
 </html>

@@ -11,7 +11,7 @@ import { withShellTest } from '../support/shell.mjs';
 describe('settings: storage fallback', () => {
   it('T-18: shows a warning banner and still applies changes in-memory when storage throws', async () => {
     covers('T-18', ['FR-SET-41']);
-    await withShellTest({ disableStorage: true }, async (page) => {
+    await withShellTest({ disableStorage: true, injected: true }, async (page) => {
       await withFailureArtifacts('T-18', page, async () => {
         await page.click('#settings-btn');
         await page.waitForFunction(

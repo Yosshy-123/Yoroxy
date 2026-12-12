@@ -20,6 +20,51 @@
 
   var ID = function (v) { return typeof v === 'string' && /^tab-\d{1,9}$/.test(v) ? ok(v) : NO; };
   var TOAST_ID = function (v) { return typeof v === 'string' && /^toast-\d{1,9}$/.test(v) ? ok(v) : NO; };
+  var PERMISSION_ID = function (v) { return typeof v === 'string' && /^perm-\d{1,9}$/.test(v) ? ok(v) : NO; };
+
+  /*
+   * A site permission request names the real origin asking (scheme, host and
+   * port exactly as a URL serialises them, nothing else) and the features it
+   * wants. The feature names are every powerful feature the Scramjet
+   * patch intercepts; settings/schema.js stores a permanent grant
+   * under the same names, and the two lists must agree.
+   */
+  var MAX_PERMISSION_ORIGIN = C.MAX_PERMISSION_ORIGIN;
+  var MAX_PERMISSION_FEATURES = C.MAX_PERMISSION_FEATURES;
+  var PERMISSION_FEATURE = V.oneOf([
+    'camera', 'microphone', 'display-capture', 'geolocation',
+    'clipboard-read', 'payment', 'notifications',
+    'publickey-credentials-get', 'publickey-credentials-create',
+    'credential-management', 'midi', 'usb', 'serial', 'hid', 'bluetooth',
+    'idle-detection', 'device-motion', 'device-orientation',
+    'window-management', 'local-fonts', 'storage-access',
+    'screen-wake-lock', 'xr-spatial-tracking', 'encrypted-media',
+    'speaker-selection', 'persistent-storage'
+  ]);
+  var ORIGIN = function (v) {
+    if (typeof v !== 'string' || v.length > MAX_PERMISSION_ORIGIN) return NO;
+    try {
+      var u = new URL(v);
+      return (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === v ? ok(v) : NO;
+    } catch (err) {
+      return NO;
+    }
+  };
+
+  /* One request, one decision: the features are a non-empty set, so a
+   * decision (and a permanent grant) covers each of them exactly once. */
+  var PERMISSION_REQUEST = entry(
+    { id: PERMISSION_ID, origin: ORIGIN, features: V.list(PERMISSION_FEATURE, MAX_PERMISSION_FEATURES) },
+    function (msg) {
+      if (msg.features.length < 1) return false;
+      var seen = Object.create(null);
+      for (var i = 0; i < msg.features.length; i++) {
+        if (seen[msg.features[i]]) return false;
+        seen[msg.features[i]] = true;
+      }
+      return true;
+    }
+  );
 
   /* A tab icon is a data:image/ URL (or none); see config.js MAX_FAVICON_DATA_URL. */
   var FAVICON = V.nullable(function (v) {
@@ -107,7 +152,10 @@
     'ui:settings': NONE,
     'ui:submit': { text: V.str(C.MAX_BRIDGE_URL), newTab: V.bool },
     'ui:toastAction': { id: TOAST_ID },
-    'ui:toastDismiss': { id: TOAST_ID }
+    'ui:toastDismiss': { id: TOAST_ID },
+    /* The answer to a 'ui:permissionRequest': allow this once, allow and
+     * remember for this origin, or block. */
+    'ui:permissionDecision': { id: PERMISSION_ID, decision: V.oneOf(['allow', 'always', 'block']) }
   };
 
   var FROM_CONTAINER = {
@@ -117,7 +165,11 @@
     'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']) },
     'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT },
     'ui:focusAddress': NONE,
-    'ui:closeDrawer': NONE
+    'ui:closeDrawer': NONE,
+    'ui:permissionRequest': PERMISSION_REQUEST,
+    /* The requesting tab went away or moved on: withdraw the request. The
+     * interface closes it without sending a decision. */
+    'ui:permissionCancel': { id: PERMISSION_ID }
   };
 
   Y.uiMessages = Object.freeze({ FROM_UI: FROM_UI, FROM_CONTAINER: FROM_CONTAINER });

@@ -24,7 +24,7 @@ function assertNoJapanese(text, where) {
 describe('i18n: English-only UI', () => {
   it('T-34: static pages (New Tab, Settings, Error) contain no Japanese', async () => {
     covers('T-34', ['FR-EN-05']);
-    await withShellTest({}, async (page) => {
+    await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-34', page, async () => {
         assertNoJapanese(await page.ui.evaluate(() => document.body.innerText), 'the shell chrome');
 

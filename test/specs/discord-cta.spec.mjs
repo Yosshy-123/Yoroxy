@@ -14,7 +14,7 @@ const DISCORD_URL = 'https://discord.gg/QcrEzNtgVc';
 describe('Discord call-to-action', () => {
   it('T-37: the New Tab footer link opens Discord in a real tab, shell tab count unchanged', async () => {
     covers('T-37', ['FR-COM-02', 'FR-COM-04']);
-    await withShellTest({}, async (page, { context }) => {
+    await withShellTest({ injected: true }, async (page, { context }) => {
       await withFailureArtifacts('T-37', page, async () => {
         const frame = await activeFrame(page);
         const href = await frame.getAttribute('#discord-link', 'href');
@@ -34,7 +34,7 @@ describe('Discord call-to-action', () => {
 
   it('T-38: the Settings > About link behaves identically, reachable via #about', async () => {
     covers('T-38', ['FR-COM-01', 'FR-COM-04']);
-    await withShellTest({}, async (page, { context }) => {
+    await withShellTest({ injected: true }, async (page, { context }) => {
       await withFailureArtifacts('T-38', page, async () => {
         await page.click('#address');
         await page.fill('#address', 'yoroxy://settings#about');
