@@ -123,11 +123,15 @@ describe('security: Content-Security-Policy', () => {
       assert.ok(hashes(policies['/']).includes(h), `the launcher's CSP is missing a shell script hash ${h}`);
     }
 
-    // Not only pages: assets and errors carry the headers too.
-    for (const p of ['/assets/js/common/config.js', '/scramjet/scramjet.js', '/sw.js', '/nope']) {
+    // Assets and errors carry nosniff and CORP; the document-only
+    // headers (Referrer-Policy, Permissions-Policy, COOP) stay on pages.
+    for (const p of ['/assets/dist/container.js', '/scramjet/scramjet.js', '/sw.js', '/nope']) {
       const res = await fetch(appBase + p);
       assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
-      assert.equal(res.headers.get('referrer-policy'), 'no-referrer', p);
+      assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin', p);
+      assert.equal(res.headers.get('referrer-policy'), null, p);
+      assert.equal(res.headers.get('permissions-policy'), null, p);
+      assert.equal(res.headers.get('cross-origin-opener-policy'), null, p);
     }
   });
 

@@ -26,14 +26,19 @@
  *                        DEFAULT_RATE_LIMIT
  *     exposeTestHooks    keep window.Yoroxy in the served pages
  *
+ * The Wisp gateway (and the WebSocket stack under it) is imported on
+ * the first upgrade request, not at start-up: serving the shell needs
+ * none of it, and the import is a noticeable share of the time to
+ * listen. The first upgrade waits for the import; later ones use the
+ * gateway directly.
+ *
  * Returns { server, close }.
  */
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from './static-routes.js';
+import { createRequestHandler } from './static-routes.js';
 import { buildShellPages } from './pages/page-registry.js';
-import { createWispGateway } from './wisp-gateway.js';
 import { createRateLimiter } from './rate-limit.js';
 import { isIgnorableNetworkError } from './network-errors.js';
 import {
@@ -69,6 +74,9 @@ const HEADERS_TIMEOUT_MS = 70_000;
 // capped separately in wisp-gateway.js, this caps everything else.
 const REQUEST_TIMEOUT_MS = 120_000;
 const MAX_CONNECTIONS = 1024;
+// The gateway's own path check is authoritative; this only decides
+// whether an upgrade is worth loading the gateway for.
+const WISP_PATH = '/wisp/';
 
 export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0, local = false, testOnly = {} } = {}) {
   const {
@@ -80,23 +88,36 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
 
   const root = path.resolve(publicDir);
   const pages = buildShellPages({ publicDir: root, exposeTestHooks });
-  const app = createApp({ publicDir: root, pages });
+  const handleRequest = createRequestHandler({ publicDir: root, pages });
   // Wisp carries the proxied traffic over one WebSocket per shell. Who may
   // reach loopback / private destinations through it is decided per
   // connection in wisp-gateway.js; local mode and tests may allow it for
   // everyone.
   const limiter = disableRateLimit || local ? null : createRateLimiter(rateLimit);
-  const gateway = createWispGateway({
-    limiter,
-    trustedProxy,
-    allowLocalTargets: allowLocalTargets || local,
-  });
+
+  let gateway = null;
+  let gatewayLoading = null;
+  let closed = false;
+  function loadGateway() {
+    if (!gatewayLoading) {
+      gatewayLoading = import('./wisp-gateway.js').then(({ createWispGateway }) => {
+        gateway = createWispGateway({
+          limiter,
+          trustedProxy,
+          allowLocalTargets: allowLocalTargets || local,
+        });
+        if (closed) gateway.close();
+        return gateway;
+      });
+    }
+    return gatewayLoading;
+  }
 
   const server = http.createServer((req, res) => {
     watchStreams(req, res);
 
     try {
-      app(req, res);
+      handleRequest(req, res);
     } catch (err) {
       handleRoutingError(err, res);
     }
@@ -107,11 +128,37 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
       if (!isIgnorableNetworkError(err)) console.warn('Socket error during upgrade:', err);
     });
 
-    try {
-      if (!gateway.handleUpgrade(req, socket, head)) socket.destroy();
-    } catch (err) {
-      handleUpgradeError(err, socket);
+    const url = typeof req.url === 'string' ? req.url : '';
+    if (url.split('?')[0] !== WISP_PATH) {
+      socket.destroy();
+      return;
     }
+    if (gateway) {
+      try {
+        if (!gateway.handleUpgrade(req, socket, head)) socket.destroy();
+      } catch (err) {
+        handleUpgradeError(err, socket);
+      }
+      return;
+    }
+    if (closed) {
+      socket.destroy();
+      return;
+    }
+    loadGateway().then(
+      (loaded) => {
+        if (closed || socket.destroyed) {
+          socket.destroy();
+          return;
+        }
+        try {
+          if (!loaded.handleUpgrade(req, socket, head)) socket.destroy();
+        } catch (err) {
+          handleUpgradeError(err, socket);
+        }
+      },
+      (err) => handleUpgradeError(err, socket),
+    );
   });
 
   installServerErrorHandlers(server);
@@ -120,25 +167,28 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
   server.requestTimeout = REQUEST_TIMEOUT_MS;
   server.maxConnections = MAX_CONNECTIONS;
 
-  let closed = null;
+  let closePromise = null;
   /*
    * Shutdown: Wisp first (its sockets are upgraded connections the HTTP
    * server would otherwise wait on, and its streams should stop before
    * the pages they belong to go away), then stop accepting and drop
-   * idle HTTP connections.
+   * idle HTTP connections. A gateway still loading is closed as soon
+   * as it arrives; upgrades after close are refused above.
    */
   function close() {
-    if (closed) return closed;
-    closed = new Promise((resolve) => {
-      gateway.close();
-      if (!server.listening) {
-        resolve();
-        return;
-      }
-      server.close(() => resolve());
-      server.closeIdleConnections();
-    });
-    return closed;
+    if (closePromise) return closePromise;
+    closed = true;
+    closePromise = (async () => {
+      if (gateway) gateway.close();
+      else if (gatewayLoading) await gatewayLoading.catch(() => {});
+      else if (limiter) limiter.dispose();
+      if (!server.listening) return;
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeIdleConnections();
+      });
+    })();
+    return closePromise;
   }
 
   return { server, close };

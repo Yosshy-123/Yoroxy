@@ -43,7 +43,7 @@ The shell has a two-layer structure.
 - **UI** (`public/shell-ui.html`): the tab bar, address bar, and other chrome. It runs in a `sandbox="allow-scripts"` iframe with an opaque origin and talks to the container only through validated `postMessage`.
 - **controller-host** (`public/internal/controller-host.html`): a hidden document holding the Scramjet controller and the libcurl transport. The controller lives in a real document so it can talk to the service worker even when the shell runs inside `about:blank`. Proxied pages work only while the shell tab is alive.
 - **Patch plugin** (`public/assets/js/container/scramjet-patch.js`): enters proxied pages and routes `window.open`, link and form targets, history operations, and the like into the shell's tabs.
-- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and SRI; static files are loaded at startup and served pre-compressed with gzip / brotli.
+- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and SRI; static files are loaded at startup, compressed with gzip / brotli on first request, and the wasm modules are decoded from their base64 sources at startup.
 
 Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>` and cannot be used for reloading or sharing. Cookies and storage are virtualized by Scramjet.
 
@@ -51,17 +51,25 @@ Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>
 
 ```text
 public/            Shell pages and static files
-  assets/js/       Scripts for the shell, UI, and internal pages
+  assets/js/       Scripts for the shell, UI, and internal pages (sources)
+  assets/css/      Stylesheets (sources)
+  assets/dist/     Per-page minified bundles built from the sources
   internal/        controller-host, new tab, error, and settings pages
   scramjet/        Vendored Scramjet / controller / libcurl (see vendor/scramjet/UPSTREAM.md)
 src/server/        HTTP server and Wisp gateway
   wisp/            Vendored Wisp server (see above)
-scripts/           start:local and vendored-file checksum verification
+scripts/           Asset bundling, start:local, vendored-file checksum verification
 test/              Unit / E2E / visual / a11y tests
 vendor/scramjet/   Provenance and checksums of the vendored files
 ```
 
 ## Development
+
+Each page loads a single minified bundle from `public/assets/dist/`, referenced by content hash (`?v=<hash>`). The bundles are built from the sources under `public/assets/js/` and `public/assets/css/` (the per-page source lists live in `scripts/build-assets.mjs`); after changing a source, regenerate them and commit the result:
+
+```sh
+npm run build       # Rebuild public/assets/dist/ and the pages' bundle references
+```
 
 ```sh
 npx playwright install chromium  # First-time setup for the E2E tests
@@ -73,7 +81,7 @@ npm run verify:vendor  # Verify vendored-file checksums
 npm run audit       # Audit production dependencies
 ```
 
-Restart the server after changing scripts (CSP hashes and static files are loaded at startup).
+Restart the server after changing scripts or bundles (CSP hashes and static files are loaded at startup).
 
 ## License
 

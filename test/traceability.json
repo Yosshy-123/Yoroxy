@@ -461,12 +461,13 @@
     },
     {
       "id": "STRUCTURE",
-      "description": "No circular dependencies, no remnants of removed mechanisms, boot-seal last",
+      "description": "No circular dependencies, no remnants of removed mechanisms, boot-seal last, bundles match sources",
       "tests": [
         "STRUCT-T1",
         "STRUCT-T1b",
         "STRUCT-T2",
-        "STRUCT-T3"
+        "STRUCT-T3",
+        "STRUCT-T4"
       ]
     },
     {

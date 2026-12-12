@@ -89,7 +89,10 @@ describe('security: interface isolation', () => {
     const scriptSrc = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('script-src '));
     assert.doesNotMatch(scriptSrc, /unsafe-|'self'/);
     const inline = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-    assert.ok(inline.length >= 8, 'the interface scripts are written into the page');
+    // The interface bundle (public/assets/dist/shell-ui.js) is written
+    // into the page as its one inline script.
+    assert.equal(inline.length, 1, 'the interface bundle is written into the page');
+    assert.match(inline[0], /delete [\w$]+\.Yoroxy/, 'the inline script is the bundle, boot-seal included');
     assert.doesNotMatch(html, /<script\b[^>]*\bsrc=/i, 'no external script');
     for (const text of inline) {
       const hash = 'sha256-' + crypto.createHash('sha256').update(text, 'utf8').digest('base64');

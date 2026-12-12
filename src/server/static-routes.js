@@ -1,6 +1,12 @@
 /*
- * The Express app: the shell and internal pages (with their CSP) and the
- * static assets.
+ * The plain-HTTP request handler: the shell and internal pages (with
+ * their CSP) and the static assets. Routing is a Map from exact URL path
+ * to a preloaded body, matched case-sensitively: /CONTAINER.HTML and
+ * /container.html/ are not the page, they are 404s. One canonical URL
+ * per resource keeps caches and the CSP story unambiguous. Only GET and
+ * HEAD are served; anything else is a 404. Wisp (/wisp/) is a WebSocket
+ * upgrade handled in create-server.js, and there are no CORS headers on
+ * purpose - every page that loads these assets is on this same origin.
  *
  *   - HTML pages are served from memory (pages/page-registry.js builds
  *     them) so that no page can be delivered without its
@@ -12,37 +18,42 @@
  *     skipped and the base64 wasm source is never served;
  *   - /sw.js serves the service worker script (public/scramjet/sw.js) at
  *     the root, because the worker must control the root scope;
- *   - /scramjet/scramjet.wasm is decoded from its base64 source at
+ *   - the wasm modules (/scramjet/scramjet.wasm and
+ *     /scramjet/libcurl.wasm) are decoded from their base64 sources at
  *     start-up (the repository holds text files only); a corrupt source
  *     fails the start-up instead of a later request.
  *
  * Bodies large enough to benefit are compressed (gzip and brotli,
  * node:zlib) and served by Accept-Encoding, with a strong ETag per
- * variant. Compression runs asynchronously off the start-up path: the
- * server listens immediately, and a request that accepts a compressed
- * variant waits for that variant rather than being served identity.
- * Cache-Control is no-cache throughout: URLs are not versioned, so
- * clients revalidate and get a 304 when nothing changed.
+ * variant. A variant is built on the first request that selects it -
+ * only that encoding, only that file - and cached on the entry for the
+ * life of the server, so start-up compresses nothing and a first visit
+ * pays for the files it actually fetches. The ETag hash is likewise
+ * computed on first use, not at start-up.
  *
- * Routing is case-sensitive and strict: /CONTAINER.HTML and
- * /container.html/ are not the page, they are 404s. One canonical URL
- * per resource keeps caches and the CSP story unambiguous.
- *
- * Express serves nothing of its own accord beyond this: Wisp (/wisp/) is
- * a WebSocket upgrade handled in create-server.js, and there is no CORS
- * middleware on purpose - every page that loads these assets is on this
- * same origin.
+ * Caching: a static asset requested with a `v` query parameter (the
+ * content-hash version the pages reference it by, `?v=<hash>`) is
+ * immutable for a year - the URL changes when the content does. For the
+ * asset bundles under /assets/dist/ the `v` value must be the body's
+ * own hash (the first 12 hex digits of its SHA-256, as
+ * scripts/build-assets.mjs writes into the pages); a mismatched `v`
+ * gets no-cache instead, so a stale or invented version URL can never
+ * pin a body it does not name. Everything else, pages and /sw.js
+ * included, is no-cache: clients revalidate and get a 304 when nothing
+ * changed. The query string is otherwise ignored; it never selects a
+ * different body.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import express from 'express';
-import { notFound, expressErrorHandler } from './error-handlers.js';
-import { securityHeaders } from './security-headers.js';
+import { notFound, sendJsonError } from './error-handlers.js';
+import { applyAssetHeaders, applyPageHeaders } from './security-headers.js';
 
 const STATIC_DIRS = ['assets', 'scramjet'];
+// Below this, compression costs more in headers and CPU than it saves.
 const COMPRESS_MIN_BYTES = 1024;
+const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const CONTENT_TYPES = Object.freeze({
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -59,44 +70,35 @@ const CONTENT_TYPES = Object.freeze({
 const COMPRESSIBLE = new Set(['.js', '.css', '.wasm', '.json', '.svg', '.txt']);
 
 /*
- * Compressed variants, cached by content hash and compressibility for
- * the lifetime of one app: two servers over different trees never share
- * bodies, and the cache dies with the server that built it.
+ * One servable body. `variants` fills in lazily: identity is always
+ * there, a compressed variant appears when a request first selects it,
+ * and null records "built, but not smaller than identity" so it is not
+ * rebuilt. `pending` coalesces concurrent first requests for the same
+ * variant into one compression. `etagBase` is the content hash every
+ * variant's ETag is derived from, computed on first use.
  */
-function etagFor(body, encoding) {
-  const hash = crypto.createHash('sha256').update(body).digest('base64url').slice(0, 27);
-  return `"${hash}${encoding ? '-' + encoding : ''}"`;
+function createEntry(body, contentType, { compressible = false, page = false, versionable = false, versionHash = null, stylesheet = false, headers = [] } = {}) {
+  return {
+    body,
+    contentType,
+    compressible: compressible && body.length >= COMPRESS_MIN_BYTES,
+    page,
+    versionable,
+    // When set, only a `v` equal to this hash earns immutable caching.
+    versionHash,
+    stylesheet,
+    headers,
+    etagBase: null,
+    variants: { identity: body, br: undefined, gzip: undefined },
+    pending: new Map(),
+  };
 }
 
-function createVariantCache() {
-  const cache = new Map(); // `${sha256}:${compressible}` -> variants
-
-  function variantsFor(body, compressible) {
-    const hash = crypto.createHash('sha256').update(body).digest('hex');
-    const key = `${hash}:${compressible ? 1 : 0}`;
-    let variants = cache.get(key);
-    if (variants) return variants;
-    variants = { identity: { body, etag: etagFor(body, '') }, ready: null };
-    if (compressible && body.length >= COMPRESS_MIN_BYTES) {
-      // Filled in asynchronously; sendVariant waits on `ready` when the
-      // client accepts a compressed variant that is not built yet.
-      variants.ready = Promise.all([
-        compress(zlib.gzip, body, { level: 6 }).then((gzip) => {
-          if (gzip.length < body.length) variants.gzip = { body: gzip, etag: etagFor(body, 'gzip') };
-        }),
-        compress(zlib.brotliCompress, body, {
-          params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
-        }).then((br) => {
-          if (br.length < body.length) variants.br = { body: br, etag: etagFor(body, 'br') };
-        }),
-      ]).then(() => { variants.ready = null; }, () => { variants.ready = null; });
-    }
-    if (cache.size >= 128) cache.clear();
-    cache.set(key, variants);
-    return variants;
+function etagFor(entry, encoding) {
+  if (entry.etagBase === null) {
+    entry.etagBase = crypto.createHash('sha256').update(entry.body).digest('base64url').slice(0, 27);
   }
-
-  return { variantsFor };
+  return `"${entry.etagBase}${encoding === 'identity' ? '' : '-' + encoding}"`;
 }
 
 function compress(fn, body, options) {
@@ -106,16 +108,46 @@ function compress(fn, body, options) {
 }
 
 /*
+ * Brotli quality 5 and gzip level 6: measured on the two large scripts,
+ * the next step up (brotli 6, gzip 9) buys under 1% smaller bodies for
+ * roughly a fifth more compression time, which the first request for a
+ * file would pay. Returns the compressed body, or null when it is not
+ * smaller than identity (or compression failed): the variant then does
+ * not exist and identity is served instead.
+ */
+function buildVariant(entry, encoding) {
+  const existing = entry.variants[encoding];
+  if (existing !== undefined) return Promise.resolve(existing);
+  let pending = entry.pending.get(encoding);
+  if (pending) return pending;
+  const built = encoding === 'br'
+    ? compress(zlib.brotliCompress, entry.body, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+    })
+    : compress(zlib.gzip, entry.body, { level: 6 });
+  pending = built.then(
+    (out) => (out.length < entry.body.length ? out : null),
+    () => null,
+  ).then((variant) => {
+    entry.variants[encoding] = variant;
+    entry.pending.delete(encoding);
+    return variant;
+  });
+  entry.pending.set(encoding, pending);
+  return pending;
+}
+
+/*
  * Picks the encoding the client accepts best. Rules (RFC 9110 12.5.3):
  * an explicit entry beats '*', a q of 0 refuses that encoding even when
  * '*' would allow it, identity is acceptable unless refused explicitly
  * or by '*;q=0' without an identity entry - but a listed compressed
  * coding is preferred over it, since listing one is asking for it - and
- * a q outside 0..1 makes
- * the entry invalid. Brotli wins ties as the smaller body. Returns
- * 'br' | 'gzip' | 'identity', or null when the client refuses
- * everything available. `available` says which compressed variants
- * exist (or are still being built).
+ * a q outside 0..1 makes the entry invalid. Brotli wins ties as the
+ * smaller body. Returns 'br' | 'gzip' | 'identity', or null when the
+ * client refuses everything available. `available` says which
+ * compressed variants may be selected: one not built yet counts as
+ * available, one known not to beat identity does not.
  */
 function pickEncoding(header, available) {
   if (typeof header !== 'string' || header.trim() === '') return 'identity';
@@ -156,43 +188,57 @@ function pickEncoding(header, available) {
   return candidates[0][0];
 }
 
-async function sendVariant(req, res, variants, contentType) {
-  try {
-    await sendVariantInner(req, res, variants, contentType);
-  } catch {
-    if (!res.headersSent) res.status(500).json({ error: 'internal error' });
-    else res.destroy();
-  }
-}
+async function sendEntry(req, res, entry, version) {
+  if (entry.page) applyPageHeaders(res);
+  else applyAssetHeaders(res, { stylesheet: entry.stylesheet });
+  for (const [name, value] of entry.headers) res.setHeader(name, value);
 
-async function sendVariantInner(req, res, variants, contentType) {
-  // A compressed variant may still be building; a client that accepts
-  // one waits for it instead of silently getting identity.
-  if (variants.ready && typeof req.headers['accept-encoding'] === 'string') {
-    const wanted = pickEncoding(req.headers['accept-encoding'], { br: true, gzip: true });
-    if (wanted === 'br' || wanted === 'gzip') await variants.ready;
-  }
-  const encoding = pickEncoding(req.headers['accept-encoding'], variants);
+  const acceptEncoding = req.headers['accept-encoding'];
+  let encoding = pickEncoding(acceptEncoding, {
+    br: entry.compressible && entry.variants.br !== null,
+    gzip: entry.compressible && entry.variants.gzip !== null,
+  });
   if (encoding === null) {
-    res.status(406).json({ error: 'not acceptable' });
+    sendJsonError(req, res, 406, 'not acceptable');
     return;
   }
-  const variant = variants[encoding];
-  res.setHeader('Content-Type', contentType);
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('ETag', variant.etag);
-  if (variants.gzip || variants.br) res.setHeader('Vary', 'Accept-Encoding');
+
+  let body = entry.body;
+  if (encoding !== 'identity') {
+    // The first request to select a variant waits for that one
+    // compression rather than silently getting identity.
+    body = await buildVariant(entry, encoding);
+    if (body === null) {
+      // The variant does not beat identity, so it does not exist:
+      // fall back to identity if the client accepts it at all.
+      encoding = pickEncoding(acceptEncoding, { br: false, gzip: false });
+      if (encoding === null) {
+        sendJsonError(req, res, 406, 'not acceptable');
+        return;
+      }
+      body = entry.body;
+    }
+  }
+
+  const etag = etagFor(entry, encoding);
+  res.setHeader('Content-Type', entry.contentType);
+  const immutable = entry.versionable && version !== null
+    && (entry.versionHash === null || version === entry.versionHash);
+  res.setHeader('Cache-Control', immutable ? IMMUTABLE_CACHE_CONTROL : 'no-cache');
+  res.setHeader('ETag', etag);
+  if (entry.compressible) res.setHeader('Vary', 'Accept-Encoding');
   if (encoding !== 'identity') res.setHeader('Content-Encoding', encoding);
   const ifNoneMatch = req.headers['if-none-match'];
   if (typeof ifNoneMatch === 'string') {
     const tags = ifNoneMatch.split(',').map((t) => t.trim().replace(/^W\//, ''));
-    if (tags.includes('*') || tags.includes(variant.etag)) {
-      res.status(304).end();
+    if (tags.includes('*') || tags.includes(etag)) {
+      res.statusCode = 304;
+      res.end();
       return;
     }
   }
-  res.setHeader('Content-Length', variant.body.length);
-  res.end(req.method === 'HEAD' ? undefined : variant.body);
+  res.setHeader('Content-Length', body.length);
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
 
 function listFiles(dir, base = dir) {
@@ -213,12 +259,13 @@ function listFiles(dir, base = dir) {
 }
 
 /*
- * The Scramjet wasm, decoded and validated at start-up. Returns null
- * when there is no base64 source (a fixture tree); a source that exists
- * but does not decode to a wasm module throws.
+ * A wasm module stored base64-encoded under public/scramjet/, decoded
+ * and validated at start-up. Returns null when there is no base64
+ * source (a fixture tree); a source that exists but does not decode to
+ * a wasm module throws.
  */
-function loadWasm(publicDir) {
-  const source = path.join(publicDir, 'scramjet', 'scramjet.wasm.b64');
+function loadWasm(publicDir, name) {
+  const source = path.join(publicDir, 'scramjet', `${name}.wasm.b64`);
   let text;
   try {
     text = fs.readFileSync(source, 'utf8');
@@ -226,70 +273,110 @@ function loadWasm(publicDir) {
     return null;
   }
   if (!/^[A-Za-z0-9+/=\s]+$/.test(text)) {
-    throw new Error('scramjet/scramjet.wasm.b64 is not valid base64');
+    throw new Error(`scramjet/${name}.wasm.b64 is not valid base64`);
   }
   const body = Buffer.from(text, 'base64');
   if (body.length < 4 || body[0] !== 0x00 || body[1] !== 0x61 || body[2] !== 0x73 || body[3] !== 0x6d) {
-    throw new Error('scramjet/scramjet.wasm.b64 does not decode to a WebAssembly module');
+    throw new Error(`scramjet/${name}.wasm.b64 does not decode to a WebAssembly module`);
   }
   return body;
 }
 
+/*
+ * Splits a request target into the exact path to route on and the value
+ * of its `v` version parameter (null when there is none; a bare `v`
+ * counts as the empty value). The path is matched raw, never
+ * percent-decoded: file names are literal paths, so an encoded spelling
+ * of one is a different path and a 404. Absolute-form targets
+ * (http://host/path, as a proxy would send) route on their path part.
+ */
+function parseTarget(url) {
+  let target = typeof url === 'string' ? url : '';
+  if (target.startsWith('http://') || target.startsWith('https://')) {
+    try {
+      const parsed = new URL(target);
+      target = parsed.pathname + parsed.search;
+    } catch {
+      return { pathname: target, version: null };
+    }
+  }
+  const queryAt = target.indexOf('?');
+  if (queryAt === -1) return { pathname: target, version: null };
+  const query = target.slice(queryAt + 1);
+  const match = /(?:^|&)v(?:=([^&]*))?(?:&|$)/.exec(query);
+  return {
+    pathname: target.slice(0, queryAt),
+    version: match ? (match[1] ?? '') : null,
+  };
+}
+
 /**
+ * Builds the route table and returns the (req, res) handler for plain
+ * HTTP requests.
+ *
  * @param {{ publicDir: string, pages: { pages: Map, routes: Map } }} deps
  *   `pages` is the result of buildShellPages().
  */
-export function createApp({ publicDir, pages }) {
-  const app = express();
-  app.disable('x-powered-by');
-  app.enable('case sensitive routing');
-  app.enable('strict routing');
-  app.use(securityHeaders);
-  const { variantsFor } = createVariantCache();
+export function createRequestHandler({ publicDir, pages }) {
+  const routes = new Map();
 
+  const pageEntries = new Map(); // rel -> entry, shared by its routes
   for (const [urlPath, rel] of pages.routes) {
-    const page = pages.pages.get(rel);
-    const variants = variantsFor(Buffer.from(page.html, 'utf8'), true);
-    app.get(urlPath, (req, res) => {
-      res.setHeader('Content-Security-Policy', page.csp);
-      // The header twin of frame-ancestors, for browsers that honour
-      // only X-Frame-Options.
-      res.setHeader('X-Frame-Options', page.framed ? 'SAMEORIGIN' : 'DENY');
-      sendVariant(req, res, variants, 'text/html; charset=utf-8');
-    });
+    let entry = pageEntries.get(rel);
+    if (!entry) {
+      const page = pages.pages.get(rel);
+      entry = createEntry(Buffer.from(page.html, 'utf8'), 'text/html; charset=utf-8', {
+        compressible: true,
+        page: true,
+        headers: [
+          ['Content-Security-Policy', page.csp],
+          // The header twin of frame-ancestors, for browsers that
+          // honour only X-Frame-Options.
+          ['X-Frame-Options', page.framed ? 'SAMEORIGIN' : 'DENY'],
+        ],
+      });
+      pageEntries.set(rel, entry);
+    }
+    routes.set(urlPath, entry);
   }
 
-  const wasm = loadWasm(publicDir);
-  if (wasm) {
-    const variants = variantsFor(wasm, true);
-    app.get('/scramjet/scramjet.wasm', (req, res) => {
-      sendVariant(req, res, variants, 'application/wasm');
-    });
+  for (const name of ['scramjet', 'libcurl']) {
+    const wasm = loadWasm(publicDir, name);
+    if (wasm) {
+      routes.set(`/scramjet/${name}.wasm`, createEntry(wasm, 'application/wasm', {
+        compressible: true,
+        versionable: true,
+      }));
+    }
   }
 
+  let swBody = null;
   for (const dir of STATIC_DIRS) {
     for (const rel of listFiles(path.join(publicDir, dir))) {
       if (rel.endsWith('.b64')) continue; // sources, not served files
       const body = fs.readFileSync(path.join(publicDir, dir, rel));
+      if (dir === 'scramjet' && rel === 'sw.js') swBody = body;
       const ext = path.extname(rel).toLowerCase();
-      const variants = variantsFor(body, COMPRESSIBLE.has(ext));
-      const contentType = CONTENT_TYPES[ext] || 'application/octet-stream';
-      // File names are literal paths, not Express patterns.
-      const route = `/${dir}/${rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`;
-      app.get(route, (req, res) => {
-        if (ext === '.svg') {
-          // An SVG is a document that can carry script; served from this
-          // origin it must not run any when navigated to directly.
-          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-        }
-        if (ext === '.css') {
-          // The sandboxed interface document has an opaque origin; its
-          // stylesheet fetch is cross-origin by construction (see
-          // security-headers.js).
-          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-        }
-        sendVariant(req, res, variants, contentType);
-      });
+      const headers = [];
+      if (ext === '.svg') {
+        // An SVG is a document that can carry script; served from this
+        // origin it must not run any when navigated to directly.
+        headers.push(['Content-Security-Policy', "default-src 'none'; sandbox"]);
+      }
+      routes.set(`/${dir}/${rel}`, createEntry(body, CONTENT_TYPES[ext] || 'application/octet-stream', {
+        compressible: COMPRESSIBLE.has(ext),
+        versionable: true,
+        // Bundles are referenced by content hash; only that hash may
+        // pin the body in a cache for a year (see the header comment).
+        versionHash: dir === 'assets' && rel.startsWith('dist/')
+          ? crypto.createHash('sha256').update(body).digest('hex').slice(0, 12)
+          : null,
+        // The sandboxed interface document has an opaque origin; its
+        // stylesheet fetch is cross-origin by construction (see
+        // security-headers.js).
+        stylesheet: ext === '.css',
+        headers,
+      }));
     }
   }
 
@@ -297,17 +384,29 @@ export function createApp({ publicDir, pages }) {
    * The service worker script at the root path, with the header that
    * allows its root scope. It is one of the preloaded static files;
    * when it does not exist the route simply is not registered (404).
+   * It is never immutable: the registration URL is stable, so an update
+   * check must always be able to see a new script.
    */
-  const swPath = path.join(publicDir, 'scramjet', 'sw.js');
-  if (fs.existsSync(swPath)) {
-    const variants = variantsFor(fs.readFileSync(swPath), true);
-    app.get('/sw.js', (req, res) => {
-      res.setHeader('Service-Worker-Allowed', '/');
-      sendVariant(req, res, variants, 'text/javascript; charset=utf-8');
-    });
+  if (swBody !== null) {
+    routes.set('/sw.js', createEntry(swBody, 'text/javascript; charset=utf-8', {
+      compressible: true,
+      headers: [['Service-Worker-Allowed', '/']],
+    }));
   }
 
-  app.use(notFound);
-  app.use(expressErrorHandler);
-  return app;
+  return function handleRequest(req, res) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      notFound(req, res);
+      return;
+    }
+    const { pathname, version } = parseTarget(req.url);
+    const entry = routes.get(pathname);
+    if (!entry) {
+      notFound(req, res);
+      return;
+    }
+    sendEntry(req, res, entry, version).catch(() => {
+      sendJsonError(req, res, 500, 'internal error');
+    });
+  };
 }

@@ -13,19 +13,20 @@
     "test": "node test/run-all.mjs",
     "lint": "eslint .",
     "test:unit": "node --test 'test/specs/server/*.spec.mjs' 'test/specs/static/*.spec.mjs' 'test/specs/unit/*.spec.mjs' test/specs/tab-history.spec.mjs",
+    "build": "node scripts/build-assets.mjs",
     "verify:vendor": "node scripts/verify-vendor.mjs",
     "check": "npm run lint && npm run test:unit",
     "audit": "npm audit --omit=dev --audit-level=high"
   },
   "license": "AGPL-3.0-only",
   "dependencies": {
-    "express": "^4.22.3",
     "ipaddr.js": "^2.5.0",
     "ws": "^8.23.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.13.0",
     "@eslint/js": "^9.0.0",
+    "esbuild": "0.28.2",
     "eslint": "^9.0.0",
     "globals": "^15.0.0",
     "pixelmatch": "^5.3.0",

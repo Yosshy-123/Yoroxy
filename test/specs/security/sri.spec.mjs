@@ -73,7 +73,7 @@ describe('security: script integrity', () => {
       page.on('console', (m) => messages.push(m.text()));
 
       // Any change to the bytes must be refused; here, extra text at the end.
-      await page.route('**/assets/js/container/tab-history.js', async (route) => {
+      await page.route('**/assets/dist/container.js*', async (route) => {
         const response = await route.fetch();
         await route.fulfill({ response, body: (await response.text()) + '\n' + 'window.__tampered = 1;' });
       });

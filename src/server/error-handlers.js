@@ -4,34 +4,33 @@
  * by network-errors.js, answered quietly where a response is still possible,
  * and never logged. Anything else is a bug and is logged.
  */
-import { isIgnorableNetworkError, statusForIgnorableError } from './network-errors.js';
+import { isIgnorableNetworkError } from './network-errors.js';
 import { warnLimited, errorLimited } from './log-limit.js';
-import { securityHeaderLines } from './security-headers.js';
+import { applyAssetHeaders, securityHeaderLines } from './security-headers.js';
 
-/** Express: 404 for anything no route handled. */
-export function notFound(_req, res) {
-  if (res.headersSent) {
-    res.destroy();
-    return;
-  }
-  res.status(404).json({ error: 'not found' });
-}
-
-/** Express error handler (the 4-argument signature is what marks it as one). */
-export function expressErrorHandler(err, _req, res, _next) {
+/**
+ * A JSON error body: `{ "error": "..." }` with the subresource security
+ * headers (see security-headers.js). A HEAD request gets the headers,
+ * including the Content-Length the body would have had, and no body.
+ */
+export function sendJsonError(req, res, status, error) {
   if (res.headersSent) {
     // A partial response cannot be replaced by an error body; cutting the
     // connection is the only honest signal left.
-    if (!isIgnorableNetworkError(err)) errorLimited('express', 'Express error:', err);
     res.destroy();
     return;
   }
-  if (isIgnorableNetworkError(err)) {
-    const status = statusForIgnorableError(err);
-    return res.status(status).json({ error: status === 504 ? 'timeout' : 'client closed request' });
-  }
-  errorLimited('express', 'Express error:', err);
-  res.status(500).json({ error: 'internal error' });
+  const body = JSON.stringify({ error });
+  applyAssetHeaders(res);
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Content-Length', Buffer.byteLength(body));
+  res.end(req?.method === 'HEAD' ? undefined : body);
+}
+
+/** 404 for anything no route handled. */
+export function notFound(req, res) {
+  sendJsonError(req, res, 404, 'not found');
 }
 
 /** Per-request stream errors (a request/response whose peer went away). */
@@ -52,14 +51,7 @@ export function handleRoutingError(err, res) {
   }
 
   errorLimited('routing', 'Request routing error:', err);
-
-  if (!res.headersSent) {
-    res.statusCode = 500;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ error: 'internal error' }));
-  } else {
-    res.destroy();
-  }
+  sendJsonError(null, res, 500, 'internal error');
 }
 
 /** Last-resort handler for an error thrown while routing an upgrade. */

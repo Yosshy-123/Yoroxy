@@ -23,6 +23,9 @@
     PROXY_PREFIX: '/sj/',
     WISP_PATH: '/wisp/',
     SW_READY_TIMEOUT_MS: 5000,
+    /* controller prewarm: idle time after this delay, forced by the timeout */
+    CONTROLLER_PREWARM_DELAY_MS: 1000,
+    CONTROLLER_PREWARM_IDLE_TIMEOUT_MS: 5000,
 
     /* pop-up blocking when navigator.userActivation is unavailable */
     POPUP_RATE_LIMIT: 3,

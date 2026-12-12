@@ -261,6 +261,34 @@
 
   tabs.ensureSW().catch(function () { /* surfaced as an error page on first navigation */ });
 
+  /*
+   * Build the controller (host document, transport, wasm) in idle time
+   * shortly after the shell appears, so the first web navigation does
+   * not pay the whole start-up. The delay keeps it off the shell's own
+   * start-up path; a hidden shell waits until it is shown. Failure is
+   * silent here: the first navigation retries and surfaces the error.
+   */
+  (function prewarmController() {
+    var warm = function () {
+      if (document.hidden) {
+        document.addEventListener('visibilitychange', function onVisible() {
+          if (document.hidden) return;
+          document.removeEventListener('visibilitychange', onVisible);
+          prewarmController();
+        });
+        return;
+      }
+      scramjet.ensure().catch(function () { /* surfaced on first navigation */ });
+    };
+    setTimeout(function () {
+      if (typeof global.requestIdleCallback === 'function') {
+        global.requestIdleCallback(warm, { timeout: C.CONTROLLER_PREWARM_IDLE_TIMEOUT_MS });
+      } else {
+        setTimeout(warm, 0);
+      }
+    }, C.CONTROLLER_PREWARM_DELAY_MS);
+  })();
+
   /* The first tab is created once the interface has said where the pages go,
    * so that it loads at its real size. */
   /* A standalone internal page hands its destination over as ?goto=<url>

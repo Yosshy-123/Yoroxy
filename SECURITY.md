@@ -40,12 +40,14 @@ Validation:
 
 Every HTML page the server serves carries a CSP (both as an HTTP header and a `<meta>`; `frame-ancestors` is header-only).
 
-- `script-src` lists only the hashes of that page's scripts. `'self'` is not allowed. External scripts carry SRI, and the UI page inlines its scripts into the HTML and allows them by hash.
+- `script-src` lists only the hashes of that page's scripts. `'self'` is not allowed. External scripts carry SRI, and the UI page inlines its script bundle into the HTML and allows it by hash.
 - `'wasm-unsafe-eval'` and `connect-src 'self' data:` are granted to the controller-host page only. `worker-src 'self'` goes only to pages that register the service worker; everywhere else it is `'none'`. `frame-src 'self'` goes only to the launcher and the container.
 - The UI page has `default-src 'none'` and no network, frames, or forms.
 - `frame-ancestors` is `'self'` for the UI and internal pages and `'none'` for the launcher and container (clickjacking protection for the shell). `X-Frame-Options` is sent alongside.
-- Pages and static files are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a minimized `Permissions-Policy` (camera, microphone, geolocation, payment, and the like are denied). No CORS headers are sent.
-- Static serving is an allow-list of exactly two directories, `/assets` and `/scramjet`. Dotfiles and the base64-encoded wasm source (`.b64`) are not served. HTML cannot live in the static directories; putting it there fails startup.
+- HTML pages are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin-allow-popups`, `Cross-Origin-Resource-Policy: same-origin`, and a minimized `Permissions-Policy` (camera, microphone, geolocation, payment, and the like are denied). Static assets and error responses carry `nosniff` and CORP only (stylesheets are `cross-origin`, because the sandboxed UI document fetches them from an opaque origin); the document-only headers are not repeated on subresource responses. No CORS headers are sent.
+- Static serving is an allow-list of exactly two directories, `/assets` and `/scramjet`. Dotfiles and the base64-encoded wasm sources (`.b64`) are not served. HTML cannot live in the static directories; putting it there fails startup.
+- Each page loads one minified script bundle (and, where it has styles, one stylesheet bundle) from `/assets/dist/`, referenced by content hash (`?v=` plus the first 12 hex digits of the bundle's SHA-256). A bundle is served `Cache-Control: public, max-age=31536000, immutable` only when the `v` value matches the body's hash; any other `v` gets `no-cache`, so a URL cannot pin a body it does not name. Other versioned assets are immutable under any `v`; everything else is `no-cache` with ETag revalidation.
+- The wasm modules are stored base64-encoded (`public/scramjet/scramjet.wasm.b64` and `libcurl.wasm.b64`), decoded and validated at startup, and served as `/scramjet/scramjet.wasm` and `/scramjet/libcurl.wasm` with `application/wasm`. A corrupt source fails startup.
 
 ## Wisp gateway
 
