@@ -65,7 +65,8 @@
           customEngines: clean.search.customEngines.map(function (e) {
             return { id: e.id, name: e.name, template: e.template };
           })
-        }
+        },
+        permissions: clean.permissions
       });
       text = JSON.stringify(clean);
     }
@@ -101,12 +102,74 @@
     return save(Schema.defaults());
   }
 
+  /* ------------------------------------------------- permanent permissions */
+
+  function getPermissions() {
+    return load().permissions.map(function (g) {
+      return { origin: g.origin, feature: g.feature };
+    });
+  }
+
+  function hasPermission(origin, feature) {
+    if (!Schema.isPermissionOrigin(origin) || !Schema.isPermissionFeature(feature)) return false;
+    return load().permissions.some(function (g) {
+      return g.origin === origin && g.feature === feature;
+    });
+  }
+
+  /*
+   * Remember an "Always allow" for one origin and the features it covered.
+   * All or nothing: when the stored grants are at their cap and the new
+   * ones do not fit, nothing is written and false is returned, so the
+   * caller can treat the answer as allow-once. Invalid input likewise.
+   */
+  function grantPermissions(origin, features) {
+    if (!Schema.isPermissionOrigin(origin) || !Array.isArray(features) || !features.length) {
+      return false;
+    }
+    var wanted = [];
+    for (var i = 0; i < features.length; i++) {
+      if (!Schema.isPermissionFeature(features[i])) return false;
+      if (wanted.indexOf(features[i]) === -1) wanted.push(features[i]);
+    }
+    var s = load();
+    var missing = wanted.filter(function (feature) {
+      return !s.permissions.some(function (g) {
+        return g.origin === origin && g.feature === feature;
+      });
+    });
+    if (!missing.length) return true;
+    if (s.permissions.length + missing.length > Schema.MAX_PERMISSIONS) return false;
+    missing.forEach(function (feature) {
+      s.permissions.push({ origin: origin, feature: feature });
+    });
+    save(s);
+    return true;
+  }
+
+  function revokePermission(origin, feature) {
+    var s = load();
+    var before = s.permissions.length;
+    s.permissions = s.permissions.filter(function (g) {
+      return !(g.origin === origin && g.feature === feature);
+    });
+    if (s.permissions.length === before) return false;
+    save(s);
+    return true;
+  }
+
+  function clearPermissions() {
+    var s = load();
+    if (!s.permissions.length) return false;
+    s.permissions = [];
+    save(s);
+    return true;
+  }
+
   var engines = Y.settingsEngines.create({ load: load, save: save });
 
   Y.settings = {
-    defaults: Schema.defaults,
     load: load,
-    save: save,
     isPersistent: Persistence.isPersistent,
     templateWarning: Schema.templateWarning,
     getEngines: engines.getEngines,
@@ -118,6 +181,11 @@
     setDefaultEngine: engines.setDefaultEngine,
     setTabLayout: setTabLayout,
     reset: reset,
+    getPermissions: getPermissions,
+    hasPermission: hasPermission,
+    grantPermissions: grantPermissions,
+    revokePermission: revokePermission,
+    clearPermissions: clearPermissions,
     onChange: onChange
   };
 })(window);

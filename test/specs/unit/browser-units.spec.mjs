@@ -128,7 +128,7 @@ describe('browser units', () => {
 
   it('R-UNIT-04: toast actions run once, only the latest eight are kept, dismissed ones are dropped', () => {
     covers('R-UNIT-04', ['BROWSER-UNITS']);
-    const Y = load('common/text.js', 'container/toast-registry.js');
+    const Y = load('common/config.js', 'common/text.js', 'container/toast-registry.js');
     const sent = [];
     const toasts = Y.toastRegistry.create((m) => sent.push(plain(m)));
     const ran = [];

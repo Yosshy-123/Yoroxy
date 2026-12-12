@@ -1,7 +1,9 @@
 /*
  * Error page (yoroxy://error): explains why an address could not be opened
- * and offers a new tab or a reload. The parameters come from the address
- * bar, so they are only ever written with textContent.
+ * and offers a new tab, plus a reload when reloading can retry something
+ * (the proxy failing to start, with the address that failed). The
+ * parameters come from the address bar, so they are only ever written with
+ * textContent, and the ones shown are length-capped first.
  *
  * Inside the shell the buttons ask the shell (common/shell-client.js) and
  * never fall back to navigating this frame, which would replace the tab's
@@ -16,8 +18,18 @@
 
   var params = new URLSearchParams(location.search);
   var type = params.get('type');
-  var name = params.get('name') || '';
-  var scheme = params.get('scheme') || '';
+  /* Shown in the detail line, so bounded like the shell bounds them: a name
+   * is at most 512 characters and a scheme has a scheme's shape. Anything
+   * else is not echoed back at length. */
+  var rawName = params.get('name') || '';
+  var name = rawName.slice(0, 512);
+  if (name.length < rawName.length &&
+      name.charCodeAt(name.length - 1) >= 0xd800 &&
+      name.charCodeAt(name.length - 1) <= 0xdbff) {
+    name = name.slice(0, -1); // never leave half of a surrogate pair
+  }
+  var rawScheme = (params.get('scheme') || '').toLowerCase();
+  var scheme = /^[a-z][a-z0-9+.-]{0,63}$/.test(rawScheme) ? rawScheme : '';
 
   var pages = {
     'not-found': {
@@ -26,7 +38,8 @@
     },
     'unsupported-scheme': {
       heading: "This address can't be opened",
-      detail: 'The "' + scheme + ':" scheme isn\'t supported.'
+      detail: scheme ? 'The "' + scheme + ':" scheme isn\'t supported.'
+        : 'That kind of address isn\'t supported.'
     },
     'credentials': {
       heading: "This address can't be opened",
@@ -63,22 +76,33 @@
     }
     location.href = '/internal/newtab.html';
   });
-  document.getElementById('reload').addEventListener('click', function () {
-    /* sw-failed: start the worker again and retry the address that failed */
-    var retry = params.get('url');
-    if (type === 'sw-failed' && retry && /^https?:\/\//i.test(retry)) {
-      if (retry.length > Y.shellClient.maxSubmitLength) {
-        showActionError('That address is too long to open.');
-        return;
-      }
-      if (Y.shellClient.submit(retry)) return;
-      if (Y.shellClient.inShell()) {
-        showActionError('That address could not be opened from here. Open a new tab and enter it there.');
-        return;
-      }
-      location.href = '/container.html?goto=' + encodeURIComponent(retry);
+  /*
+   * Reload only exists when it can retry the address that failed. For the
+   * other errors there is nothing to retry - the address itself was
+   * refused - and reloading this page would only show the same error, so
+   * the button is hidden and New tab is the way out.
+   */
+  var retry = (params.get('url') || '').trim();
+  var reloadBtn = document.getElementById('reload');
+  var canRetry = type === 'sw-failed' && /^https?:\/\//i.test(retry);
+  if (!canRetry) {
+    reloadBtn.hidden = true;
+    if (type === 'sw-failed') {
+      document.getElementById('detail').textContent =
+        'The service worker failed to start. Open a new tab and try again.';
+    }
+  }
+  reloadBtn.addEventListener('click', function () {
+    if (!canRetry) return;
+    if (retry.length > Y.shellClient.maxSubmitLength) {
+      showActionError('That address is too long to open.');
       return;
     }
-    location.reload();
+    if (Y.shellClient.submit(retry)) return;
+    if (Y.shellClient.inShell()) {
+      showActionError('That address could not be opened from here. Open a new tab and enter it there.');
+      return;
+    }
+    location.href = '/container.html#goto=' + encodeURIComponent(retry);
   });
 })(window);

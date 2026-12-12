@@ -151,8 +151,9 @@
       invalidate(tab);
       /* An oversized data: URL is not kept as the source: it would pin the
        * whole string on the tab. The retry re-checks its length instead. */
-      tab.faviconSource = iconUrl.length <= C.MAX_FAVICON_BYTES ? iconUrl : null;
-      setFavicon(tab, iconUrl.length <= C.MAX_FAVICON_BYTES ? iconUrl : null, onChange);
+      var fits = iconUrl.length <= C.MAX_FAVICON_BYTES;
+      tab.faviconSource = fits ? iconUrl : null;
+      setFavicon(tab, fits ? iconUrl : null, onChange);
       return;
     }
     if (!/^https?:/i.test(iconUrl) || iconUrl.length > C.MAX_BRIDGE_URL ||
@@ -186,11 +187,17 @@
        * still keeps a stale response from landing. */
       try { fetched = win.fetch(iconUrl); } catch (err2) { fetched = Promise.reject(err2); }
     }
+    /* Set when the timeout below fires. Aborting does not stop every stage
+     * (a fetch that refused the signal, the body read, the data: URL
+     * conversion), so the outcome handlers check this as well as the token:
+     * a result that arrives after the timeout must not land over the
+     * failure the timeout already reported. */
+    var expired = false;
     var operation = Promise.resolve(fetched).then(function (res) {
       if (!res.ok) throw new Error('favicon ' + res.status);
       return readLimited(res);
     }).then(function (blob) {
-      if (tab.closed || token !== tab.faviconToken) return;
+      if (expired || tab.closed || token !== tab.faviconToken) return;
       if (tab.faviconAbort === controller) tab.faviconAbort = null;
       if (!blob) { setFavicon(tab, null, onChange); return; }
       var type = (blob.type || '').toLowerCase();
@@ -199,7 +206,7 @@
       /* a missing or generic type is declared as an image; the browser recognises the format itself */
       var image = type.indexOf('image/') === 0 ? blob : new Blob([blob], { type: 'image/x-icon' });
       return toDataUrl(image).then(function (url) {
-        if (tab.closed || token !== tab.faviconToken) return;
+        if (expired || tab.closed || token !== tab.faviconToken) return;
         setFavicon(tab, url, onChange);
       });
     });
@@ -211,6 +218,7 @@
     var timeoutTimer = null;
     var timedOut = new Promise(function (resolve, reject) {
       timeoutTimer = setTimeout(function () {
+        expired = true;
         if (controller) {
           try { controller.abort(); } catch (err) { /* ignore */ }
         }

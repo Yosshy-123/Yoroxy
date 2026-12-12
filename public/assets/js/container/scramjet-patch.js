@@ -9,6 +9,10 @@
  *     middle clicks open shell tabs instead of real browser windows;
  *   - window.open / window.close / history.back|forward|go of a tab's top
  *     document go through the shell bridge (__yoroxyShell);
+ *   - powerful-feature requests (camera, microphone, location, clipboard
+ *     read, payment, notifications, devices, credentials, ...) ask the
+ *     shell through the bridge on every call and only reach the native
+ *     API when the shell allows that request;
  *   - Reflect / Object descriptor routes to top / parent / frameElement
  *     answer with the page itself (or null), never the shell.
  *
@@ -67,6 +71,11 @@
       ? function (w, hash) { return callHost(boot.setHash, null, [w, hash]); }
       : null;
     var nativeSetTimeout = o.setTimeout;
+    /* Captured before page scripts run: a page replacing an element's
+     * own addEventListener must not be able to drop the listeners the
+     * link handling registers on that element. */
+    var nativeAddEventListener = o.EventTarget.prototype.addEventListener;
+    var nativeRemoveEventListener = o.EventTarget.prototype.removeEventListener;
     var getAttr = o.Element.prototype.getAttribute;
     var setAttr = o.Element.prototype.setAttribute;
     var removeAttr = o.Element.prototype.removeAttribute;
@@ -211,14 +220,39 @@
       }
     }
 
-    // Navigate a frame of this tab to a real URL. The proxied path is built
-    // directly so the navigation stays inside this tab's frame prefix
-    // whichever frame it targets.
-    function navigateWindow(w, url) {
+    /* The origin of a real URL, or null when it does not parse. */
+    function originOf(url) {
+      try { return new URL(url).origin; } catch (err) { return null; }
+    }
+
+    /* Two parsed real URLs naming the same document, fragment aside. */
+    function sameDocument(a, b) {
+      return !!a && !!b && a.origin === b.origin &&
+        a.pathname === b.pathname && a.search === b.search;
+    }
+
+    /* The proxied path for a real URL under this tab's frame prefix:
+     * encodeURIComponent of the whole URL without its fragment, the
+     * fragment literal. Building it directly keeps a navigation inside
+     * this tab's frame prefix whichever frame it targets. */
+    function proxiedTarget(url, prefix) {
       var u = new URL(url);
       var hash = u.hash;
       u.hash = '';
-      var target = framePrefix + encodeURIComponent(u.href) + hash;
+      return (prefix || framePrefix) + encodeURIComponent(u.href) + hash;
+    }
+
+    /* The real URL inside a proxied location href, or null when the
+     * href is not under this tab's frame prefix. */
+    function decodeProxied(href) {
+      var u = new URL(href);
+      if (!framePrefix || u.pathname.indexOf(framePrefix) !== 0) return null;
+      return new URL(decodeURIComponent(u.pathname.slice(framePrefix.length)) + u.hash);
+    }
+
+    // Navigate a frame of this tab to a real URL.
+    function navigateWindow(w, url) {
+      var target = proxiedTarget(url);
       // The hooked location.assign would rewrite the proxied path again;
       // assign it on the real location instead.
       try {
@@ -412,12 +446,7 @@
     // The real URL of this document, decoded from the proxied location.
     function currentRealUrl() {
       try {
-        var href = getLocation(o).href;
-        var u = new URL(href);
-        if (framePrefix && u.pathname.indexOf(framePrefix) === 0) {
-          return new URL(decodeURIComponent(u.pathname.slice(framePrefix.length)) + u.hash);
-        }
-        return new URL(o.document.baseURI);
+        return decodeProxied(getLocation(o).href) || new URL(o.document.baseURI);
       } catch (err) {
         return null;
       }
@@ -449,13 +478,54 @@
       });
     }
 
-    function planLink(ev, isAux, path) {
+    /* Plans whose dispatch is still in flight, by holder element. While
+     * a plan is in flight the holder's href and target are neutralized,
+     * so a synchronous re-click of the same link from a handler, and a
+     * settle re-plan while a later click's neutralization is still up,
+     * read the values captured before neutralizing (the override)
+     * instead of the neutral ones. A href or target the page changed
+     * in the meantime no longer matches the neutral value and is read
+     * as the page left it. */
+    var NEUTRAL_HREF = 'javascript:void(0)';
+    var activeLinkPlans = new WeakMap();
+    function trackLinkPlan(plan) {
+      var list = activeLinkPlans.get(plan.holder);
+      if (!list) {
+        list = [];
+        activeLinkPlans.set(plan.holder, list);
+      }
+      list.push(plan);
+    }
+    function untrackLinkPlan(plan) {
+      var list = activeLinkPlans.get(plan.holder);
+      if (!list) return;
+      var i = list.indexOf(plan);
+      if (i !== -1) list.splice(i, 1);
+      if (!list.length) activeLinkPlans.delete(plan.holder);
+    }
+    function neutralOverride(holder) {
+      var list = activeLinkPlans.get(holder);
+      if (!list || !list.length) return null;
+      if (getAttr.call(holder, 'href') !== NEUTRAL_HREF) return null;
+      var captured = list[list.length - 1].captured;
+      return {
+        holder: holder,
+        href: captured.href,
+        target: getAttr.call(holder, 'target') === '_self'
+          ? captured.target
+          : elementTarget(holder, 'target')
+      };
+    }
+
+    function planLink(ev, isAux, path, override) {
       /* Only the middle button is a link activation; right click and the
        * back / forward buttons must not produce a plan. */
       if (isAux && ev.button !== 1) return null;
       var link = findLink(path || ev.composedPath());
       if (!link) return null;
-      var rawHref = linkHref(link) || '';
+      var overridden = override && override.holder === link;
+      var rawHref = overridden ? override.href : (linkHref(link) || '');
+      var linkTarget = overridden ? override.target : elementTarget(link, 'target');
       /* data: / blob: / about: documents are not proxied pages; letting
        * the native click run would put an unpatched document in the tab. */
       if (BLOCKED_HREF.test(rawHref)) {
@@ -472,7 +542,7 @@
       if (hasAttr.call(link, 'download') && !modifierMode(ev, isAux)) {
         var cur0 = currentRealUrl();
         try {
-          if (cur0 && new URL(url).origin === cur0.origin) return null;
+          if (cur0 && originOf(url) === cur0.origin) return null;
         } catch (err) { /* ignore */ }
       }
       var flags = relFlags(link);
@@ -481,10 +551,9 @@
       try {
         var cur = currentRealUrl();
         var next = new URL(url);
-        if (cur && next.hash && cur.origin === next.origin &&
-            cur.pathname === next.pathname && cur.search === next.search &&
+        if (cur && next.hash && sameDocument(cur, next) &&
             !modifierMode(ev, isAux)) {
-          var t0 = parseTarget(elementTarget(link, 'target'));
+          var t0 = parseTarget(linkTarget);
           if (t0.kind === 'self') {
             return { holder: link, attr: 'target', mode: 'fragment', hash: next.hash, url: url, source: ev.isTrusted ? 'link' : 'script' };
           }
@@ -503,7 +572,7 @@
           source: ev.isTrusted ? 'link' : 'script'
         };
       }
-      var t = parseTarget(elementTarget(link, 'target'));
+      var t = parseTarget(linkTarget);
       if (t.kind === 'self') return null;
       return {
         holder: link,
@@ -517,32 +586,42 @@
       };
     }
 
-    /* The capture plan only neutralizes the target so the browser cannot
-     * open a real window; the decision is re-planned at bubble time from
-     * the element as the page's handlers left it. If a handler stops
-     * propagation the bubble listener never runs, so a timer settles the
-     * plan the same way (the default action would otherwise navigate
-     * this frame under the neutralized target). */
+    /* The capture plan only neutralizes the href and target so the
+     * browser cannot open a real window or leave the proxy; the
+     * decision is re-planned when the settle timer runs, after the
+     * whole dispatch, from the element as the page's handlers left it.
+     * Settling on a timer rather than in the window bubble listener is
+     * what lets a page handler on the window itself still cancel the
+     * click with preventDefault: this patch's listeners were registered
+     * before the page's, so a bubble-phase settle would already have
+     * navigated before such a handler ran. The native default action
+     * is stopped by the cancel check on the link, or kept harmless by
+     * the neutralized attributes when propagation stops before it. */
     function settleLink(ev) {
       var plan = pending.get(ev);
       if (!plan) return;
       pending.delete(ev);
+      untrackLinkPlan(plan);
       /* The page cancelled the click: no tab, no navigation, exactly as
-       * a cancelled submit is respected. The capture phase already
-       * prevented the native default, so cancelling is all that remains. */
+       * a cancelled submit is respected. pagePrevented is a tracked
+       * preventDefault call; a defaultPrevented this patch did not set
+       * itself is a cancellation the wrapper could not see (an inline
+       * handler's `return false` before the cancel check ran). */
       if (plan.removeCancelCheck) plan.removeCancelCheck();
-      if (plan.pagePrevented) {
+      if (plan.pagePrevented || (ev.defaultPrevented && !plan.selfPrevented)) {
         plan.restore();
         return;
       }
-      /* Restore first so the re-plan reads the target as the page left
-       * it, not the neutralized _self. */
+      /* Restore first so the re-plan reads the href and target as the
+       * page left them, not the neutralized values. A later click of
+       * the same link may still be holding its own neutralization up;
+       * the override then supplies the captured values. */
       plan.restore();
       var fresh = null;
       try {
         /* The path captured with the plan: by the time the timer settles
          * an event whose propagation was stopped, composedPath() is empty. */
-        fresh = planLink(ev, ev.type === 'auxclick', plan.path);
+        fresh = planLink(ev, ev.type === 'auxclick', plan.path, neutralOverride(plan.holder));
       } catch (err) { /* ignore */ }
       if (!fresh) return; // the page changed the link into a plain one
       if (fresh.mode === 'self') {
@@ -570,7 +649,15 @@
       var plan;
       var path = ev.composedPath();
       try {
-        plan = planLink(ev, ev.type === 'auxclick', path);
+        var link = findLink(path);
+        var override = link ? neutralOverride(link) : null;
+        plan = planLink(ev, ev.type === 'auxclick', path, override);
+        if (plan) {
+          plan.captured = {
+            href: override ? override.href : (linkHref(plan.holder) || ''),
+            target: override ? override.target : elementTarget(plan.holder, 'target')
+          };
+        }
       } catch (err) {
         return;
       }
@@ -603,27 +690,44 @@
         cancelCheck = function (ev2) {
           if (ev2 !== ev) return;
           if (ev.defaultPrevented) plan.pagePrevented = true;
+          plan.selfPrevented = true;
           nativePreventDefault.call(ev);
         };
-        plan.holder.addEventListener(ev.type, cancelCheck);
+        /* The native registration, captured at install: an own
+         * addEventListener the page put on the holder must not be able
+         * to swallow the check. */
+        nativeAddEventListener.call(plan.holder, ev.type, cancelCheck);
         plan.removeCancelCheck = function () {
-          try { plan.holder.removeEventListener(ev.type, cancelCheck); } catch (err) { /* ignore */ }
+          try { nativeRemoveEventListener.call(plan.holder, ev.type, cancelCheck); } catch (err) { /* ignore */ }
         };
       } catch (err) {
         cancelCheck = null;
       }
-      if (!cancelCheck) nativePreventDefault.call(ev);
+      if (!cancelCheck) {
+        plan.selfPrevented = true;
+        nativePreventDefault.call(ev);
+      }
       var restoreTarget = neutralize(plan.holder, plan.attr);
-      var restoreHref = neutralize(plan.holder, 'href', 'javascript:void(0)');
+      var restoreHref = neutralize(plan.holder, 'href', NEUTRAL_HREF);
       plan.restore = function (force) { restoreHref(force); restoreTarget(force); };
       pending.set(ev, plan);
+      trackLinkPlan(plan);
       nativeSetTimeout.call(o, function () { settleLink(ev); }, 0);
     }
 
-    // Runs after the page's own handlers; settleLink respects a click
-    // the page cancelled (see the tracking wrapper in onLinkCapture).
+    /* The window bubble listener does not settle: the settle timer
+     * does, after the dispatch, so the page's own window handlers can
+     * still cancel the click. It only ends the neutralization early,
+     * so those handlers read the link's real href and target instead
+     * of the neutral values. Reaching the window means the event
+     * passed the link, so the cancel check has already stopped the
+     * native default action and restoring cannot revive it. Handlers
+     * between the link and the window still see the neutral values:
+     * the neutralization is what keeps the default action harmless
+     * when propagation stops before the cancel check. */
     function onLinkBubble(ev) {
-      settleLink(ev);
+      var plan = pending.get(ev);
+      if (plan) plan.restore();
     }
 
     /* ---- forms ---------------------------------------------------------- */
@@ -747,6 +851,25 @@
       var targetPrefix = null;
       var tempNameWindow = null;
       var tempNameOld = null;
+      /* A temporary name on the tab's top document is not the page
+       * renaming itself: the shell is told, in the same synchronous
+       * step as the set and the restore, so its name poller adopts
+       * both values without a registry rename. The temporary name is
+       * far below the 200-character window-name cap, and the restored
+       * name is the exact value that was there, capped or not. */
+      function noteTempName(win) {
+        if (win !== tabTop || !shell) return;
+        try { callShell('noteTempWindowName', [win]); } catch (err) { /* ignore */ }
+      }
+      function restoreTempName() {
+        if (!tempNameWindow) return;
+        try {
+          if (tempNameWindow.name === frameName) {
+            tempNameWindow.name = tempNameOld;
+            noteTempName(tempNameWindow);
+          }
+        } catch (err) { /* ignore */ }
+      }
       if (plan.mode === 'top' || plan.mode === 'parent') {
         var destWindow = plan.mode === 'top' ? tabTop : getParent(o);
         frameName = destWindow.name;
@@ -756,7 +879,10 @@
           tempNameWindow = destWindow;
           tempNameOld = destWindow.name || '';
           frameName = 'yoroxy-form-' + Math.random().toString(36).slice(2, 10);
-          try { destWindow.name = frameName; } catch (err) { frameName = null; }
+          try {
+            destWindow.name = frameName;
+            noteTempName(destWindow);
+          } catch (err) { frameName = null; }
         }
       } else if (plan.mode === 'named') {
         var found = findFrameByName(plan.name);
@@ -774,33 +900,26 @@
             userActivated: plan.source === 'script' ? claimActivation() : true
           }]);
         } catch (err) { /* ignore */ }
-        if (prep && prep.abort) {
-          /* The shell created a tab for this submission but could not
-           * give it a frame prefix, and closed it again: stop here
-           * rather than submit into the wrong browsing context. */
+        /* Every failure to prepare the target stops the submission:
+         * an explicit abort from the shell (which shows the notice),
+         * no answer at all, or a target without the receiving tab's
+         * frame prefix, whose POST would be owned by this tab's frame
+         * instead. None of them falls back to submitting in the
+         * current frame, which would navigate the opener away into a
+         * browsing context the form did not name. */
+        if (!prep || prep.abort || !prep.frameName || !prep.framePrefix) {
           if (ev) ev.preventDefault();
           plan.restore();
           return 'handled';
         }
-        if (prep && prep.frameName) {
-          /* Without the receiving tab's frame prefix the POST would be
-           * owned by this tab's frame instead: stop the submission rather
-           * than send it into the wrong browsing context. */
-          if (!prep.framePrefix) {
-            if (ev) ev.preventDefault();
-            plan.restore();
-            return 'handled';
-          }
-          frameName = prep.frameName;
-          targetPrefix = prep.framePrefix;
-        }
+        frameName = prep.frameName;
+        targetPrefix = prep.framePrefix;
       }
       if (!frameName) {
-        if (tempNameWindow) {
-          try { tempNameWindow.name = tempNameOld; } catch (err) { /* ignore */ }
-        }
-        if (o.console) o.console.warn('[Yoroxy] Could not open a new tab for a POST form; submitting in the current frame.');
-        return 'native';
+        restoreTempName();
+        if (ev) ev.preventDefault();
+        plan.restore();
+        return 'handled';
       }
       if (targetPrefix) {
         var rawAction = plan.submitter && hasAttr.call(plan.submitter, 'formaction')
@@ -808,10 +927,7 @@
           : plan.form.action;
         var action = toAbsolute(rawAction);
         if (action) {
-          var au = new URL(action);
-          var ahash = au.hash;
-          au.hash = '';
-          var proxiedAction = targetPrefix + encodeURIComponent(au.href) + ahash;
+          var proxiedAction = proxiedTarget(action, targetPrefix);
           // The hooked setAttribute would rewrite the proxied path again as
           // a path on the target origin; set it natively.
           var hadAction = hasAttr.call(plan.form, 'action');
@@ -842,11 +958,7 @@
       setAttr.call(plan.holder, plan.attr, frameName);
       nativeSetTimeout.call(o, function () {
         plan.restore(true);
-        if (tempNameWindow) {
-          try {
-            if (tempNameWindow.name === frameName) tempNameWindow.name = tempNameOld;
-          } catch (err) { /* ignore */ }
-        }
+        restoreTempName();
       }, 0);
       return 'native';
     }
@@ -958,10 +1070,8 @@
       try {
         var href = getLocation(w).href;
         if (href === 'about:blank') return href;
-        var u = new URL(href);
-        if (framePrefix && u.pathname.indexOf(framePrefix) === 0) {
-          return new URL(decodeURIComponent(u.pathname.slice(framePrefix.length)) + u.hash).href;
-        }
+        var decoded = decodeProxied(href);
+        if (decoded) return decoded.href;
       } catch (err) { /* ignore */ }
       return w === o ? o.document.baseURI : 'about:blank';
     }
@@ -974,7 +1084,7 @@
       if (isOpaque()) return false;
       try {
         var cur = currentRealUrl();
-        return !!cur && new URL(url).origin === cur.origin;
+        return !!cur && originOf(url) === cur.origin;
       } catch (err) {
         return false;
       }
@@ -1067,8 +1177,7 @@
         try {
           var cur = new URL(realUrlOf(w));
           var next = new URL(abs);
-          if (next.hash && cur.origin === next.origin &&
-              cur.pathname === next.pathname && cur.search === next.search) {
+          if (next.hash && sameDocument(cur, next)) {
             if (bootSetHash) bootSetHash(w, next.hash);
             return;
           }
@@ -1103,7 +1212,10 @@
         function () { try { return !!w.closed; } catch (err) { return true; } },
         {
           get: function () { try { return w.name || ''; } catch (err) { return ''; } },
-          set: function (value) { try { w.name = String(value); } catch (err) { /* ignore */ } }
+          /* The same 200-character cap the shell registry applies to
+           * a tab's window name, so a name set through a facade is
+           * never retained at a length the registry would truncate. */
+          set: function (value) { try { w.name = String(value).slice(0, 200); } catch (err) { /* ignore */ } }
         });
       Object.defineProperty(facade, 'top', {
         get: function () { return wrapWindow(tabTop); }
@@ -1143,10 +1255,10 @@
           try {
             want = target === '/'
               ? (currentRealUrl() && currentRealUrl().origin)
-              : new URL(target).origin;
+              : originOf(target);
           } catch (err) { /* ignore */ }
           var actual = null;
-          try { actual = real === 'about:blank' ? null : new URL(real).origin; } catch (err) { /* ignore */ }
+          actual = real === 'about:blank' ? null : originOf(real);
           if (!want || want !== actual) return;
           try { target = getLocation(o).origin; } catch (err) { return; }
         }
@@ -1214,7 +1326,7 @@
       defineFacade(facade, loc, assign,
         function () { return !!callHost(function () { return handle.closed; }, null, []); },
         { get: function () { return callHost(function () { return handle.name; }, null, []) || ''; },
-          set: function (value) { callHost(function () { handle.name = String(value); }, null, []); } });
+          set: function (value) { callHost(function () { handle.name = String(value).slice(0, 200); }, null, []); } });
       ['top', 'parent', 'frames'].forEach(function (key) {
         Object.defineProperty(facade, key, { get: function () { return facade; } });
       });
@@ -1483,6 +1595,690 @@
         });
       } catch (err) { /* ignore */ }
     })();
+
+    /* ---- powerful-feature permission requests --------------------------- */
+    /*
+     * Every request below asks the shell through the bridge, on every
+     * call: the shell owns the prompt, the joining of identical
+     * requests and any stored always-allow decision, and this patch
+     * caches no answer, so revoking a stored grant takes effect on the
+     * next call. The native API is called only after the shell allows
+     * that specific request; the browser's own prompt for the proxy
+     * origin may still follow. A denial is shaped as the API's own
+     * denial (NotAllowedError, a geolocation error with code 1, a
+     * 'denied' permission state, a device picker's NotFoundError, ...).
+     * With no shell, or in an opaque-origin document, every request is
+     * denied here and the native API is never called.
+     *
+     * Not intercepted: fullscreen, pointer lock, picture-in-picture,
+     * clipboard write, share, print and the file / contact pickers.
+     * Their browser UI is the confirmation and they need the page's
+     * transient activation, which an asynchronous shell prompt would
+     * spend. Read-only queries (permissions.query, enumerateDevices,
+     * battery, gamepads, sensor readings) ask for nothing and are left
+     * to the browser and the tab frame's allow delegation, as are the
+     * features with no request API here (accelerometer, gyroscope,
+     * magnetometer), which that delegation denies.
+     */
+    function confirmPermission(features) {
+      return new o.Promise(function (resolve) {
+        if (!shell || isOpaque()) {
+          resolve(false);
+          return;
+        }
+        try {
+          callShell('requestPermission', [
+            { opener: o, features: features.slice() },
+            function (allowed) { resolve(allowed === true); }
+          ]);
+        } catch (err) {
+          resolve(false);
+        }
+      });
+    }
+
+    function deniedError(name, message) {
+      try {
+        return new o.DOMException(message, name);
+      } catch (err) {
+        var e = new o.Error(message);
+        e.name = name;
+        return e;
+      }
+    }
+    function notAllowed(feature) {
+      return deniedError('NotAllowedError',
+        'The request to use ' + feature + ' was denied.');
+    }
+
+    /* Runs the native call only when the shell allows the request.
+     * onDeny either throws the API's denial error or returns its
+     * denial value ('denied', false, an empty device list, null). */
+    function gated(thisArg, nativeFn, args, features, onDeny) {
+      return confirmPermission(features).then(function (allowed) {
+        if (!allowed) return onDeny();
+        return nativeFn.apply(thisArg, args);
+      });
+    }
+
+    function isInstance(value, ctor) {
+      try { return !!ctor && value instanceof ctor; } catch (err) { return false; }
+    }
+
+    /* Replaces obj[key] with wrapper, keeping the native name and
+     * length so page scripts inspecting the method see the usual
+     * shape. Returns the native function, or null when there is none
+     * or the replacement did not take. */
+    function installWrapper(obj, key, wrapper) {
+      if (!obj) return null;
+      var nativeFn = obj[key];
+      if (typeof nativeFn !== 'function') return null;
+      try {
+        Object.defineProperty(wrapper, 'name', { value: nativeFn.name, configurable: true });
+        Object.defineProperty(wrapper, 'length', { value: nativeFn.length, configurable: true });
+        obj[key] = wrapper;
+        return obj[key] === wrapper ? nativeFn : null;
+      } catch (err) {
+        return null;
+      }
+    }
+
+    /*
+     * Wraps a promise-returning method. featuresFor(args) gives the
+     * feature list to ask about, null for a call that needs no
+     * confirmation (an inline XR session), or throws the TypeError
+     * the native call would reject with. onDeny(args) shapes the
+     * denial; the default is NotAllowedError.
+     */
+    function wrapPromiseMethod(obj, key, ctor, featuresFor, onDeny) {
+      if (!obj || typeof obj[key] !== 'function') return;
+      var nativeFn = obj[key];
+      installWrapper(obj, key, function () {
+        var args = Array.prototype.slice.call(arguments);
+        if (ctor && !isInstance(this, ctor)) {
+          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+        }
+        var features;
+        try {
+          features = featuresFor(args);
+        } catch (err) {
+          return o.Promise.reject(err);
+        }
+        if (!features) {
+          try {
+            return o.Promise.resolve(nativeFn.apply(this, args));
+          } catch (err) {
+            return o.Promise.reject(err);
+          }
+        }
+        var deny = onDeny || function () { throw notAllowed(features.join(' and ')); };
+        return gated(this, nativeFn, args, features, function () { return deny(args); });
+      });
+    }
+
+    function fixedFeatures(features) {
+      return function () { return features; };
+    }
+    function devicePickerDenied() {
+      throw deniedError('NotFoundError', 'No device was selected.');
+    }
+    function emptyDeviceList() { return []; }
+
+    /* getUserMedia asks for camera and/or microphone as its
+     * constraints name them, in one prompt. */
+    function mediaFeatures(args) {
+      var constraints = args[0];
+      if (!constraints || typeof constraints !== 'object') {
+        throw new o.TypeError('getUserMedia requires a constraints object.');
+      }
+      var features = [];
+      if (constraints.video) features.push('camera');
+      if (constraints.audio) features.push('microphone');
+      if (!features.length) {
+        throw new o.TypeError('getUserMedia requires at least one of audio and video.');
+      }
+      return features;
+    }
+
+    try {
+      var mediaDevicesProto = o.MediaDevices && o.MediaDevices.prototype;
+      wrapPromiseMethod(mediaDevicesProto, 'getUserMedia', o.MediaDevices, mediaFeatures);
+      wrapPromiseMethod(mediaDevicesProto, 'getDisplayMedia', o.MediaDevices,
+        fixedFeatures(['display-capture']));
+      wrapPromiseMethod(mediaDevicesProto, 'getViewportMedia', o.MediaDevices,
+        fixedFeatures(['display-capture']));
+      wrapPromiseMethod(mediaDevicesProto, 'selectAudioOutput', o.MediaDevices,
+        fixedFeatures(['speaker-selection']));
+      /* Legacy callback form, where a browser still has it. */
+      ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia'].forEach(function (key) {
+        var navProto = o.Navigator && o.Navigator.prototype;
+        if (!navProto || typeof navProto[key] !== 'function') return;
+        var nativeLegacy = navProto[key];
+        installWrapper(navProto, key, function (constraints, success, error) {
+          var features;
+          try {
+            features = mediaFeatures([constraints]);
+          } catch (err) {
+            if (typeof error === 'function') {
+              nativeSetTimeout.call(o, function () { error(err); }, 0);
+            }
+            return;
+          }
+          var self = this;
+          confirmPermission(features).then(function (allowed) {
+            if (!allowed) {
+              if (typeof error === 'function') error(notAllowed(features.join(' and ')));
+              return;
+            }
+            nativeLegacy.call(self, constraints, success, error);
+          });
+        });
+      });
+    } catch (err) { /* ignore */ }
+
+    /* Geolocation: callback-shaped, with a watch id that must be
+     * returned before the shell answers. The id handed out is this
+     * patch's own; clearWatch maps it to the native watch once the
+     * shell has allowed it, and cancels a watch still waiting. */
+    try {
+      var geoProto = o.Geolocation && o.Geolocation.prototype;
+      if (geoProto) {
+        var nativeGetPosition = geoProto.getCurrentPosition;
+        var nativeWatch = geoProto.watchPosition;
+        var nativeClearWatch = geoProto.clearWatch;
+        var geoError = function (code, message) {
+          var e = {
+            code: code,
+            message: message,
+            PERMISSION_DENIED: 1,
+            POSITION_UNAVAILABLE: 2,
+            TIMEOUT: 3
+          };
+          try {
+            if (o.GeolocationPositionError) {
+              Object.setPrototypeOf(e, o.GeolocationPositionError.prototype);
+            }
+          } catch (err) { /* a plain object still carries the shape */ }
+          return e;
+        };
+        if (typeof nativeGetPosition === 'function') {
+          installWrapper(geoProto, 'getCurrentPosition', function (success, error, options) {
+            if (!isInstance(this, o.Geolocation)) throw new o.TypeError('Illegal invocation');
+            if (typeof success !== 'function') {
+              throw new o.TypeError('getCurrentPosition requires a success callback.');
+            }
+            var self = this;
+            var settled = false;
+            var timer = null;
+            /* The caller's timeout covers the wait for the shell too:
+             * a prompt nobody answers is a timeout, not a hang. */
+            if (options && typeof options.timeout === 'number' &&
+                isFinite(options.timeout) && options.timeout >= 0) {
+              timer = nativeSetTimeout.call(o, function () {
+                if (settled) return;
+                settled = true;
+                if (typeof error === 'function') error(geoError(3, 'Timeout expired.'));
+              }, options.timeout);
+            }
+            confirmPermission(['geolocation']).then(function (allowed) {
+              if (settled) return;
+              settled = true;
+              if (timer !== null) o.clearTimeout(timer);
+              if (!allowed) {
+                if (typeof error === 'function') {
+                  error(geoError(1, 'The request to use geolocation was denied.'));
+                }
+                return;
+              }
+              try {
+                nativeGetPosition.call(self, success, error, options);
+              } catch (err) {
+                if (typeof error === 'function') error(geoError(2, 'Position unavailable.'));
+              }
+            });
+          });
+        }
+        if (typeof nativeWatch === 'function' && typeof nativeClearWatch === 'function') {
+          var watchSeq = 0;
+          var watches = Object.create(null); // patch id -> { realId, cancelled }
+          installWrapper(geoProto, 'watchPosition', function (success, error, options) {
+            if (!isInstance(this, o.Geolocation)) throw new o.TypeError('Illegal invocation');
+            if (typeof success !== 'function') {
+              throw new o.TypeError('watchPosition requires a success callback.');
+            }
+            var self = this;
+            var id = ++watchSeq;
+            var entry = { realId: null, cancelled: false };
+            watches[id] = entry;
+            confirmPermission(['geolocation']).then(function (allowed) {
+              if (entry.cancelled) return;
+              if (!allowed) {
+                delete watches[id];
+                if (typeof error === 'function') {
+                  error(geoError(1, 'The request to use geolocation was denied.'));
+                }
+                return;
+              }
+              try {
+                entry.realId = nativeWatch.call(self, success, error, options);
+              } catch (err) {
+                delete watches[id];
+                if (typeof error === 'function') error(geoError(2, 'Position unavailable.'));
+              }
+            });
+            return id;
+          });
+          installWrapper(geoProto, 'clearWatch', function (id) {
+            var entry = watches[id];
+            if (entry) {
+              entry.cancelled = true;
+              delete watches[id];
+              if (entry.realId !== null) nativeClearWatch.call(this, entry.realId);
+              return;
+            }
+            nativeClearWatch.call(this, id);
+          });
+        }
+      }
+    } catch (err) { /* ignore */ }
+
+    try {
+      /* Clipboard read only: write is left to the browser's focus and
+       * gesture rules, as ordinary page behaviour. */
+      var clipboardProto = o.Clipboard && o.Clipboard.prototype;
+      wrapPromiseMethod(clipboardProto, 'read', o.Clipboard, fixedFeatures(['clipboard-read']));
+      wrapPromiseMethod(clipboardProto, 'readText', o.Clipboard, fixedFeatures(['clipboard-read']));
+    } catch (err) { /* ignore */ }
+
+    try {
+      /* PaymentRequest.show is the request; canMakePayment and
+       * hasEnrolledInstrument only report, and are left alone. */
+      wrapPromiseMethod(o.PaymentRequest && o.PaymentRequest.prototype, 'show',
+        o.PaymentRequest, fixedFeatures(['payment']));
+    } catch (err) { /* ignore */ }
+
+    try {
+      /* Credential Management and WebAuthn: a publicKey option is a
+       * WebAuthn ceremony, anything else (password, federated, otp,
+       * digital) is credential access for this origin. A denied
+       * non-publicKey get resolves null, as a declined credential
+       * picker does; the rest reject NotAllowedError. */
+      var credentialsProto = o.CredentialsContainer && o.CredentialsContainer.prototype;
+      var credentialFeatures = function (kind) {
+        return function (args) {
+          var options = args[0];
+          if (options && typeof options === 'object' && options.publicKey) {
+            return [kind === 'get'
+              ? 'publickey-credentials-get'
+              : 'publickey-credentials-create'];
+          }
+          return ['credential-management'];
+        };
+      };
+      wrapPromiseMethod(credentialsProto, 'get', o.CredentialsContainer,
+        credentialFeatures('get'),
+        function (args) {
+          var options = args[0];
+          if (options && typeof options === 'object' && options.publicKey) {
+            throw notAllowed('publickey-credentials-get');
+          }
+          return null;
+        });
+      wrapPromiseMethod(credentialsProto, 'create', o.CredentialsContainer,
+        credentialFeatures('create'));
+      wrapPromiseMethod(credentialsProto, 'store', o.CredentialsContainer,
+        credentialFeatures('store'));
+    } catch (err) { /* ignore */ }
+
+    try {
+      var navProto2 = o.Navigator && o.Navigator.prototype;
+      wrapPromiseMethod(navProto2, 'requestMIDIAccess', o.Navigator, fixedFeatures(['midi']));
+      wrapPromiseMethod(navProto2, 'requestMediaKeySystemAccess', o.Navigator,
+        fixedFeatures(['encrypted-media']));
+    } catch (err) { /* ignore */ }
+
+    try {
+      /* Device pickers: a shell denial is the picker being cancelled
+       * (NotFoundError). The getDevices / getPorts lists are gated
+       * too: they hand back usable devices a previous grant made
+       * available to this origin, so an ungated list would bypass the
+       * prompt for the device itself. A denial there is an empty
+       * list, as if nothing had been granted. */
+      wrapPromiseMethod(o.USB && o.USB.prototype, 'requestDevice', o.USB,
+        fixedFeatures(['usb']), devicePickerDenied);
+      wrapPromiseMethod(o.USB && o.USB.prototype, 'getDevices', o.USB,
+        fixedFeatures(['usb']), emptyDeviceList);
+      wrapPromiseMethod(o.Serial && o.Serial.prototype, 'requestPort', o.Serial,
+        fixedFeatures(['serial']), devicePickerDenied);
+      wrapPromiseMethod(o.Serial && o.Serial.prototype, 'getPorts', o.Serial,
+        fixedFeatures(['serial']), emptyDeviceList);
+      wrapPromiseMethod(o.HID && o.HID.prototype, 'requestDevice', o.HID,
+        fixedFeatures(['hid']), devicePickerDenied);
+      wrapPromiseMethod(o.HID && o.HID.prototype, 'getDevices', o.HID,
+        fixedFeatures(['hid']), emptyDeviceList);
+      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'requestDevice', o.Bluetooth,
+        fixedFeatures(['bluetooth']), devicePickerDenied);
+      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'getDevices', o.Bluetooth,
+        fixedFeatures(['bluetooth']), emptyDeviceList);
+      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'requestLEScan', o.Bluetooth,
+        fixedFeatures(['bluetooth']));
+    } catch (err) { /* ignore */ }
+
+    try {
+      /* Idle detection: asking for the permission and starting the
+       * detector are both requests; either alone would bypass the
+       * other once the browser permission exists for this origin. */
+      if (o.IdleDetector) {
+        wrapPromiseMethod(o.IdleDetector, 'requestPermission', null,
+          fixedFeatures(['idle-detection']), function () { return 'denied'; });
+        wrapPromiseMethod(o.IdleDetector.prototype, 'start', o.IdleDetector,
+          fixedFeatures(['idle-detection']));
+      }
+      /* Device motion / orientation permission (the iOS request API):
+       * a denial resolves 'denied', as the native call does. */
+      if (o.DeviceMotionEvent) {
+        wrapPromiseMethod(o.DeviceMotionEvent, 'requestPermission', null,
+          fixedFeatures(['device-motion']), function () { return 'denied'; });
+      }
+      if (o.DeviceOrientationEvent) {
+        wrapPromiseMethod(o.DeviceOrientationEvent, 'requestPermission', null,
+          fixedFeatures(['device-orientation']), function () { return 'denied'; });
+      }
+    } catch (err) { /* ignore */ }
+
+    try {
+      wrapPromiseMethod(o.WakeLock && o.WakeLock.prototype, 'request', o.WakeLock,
+        fixedFeatures(['screen-wake-lock']));
+      /* Persistent storage: a denial is false, not a rejection. */
+      wrapPromiseMethod(o.StorageManager && o.StorageManager.prototype, 'persist',
+        o.StorageManager, fixedFeatures(['persistent-storage']),
+        function () { return false; });
+      wrapPromiseMethod(o.PushManager && o.PushManager.prototype, 'subscribe',
+        o.PushManager, fixedFeatures(['notifications']));
+      wrapPromiseMethod(
+        o.ServiceWorkerRegistration && o.ServiceWorkerRegistration.prototype,
+        'showNotification', o.ServiceWorkerRegistration,
+        fixedFeatures(['notifications']));
+      /* Immersive XR sessions only: an inline session asks for no
+       * sensor and needs no confirmation. */
+      wrapPromiseMethod(o.XRSystem && o.XRSystem.prototype, 'requestSession', o.XRSystem,
+        function (args) {
+          return args[0] === 'immersive-vr' || args[0] === 'immersive-ar'
+            ? ['xr-spatial-tracking']
+            : null;
+        });
+    } catch (err) { /* ignore */ }
+
+    try {
+      /* Window-level request APIs, wrapped on the window itself. */
+      if (typeof o.queryLocalFonts === 'function') {
+        var nativeQueryLocalFonts = o.queryLocalFonts;
+        installWrapper(o, 'queryLocalFonts', function () {
+          return gated(this, nativeQueryLocalFonts,
+            Array.prototype.slice.call(arguments), ['local-fonts'],
+            function () { throw notAllowed('local-fonts'); });
+        });
+      }
+      if (typeof o.getScreenDetails === 'function') {
+        var nativeGetScreenDetails = o.getScreenDetails;
+        installWrapper(o, 'getScreenDetails', function () {
+          return gated(this, nativeGetScreenDetails,
+            Array.prototype.slice.call(arguments), ['window-management'],
+            function () { throw notAllowed('window-management'); });
+        });
+      }
+      var documentProto = o.Document && o.Document.prototype;
+      wrapPromiseMethod(documentProto, 'requestStorageAccess', o.Document,
+        fixedFeatures(['storage-access']));
+      wrapPromiseMethod(documentProto, 'requestStorageAccessFor', o.Document,
+        fixedFeatures(['storage-access']));
+    } catch (err) { /* ignore */ }
+
+    /* Speech recognition is microphone access with a start/stop shape:
+     * start asks, a denial is the not-allowed error event, and a
+     * stop / abort while the prompt is up cancels the pending start. */
+    try {
+      var speechCtors = [];
+      [o.SpeechRecognition, o.webkitSpeechRecognition].forEach(function (ctor) {
+        if (typeof ctor === 'function' && speechCtors.indexOf(ctor) === -1) {
+          speechCtors.push(ctor);
+        }
+      });
+      speechCtors.forEach(function (ctor) {
+        var proto = ctor.prototype;
+        if (!proto || typeof proto.start !== 'function') return;
+        var nativeStart = proto.start;
+        var nativeStop = proto.stop;
+        var nativeAbort = proto.abort;
+        var pendingStarts = new WeakMap(); // instance -> { cancelled }
+        var fireSpeech = function (instance, type, errorName) {
+          var ev;
+          if (type === 'error') {
+            try {
+              ev = new o.SpeechRecognitionErrorEvent('error',
+                { error: errorName, message: 'The request to use microphone was denied.' });
+            } catch (err) {
+              ev = new o.Event('error');
+              Object.defineProperty(ev, 'error', { value: errorName });
+              Object.defineProperty(ev, 'message',
+                { value: 'The request to use microphone was denied.' });
+            }
+          } else {
+            ev = new o.Event(type);
+          }
+          try { instance.dispatchEvent(ev); } catch (err) { /* ignore */ }
+        };
+        installWrapper(proto, 'start', function () {
+          if (!isInstance(this, ctor)) throw new o.TypeError('Illegal invocation');
+          if (pendingStarts.has(this)) {
+            throw deniedError('InvalidStateError', 'Speech recognition has already started.');
+          }
+          var self = this;
+          var state = { cancelled: false };
+          pendingStarts.set(this, state);
+          confirmPermission(['microphone']).then(function (allowed) {
+            if (pendingStarts.get(self) === state) pendingStarts.delete(self);
+            if (state.cancelled) return;
+            if (!allowed) {
+              fireSpeech(self, 'error', 'not-allowed');
+              fireSpeech(self, 'end');
+              return;
+            }
+            try {
+              nativeStart.call(self);
+            } catch (err) {
+              fireSpeech(self, 'error', 'service-not-allowed');
+              fireSpeech(self, 'end');
+            }
+          });
+        });
+        if (typeof nativeStop === 'function') {
+          installWrapper(proto, 'stop', function () {
+            var state = pendingStarts.get(this);
+            if (state) {
+              state.cancelled = true;
+              pendingStarts.delete(this);
+              var self = this;
+              nativeSetTimeout.call(o, function () { fireSpeech(self, 'end'); }, 0);
+              return;
+            }
+            return nativeStop.apply(this, arguments);
+          });
+        }
+        if (typeof nativeAbort === 'function') {
+          installWrapper(proto, 'abort', function () {
+            var state = pendingStarts.get(this);
+            if (state) {
+              state.cancelled = true;
+              pendingStarts.delete(this);
+              var self = this;
+              nativeSetTimeout.call(o, function () {
+                fireSpeech(self, 'error', 'aborted');
+                fireSpeech(self, 'end');
+              }, 0);
+              return;
+            }
+            return nativeAbort.apply(this, arguments);
+          });
+        }
+      });
+    } catch (err) { /* ignore */ }
+
+    /*
+     * Notifications: requestPermission asks the shell first and only
+     * then the browser, resolving 'denied' when either refuses. The
+     * constructor is synchronous, so it returns a facade in this
+     * realm that constructs the real notification once the shell (and
+     * then the browser) allows it, and fires the error event when
+     * refused; without that, a browser permission granted to this
+     * origin for one site would let every site display notifications
+     * without asking. Notification.permission reports 'default'
+     * unless the browser has denied it outright, so a site that
+     * checks it asks through requestPermission instead of assuming a
+     * grant made for another site.
+     */
+    try {
+      var NativeNotification = o.Notification;
+      if (typeof NativeNotification === 'function' &&
+          typeof NativeNotification.requestPermission === 'function') {
+        var nativeRequestPermission = NativeNotification.requestPermission;
+        var browserNotificationPermission = function () {
+          return new o.Promise(function (resolve) {
+            var done = false;
+            var finish = function (result) {
+              if (done) return;
+              done = true;
+              resolve(typeof result === 'string' ? result : 'denied');
+            };
+            try {
+              var returned = nativeRequestPermission.call(NativeNotification, finish);
+              if (returned && typeof returned.then === 'function') {
+                returned.then(finish, function () { finish('denied'); });
+              }
+            } catch (err) {
+              finish('denied');
+            }
+          });
+        };
+        function Notification(title, options) {
+          if (!(this instanceof Notification)) {
+            throw new o.TypeError(
+              "Failed to construct 'Notification': Please use the 'new' operator.");
+          }
+          var opts = options && typeof options === 'object' ? options : {};
+          var facade = this;
+          var target = new o.EventTarget();
+          var handlers = Object.create(null);
+          var real = null;
+          var closed = false;
+          facade.title = String(title);
+          facade.dir = opts.dir || 'auto';
+          facade.lang = opts.lang || '';
+          facade.body = opts.body || '';
+          facade.tag = opts.tag || '';
+          facade.icon = opts.icon || '';
+          facade.badge = opts.badge || '';
+          facade.image = opts.image || '';
+          facade.data = opts.data === undefined ? null : opts.data;
+          facade.renotify = !!opts.renotify;
+          facade.requireInteraction = !!opts.requireInteraction;
+          facade.silent = opts.silent === undefined ? null : !!opts.silent;
+          facade.vibrate = opts.vibrate || [];
+          facade.timestamp = Date.now();
+          facade.actions = [];
+          var fire = function (type) {
+            var ev = new o.Event(type);
+            try { target.dispatchEvent(ev); } catch (err) { /* ignore */ }
+            var handler = handlers['on' + type];
+            if (typeof handler === 'function') {
+              try { handler.call(facade, ev); } catch (err) { /* ignore */ }
+            }
+          };
+          ['onclick', 'onshow', 'onerror', 'onclose'].forEach(function (key) {
+            Object.defineProperty(facade, key, {
+              get: function () { return handlers[key] || null; },
+              set: function (value) { handlers[key] = value; },
+              enumerable: true,
+              configurable: true
+            });
+          });
+          Object.defineProperties(facade, {
+            close: {
+              value: function () {
+                closed = true;
+                if (real) {
+                  try { real.close(); } catch (err) { /* ignore */ }
+                }
+              }
+            },
+            addEventListener: {
+              value: function () { return target.addEventListener.apply(target, arguments); }
+            },
+            removeEventListener: {
+              value: function () { return target.removeEventListener.apply(target, arguments); }
+            },
+            dispatchEvent: {
+              value: function () { return target.dispatchEvent.apply(target, arguments); }
+            }
+          });
+          confirmPermission(['notifications']).then(function (allowed) {
+            if (closed) return;
+            if (!allowed) {
+              fire('error');
+              return;
+            }
+            return browserNotificationPermission().then(function (result) {
+              if (closed) return;
+              if (result !== 'granted') {
+                fire('error');
+                return;
+              }
+              try {
+                real = new NativeNotification(title, options);
+              } catch (err) {
+                fire('error');
+                return;
+              }
+              ['show', 'error', 'close', 'click'].forEach(function (type) {
+                try {
+                  real.addEventListener(type, function () { fire(type); });
+                } catch (err) { /* ignore */ }
+              });
+            });
+          });
+        }
+        Notification.prototype = Object.create(NativeNotification.prototype);
+        Object.defineProperty(Notification.prototype, 'constructor',
+          { value: Notification, writable: true, configurable: true });
+        Object.defineProperty(Notification, 'permission', {
+          get: function () {
+            try {
+              return NativeNotification.permission === 'denied' ? 'denied' : 'default';
+            } catch (err) {
+              return 'denied';
+            }
+          },
+          enumerable: true,
+          configurable: true
+        });
+        Notification.maxActions = NativeNotification.maxActions || 0;
+        Notification.requestPermission = function (callback) {
+          return confirmPermission(['notifications']).then(function (allowed) {
+            if (!allowed) {
+              if (typeof callback === 'function') {
+                nativeSetTimeout.call(o, function () { callback('denied'); }, 0);
+              }
+              return 'denied';
+            }
+            return browserNotificationPermission().then(function (result) {
+              if (typeof callback === 'function') callback(result);
+              return result;
+            });
+          });
+        };
+        try { o.Notification = Notification; } catch (err) { /* ignore */ }
+      }
+    } catch (err) { /* ignore */ }
 
     /* ---- listeners ------------------------------------------------------ */
     o.addEventListener('click', onLinkCapture, true);

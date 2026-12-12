@@ -147,6 +147,13 @@
       ]
     },
     {
+      "id": "URL-CREDENTIALS",
+      "description": "Credential-shaped address input opens the address or an error, never a search carrying the password",
+      "tests": [
+        "T-81"
+      ]
+    },
+    {
       "id": "FR-SET-22",
       "description": "Engine name boundary values",
       "tests": [
@@ -168,7 +175,8 @@
       "tests": [
         "T-31",
         "T-72",
-        "T-31b"
+        "T-31b",
+        "T-82"
       ]
     },
     {
@@ -328,7 +336,9 @@
       "description": "CSP, nosniff, etc. on all HTML; CSP also applies to the launcher-injected shell",
       "tests": [
         "SEC-T7",
-        "SEC-T7b"
+        "SEC-T7b",
+        "SEC-T7c",
+        "SEC-T7d"
       ]
     },
     {
@@ -714,9 +724,11 @@
     },
     {
       "id": "FR-NEW-20",
-      "description": "Handoff from a standalone New Tab to the shell via ?goto=",
+      "description": "Handoff from a standalone New Tab to the shell via #goto=, and internal pages recognising the injected shell from either launcher spelling",
       "tests": [
-        "T-33"
+        "T-33",
+        "T-33b",
+        "T-33c"
       ]
     },
     {
@@ -964,7 +976,8 @@
       "id": "SERVER-WISP-BACKPRESSURE",
       "description": "A client that stops reading stalls the upstream instead of buffering the download",
       "tests": [
-        "BP-T1"
+        "BP-T1",
+        "BP-T2"
       ]
     },
     {
@@ -985,9 +998,10 @@
     },
     {
       "id": "CONTROLLER-HOST-RECOVERY",
-      "description": "A failed libcurl wasm fetch fails the navigation; the next navigation recovers with a fresh host",
+      "description": "A failed or hanging wasm fetch fails the navigation; the next navigation recovers with a fresh host",
       "tests": [
-        "PW-T4"
+        "PW-T4",
+        "PW-T5"
       ]
     }
   ]

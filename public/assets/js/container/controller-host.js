@@ -8,15 +8,17 @@
  * shell window (and this host inside it) is alive.
  *
  * The shell calls window.__yoroxyControllerHost same-origin:
- *   ensure(): Promise<void>                register the worker, build the
- *                                          controller and transport, once
- *   navigate(iframe, url, getShell, isValid)
+ *   ensure(budgetMs): Promise<void>        register the worker, build the
+ *                                          controller and transport, once,
+ *                                          within the caller's budget
+ *   navigate(iframe, url, getShell, isValid, budgetMs)
  *                                          load a real URL into the tab,
  *                                          unless isValid() has gone false
  *                                          by the time the load would start
  *   ensureFrame(iframe, getShell): string  the tab frame's URL prefix,
  *                                          creating the frame synchronously
  *                                          when the controller exists
+ *   isPoisoned(): boolean                  this document can no longer serve
  * getShell() returns the shell bridge object (bridge-proxy.js) for the
  * patch plugin; it is called in the shell realm.
  *
@@ -77,8 +79,13 @@
     libcurlWaiters.splice(0).forEach(function (w) { w.resolve(); });
   });
 
-  /* Resolves once the libcurl module is ready, rejects if it aborted. */
-  function libcurlReady(transport) {
+  /*
+   * Resolves once the libcurl module is ready, rejects if it aborted or
+   * `timeoutMs` passes first. However it settles, the poll and the waiter
+   * are removed: a wait that gave up must not keep polling, or stay queued
+   * for a load event that may never come.
+   */
+  function libcurlReady(transport, timeoutMs) {
     if (poisoned) return Promise.reject(poisoned);
     if (global.__yoroxyLibcurlState === 'loaded' || (transport && transport.ready)) {
       return Promise.resolve();
@@ -87,19 +94,35 @@
       return Promise.reject(poison(new Error('libcurl failed to load')));
     }
     return new Promise(function (resolve, reject) {
-      var timer = setInterval(function () {
+      var settled = false;
+      var poll = null;
+      var deadline = null;
+      var waiter = {
+        resolve: function () { settle(resolve); },
+        reject: function (err) { settle(reject, err); }
+      };
+      function settle(fn, arg) {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        clearTimeout(deadline);
+        var at = libcurlWaiters.indexOf(waiter);
+        if (at !== -1) libcurlWaiters.splice(at, 1);
+        fn(arg);
+      }
+      poll = setInterval(function () {
         if (global.__yoroxyLibcurlState === 'loaded' || (transport && transport.ready)) {
-          clearInterval(timer);
-          resolve();
+          settle(resolve);
         } else if (global.__yoroxyLibcurlState === 'aborted') {
-          clearInterval(timer);
-          reject(poison(new Error('libcurl failed to load')));
+          settle(reject, poison(new Error('libcurl failed to load')));
         }
       }, 50);
-      libcurlWaiters.push({
-        resolve: function () { clearInterval(timer); resolve(); },
-        reject: function (err) { clearInterval(timer); reject(err); }
-      });
+      if (timeoutMs > 0) {
+        deadline = setTimeout(function () {
+          settle(reject, new Error('libcurl load timed out'));
+        }, timeoutMs);
+      }
+      libcurlWaiters.push(waiter);
     });
   }
 
@@ -107,9 +130,15 @@
    * the HTTP status, so an error page would be handed to the compiler
    * and poison the document silently. Fetch them here first and check
    * the status and the wasm magic; the libraries' own fetches then hit
-   * the HTTP cache. */
-  function checkWasm(path) {
-    return fetch(path, { credentials: 'same-origin' }).then(function (res) {
+   * the HTTP cache. The fetch carries the ensure budget as its deadline:
+   * a stalled response is aborted instead of holding the start open. */
+  function checkWasm(path, timeoutMs) {
+    var abort = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = null;
+    var work = fetch(path, {
+      credentials: 'same-origin',
+      signal: abort ? abort.signal : undefined
+    }).then(function (res) {
       if (!res.ok) throw new Error('Failed to load ' + path + ': HTTP ' + res.status);
       return res.arrayBuffer();
     }).then(function (buf) {
@@ -119,21 +148,53 @@
         throw new Error('Failed to load ' + path + ': not a wasm module');
       }
     });
+    if (!(timeoutMs > 0)) return work;
+    return Promise.race([
+      work,
+      new Promise(function (resolve, reject) {
+        timer = setTimeout(function () {
+          if (abort) abort.abort();
+          reject(new Error('Failed to load ' + path + ': timed out'));
+        }, timeoutMs);
+      })
+    ]).then(function (value) {
+      clearTimeout(timer);
+      return value;
+    }, function (err) {
+      clearTimeout(timer);
+      throw err;
+    });
   }
 
-  var ENSURE_TIMEOUT_MS = 15000;
+  /*
+   * The budget ensure() runs under when the shell passes none (a direct
+   * call). The shell owns the budget in normal use and passes what remains
+   * of it (container-scramjet.js), so the two sides share one deadline
+   * instead of stacking independent timeouts.
+   */
+  var DEFAULT_ENSURE_BUDGET_MS = 14000;
 
-  function ensure() {
+  function ensure(budgetMs) {
     if (poisoned) return Promise.reject(poisoned);
     if (controller) return Promise.resolve();
     if (ensuring) return ensuring;
+    var budget = budgetMs > 0 ? budgetMs : DEFAULT_ENSURE_BUDGET_MS;
+    var deadline = Date.now() + budget;
+    function remaining() {
+      return Math.max(0, deadline - Date.now());
+    }
     var transport = null;
     var created = null;
-    ensuring = Promise.all([
+    /* Every stage runs under the one deadline: worker registration, the
+     * wasm checks and the controller / transport start. A stage that
+     * stalls therefore fails the whole start, and the shell replaces this
+     * document, instead of the start hanging past every caller's budget. */
+    var work = Promise.all([
       Y.sw.register(),
-      checkWasm(new URL('/scramjet/scramjet.wasm', document.baseURI).pathname),
-      checkWasm(new URL('/scramjet/libcurl.wasm', document.baseURI).pathname)
+      checkWasm(new URL('/scramjet/scramjet.wasm', document.baseURI).pathname, budget),
+      checkWasm(new URL('/scramjet/libcurl.wasm', document.baseURI).pathname, budget)
     ]).then(function (results) {
+      if (poisoned) throw poisoned;
       var registration = results[0];
       var worker = registration && (registration.active || registration.waiting || registration.installing);
       if (!worker) throw new Error('No service worker instance');
@@ -148,22 +209,28 @@
           wasmPath: new URL('/scramjet/scramjet.wasm', document.baseURI).pathname
         }
       });
-      return Promise.race([
-        Promise.all([created.wait(), libcurlReady(transport)]),
-        new Promise(function (resolve, reject) {
-          setTimeout(function () {
-            reject(new Error('Controller start timed out'));
-          }, ENSURE_TIMEOUT_MS);
-        })
-      ]);
-    }).then(function () {
+      return Promise.all([created.wait(), libcurlReady(transport, remaining())]);
+    });
+    var timer = null;
+    ensuring = Promise.race([
+      work,
+      new Promise(function (resolve, reject) {
+        timer = setTimeout(function () {
+          reject(new Error('Controller start timed out'));
+        }, budget);
+      })
+    ]).then(function () {
+      clearTimeout(timer);
       if (poisoned) throw poisoned;
       controller = created;
       ensuring = null;
     }, function (err) {
+      clearTimeout(timer);
       /* No in-place retry: a half-built controller / transport cannot be
        * torn down reliably, so the document is poisoned and the shell
-       * replaces the host iframe wholesale. */
+       * replaces the host iframe wholesale. Work still running behind a
+       * timeout finds the document poisoned and builds nothing further
+       * that could be handed out. */
       ensuring = null;
       throw poison(err);
     });
@@ -181,8 +248,13 @@
     return frame;
   }
 
-  function navigate(iframe, url, getShell, isValid) {
-    return ensure().then(function () {
+  function navigate(iframe, url, getShell, isValid, budgetMs) {
+    return ensure(budgetMs).then(function () {
+      /* The document may have been poisoned after the controller started
+       * (the transport module aborting): loading through it would strand
+       * the tab on a dead controller, so fail and let the shell replace
+       * this host instead. */
+      if (poisoned) throw poisoned;
       /* The caller may have moved on while the controller started (Stop,
        * Reload, a newer navigation, the tab closing): a stale load must
        * not overwrite whatever replaced it. */
@@ -196,8 +268,14 @@
     return frameFor(iframe, getShell).prefix;
   }
 
+  function isPoisoned() {
+    return !!poisoned;
+  }
+
   Object.defineProperty(global, '__yoroxyControllerHost', {
-    value: Object.freeze({ ensure: ensure, navigate: navigate, ensureFrame: ensureFrame }),
+    value: Object.freeze({
+      ensure: ensure, navigate: navigate, ensureFrame: ensureFrame, isPoisoned: isPoisoned
+    }),
     writable: false,
     configurable: false,
     enumerable: false

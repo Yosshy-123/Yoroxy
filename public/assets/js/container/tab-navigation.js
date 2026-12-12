@@ -101,6 +101,14 @@
     tab.lateLoad = null; // this navigation supersedes any timed-out one
     tab.fragmentRecorded = null;
     tab.navToken = token;
+    /* The href the frame shows as this navigation is requested: the
+     * poller's baseline for telling a page-started same-document step
+     * apart from the page simply still showing, while a web load waits
+     * for the controller (tab-sync-poller.js). */
+    try {
+      var href = tab.iframe.contentWindow.location.href;
+      tab.lastPolledHref = Y.tabSyncPoller ? Y.tabSyncPoller.hrefKey(href) : href;
+    } catch (err) { /* the poller keeps its previous baseline */ }
     tab.awaiting = true;
     tab.wantBlank = desc.kind === 'blank';
     tab.loading = true;

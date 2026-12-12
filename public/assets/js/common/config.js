@@ -1,6 +1,7 @@
 /*
- * Yoroxy shared constants. Every tunable number or URL lives here so that it
- * can be changed in a single place.
+ * Yoroxy shared constants: values more than one module (or more than one
+ * document) must agree on. A bound that only one module uses stays in that
+ * module, next to the code it bounds.
  */
 (function (global) {
   'use strict';
@@ -42,6 +43,15 @@
 
     /* bridge */
     MAX_BRIDGE_URL: 8192,
+    /* A tab's window name, as the shell keeps it: longer names are
+     * truncated to this wherever the shell stores or compares one. */
+    MAX_WINDOW_NAME: 200,
+
+    /* site permissions (the feature list itself is in
+     * common/settings/schema.js; these caps are shared by the patch
+     * bridge, the protocol validator and the settings schema) */
+    MAX_PERMISSION_ORIGIN: 512,
+    MAX_PERMISSION_FEATURES: 8,
 
     /* toasts (protocol/ui-messages.js enforces these on the wire) */
     MAX_TOAST_MESSAGE: 300,

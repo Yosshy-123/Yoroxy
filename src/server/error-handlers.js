@@ -22,6 +22,7 @@ export function sendJsonError(req, res, status, error) {
   }
   const body = JSON.stringify({ error });
   applyAssetHeaders(res);
+  res.setHeader('Cache-Control', 'no-store');
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Content-Length', Buffer.byteLength(body));
@@ -50,7 +51,9 @@ export function watchStreams(req, res) {
  */
 export function handleRoutingError(err, res, req = null) {
   if (isIgnorableNetworkError(err)) {
-    if (res.headersSent) res.destroy();
+    // The peer is gone either way; leaving the response open would
+    // hold the socket until a timeout notices.
+    res.destroy();
     return;
   }
 

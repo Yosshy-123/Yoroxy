@@ -41,6 +41,7 @@ import { createRequestHandler } from './static-routes.js';
 import { buildShellPages } from './pages/page-registry.js';
 import { createRateLimiter } from './rate-limit.js';
 import { isIgnorableNetworkError } from './network-errors.js';
+import { warnLimited } from './log-limit.js';
 import { WISP_PATH } from './wisp-path.js';
 import {
   watchStreams,
@@ -136,7 +137,11 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', (err) => {
-      if (!isIgnorableNetworkError(err)) console.warn('Socket error during upgrade:', err);
+      // Code/name only, rate-limited: a client can produce these at
+      // will, and the error object can carry request details.
+      if (!isIgnorableNetworkError(err)) {
+        warnLimited('upgrade-socket', 'Socket error during upgrade:', err.code || err.name);
+      }
     });
 
     const url = typeof req.url === 'string' ? req.url : '';
@@ -206,8 +211,11 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
       prewarmTimer = null;
     }
     closePromise = (async () => {
+      if (!gateway && gatewayLoading) await gatewayLoading.catch(() => {});
+      // The gateway owns the limiter and disposes it on close; when
+      // the gateway never arrived (its import failed), disposal is
+      // still owed here.
       if (gateway) gateway.close();
-      else if (gatewayLoading) await gatewayLoading.catch(() => {});
       else if (limiter) limiter.dispose();
       if (!server.listening) return;
       await new Promise((resolve) => {

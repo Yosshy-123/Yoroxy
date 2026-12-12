@@ -13,7 +13,6 @@ import {
   activeFrame,
   waitForActiveTab,
   loadFixturePath,
-  openInjectedShell,
   withShellTest,
 } from '../support/shell.mjs';
 
@@ -80,8 +79,7 @@ describe('shell toolbar', () => {
 
   it('T-06b: back / forward also work in the launcher-style injected popup window', async () => {
     covers('T-06b', ['FR-URL-05', 'FR-URL-06']);
-    await withShellTest({ blockExternalNetwork: true }, async (_page, { context, appBase, fixtureBase }) => {
-      const { page } = await openInjectedShell(context, appBase);
+    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-06b', page, async () => {
         assert.equal(await page.getAttribute('#back-btn', 'disabled'), '', 'nothing to go back to yet');
         await loadFixturePath(page, fixtureBase, '/');
@@ -124,8 +122,7 @@ describe('shell toolbar', () => {
 
   it('T-06d: in-page navigations (pushState, replaceState, hash link) are recorded as history', async () => {
     covers('T-06d', ['FR-URL-05', 'FR-URL-06']);
-    await withShellTest({ blockExternalNetwork: true }, async (_page, { context, appBase, fixtureBase }) => {
-      const { page } = await openInjectedShell(context, appBase);
+    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-06d', page, async () => {
         const url = async () => (await page.evaluate(() => window.Yoroxy.shell.tabs.getActive().url)).replace(fixtureBase, '');
 

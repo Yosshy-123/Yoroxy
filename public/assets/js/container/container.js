@@ -19,8 +19,10 @@
  * what the interface reports ("ui:geometry").
  *
  * This file runs either in a real /container.html document or inside an
- * about:blank window (see index.html). Do not use location.origin or
- * location.reload() here.
+ * about:blank window (see index.html). Do not use location.reload()
+ * here (it would discard the written document), and derive this app's
+ * origin from the base URL (Y.url.appOrigin), not from the document's
+ * own URL, which in the about:blank window names no origin at all.
  */
 (function (global) {
   'use strict';
@@ -225,8 +227,16 @@
     }
   }
 
-  function maybePrewarmController() {
-    if (prewarmStarted || !uiReady || !geometryReported) return;
+  /*
+   * `startupOver` is the geometry fallback below: the interface has had
+   * its chance to announce itself and report geometry, so the prewarm no
+   * longer competes with start-up even if one of those never arrived.
+   * Without it, a shell whose interface never reports geometry would
+   * never prewarm at all.
+   */
+  function maybePrewarmController(startupOver) {
+    if (prewarmStarted) return;
+    if (!startupOver && (!uiReady || !geometryReported)) return;
     prewarmStarted = true;
     if (saveData()) return;
     schedulePrewarm();
@@ -252,6 +262,260 @@
         setTimeout(warm, 0);
       }
     }, C.CONTROLLER_PREWARM_DELAY_MS);
+  }
+
+  /* ------------------------------------------------------- permissions */
+
+  /*
+   * Site permission prompts. Every powerful-feature request the Scramjet
+   * patch intercepts (camera, microphone, geolocation, device pickers,
+   * passkeys, DRM, ... - the full list is the settings schema's
+   * PERMISSION_FEATURES) reaches the shell through the bridge
+   * (bridge-proxy.js), which resolves the requesting window to its tab
+   * and supplies the requesting document's real origin; the origin is
+   * derived there, never taken from a page-supplied string. The bridge
+   * calls:
+   *
+   *   requestPermission({ tab, origin, features, document })
+   *     -> Promise<boolean>
+   *
+   * `tab` is the tab record, `origin` the real origin
+   * ("https://example.com"), `document` the requesting document (a frame
+   * inside the tab may ask; omitted means the tab's top document), and
+   * `features` a non-empty subset of PERMISSION_FEATURES, at most
+   * C.MAX_PERMISSION_FEATURES of them. The promise never rejects: every
+   * failure - malformed request, tab gone, dialog unanswered - is a
+   * denial.
+   *
+   * The user decides in the interface, over the channel:
+   *   container -> interface  ui:permissionRequest { id, origin, features }
+   *   interface -> container  ui:permissionDecision { id, decision }
+   *                           decision: 'allow' | 'always' | 'block'
+   *   container -> interface  ui:permissionCancel  { id }
+   *                           (the request was withdrawn: tab closed or
+   *                           navigated, or the dialog timed out)
+   * Ids are "perm-<n>", one outstanding dialog at a time, like toast
+   * ids. Requests queue in order; an identical request (same tab, origin
+   * and feature set) joins the dialog already queued or showing instead
+   * of opening another. A request whose tab has closed or navigated away
+   * from the page that asked - checked when it is shown and again when
+   * the answer arrives - is denied, and an "always" answer for it saves
+   * nothing.
+   *
+   * "Always allow" is stored by the settings store
+   * (common/settings/store.js, in this bundle) as
+   *   settings.permissions = [ { origin, feature }, ... ]
+   * at most the schema's MAX_PERMISSIONS entries. The store is read
+   * fresh for every request (and again as a queued dialog would show),
+   * so revoking a grant in Settings takes effect on the next request
+   * and a damaged value simply prompts again. At the cap a new "always"
+   * answer is not stored and behaves as allow-once. Proxied pages cannot
+   * read or write the grants: their storage is the proxy's per-site
+   * namespace, not this origin's localStorage.
+   */
+  var PERMISSION_FEATURES = Y.settingsSchema.PERMISSION_FEATURES;
+  var MAX_PERMISSION_QUEUE = 8;
+  var PERMISSION_DIALOG_TIMEOUT_MS = 120000;
+  var permissionSeq = 0;
+  var permissionQueue = [];
+  var permissionActive = null;
+
+  function validPermissionOrigin(origin) {
+    return Y.settingsSchema.isPermissionOrigin(origin);
+  }
+
+  /* The canonical form of a feature list, or null when it is not a
+   * non-empty subset of PERMISSION_FEATURES within the size cap the
+   * bridge and the protocol validator enforce. */
+  function normalizePermissionFeatures(features) {
+    if (!Array.isArray(features) || !features.length ||
+        features.length > C.MAX_PERMISSION_FEATURES) return null;
+    var wanted = Object.create(null);
+    for (var i = 0; i < features.length; i++) {
+      if (PERMISSION_FEATURES.indexOf(features[i]) === -1) return null;
+      wanted[features[i]] = true;
+    }
+    return PERMISSION_FEATURES.filter(function (f) { return wanted[f]; });
+  }
+
+  /* The stored always-allow entries, read fresh from the store on every
+   * call so a revocation in Settings applies to the very next request.
+   * The store sanitises on load, so every entry is already well-formed,
+   * deduplicated and within the cap. */
+  function alwaysAllowEntries() {
+    try {
+      return Y.settings.getPermissions();
+    } catch (err) {
+      return []; /* damaged settings prompt again */
+    }
+  }
+
+  /* Remember an "always" answer through the store. False when it could
+   * not be stored (the grant cap, damaged settings): the answer then
+   * stands as allow-once. */
+  function saveAlwaysAllow(origin, features) {
+    try {
+      return Y.settings.grantPermissions(origin, features);
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /* The tab still shows the page that asked: same tab, same document
+   * (a reload or a navigation to the same URL is a different document),
+   * same displayed URL (a same-document step is a navigation too). */
+  function permissionTabCurrent(entry) {
+    if (tabs.find(entry.tab.id) !== entry.tab || entry.tab.closed ||
+        entry.tab.kind !== 'web' || entry.tab.url !== entry.tabUrl) {
+      return false;
+    }
+    try {
+      var doc = entry.tabDocument;
+      return !!(doc.defaultView && doc.location.href === entry.documentUrl);
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function settlePermission(entry, decision) {
+    if (permissionActive !== entry) return;
+    permissionActive = null;
+    clearTimeout(entry.timer);
+    var granted = (decision === 'allow' || decision === 'always') &&
+      permissionTabCurrent(entry);
+    if (granted && decision === 'always') {
+      saveAlwaysAllow(entry.origin, entry.features);
+    }
+    entry.waiters.forEach(function (resolve) { resolve(granted); });
+    pumpPermissionQueue();
+  }
+
+  function cancelPermission(entry) {
+    if (permissionActive !== entry) return;
+    try {
+      channel.send({ type: 'ui:permissionCancel', id: entry.id });
+    } catch (err) { /* interface gone or protocol without the message */ }
+    settlePermission(entry, 'block');
+  }
+
+  /* Withdraws the showing dialog, and drops queued requests, whose tab
+   * has closed or navigated since asking. */
+  function invalidateStalePermissions() {
+    permissionQueue = permissionQueue.filter(function (entry) {
+      if (permissionTabCurrent(entry)) return true;
+      entry.waiters.forEach(function (resolve) { resolve(false); });
+      return false;
+    });
+    if (permissionActive && !permissionTabCurrent(permissionActive)) {
+      cancelPermission(permissionActive);
+    }
+  }
+
+  function pumpPermissionQueue() {
+    if (permissionActive) return;
+    while (permissionQueue.length) {
+      var entry = permissionQueue.shift();
+      if (!permissionTabCurrent(entry)) {
+        entry.waiters.forEach(function (resolve) { resolve(false); });
+        continue;
+      }
+      /* Always-allow is re-read as the dialog would show: an entry saved
+       * or revoked while this request queued decides it here. */
+      var entries = alwaysAllowEntries();
+      entry.features = entry.features.filter(function (feature) {
+        return !entries.some(function (e) {
+          return e.origin === entry.origin && e.feature === feature;
+        });
+      });
+      if (!entry.features.length) {
+        entry.waiters.forEach(function (resolve) { resolve(true); });
+        continue;
+      }
+      permissionActive = entry;
+      entry.timer = setTimeout(function () {
+        cancelPermission(entry);
+      }, PERMISSION_DIALOG_TIMEOUT_MS);
+      try {
+        channel.send({
+          type: 'ui:permissionRequest',
+          id: entry.id,
+          origin: entry.origin,
+          features: entry.features.slice()
+        });
+      } catch (err) {
+        /* No interface to ask (or no such message in its protocol):
+         * deny rather than leave the page waiting. */
+        settlePermission(entry, 'block');
+      }
+      return;
+    }
+  }
+
+  function onPermissionDecision(m) {
+    if (!permissionActive || m.id !== permissionActive.id) return;
+    if (m.decision !== 'allow' && m.decision !== 'always' &&
+        m.decision !== 'block') return;
+    settlePermission(permissionActive, m.decision);
+  }
+
+  function requestPermission(req) {
+    return new Promise(function (resolve) {
+      var tab = req && req.tab;
+      var features = req && normalizePermissionFeatures(req.features);
+      if (!tab || typeof tab.id !== 'string' || tabs.find(tab.id) !== tab ||
+          tab.closed || tab.kind !== 'web' ||
+          !validPermissionOrigin(req.origin) || !features) {
+        resolve(false);
+        return;
+      }
+      var entries = alwaysAllowEntries();
+      var ask = features.filter(function (feature) {
+        return !entries.some(function (e) {
+          return e.origin === req.origin && e.feature === feature;
+        });
+      });
+      if (!ask.length) {
+        resolve(true);
+        return;
+      }
+      var tabDocument = null;
+      var documentUrl = null;
+      try {
+        tabDocument = req.document || tab.iframe.contentDocument;
+        documentUrl = tabDocument && tabDocument.location.href;
+      } catch (err) { /* denied below */ }
+      if (!tabDocument || !documentUrl) {
+        resolve(false);
+        return;
+      }
+      var key = tab.id + '\n' + req.origin + '\n' + documentUrl + '\n' +
+        ask.join(',');
+      var existing = permissionActive && permissionActive.key === key
+        ? permissionActive
+        : permissionQueue.filter(function (e) { return e.key === key; })[0];
+      if (existing) {
+        existing.waiters.push(resolve);
+        return;
+      }
+      if (permissionQueue.length + (permissionActive ? 1 : 0) >=
+          MAX_PERMISSION_QUEUE) {
+        resolve(false);
+        return;
+      }
+      permissionQueue.push({
+        id: 'perm-' + (++permissionSeq),
+        key: key,
+        tab: tab,
+        tabUrl: tab.url,
+        tabDocument: tabDocument,
+        documentUrl: documentUrl,
+        origin: req.origin,
+        features: ask,
+        waiters: [resolve],
+        timer: null
+      });
+      pumpPermissionQueue();
+    });
   }
 
   /* ---- the channel ---- */
@@ -285,7 +549,8 @@
       'ui:submit': function (m) { withActive(function (t) { submitText(m.text, t, m.newTab); }); },
       'ui:toastAction': function (m) { toasts.onAction(m.id); },
       /* A toast is gone (closed, expired, acted on): drop its action. */
-      'ui:toastDismiss': function (m) { toasts.onDismiss(m.id); }
+      'ui:toastDismiss': function (m) { toasts.onDismiss(m.id); },
+      'ui:permissionDecision': onPermissionDecision
     }
   });
 
@@ -304,10 +569,14 @@
 
   /* ------------------------------------------------------------ tab events */
 
-  tabs.on('tabs', function () { sendTabs('ui:tabs'); });
+  tabs.on('tabs', function () {
+    invalidateStalePermissions();
+    sendTabs('ui:tabs');
+  });
   tabs.on('active', function () { sendTabs('ui:active'); });
   tabs.on('update', function (tab) {
     if (tab.closed) return;
+    invalidateStalePermissions();
     channel.send({ type: 'ui:update', tab: viewOf(tab), activeId: activeId() });
   });
   tabs.on('limit', function () {
@@ -321,7 +590,9 @@
   /* For proxied pages (called by the Scramjet patch): tab requests only.
    * Read-only, so a page cannot swap it. */
   tryStep('proxy bridge', function () {
-    shellBridge = Y.createBridgeProxy({ tabs: tabs, toast: toast });
+    shellBridge = Y.createBridgeProxy({
+      tabs: tabs, toast: toast, requestPermission: requestPermission
+    });
     Object.defineProperty(global, '__yoroxyShell', {
       value: shellBridge,
       writable: false,
@@ -340,6 +611,28 @@
     });
   });
 
+  /* ------------------------------------------------------- leaving the shell */
+
+  /*
+   * The shell's tabs exist only in this window: reloading or closing it
+   * discards every tab, on both routes (the injected about:blank shell
+   * cannot even be reloaded back into existence). Ask first, but only
+   * when something would actually be lost - more than one tab, or a web
+   * page showing or loading - so leaving a fresh New Tab shell stays
+   * silent. A proxied page's own beforeunload handler is not replaced by
+   * this: the browser shows a single confirmation for the window either
+   * way, and this only ensures there is one when the page has none.
+   */
+  global.addEventListener('beforeunload', function (event) {
+    var list = tabs.getTabs();
+    var wouldLose = list.length > 1 || list.some(function (tab) {
+      return tab.kind === 'web' || tab.pendingKind === 'web';
+    });
+    if (!wouldLose) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
+
   /* ---------------------------------------------------------------- boot */
 
   /* Test hook: boot-seal.js removes the whole Yoroxy namespace (this included)
@@ -355,11 +648,21 @@
 
   /* The first tab is created once the interface has said where the pages go,
    * so that it loads at its real size. */
-  /* A standalone internal page hands its destination over as ?goto=<url>
-   * (a proxied page only works while a shell window owns it). */
+  /*
+   * A standalone internal page hands its destination over as goto=<url>
+   * (a proxied page only works while a shell window owns it). Both the
+   * query (?goto=) and the fragment (#goto=) spellings are read, so the
+   * handover works whichever of them a given route to the shell document
+   * preserves: a shell written into an about:blank window inherits the
+   * launcher's URL, and browsers differ in which parts of that URL the
+   * written document ends up with.
+   */
   function initialTarget() {
     try {
       var goto = new URLSearchParams(global.location.search).get('goto');
+      if (!goto && global.location.hash.length > 1) {
+        goto = new URLSearchParams(global.location.hash.slice(1)).get('goto');
+      }
       if (goto && goto.length <= C.MAX_BRIDGE_URL && /^https?:\/\//i.test(goto)) {
         return { kind: 'web', url: new URL(goto).href, via: 'url' };
       }
@@ -376,6 +679,9 @@
       content: { x: 0, y: 0, w: global.innerWidth || 0, h: global.innerHeight || 0 },
       modal: false
     });
+    /* Start-up is over either way: do not leave the prewarm waiting on an
+     * interface announcement or geometry report that never came. */
+    maybePrewarmController(true);
   }, GEOMETRY_FALLBACK_MS);
   new Promise(function (resolve) { firstGeometry = resolve; }).then(function () {
     clearTimeout(geometryTimer);

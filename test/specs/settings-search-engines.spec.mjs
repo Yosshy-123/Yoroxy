@@ -53,7 +53,7 @@ async function fieldErrors(frame) {
 describe('settings: search engines', () => {
   it('T-13: choosing Google as default is reflected in the next search', async () => {
     covers('T-13', ['FR-SET-21']);
-    await withShellTest({}, async (page) => {
+    await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-13', page, async () => {
         const frame = await openSettings(page);
         await frame.click('#engine-list .engine[data-id="google"] input');

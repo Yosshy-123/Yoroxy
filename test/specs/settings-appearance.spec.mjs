@@ -24,7 +24,7 @@ async function openSettings(page) {
 describe('settings: appearance', () => {
   it('T-11: the gear icon opens Settings once, reusing the existing tab on a second click', async () => {
     covers('T-11', ['FR-INT-02', 'FR-INT-03']);
-    await withShellTest({}, async (page) => {
+    await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-11', page, async () => {
         await openSettings(page);
         let tabs = await tabsInfo(page);

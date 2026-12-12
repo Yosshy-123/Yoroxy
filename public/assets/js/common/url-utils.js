@@ -7,8 +7,11 @@
  *   proxyPath()      real URL + frame prefix -> proxied path
  *   appOrigin()      this app's origin (correct inside about:blank too)
  *
- * Note: the shell may run inside an about:blank document, where
- * location.origin is "null". Use window.origin / document.baseURI instead.
+ * Note: the shell may run inside an about:blank document. Such a
+ * document inherits its creator's origin (an opaque origin, serialised
+ * as "null", is a different thing - a sandboxed frame's), but its own
+ * URL names no origin, so this app's origin is derived from the base
+ * URL the launcher sets, via document.baseURI.
  */
 (function (global) {
   'use strict';
@@ -30,15 +33,13 @@
    * a host but is not one falls through to search.
    */
   var LABEL = '[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?';
-  var HOST_RE = new RegExp(
-    '^(?:' +
-      '(?:\\d{1,3}\\.){3}\\d{1,3}' +
-      '|\\[[0-9a-fA-F:]+\\]' +
-      '|(?:' + LABEL + '\\.)*localhost\\.?' +
-      '|(?:' + LABEL + '\\.)+[\\p{L}]{2,}\\.?' +
-    ')(:\\d+)?([/?#].*)?$',
-    'iu'
-  );
+  /* The authority shapes HOST_RE and CREDENTIALS_RE share. */
+  var HOST_SOURCE =
+    '(?:\\d{1,3}\\.){3}\\d{1,3}' +
+    '|\\[[0-9a-fA-F:]+\\]' +
+    '|(?:' + LABEL + '\\.)*localhost\\.?' +
+    '|(?:' + LABEL + '\\.)+[\\p{L}]{2,}\\.?';
+  var HOST_RE = new RegExp('^(?:' + HOST_SOURCE + ')(:\\d+)?([/?#].*)?$', 'iu');
   /* Loopback hosts are served over plain http in practice. */
   var LOOPBACK_RE = /^(?:localhost\.?|(?:[\p{L}\p{N}-]+\.)+localhost\.?|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/iu;
   /*
@@ -49,15 +50,32 @@
    * optional port and path/query/fragment as HOST_RE.
    */
   var CREDENTIALS_RE = new RegExp(
-    '^[^\\s/@:?#]+:[^\\s/@?#]*@(' +
-      '(?:\\d{1,3}\\.){3}\\d{1,3}' +
-      '|\\[[0-9a-fA-F:]+\\]' +
-      '|(?:' + LABEL + '\\.)*localhost\\.?' +
-      '|(?:' + LABEL + '\\.)+\\p{L}{2,}\\.?' +
-      '|' + LABEL +
-    ')(:\\d+)?([/?#].*)?$',
+    '^[^\\s/@:?#]+:[^\\s/@?#]*@(?:' + HOST_SOURCE + '|' + LABEL + ')(:\\d+)?([/?#].*)?$',
     'iu'
   );
+  /*
+   * The wider credential shape the search fallback must never receive:
+   * a single token of the form user:password@... whose host, port or
+   * password characters keep it from matching CREDENTIALS_RE (a password
+   * containing @, / ? or #, an underscore or otherwise invalid host, a
+   * non-numeric port, an empty user or host), and the same userinfo in
+   * the authority of a scheme or scheme-relative address that did not
+   * parse as a URL. Input containing whitespace is a search phrase, not
+   * this shape: "email: foo@example.com" stays a search, as do an
+   * address without a password ("foo@example.com", "git@host:path") and
+   * a URL whose @ sits in the path ("https://example.com/@user").
+   */
+  var SCHEME_AUTHORITY_RE = /^(?:[a-z][a-z0-9+.-]*:[\\/]{2}|[\\/]{2}|https?:[\\/]{0,2})(.*)$/i;
+  function looksLikeCredentials(text) {
+    if (/\s/.test(text)) return false;
+    var scheme = SCHEME_AUTHORITY_RE.exec(text);
+    if (scheme) {
+      var authority = scheme[1].split(/[/?#\\]/)[0];
+      var at = authority.lastIndexOf('@');
+      return at !== -1 && authority.slice(0, at).indexOf(':') !== -1;
+    }
+    return /^[^/@:?#]+:[^@]*@/.test(text) || /^:[^@]+@/.test(text);
+  }
 
   /* Absolute URL for a site-relative path (works inside about:blank + <base>). */
   function abs(path) {
@@ -65,8 +83,9 @@
   }
 
   /*
-   * This app's origin, also inside an about:blank document (where
-   * location.origin is "null"): the origin of the base URL.
+   * This app's origin, also inside an about:blank document (whose URL
+   * names no origin, though the document inherits its creator's): the
+   * origin of the base URL.
    */
   function appOrigin() {
     return new URL('/', document.baseURI).origin;
@@ -145,7 +164,11 @@
       }
     }
 
-    /* 9. search */
+    /* 9. credential-shaped input that no earlier step could open as an
+     * address: an error, never a search carrying the password. */
+    if (looksLikeCredentials(text)) return { kind: 'error', type: 'credentials' };
+
+    /* 10. search */
     var engine = Y.settings.getDefaultEngine(settings);
     return { kind: 'web', url: Y.settings.buildSearchUrl(engine, text), via: 'search', engine: engine };
   }

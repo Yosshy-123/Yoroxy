@@ -183,11 +183,15 @@ export class ServerConnection {
   }
 
   adjust_queued_bytes(delta) {
+    const was_over = this.over_byte_budget();
     this.queued_bytes_total += delta;
-  }
-
-  queued_bytes() {
-    return this.queued_bytes_total;
+    // Crossing back under the budget is the only moment a socket
+    // paused for the budget can learn it may read again: it produces
+    // no data events while paused, and its stream may be parked
+    // waiting for exactly those bytes.
+    if (was_over && !this.over_byte_budget()) {
+      for (const stream of this.streams.values()) stream.socket.budget_cleared();
+    }
   }
 
   over_byte_budget(extra = 0) {
@@ -265,7 +269,6 @@ export class ServerConnection {
       clearTimeout(timer);
     }
     if (data == null) throw new HandshakeError("ws closed before handshake complete");
-    if (typeof data === "string") throw new HandshakeError("unexpected ws text frame");
     let packet;
     try {
       packet = WispPacket.parse_all(new WispBuffer(new Uint8Array(data)));
@@ -403,10 +406,6 @@ export class ServerConnection {
     while (true) {
       const data = await this.ws.recv();
       if (data == null) break;
-      if (typeof data === "string") {
-        if (!this.note_invalid("unexpected ws text frame")) break;
-        continue;
-      }
       try {
         // data is an ArrayBuffer; the Uint8Array constructor does not copy.
         this.route_packet(new WispBuffer(new Uint8Array(data)));

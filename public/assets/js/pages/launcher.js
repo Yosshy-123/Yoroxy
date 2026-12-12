@@ -47,11 +47,27 @@
       if (!tab) return false;
       try { tab.opener = null; } catch (err) { /* the write below still decides */ }
       var base = '<base href="' + global.location.origin + '">';
-      var withBase = frameHtml.replace(/<head\b[^>]*>/i, function (open) { return open + base; });
+      /* The base element must land in the document's head for the shell's
+       * relative URLs to resolve against this origin. A fetched document
+       * without a head gets one inserted after its html element; a
+       * document with neither is not the shell page, and writing it would
+       * strand the user on a broken page, so it is refused instead. */
+      var withBase;
+      if (/<head\b[^>]*>/i.test(frameHtml)) {
+        withBase = frameHtml.replace(/<head\b[^>]*>/i, function (open) { return open + base; });
+      } else if (/<html\b[^>]*>/i.test(frameHtml)) {
+        withBase = frameHtml.replace(/<html\b[^>]*>/i, function (open) {
+          return open + '<head>' + base + '</head>';
+        });
+      } else {
+        throw new Error('fetched document has no head or html element');
+      }
       tab.document.open();
       tab.document.write(withBase);
       tab.document.close();
-      if (!tab.document.getElementById('ui')) throw new Error('shell document was not written');
+      if (!tab.document.getElementById('ui') || !tab.document.getElementById('content')) {
+        throw new Error('shell document was not written');
+      }
       return true;
     } catch (err) {
       console.error('openNewShellTab error', err);
@@ -115,31 +131,47 @@
   }
 
   var starting = false;
+  var startGeneration = 0;
 
   function start() {
     if (starting) return;
     starting = true;
+    var generation = ++startGeneration;
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
-    var timer = controller
-      ? setTimeout(function () { controller.abort(); }, FETCH_TIMEOUT_MS)
-      : null;
-    var fetchedAt = Date.now();
+    var timer = setTimeout(function () {
+      if (controller) controller.abort();
+    }, FETCH_TIMEOUT_MS);
     var fetchOpts = { cache: 'no-store' };
     if (controller) fetchOpts.signal = controller.signal;
-    global.fetch(FRAME_URL, fetchOpts)
+    /* The deadline is a race as well as an abort, so a fetch that never
+     * settles (or a browser without AbortController) cannot hold the
+     * launcher in its starting state for good. A fetch that settles after
+     * its deadline, or after a retry superseded it, opens nothing. */
+    var fetched = global.fetch(FRAME_URL, fetchOpts)
       .then(function (res) {
         if (!res.ok) throw new Error('fetch failed: ' + res.status);
         return res.text();
-      })
-      .then(function (html) {
-        if (openNewShellTab(html)) cloakOriginalTab();
-        else handlePopupBlocked(html, fetchedAt);
-      })
-      .catch(handleLoadFailure)
-      .then(function () {
-        clearTimeout(timer);
-        starting = false;
       });
+    Promise.race([
+      fetched,
+      new Promise(function (resolve, reject) {
+        setTimeout(function () { reject(new Error('fetch timed out')); }, FETCH_TIMEOUT_MS);
+      })
+    ]).then(function (html) {
+      if (generation !== startGeneration) return;
+      /* The reuse age runs from when the HTML arrived, not from when the
+       * fetch started: time spent fetching is not time the copy has been
+       * sitting unused. */
+      var fetchedAt = Date.now();
+      if (openNewShellTab(html)) cloakOriginalTab();
+      else handlePopupBlocked(html, fetchedAt);
+    }).catch(function (err) {
+      if (generation !== startGeneration) return;
+      handleLoadFailure(err);
+    }).then(function () {
+      clearTimeout(timer);
+      if (generation === startGeneration) starting = false;
+    });
   }
 
   /* Register the proxy service worker from this real document, before the

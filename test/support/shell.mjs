@@ -131,13 +131,18 @@ export async function waitForInterface(page) {
  * (waitForFunction's string evaluation is forbidden there) and for a server
  * running without test hooks (window.Yoroxy does not exist there).
  */
-export async function openShell(context, base, path = '/container.html', { viaDom = false } = {}) {
-  const page = wrapShellPage(await context.newPage());
+function collectLogs(page) {
   const logs = [];
   page.on('console', (m) => {
     if (['error', 'warning'].includes(m.type())) logs.push(`${m.type()}: ${m.text()}`);
   });
   page.on('pageerror', (e) => logs.push(`pageerror: ${e.message}`));
+  return logs;
+}
+
+export async function openShell(context, base, path = '/container.html', { viaDom = false } = {}) {
+  const page = wrapShellPage(await context.newPage());
+  const logs = collectLogs(page);
   await page.goto(base + path);
   await waitForInterface(page);
   if (!viaDom) {
@@ -158,18 +163,33 @@ export async function openShell(context, base, path = '/container.html', { viaDo
  * `blockExternalNetwork: true` (withShellTest option) to keep that off the
  * network.
  *
- * Returns { page: the injected shell, opener }.
+ * `path` is the launcher path ('/' or '/index.html'); the shell document
+ * inherits it as its URL, which is exactly what internal pages key their
+ * in-shell detection on, so both spellings are worth exercising.
+ *
+ * Returns { page: the injected shell, opener, logs } with the same log
+ * collection as openShell.
  */
-export async function openInjectedShell(context, base) {
+export async function openInjectedShell(context, base, { path = '/', viaDom = false } = {}) {
   const opener = await context.newPage();
+  // Attach log collection the moment the popup exists, before its scripts
+  // run, matching openShell's before-navigation attachment.
+  let logs = [];
+  const onPage = (popup) => {
+    if (popup !== opener) logs = collectLogs(popup);
+  };
+  context.on('page', onPage);
   const popupPromise = context.waitForEvent('page');
-  await opener.goto(base + '/');
+  await opener.goto(base + path);
   const page = wrapShellPage(await popupPromise);
+  context.off('page', onPage);
   await waitForInterface(page);
-  await page.waitForFunction(
-    () => window.Yoroxy && window.Yoroxy.shell && window.Yoroxy.shell.tabs.getTabs().length >= 1
-  );
-  return { page, opener };
+  if (!viaDom) {
+    await page.waitForFunction(
+      () => window.Yoroxy && window.Yoroxy.shell && window.Yoroxy.shell.tabs.getTabs().length >= 1
+    );
+  }
+  return { page, opener, logs };
 }
 
 /** Snapshot of every tab's public fields, in display order. */
@@ -279,6 +299,18 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  *   strictCsp          boolean  enforce the pages' CSP (see launchBrowserStrictCsp);
  *                               only evaluate()/waitForSelector() may then be used
  *   blockExternalNetwork boolean  no host but loopback is reachable (see browser.mjs)
+ *   injected           boolean  open the shell through the launcher (the
+ *                               production shape) instead of /container.html
+ *                               directly; implies blockExternalNetwork, since
+ *                               the launcher sends its own page to the cloak
+ *                               URL. Use it for anything that depends on the
+ *                               shell document's URL or origin (internal
+ *                               pages, handle postMessage, history): the
+ *                               direct document differs there. The default
+ *                               stays the direct document, which needs no
+ *                               popup or cloak navigation and is the shape
+ *                               the remaining specs are written against.
+ *   launcherPath       string   launcher path for injected mode ('/' default)
  *   beforeShell        async (context, env) => void   e.g. add init scripts/routes
  *   loadPath           string   load fixtureBase + loadPath in the first tab
  *   extraTabs          number   click "new tab" this many times afterwards
@@ -299,10 +331,12 @@ export async function withShellTest(opts, fn) {
     setup,
     strictCsp = false,
     blockExternalNetwork = false,
+    injected = false,
+    launcherPath = '/',
   } = opts || {};
   const { appBase, fixtureBase } = await ensureServers();
   const launch = strictCsp ? launchBrowserStrictCsp : launchBrowser;
-  const browser = await launch({ blockExternalNetwork });
+  const browser = await launch({ blockExternalNetwork: blockExternalNetwork || injected });
   try {
     const context = await browser.newContext(contextOptions);
     if (disableStorage) await withStorageDisabled(context);
@@ -314,8 +348,12 @@ export async function withShellTest(opts, fn) {
     }
     const env = { browser, context, appBase, fixtureBase, logs: [] };
     if (beforeShell) await beforeShell(context, env);
-    const { page, logs } = await openShell(context, appBase, '/container.html', { viaDom: strictCsp });
+    const opened = injected
+      ? await openInjectedShell(context, appBase, { path: launcherPath, viaDom: strictCsp })
+      : await openShell(context, appBase, '/container.html', { viaDom: strictCsp });
+    const { page, logs } = opened;
     env.logs = logs;
+    env.opener = opened.opener ?? null;
     if (loadPath !== undefined && !strictCsp) await loadFixturePath(page, fixtureBase, loadPath);
     for (let i = 0; i < extraTabs; i++) await page.click('#new-tab-btn');
     if (setup) await setup(page, env);

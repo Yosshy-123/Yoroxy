@@ -89,12 +89,13 @@ const PREWARM_PATHS = [
  * variant into one compression. `etagBase` is the content hash every
  * variant's ETag is derived from, computed on first use.
  */
-function createEntry(body, contentType, { compressible = false, page = false, versionable = false, stylesheet = false, headers = [] } = {}) {
+function createEntry(body, contentType, { compressible = false, page = false, container = false, versionable = false, stylesheet = false, headers = [] } = {}) {
   return {
     body,
     contentType,
     compressible: compressible && body.length >= COMPRESS_MIN_BYTES,
     page,
+    container,
     versionable,
     // Only a `v` equal to this hash earns immutable caching.
     versionHash: versionable ? versionHashOf(body) : null,
@@ -231,7 +232,7 @@ async function sendEntry(req, res, entry, version) {
   // Headers go on only once the response is known to be this entry:
   // a 406 above carries the error body's headers and nothing of the
   // page's (no CSP, no Permissions-Policy).
-  if (entry.page) applyPageHeaders(res);
+  if (entry.page) applyPageHeaders(res, { container: entry.container });
   else applyAssetHeaders(res, { stylesheet: entry.stylesheet });
   for (const [name, value] of entry.headers) res.setHeader(name, value);
 
@@ -342,6 +343,7 @@ export function createRequestHandler({ publicDir, pages }) {
       entry = createEntry(Buffer.from(page.html, 'utf8'), 'text/html; charset=utf-8', {
         compressible: true,
         page: true,
+        container: rel === 'container.html',
         headers: [
           ['Content-Security-Policy', page.csp],
           // The header twin of frame-ancestors, for browsers that

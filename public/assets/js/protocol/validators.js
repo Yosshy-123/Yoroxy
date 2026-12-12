@@ -6,8 +6,6 @@
  *
  *   Y.validators.V.*                  building blocks: str, bool, int, num,
  *                                     oneOf, nullable, obj, list
- *   Y.validators.checkShape(shape, data, ignore?)
- *                                     data's own keys are exactly shape's keys
  *   Y.validators.validate(table, data)
  *                                     -> clean copy of the message, or null.
  *                                     table: { 'type': shape | entry }
@@ -130,7 +128,6 @@
     NO: NO,
     isPlainObject: isPlainObject,
     hasOwn: hasOwn,
-    checkShape: checkShape,
     entry: entry,
     validate: validate
   });

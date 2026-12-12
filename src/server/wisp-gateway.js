@@ -152,7 +152,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       const extra = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('');
       const security = securityHeaderLines().join('\r\n');
       socket.end(
-        `HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n${security}\r\n${extra}\r\n`,
+        `HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\nCache-Control: no-store\r\n${security}\r\n${extra}\r\n`,
       );
       // A peer that never reads must not hold the socket open.
       setTimeout(() => socket.destroy(), 1000).unref();

@@ -43,7 +43,17 @@
     function findByName(name, groupId) {
       if (!name || !groupId) return null;
       var id = names[nameKey(name, groupId)];
-      return id ? find(id) : null;
+      var tab = id ? find(id) : null;
+      if (tab && !tab.closed) return tab;
+      if (id) {
+        /* The mapping outlived its tab: drop it and let another bearer
+         * of the name in the group take it over. */
+        delete names[nameKey(name, groupId)];
+        promoteName(name, groupId);
+        var next = names[nameKey(name, groupId)];
+        return next ? find(next) : null;
+      }
+      return null;
     }
     function findInternal(name) {
       for (var i = 0; i < tabs.length; i++) {
@@ -83,23 +93,33 @@
       return tabs.length;
     }
 
+    /* Claims the scoped name mapping for a live tab when it is free, or
+     * when the tab it points at is gone or closed. A name already taken
+     * by a live tab in the group keeps pointing at that first tab. */
+    function claimName(tab) {
+      if (!tab.name || !tab.groupId || tab.closed) return;
+      var holderId = names[nameKey(tab.name, tab.groupId)];
+      var holder = holderId ? find(holderId) : null;
+      if (!holder || holder.closed || holder === tab) {
+        names[nameKey(tab.name, tab.groupId)] = tab.id;
+      }
+    }
+
     /* o: { index, openerId, groupId } as given to createTab */
     function insert(tab, o) {
       o = o || {};
       if (o.groupId) tab.groupId = o.groupId;
       tabs.splice(insertIndex(o), 0, tab);
-      if (tab.name && tab.groupId && !names[nameKey(tab.name, tab.groupId)]) {
-        names[nameKey(tab.name, tab.groupId)] = tab.id;
-      }
+      claimName(tab);
     }
 
     /* After the tab holding a name gives it up (renamed away or closed),
-     * another tab in the group carrying the same name takes the mapping
-     * over instead of the name going dead while a bearer remains. */
+     * another live tab in the group carrying the same name takes the
+     * mapping over instead of the name going dead while a bearer remains. */
     function promoteName(name, groupId) {
       if (!name || !groupId || names[nameKey(name, groupId)]) return;
       for (var i = 0; i < tabs.length; i++) {
-        if (tabs[i].name === name && tabs[i].groupId === groupId) {
+        if (tabs[i].name === name && tabs[i].groupId === groupId && !tabs[i].closed) {
           names[nameKey(name, groupId)] = tabs[i].id;
           return;
         }
@@ -109,17 +129,18 @@
     /* The tab's window name changed (w.name = ...): keep the scoped
      * mapping in step. A name already taken in the group keeps pointing
      * at its first tab. Names are capped at 200 characters, the same cap
-     * the bridge applies to window.open / target names. */
+     * the bridge applies to window.open / target names. A tab that is
+     * closed or no longer in the registry cannot rename: claiming a
+     * name for it would leave the mapping pointing at a dead tab. */
     function rename(tab, name) {
+      if (!tab || tab.closed || find(tab.id) !== tab) return;
       var oldName = tab.name;
       var groupId = tab.groupId;
       if (oldName && groupId && names[nameKey(oldName, groupId)] === tab.id) {
         delete names[nameKey(oldName, groupId)];
       }
       tab.name = name ? String(name).slice(0, 200) : null;
-      if (tab.name && tab.groupId && !names[nameKey(tab.name, tab.groupId)]) {
-        names[nameKey(tab.name, tab.groupId)] = tab.id;
-      }
+      claimName(tab);
       if (oldName && oldName !== tab.name) promoteName(oldName, groupId);
     }
 

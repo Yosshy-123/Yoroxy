@@ -105,12 +105,22 @@
     try {
       var winName = win.name;
       if (typeof winName === 'string') {
+        /* Only the capped form is kept or compared: a page that sets
+         * window.name to an enormous string directly (bypassing the
+         * patch's capped setter) must not pin it on the tab, and the
+         * registry keeps no more than the cap either, so a change past
+         * the cap is not a rename. A temporary POST name and its
+         * restoration are adopted the same way (lastWindowName is reset
+         * to null for both, see bridge-proxy.js noteTempWindowName):
+         * the capped adoption compares equal on the next poll, so no
+         * spurious rename follows either way. */
+        var seenName = winName.slice(0, C.MAX_WINDOW_NAME);
         if (tab.lastWindowName === null) {
-          tab.lastWindowName = winName;
-        } else if (winName !== tab.lastWindowName) {
-          tab.lastWindowName = winName;
+          tab.lastWindowName = seenName;
+        } else if (seenName !== tab.lastWindowName) {
+          tab.lastWindowName = seenName;
           nameChanged = true;
-          if (onNameChanged) onNameChanged(tab, winName);
+          if (onNameChanged) onNameChanged(tab, seenName);
         }
       }
     } catch (err) { /* ignore */ }
@@ -233,7 +243,30 @@
    * See tab-history.js for what each type does to the stack.
    */
   function recordNavigation(tab, type, source) {
-    if (tab.pending || tab.loading) return;
+    if (tab.pending || tab.loading) {
+      /* A same-document step reported while a shell web navigation is
+       * still waiting for the controller - its load has not been handed
+       * to the frame (tab.navStartedToken, tab-manager.js) - is the
+       * page's own navigation (pushState, a hash link) or a native
+       * traversal landing, not the delayed load's outcome. It supersedes
+       * that load: the token is invalidated (tokens are positive, so 0
+       * can never be reissued to a later navigation and revive the stale
+       * one) and the pending state is cleared, so the step is recorded
+       * below as the navigation it is and the delayed load, when the
+       * controller finally starts, finds itself superseded and does not
+       * overwrite the page. */
+      if (source === 'load' || !tab.pending || tab.pendingKind !== 'web' ||
+          tab.navStartedToken === tab.navToken) return;
+      tab.navToken = 0;
+      tab.awaiting = false;
+      tab.wantBlank = false;
+      tab.loading = false;
+      tab.pending = null;
+      tab.pendingKind = null;
+      tab.pendingTitle = null;
+      tab.pendingInternal = null;
+      tab.lateLoad = null;
+    }
     var win, href;
     try {
       win = tab.iframe.contentWindow;
@@ -307,14 +340,24 @@
       var activeId = getActiveId();
       getTabs().forEach(function (tab) {
         if (tab.id !== activeId && !background) return;
-        if (!tab.navigationEvents && !tab.pending && !tab.loading && tab.kind === 'web') {
+        /* A delayed shell web navigation (pending, load not yet handed to
+         * the frame) does not stop the poll: a page-started same-document
+         * step in the meantime must still be seen, so it can supersede
+         * the delayed load (recordNavigation). The baseline href is the
+         * one the frame showed when the navigation was requested
+         * (tab-navigation.js). */
+        var delayedWebNav = tab.pending && tab.pendingKind === 'web' &&
+          tab.navStartedToken !== tab.navToken;
+        if (!tab.navigationEvents && tab.kind === 'web' &&
+            (delayedWebNav || (!tab.pending && !tab.loading))) {
           /* Only a changed href can be a new same-document entry; an
            * unchanged one (the common background case) needs no URL parse.
            * Internal and blank pages never gain entries this way. */
           var href = null;
           try { href = tab.iframe.contentWindow.location.href; } catch (err) { /* ignore */ }
           var key = hrefKey(href);
-          if (href !== null && key !== tab.lastPolledHref && href !== 'about:blank') {
+          if (href !== null && key !== tab.lastPolledHref && href !== 'about:blank' &&
+              Y.url.fromLocation(href).kind === 'web') {
             recordNavigation(tab, undefined, 'poll');
           }
           tab.lastPolledHref = key;
@@ -327,6 +370,7 @@
   Y.tabSyncPoller = {
     refresh: refresh,
     displayUrl: displayUrl,
+    hrefKey: hrefKey,
     recordNavigation: recordNavigation,
     noteHistory: noteHistory,
     startSyncPoller: startSyncPoller

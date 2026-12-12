@@ -29,48 +29,85 @@
  * resource type keeps the restriction. applyAssetHeaders takes the
  * resource kind so the static route can make that one exception.
  *
- * Permissions-Policy denies the powerful features the shell and its
- * internal pages never use, so a script that somehow ran there could not
- * reach for a camera, microphone, location or payment handler either.
- * Clipboard write and fullscreen stay available to this origin: copying
- * a link and fullscreening the shell are ordinary shell actions.
+ * Permissions-Policy. On every document but the container it denies the
+ * powerful features outright: the shell's internal pages and the
+ * interface never use a camera, microphone, location or payment
+ * handler, so a script that somehow ran there could not reach for one
+ * either. Clipboard write, fullscreen and picture-in-picture stay
+ * available to this origin on those pages: copying a link and
+ * fullscreening are ordinary shell actions.
+ *
+ * The container is the exception. Its tab frames hold proxied pages,
+ * and a feature the container document denies cannot be delegated to a
+ * frame at all. The container therefore allows this origin the
+ * features the tab delegation names (tab-manager.js spells the same
+ * list out on each frame), and whether a given site may use one is
+ * decided per request by the shell's permission prompt, which the
+ * Scramjet patch asks before the page's API runs. The sensor readings
+ * and topics features have no intercepted request API to prompt on
+ * and stay denied on the container too. On the launcher route the
+ * shell document is injected and carries no header; the frame
+ * delegation alone governs there, and it names the same features.
  */
-const PERMISSIONS_POLICY = [
-  'accelerometer=()',
-  'autoplay=()',
-  'bluetooth=()',
-  'browsing-topics=()',
-  'camera=()',
-  'clipboard-read=()',
-  'clipboard-write=(self)',
-  'display-capture=()',
-  'encrypted-media=()',
-  'fullscreen=(self)',
-  'geolocation=()',
-  'gyroscope=()',
-  'hid=()',
-  'idle-detection=()',
-  'interest-cohort=()',
-  'local-fonts=()',
-  'magnetometer=()',
-  'microphone=()',
-  'midi=()',
-  'payment=()',
-  'picture-in-picture=(self)',
-  'publickey-credentials-get=()',
-  'screen-wake-lock=()',
-  'serial=()',
-  'storage-access=()',
-  'usb=()',
-  'window-management=()',
-  'xr-spatial-tracking=()',
-].join(', ');
+const DENIED_FEATURES = [
+  'accelerometer',
+  'browsing-topics',
+  'gyroscope',
+  'interest-cohort',
+  'magnetometer',
+];
+
+/* Features a tab frame may be delegated, for the container document. */
+const DELEGATED_FEATURES = [
+  'autoplay',
+  'bluetooth',
+  'camera',
+  'clipboard-read',
+  'clipboard-write',
+  'display-capture',
+  'encrypted-media',
+  'fullscreen',
+  'geolocation',
+  'hid',
+  'idle-detection',
+  'local-fonts',
+  'microphone',
+  'midi',
+  'payment',
+  'picture-in-picture',
+  'publickey-credentials-create',
+  'publickey-credentials-get',
+  'screen-wake-lock',
+  'serial',
+  'speaker-selection',
+  'storage-access',
+  'usb',
+  'window-management',
+  'xr-spatial-tracking',
+];
+
+const CONTAINER_PERMISSIONS_POLICY = [
+  ...DENIED_FEATURES.map((feature) => `${feature}=()`),
+  ...DELEGATED_FEATURES.map((feature) => `${feature}=(self)`),
+].sort().join(', ');
+
+const PAGE_PERMISSIONS_POLICY = [
+  ...DENIED_FEATURES,
+  ...DELEGATED_FEATURES.filter(
+    (feature) => !['clipboard-write', 'fullscreen', 'picture-in-picture'].includes(feature),
+  ),
+].map((feature) => `${feature}=()`)
+  .concat(['clipboard-write=(self)', 'fullscreen=(self)', 'picture-in-picture=(self)'])
+  .sort().join(', ');
 
 /** The full set, for an HTML document response. */
-export function applyPageHeaders(res) {
+export function applyPageHeaders(res, { container = false } = {}) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', PERMISSIONS_POLICY);
+  res.setHeader(
+    'Permissions-Policy',
+    container ? CONTAINER_PERMISSIONS_POLICY : PAGE_PERMISSIONS_POLICY,
+  );
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 }

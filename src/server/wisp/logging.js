@@ -29,11 +29,6 @@ export function info(...messages) {
   console.info(timestamp() + " info:", ...messages);
 }
 
-export function warn(...messages) {
-  if (log_level > WARN) return;
-  console.warn(timestamp() + " warn:", ...messages);
-}
-
 // Rate-limited warning for events a client can trigger at will,
 // using the same limiter as the rest of the server (log-limit.js):
 // a burst, then one line per refill interval, suppressed lines

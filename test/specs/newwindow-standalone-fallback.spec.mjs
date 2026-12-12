@@ -1,6 +1,6 @@
 /*
  * T-33: an internal page opened outside the shell hands its destination to
- * a shell window (?goto=), because a proxied page only works while a shell
+ * a shell window (#goto=), because a proxied page only works while a shell
  * owns it. Once there, new-tab/new-window requests open shell tabs, never
  * real browser windows.
  *
@@ -20,7 +20,6 @@ import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { covers } from '../support/traceability.mjs';
 import {
   activeFrame,
-  openInjectedShell,
   typeAddress,
   waitForActiveTab,
   waitForInterface,
@@ -31,7 +30,7 @@ import {
 } from '../support/shell.mjs';
 
 describe('new-window: standalone fallback and internal races', () => {
-  it('T-33: a standalone New Tab page hands its destination to a shell via ?goto=', async () => {
+  it('T-33: a standalone New Tab page hands its destination to a shell via #goto=', async () => {
     covers('T-33', ['FR-NEW-20']);
     await withShellTest({ loadPath: '/' }, async (shellPage, { context, appBase, fixtureBase }) => {
       const realPagesBefore = context.pages().length;
@@ -42,7 +41,7 @@ describe('new-window: standalone fallback and internal races', () => {
         await solo.goto(appBase + '/internal/newtab.html');
         await solo.fill('#search-input', fixtureBase + '/');
         await solo.press('#search-input', 'Enter');
-        await solo.waitForURL(appBase + '/container.html?goto=' + encodeURIComponent(fixtureBase + '/'), { timeout: 15000 });
+        await solo.waitForURL(appBase + '/container.html#goto=' + encodeURIComponent(fixtureBase + '/'), { timeout: 15000 });
 
         // That window is now a shell whose first tab is the destination.
         const shell = wrapShellPage(solo);
@@ -65,21 +64,29 @@ describe('new-window: standalone fallback and internal races', () => {
     });
   });
 
-  it('T-33b: the New Tab search box works in the launcher-injected shell', async () => {
-    covers('T-33b', ['FR-NEW-20']);
-    await withShellTest({ blockExternalNetwork: true }, async (page0, { context, appBase, fixtureBase }) => {
-      const { page } = await openInjectedShell(context, appBase);
-      await withFailureArtifacts('T-33b', page, async () => {
-        // The shell document was written into an about:blank window; its
-        // URL is the launcher's ('/') in some browsers. The New Tab page
-        // must still recognise its parent as the shell and submit to it
-        // instead of running the standalone fallback inside the tab.
+  // The shell document is written into an about:blank window and inherits
+  // the launcher's URL. Internal pages recognise their parent as the shell
+  // from that URL, so every launcher spelling must work: '/' and
+  // '/index.html' name the same document but are different URLs.
+  async function newTabSearchInInjectedShell(testId, launcherPath) {
+    await withShellTest({ injected: true, launcherPath }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts(testId, page, async () => {
         const frame = await activeFrame(page);
         await frame.fill('#search-input', fixtureBase + '/p2');
         await frame.press('#search-input', 'Enter');
         await waitForTabTitle(page, 'Page 2');
       });
     });
+  }
+
+  it('T-33b: the New Tab search box works in the shell injected from /', async () => {
+    covers('T-33b', ['FR-NEW-20']);
+    await newTabSearchInInjectedShell('T-33b', '/');
+  });
+
+  it('T-33c: the New Tab search box works in the shell injected from /index.html', async () => {
+    covers('T-33c', ['FR-NEW-20']);
+    await newTabSearchInInjectedShell('T-33c', '/index.html');
   });
 
   it('T-76: rapid re-navigation before the service worker is ready ends on the later URL, not the earlier one', async () => {

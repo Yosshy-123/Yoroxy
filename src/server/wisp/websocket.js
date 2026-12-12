@@ -62,11 +62,6 @@ export class AsyncWebSocket {
     return !this.closed && this.ws.readyState === this.ws.OPEN;
   }
 
-  /** Bytes queued toward the client and not yet flushed. */
-  get send_queued_bytes() {
-    return Math.max(this.reserved_bytes, this.ws.bufferedAmount || 0);
-  }
-
   adjust_reserved(delta) {
     if (delta === 0) return;
     this.reserved_bytes = Math.max(0, this.reserved_bytes + delta);
