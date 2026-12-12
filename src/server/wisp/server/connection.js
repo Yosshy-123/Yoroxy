@@ -426,9 +426,11 @@ export class ServerConnection {
         // Refused CONNECTs count as invalid packets as well as
         // earning a throttled close: a client that keeps flooding
         // past the rate limit loses the connection, not just the
-        // streams.
-        this.note_invalid("CONNECT rate limit exceeded");
+        // streams. The close goes out first: at the invalid limit
+        // note_invalid drops the connection, and a close queued
+        // after that would never be sent.
         this.send_close_packet(packet.stream_id, close_reasons.ConnThrottled);
+        this.note_invalid("CONNECT rate limit exceeded");
         return;
       }
       const { stream_type, port, hostname } = packet.payload;

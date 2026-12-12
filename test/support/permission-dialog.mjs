@@ -32,16 +32,19 @@ export async function decide(page, choice) {
   if (!selector) throw new Error(`unknown permission choice ${JSON.stringify(choice)}`);
   await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
   if (choice !== 'block') {
+    // Poll on a timer, not requestAnimationFrame: a backgrounded or
+    // occluded page may not paint, and rAF polling would then never
+    // observe the guard lifting even though it has.
     await page.ui.waitForFunction(
       (sel) => !document.querySelector(sel).hasAttribute('aria-disabled'),
       selector,
-      { timeout: 15000 }
+      { timeout: 15000, polling: 100 }
     );
   }
   await page.ui.click(selector);
   await page.ui.waitForFunction(
     () => document.getElementById('permission-backdrop').hidden,
     null,
-    { timeout: 15000 }
+    { timeout: 15000, polling: 100 }
   );
 }

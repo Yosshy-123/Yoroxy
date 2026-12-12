@@ -40,7 +40,7 @@ function askMedia(frame, constraintsSource) {
 }
 
 function waitPerm(frame, timeout = 15000) {
-  return frame.waitForFunction(() => window.__perm !== 'pending', null, { timeout })
+  return frame.waitForFunction(() => window.__perm !== 'pending', null, { timeout, polling: 100 })
     .then(() => frame.evaluate(() => window.__perm));
 }
 
@@ -224,7 +224,7 @@ describe('security: site permissions', () => {
         });
         await askMedia(frame, '{ video: true }');
         await waitForPrompt(page);
-        await page.ui.waitForFunction(() => window.__guardClicked === true, null, { timeout: 15000 });
+        await page.ui.waitForFunction(() => window.__guardClicked === true, null, { timeout: 15000, polling: 100 });
         assert.equal(await promptVisible(page), true, 'the instant click did not dismiss the prompt');
         assert.equal(await frame.evaluate(() => window.__perm), 'pending', 'the request is still unanswered');
         // A deliberate answer after the guard interval works.

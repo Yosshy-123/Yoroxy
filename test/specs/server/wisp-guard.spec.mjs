@@ -288,14 +288,31 @@ describe('server: Wisp teardown traffic and CONNECT rate', () => {
       const ws = attempt.ws;
       const packets = new PacketCollector(ws);
       try {
-        const total = 700;
-        for (let id = 1; id <= total; id++) {
-          ws.send(connectPacket(id, '127.0.0.1', 25));
+        // Send in batches and wait for each batch's refusals before
+        // sending more. Flooding all at once would race the server's
+        // invalid-packet limit: throttled CONNECTs count toward it, so
+        // the connection is dropped partway through the flood and the
+        // throttled CLOSE packets may never arrive. A batch stays well
+        // under that limit, so the first throttled refusal is observed
+        // before the connection is at risk.
+        const batch = 25;
+        const total = 2000;
+        let sent = 0;
+        let throttled = null;
+        while (sent < total && !throttled) {
+          for (let i = 0; i < batch; i++) {
+            sent += 1;
+            ws.send(connectPacket(sent, '127.0.0.1', 25));
+          }
+          await packets.waitFor(
+            () => packets.packets.filter((p) => p.type === WISP.CLOSE).length >= sent,
+            30000
+          );
+          throttled = packets.packets.find(
+            (p) => p.type === WISP.CLOSE && p.closeReason === WISP.CONN_THROTTLED
+          ) ?? null;
         }
-        const throttled = await packets.waitFor(
-          (p) => p.type === WISP.CLOSE && p.closeReason === WISP.CONN_THROTTLED,
-          30000
-        );
+        assert.ok(throttled, `throttling starts within ${total} CONNECTs`);
         const blockedBefore = packets.packets.filter(
           (p) => p.type === WISP.CLOSE && p.closeReason === WISP.HOST_BLOCKED && p.streamId < throttled.streamId
         ).length;
