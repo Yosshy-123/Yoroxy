@@ -20,6 +20,7 @@ import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { covers } from '../support/traceability.mjs';
 import {
   activeFrame,
+  openInjectedShell,
   typeAddress,
   waitForActiveTab,
   waitForInterface,
@@ -60,6 +61,23 @@ describe('new-window: standalone fallback and internal races', () => {
         await frame.click('#open'); // window.open() likewise
         await waitForTabCount(shell, 3);
         assert.equal(context.pages().length, realPagesBefore + 1, 'window.open must not create a real window either');
+      });
+    });
+  });
+
+  it('T-33b: the New Tab search box works in the launcher-injected shell', async () => {
+    covers('T-33b', ['FR-NEW-20']);
+    await withShellTest({ blockExternalNetwork: true }, async (page0, { context, appBase, fixtureBase }) => {
+      const { page } = await openInjectedShell(context, appBase);
+      await withFailureArtifacts('T-33b', page, async () => {
+        // The shell document was written into an about:blank window; its
+        // URL is the launcher's ('/') in some browsers. The New Tab page
+        // must still recognise its parent as the shell and submit to it
+        // instead of running the standalone fallback inside the tab.
+        const frame = await activeFrame(page);
+        await frame.fill('#search-input', fixtureBase + '/p2');
+        await frame.press('#search-input', 'Enter');
+        await waitForTabTitle(page, 'Page 2');
       });
     });
   });
