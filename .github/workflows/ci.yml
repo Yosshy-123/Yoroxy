@@ -8,17 +8,23 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request supersedes the run still going for it.
+# Pushes to main are not cancelled: every commit that lands there gets a
+# complete run.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint-unit:
     name: Lint and unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -26,36 +32,60 @@ jobs:
       - run: npm run lint
       - run: npm run verify:vendor
       - run: npm run test:unit
+      # Report only: a coverage failure must not fail the job, and there
+      # are no thresholds to meet.
       - name: Server coverage (report only)
+        continue-on-error: true
         run: node test/run-coverage.mjs
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: actions/upload-artifact@v7
+        if: failure()
         with:
           name: coverage-lcov
           path: test/reports/lcov.info
           if-no-files-found: ignore
+          retention-days: 14
 
   e2e:
     name: E2E (Chromium, incl. visual)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
       - run: npm ci
+      # The browser binaries are keyed to the lockfile, which pins the
+      # Playwright version that selects them. On a cache hit only the
+      # system libraries are installed; they are not part of the cache.
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-chromium-${{ hashFiles('package-lock.json') }}
       - name: Install Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps chromium
+      - name: Install Chromium system libraries
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
       # Visual baselines are rendered with the bundled test fonts
       # (test/fonts/), so no host font packages are needed for them to
       # match.
+      # YOROXY_TEST_JOBS: the local default (2, see test/run-all.mjs) is
+      # conservative because a development machine is shared with
+      # everything else on it. A CI runner is dedicated to this job, so
+      # 4 browser workers use it without contending with other work.
       - name: All tests
         env:
           YOROXY_TEST_JOBS: '4'
         run: npm test
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: actions/upload-artifact@v7
+        if: failure()
         with:
           name: e2e-reports
           path: |
@@ -65,25 +95,43 @@ jobs:
             test/reports/visual-diffs/
             test/reports/failures/
           if-no-files-found: ignore
+          retention-days: 14
 
   firefox:
     name: Firefox subset (injected shell, internal pages, permissions)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-firefox-${{ hashFiles('package-lock.json') }}
       - name: Install Firefox
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps firefox
+      - name: Install Firefox system libraries
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps firefox
       # The routes whose behaviour differs by engine: the launcher-injected
       # shell, the internal pages (new tab / error / settings), and the
       # site-permission prompt. The full suite runs on Chromium above.
+      # YOROXY_TEST_JOBS is set explicitly for the same reason as in the
+      # Chromium job, so the two jobs' parallelism does not drift apart
+      # when the local default changes.
       - name: Firefox subset
         env:
           YOROXY_TEST_BROWSER: firefox
+          YOROXY_TEST_JOBS: '4'
         run: >-
           node test/run-all.mjs
           launcher
@@ -97,8 +145,9 @@ jobs:
           i18n-english-ui
           urlbar-resolution
           security/csp
-      - uses: actions/upload-artifact@v4
-        if: always()
+          security/permissions
+      - uses: actions/upload-artifact@v7
+        if: failure()
         with:
           name: firefox-reports
           path: |
@@ -106,3 +155,4 @@ jobs:
             test/reports/summary.json
             test/reports/failures/
           if-no-files-found: ignore
+          retention-days: 14
