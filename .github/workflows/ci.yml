@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-unit:
+    name: Lint and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run verify:vendor
+      - run: npm run test:unit
+      - name: Server coverage (report only)
+        run: node test/run-coverage.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-lcov
+          path: test/reports/lcov.info
+          if-no-files-found: ignore
+
+  e2e:
+    name: E2E (Chromium, incl. visual)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      # Visual baselines are rendered with the bundled test fonts
+      # (test/fonts/), so no host font packages are needed for them to
+      # match.
+      - name: All tests
+        env:
+          YOROXY_TEST_JOBS: '4'
+        run: npm test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-reports
+          path: |
+            test/reports/junit.xml
+            test/reports/summary.json
+            test/reports/traceability-report.json
+            test/reports/visual-diffs/
+            test/reports/failures/
+          if-no-files-found: ignore
+
+  firefox:
+    name: Firefox subset (injected shell, internal pages, permissions)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install Firefox
+        run: npx playwright install --with-deps firefox
+      # The routes whose behaviour differs by engine: the launcher-injected
+      # shell, the internal pages (new tab / error / settings), and the
+      # site-permission prompt. The full suite runs on Chromium above.
+      - name: Firefox subset
+        env:
+          YOROXY_TEST_BROWSER: firefox
+        run: >-
+          node test/run-all.mjs
+          launcher
+          newwindow-standalone-fallback
+          newwindow-handle-modes
+          tab-history-e2e
+          discord-cta
+          settings-appearance
+          settings-search-engines
+          settings-storage-fallback
+          i18n-english-ui
+          urlbar-resolution
+          security/csp
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: firefox-reports
+          path: |
+            test/reports/junit.xml
+            test/reports/summary.json
+            test/reports/failures/
+          if-no-files-found: ignore
