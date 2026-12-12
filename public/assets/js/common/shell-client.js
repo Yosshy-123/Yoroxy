@@ -54,7 +54,12 @@
     if (href !== 'about:blank') {
       try {
         var u = new URL(href);
-        if (u.origin !== global.location.origin || u.pathname !== '/container.html') return false;
+        /* The launcher writes the shell into an about:blank window, whose
+         * document URL is the launcher's own ('/') in some browsers and
+         * 'about:blank' in others; the container page is '/container.html'.
+         * The landmarks below are what actually identify the shell. */
+        if (u.origin !== global.location.origin ||
+            (u.pathname !== '/container.html' && u.pathname !== '/')) return false;
       } catch (err) {
         return false;
       }
