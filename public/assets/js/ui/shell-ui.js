@@ -31,7 +31,10 @@
 
   /* The container sends an icon's data URL only when it changed; views carry
    * its id every time. Resolve to the data URL here, and drop cached icons
-   * no open tab references. */
+   * no open tab references. Pruning runs on every path that can add an icon
+   * (full lists and single-tab updates alike): an update that swaps a tab's
+   * icon orphans the old one, and updates alone can cycle through unbounded
+   * icons, each a data URL of up to MAX_FAVICON_DATA_URL characters. */
   function resolveFavicon(tab) {
     if (tab.favicon && tab.faviconId) faviconCache[tab.faviconId] = tab.favicon;
     tab.favicon = tab.faviconId ? (faviconCache[tab.faviconId] || null) : null;
@@ -44,6 +47,10 @@
     Object.keys(faviconCache).forEach(function (id) {
       if (!used[id]) delete faviconCache[id];
     });
+    /* At most one referenced icon per open tab, so this cap only bites if
+     * the view list itself ever exceeds MAX_TABS: evict oldest first. */
+    var ids = Object.keys(faviconCache);
+    for (var i = 0; ids.length - i > C.MAX_TABS; i++) delete faviconCache[ids[i]];
   }
   var layoutKnown = false;
 
@@ -131,6 +138,7 @@
    * bar overlays the page. While it is open it is modal: focus moves into
    * it, the rest of the interface is inert, Tab cycles inside it, and
    * closing returns focus to the control that opened it. */
+  /* The narrow breakpoint; shell.css uses the same 639px in its media query. */
   var narrowQuery = global.matchMedia ? global.matchMedia('(max-width: 639px)') : null;
   var drawerReturnFocus = null;
 
@@ -277,6 +285,9 @@
         tabsView[i] = tab;
       }
     }
+    /* Also covers an update for a tab not in the list: its icon was just
+     * cached by resolveFavicon and nothing references it. */
+    pruneFaviconCache();
     var activeChanged = activeId !== m.activeId;
     activeId = m.activeId;
     if (sameTab(previous, tab) && tab.id !== activeId && !activeChanged) return;

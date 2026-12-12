@@ -167,7 +167,8 @@
       "description": "window.open name resolution",
       "tests": [
         "T-31",
-        "T-72"
+        "T-72",
+        "T-31b"
       ]
     },
     {
@@ -461,13 +462,14 @@
     },
     {
       "id": "STRUCTURE",
-      "description": "No circular dependencies, no remnants of removed mechanisms, boot-seal last, bundles match sources",
+      "description": "No circular dependencies, no mechanisms outside the design, boot-seal last, bundles match sources, build failure modes",
       "tests": [
         "STRUCT-T1",
         "STRUCT-T1b",
         "STRUCT-T2",
         "STRUCT-T3",
-        "STRUCT-T4"
+        "STRUCT-T4",
+        "STRUCT-T5"
       ]
     },
     {
@@ -546,7 +548,7 @@
       ]
     },
     {
-      "id": "REFACTOR-STRUCTURE",
+      "id": "SCRIPT-DEPENDENCIES",
       "description": "Script load order and directory dependency rules",
       "tests": [
         "R-STR-01",
@@ -554,64 +556,64 @@
       ]
     },
     {
-      "id": "REFACTOR-DOCS",
+      "id": "DOC-REFERENCES",
       "description": "*.md references in code exist",
       "tests": [
         "R-DOC-01"
       ]
     },
     {
-      "id": "REFACTOR-VENDOR",
+      "id": "VENDOR-CHECKSUMS",
       "description": "Vendored Scramjet/Wisp match their checksums",
       "tests": [
         "R-SUP-01"
       ]
     },
     {
-      "id": "REFACTOR-SSRF-DEFAULT",
+      "id": "SSRF-DEFAULT-DENY",
       "description": "Production entry points pass no test-only switches and reject local destinations by default",
       "tests": [
         "R-SEC-04"
       ]
     },
     {
-      "id": "REFACTOR-STATIC-ALLOWLIST",
-      "description": "Static serving is limited to /assets and /scramjet (allow-list, including /sw.js)",
+      "id": "STATIC-ALLOWLIST",
+      "description": "Static serving is limited to /assets/dist and /scramjet (allow-list, including /sw.js; asset sources not served)",
       "tests": [
         "R-SEC-01",
         "R-SEC-01b"
       ]
     },
     {
-      "id": "REFACTOR-CSP-STYLE",
+      "id": "CSP-STYLE-POLICY",
       "description": "CSP has no style 'unsafe-inline', and header and meta match",
       "tests": [
         "R-SEC-02"
       ]
     },
     {
-      "id": "REFACTOR-ERROR-FORMAT",
+      "id": "ERROR-RESPONSE-FORMAT",
       "description": "Routing exceptions are answered with a JSON 500",
       "tests": [
         "R-ERR-01"
       ]
     },
     {
-      "id": "REFACTOR-LOG-SECRETS",
+      "id": "LOG-REDACTION",
       "description": "Raw bytes of invalid requests are not logged",
       "tests": [
         "R-LOG-01"
       ]
     },
     {
-      "id": "REFACTOR-CONFIG-VALIDATION",
+      "id": "CONFIG-VALIDATION",
       "description": "Boundary-value validation of PORT, TRUSTED_PROXY, and HOST",
       "tests": [
         "R-VAL-01"
       ]
     },
     {
-      "id": "REFACTOR-UNITS",
+      "id": "BROWSER-UNITS",
       "description": "Browser-side pure logic (truncate/validators/tab-view/toast/engine id/tab-registry/tab-traversal)",
       "tests": [
         "R-UNIT-01",
@@ -628,7 +630,7 @@
       ]
     },
     {
-      "id": "REFACTOR-HANDLE-ORIGIN",
+      "id": "HANDLE-POSTMESSAGE-ORIGIN",
       "description": "postMessage on a window.open handle is delivered even in the injected shell",
       "tests": [
         "R-INT-01"
@@ -692,7 +694,8 @@
         "T-29",
         "T-19",
         "T-20",
-        "T-21"
+        "T-21",
+        "T-25b"
       ]
     },
     {
@@ -917,7 +920,7 @@
     },
     {
       "id": "SERVER-WASM-DELIVERY",
-      "description": "scramjet.wasm delivery (type, magic, checksum, compression, .b64 not served)",
+      "description": "scramjet.wasm and libcurl.wasm delivery (type, magic, checksum, compression, .b64 not served)",
       "tests": [
         "WASM-T1",
         "WASM-T2",
@@ -936,6 +939,55 @@
       "description": "History of consecutive pushState calls",
       "tests": [
         "NEW-T10"
+      ]
+    },
+    {
+      "id": "SERVER-STATIC-HTTP",
+      "description": "Static delivery HTTP semantics (headers by response kind, immutable caching, ETag/304, HEAD, Accept-Encoding q values, lazy compression, 1 KiB threshold, non-GET/HEAD 404, versioned pages revalidate)",
+      "tests": [
+        "HTTP-T1",
+        "HTTP-T2",
+        "HTTP-T3",
+        "HTTP-T4",
+        "HTTP-T5",
+        "HTTP-T6",
+        "HTTP-T7",
+        "HTTP-T8",
+        "HTTP-T9",
+        "HTTP-T10",
+        "HTTP-T11",
+        "HTTP-T12",
+        "HTTP-T13"
+      ]
+    },
+    {
+      "id": "SERVER-WISP-BACKPRESSURE",
+      "description": "A client that stops reading stalls the upstream instead of buffering the download",
+      "tests": [
+        "BP-T1"
+      ]
+    },
+    {
+      "id": "SERVER-GATEWAY-SHUTDOWN",
+      "description": "Closing during the gateway's lazy import refuses the pending upgrade and completes",
+      "tests": [
+        "GW-T1"
+      ]
+    },
+    {
+      "id": "CONTROLLER-PREWARM",
+      "description": "Controller host prewarm in idle time (hidden shell defers, saveData skips)",
+      "tests": [
+        "PW-T1",
+        "PW-T2",
+        "PW-T3"
+      ]
+    },
+    {
+      "id": "CONTROLLER-HOST-RECOVERY",
+      "description": "A failed libcurl wasm fetch fails the navigation; the next navigation recovers with a fresh host",
+      "tests": [
+        "PW-T4"
       ]
     }
   ]

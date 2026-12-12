@@ -31,6 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { transformHtml, scriptHashesIn } from './html-transform.js';
 import { buildCsp } from './csp.js';
+import { isUnderStaticRoot } from '../static-dirs.js';
 
 /*
  * The launcher (index.html) fetches container.html and document.write()s it
@@ -72,9 +73,6 @@ const PAGE_NEEDS = Object.freeze({
   'internal/error.html': { framed: true },
   'internal/settings.html': { framed: true },
 });
-
-/* Directories served as plain static files, never as pages. */
-const STATIC_DIRS = /^(?:assets|scramjet)\//;
 
 /*
  * Every .html page under public/. Dotfiles and dot-directories are not
@@ -134,7 +132,7 @@ export function buildShellPages({ publicDir, exposeTestHooks = false }) {
   const root = path.resolve(publicDir);
   const built = new Map();
   for (const rel of listHtml(root)) {
-    if (STATIC_DIRS.test(rel)) {
+    if (isUnderStaticRoot(rel)) {
       throw new Error(`${rel}: HTML files are not allowed under assets/ or scramjet/ (those directories are served as static files)`);
     }
     const { html, hashes } = transformHtml(fs.readFileSync(path.join(root, rel), 'utf8'), root, rel, {

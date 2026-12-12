@@ -39,15 +39,17 @@
     var guard = deps.guard;
 
     function make(tab, openerTab, requestedUrl, opts) {
-      if (opts && opts.reused && typeof guard.markUnlearnable === 'function') {
-        guard.markUnlearnable(tab);
-      }
+      if (opts && opts.reused) guard.markUnlearnable(tab);
       if (requestedUrl) guard.trustOrigin(tab, requestedUrl);
-      var baseUrl = openerTab && /^https?:/i.test(openerTab.url) ? openerTab.url : null;
 
+      /* Relative URLs resolve against where the tab is now, as they
+       * would for a real Window; the opener's current URL is the base
+       * only while the tab itself has no web URL yet. */
       function resolve(value) {
+        var base = /^https?:/i.test(tab.url) ? tab.url
+          : (openerTab && /^https?:/i.test(openerTab.url) ? openerTab.url : undefined);
         try {
-          var abs = new URL(String(value), baseUrl || (/^https?:/i.test(tab.url) ? tab.url : undefined)).href;
+          var abs = new URL(String(value), base).href;
           return isValidUrl(abs) ? abs : null;
         } catch (err) {
           return null;
@@ -70,7 +72,7 @@
         var abs = resolve(value);
         if (!abs || tab.closed) return;
         guard.trustOrigin(tab, abs);
-        var prefix = typeof tabs.framePrefix === 'function' ? tabs.framePrefix(tab) : null;
+        var prefix = tabs.framePrefix(tab);
         var win = Y.tabRegistry.frameWindow(tab);
         if (!prefix || !win || abs === 'about:blank') {
           tabs.navigate(tab, abs);
@@ -79,7 +81,7 @@
         var u = new URL(abs);
         var hash = u.hash;
         u.hash = '';
-        if (typeof tabs.replaceNext === 'function') tabs.replaceNext(tab);
+        tabs.replaceNext(tab);
         try {
           win.location.assign(prefix + encodeURIComponent(u.href) + hash);
         } catch (err) {
@@ -142,16 +144,13 @@
             win.postMessage(message, Y.url.appOrigin(), transfer);
           };
           try {
-            if (typeof guard.deliver === 'function') {
-              guard.deliver(tab, openerTab, targetOrigin, send);
-            } else if (guard.mayDeliver(tab, openerTab, targetOrigin)) {
-              send();
-            }
+            guard.deliver(tab, openerTab, targetOrigin, send);
           } catch (err) {
-            /* A message that cannot be cloned is the page's own mistake and is
-               dropped, as postMessage itself would throw to the sender. Anything
-               else is a bug worth seeing. */
-            if (!err || err.name !== 'DataCloneError') console.warn('[Yoroxy] postMessage to a window handle failed', err);
+            /* An uncloneable message throws to the sender, as the native
+             * postMessage does; the patch converts it to the page realm.
+             * Anything else is a bug worth seeing. */
+            if (err && err.name === 'DataCloneError') throw err;
+            console.warn('[Yoroxy] postMessage to a window handle failed', err);
           }
         }
       };
@@ -161,9 +160,7 @@
       Object.defineProperty(handle, 'name', {
         get: function () { return tab.name || ''; },
         set: function (value) {
-          var name = String(value).slice(0, 200);
-          if (typeof tabs.rename === 'function') tabs.rename(tab, name);
-          else tab.name = name || null;
+          tabs.rename(tab, String(value));
         }
       });
       Object.defineProperty(handle, 'length', { get: function () { return 0; } });

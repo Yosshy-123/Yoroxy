@@ -14,19 +14,22 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { covers } from '../../support/traceability.mjs';
 import { createServer } from '../../../src/server/create-server.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
 // A compressible asset well over the 1 KiB compression threshold, so the
 // identity, gzip and br variants all exist.
-const ASSET = '/assets/css/shell.css';
+const ASSET = '/assets/dist/shell-ui.css';
 
-async function start() {
-  const app = createServer({ testOnly: { disableRateLimit: true } });
+async function start(publicDir) {
+  const app = createServer({ publicDir, testOnly: { disableRateLimit: true } });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   return { port: app.server.address().port, close: app.close };
 }
@@ -47,7 +50,8 @@ function rawRequest(port, method, requestPath, headers = {}) {
 const get = (port, requestPath, headers) => rawRequest(port, 'GET', requestPath, headers);
 
 describe('server: security headers by response kind', () => {
-  it('HTML pages carry Permissions-Policy, Referrer-Policy and COOP', async () => {
+  it('HTTP-T1: HTML pages carry Permissions-Policy, Referrer-Policy and COOP', async () => {
+    covers('HTTP-T1', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
       const res = await get(app.port, '/container.html');
@@ -94,7 +98,8 @@ describe('server: security headers by response kind', () => {
     }
   });
 
-  it('static assets and errors carry only nosniff and CORP', async () => {
+  it('HTTP-T2: static assets and errors carry only nosniff and CORP', async () => {
+    covers('HTTP-T2', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
       // A stylesheet, a script and a 404: the document-only headers mean
@@ -122,7 +127,8 @@ describe('server: security headers by response kind', () => {
 });
 
 describe('server: immutable caching', () => {
-  it('a bundle is immutable only under its own content hash', async () => {
+  it('HTTP-T3: a bundle is immutable only under its own content hash', async () => {
+    covers('HTTP-T3', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
       const body = fs.readFileSync(path.join(root, 'public/assets/dist/container.js'));
@@ -145,14 +151,20 @@ describe('server: immutable caching', () => {
     }
   });
 
-  it('other versioned assets are immutable under any v', async () => {
+  it('HTTP-T4: vendored assets are immutable only under their own content hash too', async () => {
+    covers('HTTP-T4', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
-      const res = await get(app.port, '/scramjet/scramjet.js?v=anything');
-      assert.equal(res.status, 200);
-      assert.equal(res.headers['cache-control'], 'public, max-age=31536000, immutable');
-      const plain = await get(app.port, '/scramjet/scramjet.js');
-      assert.equal(plain.headers['cache-control'], 'no-cache', 'without v it revalidates');
+      const body = fs.readFileSync(path.join(root, 'public/scramjet/scramjet.js'));
+      const hash = crypto.createHash('sha256').update(body).digest('hex').slice(0, 12);
+      const named = await get(app.port, `/scramjet/scramjet.js?v=${hash}`);
+      assert.equal(named.status, 200);
+      assert.equal(named.headers['cache-control'], 'public, max-age=31536000, immutable');
+      for (const query of ['?v=anything', '']) {
+        const res = await get(app.port, `/scramjet/scramjet.js${query}`);
+        assert.equal(res.status, 200, query);
+        assert.equal(res.headers['cache-control'], 'no-cache', `scramjet.js${query} revalidates`);
+      }
     } finally {
       await app.close();
     }
@@ -160,7 +172,8 @@ describe('server: immutable caching', () => {
 });
 
 describe('server: ETag revalidation', () => {
-  it('If-None-Match with the served ETag answers 304 with no body', async () => {
+  it('HTTP-T5: If-None-Match with the served ETag answers 304 with no body', async () => {
+    covers('HTTP-T5', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
       const first = await get(app.port, ASSET);
@@ -186,7 +199,8 @@ describe('server: ETag revalidation', () => {
     }
   });
 
-  it('ETags are per encoding variant: the identity tag does not validate the gzip body', async () => {
+  it('HTTP-T6: ETags are per encoding variant: the identity tag does not validate the gzip body', async () => {
+    covers('HTTP-T6', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
       const identity = await get(app.port, ASSET);
@@ -213,7 +227,8 @@ describe('server: ETag revalidation', () => {
 });
 
 describe('server: HEAD', () => {
-  it('HEAD answers like GET, with the same Content-Length and no body', async () => {
+  it('HTTP-T7: HEAD answers like GET, with the same Content-Length and no body', async () => {
+    covers('HTTP-T7', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
       for (const headers of [{}, { 'Accept-Encoding': 'gzip' }, { 'Accept-Encoding': 'br' }]) {
@@ -235,7 +250,8 @@ describe('server: HEAD', () => {
 });
 
 describe('server: Accept-Encoding q values', () => {
-  it('q=0 refuses that encoding; a higher q beats the brotli tie-break', async () => {
+  it('HTTP-T8: q=0 refuses that encoding; a higher q beats the brotli tie-break', async () => {
+    covers('HTTP-T8', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
       const identity = await get(app.port, ASSET);
@@ -265,7 +281,8 @@ describe('server: Accept-Encoding q values', () => {
     }
   });
 
-  it('an explicit q=0 wins over the wildcard', async () => {
+  it('HTTP-T9: an explicit q=0 wins over the wildcard', async () => {
+    covers('HTTP-T9', ['SERVER-STATIC-HTTP']);
     const app = await start();
     try {
       const res = await get(app.port, ASSET, { 'Accept-Encoding': 'br;q=0, *;q=1' });
@@ -281,5 +298,192 @@ describe('server: Accept-Encoding q values', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+/*
+ * A scratch public/ tree: one page plus the asset files given, so the
+ * compression cases can use bodies of exact sizes and compressibility
+ * instead of whatever the real assets happen to be.
+ */
+function makeSite(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-http-'));
+  const put = (rel, body) => {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), body);
+  };
+  put('index.html', '<!doctype html><html><head><title>t</title></head><body></body></html>');
+  for (const [rel, body] of Object.entries(files)) put(rel, body);
+  return dir;
+}
+
+describe('server: lazy compression', () => {
+  it('HTTP-T10: concurrent first requests share one variant; an incompressible body falls back to identity or 406', async () => {
+    covers('HTTP-T10', ['SERVER-STATIC-HTTP']);
+    const compressible = Buffer.from('var x = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";\n'.repeat(4000));
+    const incompressible = crypto.randomBytes(8192);
+    const app = await start(makeSite({
+      'assets/dist/big.js': compressible,
+      'assets/dist/random.js': incompressible,
+    }));
+    try {
+      // Ten first requests for the same variant at once: one
+      // compression serves them all, and every answer is the same
+      // variant (same body, same ETag), never a mix of identity and
+      // compressed while the variant is being built.
+      const answers = await Promise.all(
+        Array.from({ length: 10 }, () => get(app.port, '/assets/dist/big.js', { 'Accept-Encoding': 'br' }))
+      );
+      for (const res of answers) {
+        assert.equal(res.status, 200);
+        assert.equal(res.headers['content-encoding'], 'br');
+        assert.deepEqual(res.body, answers[0].body);
+        assert.equal(res.headers.etag, answers[0].headers.etag);
+      }
+      assert.deepEqual(zlib.brotliDecompressSync(answers[0].body), compressible);
+      const again = await get(app.port, '/assets/dist/big.js', { 'Accept-Encoding': 'br' });
+      assert.deepEqual(again.body, answers[0].body, 'the built variant is cached for later requests');
+
+      // A body compression cannot shrink has no compressed variant:
+      // identity when the client accepts it, 406 when it refuses
+      // identity and only offers encodings that do not beat identity.
+      for (const encoding of ['br', 'gzip']) {
+        const res = await get(app.port, '/assets/dist/random.js', { 'Accept-Encoding': encoding });
+        assert.equal(res.status, 200, encoding);
+        assert.equal(res.headers['content-encoding'], undefined, `${encoding} does not shrink random bytes`);
+        assert.deepEqual(res.body, incompressible);
+
+        const refused = await get(app.port, '/assets/dist/random.js', {
+          'Accept-Encoding': `${encoding}, identity;q=0`,
+        });
+        assert.equal(refused.status, 406, `${encoding} with identity refused has nothing acceptable`);
+        assert.deepEqual(JSON.parse(refused.body.toString('utf8')), { error: 'not acceptable' });
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTTP-T11: compression starts at exactly 1 KiB', async () => {
+    covers('HTTP-T11', ['SERVER-STATIC-HTTP']);
+    const app = await start(makeSite({
+      'assets/dist/1023.js': Buffer.alloc(1023, 'a'),
+      'assets/dist/1024.js': Buffer.alloc(1024, 'a'),
+      'assets/dist/1025.js': Buffer.alloc(1025, 'a'),
+    }));
+    try {
+      const under = await get(app.port, '/assets/dist/1023.js', { 'Accept-Encoding': 'br' });
+      assert.equal(under.status, 200);
+      assert.equal(under.headers['content-encoding'], undefined, 'below 1 KiB the identity body is served');
+      assert.equal(under.body.length, 1023);
+      assert.equal(under.headers.vary, undefined, 'no variant selection, no Vary');
+
+      for (const size of [1024, 1025]) {
+        const res = await get(app.port, `/assets/dist/${size}.js`, { 'Accept-Encoding': 'br' });
+        assert.equal(res.status, 200, String(size));
+        assert.equal(res.headers['content-encoding'], 'br', `${size} bytes compresses`);
+        assert.deepEqual(zlib.brotliDecompressSync(res.body), Buffer.alloc(size, 'a'));
+        assert.equal(res.headers.vary, 'Accept-Encoding');
+      }
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('server: methods and versioned pages', () => {
+  it('HTTP-T12: anything but GET and HEAD is a 404 JSON error, on pages, assets and unknown paths', async () => {
+    covers('HTTP-T12', ['SERVER-STATIC-HTTP']);
+    const app = await start();
+    try {
+      for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+        for (const requestPath of ['/container.html', ASSET, '/nope', '/wisp/']) {
+          const res = await rawRequest(app.port, method, requestPath);
+          const label = `${method} ${requestPath}`;
+          assert.equal(res.status, 404, label);
+          assert.equal(res.headers['content-type'], 'application/json', label);
+          assert.deepEqual(JSON.parse(res.body.toString('utf8')), { error: 'not found' }, label);
+          assert.equal(res.headers['x-content-type-options'], 'nosniff', label);
+          assert.equal(
+            res.headers['access-control-allow-origin'],
+            undefined,
+            `${label}: no CORS grant, OPTIONS included`
+          );
+        }
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTTP-T13: pages and /sw.js revalidate even with a v parameter', async () => {
+    covers('HTTP-T13', ['SERVER-STATIC-HTTP']);
+    const app = await start();
+    try {
+      // A v parameter earns immutable caching only on versionable
+      // assets. Pages and the service worker script keep stable URLs,
+      // so a versioned spelling of either must still revalidate.
+      for (const requestPath of [
+        '/container.html?v=anything',
+        '/index.html?v=anything',
+        '/internal/settings.html?v=anything',
+        '/sw.js?v=anything',
+      ]) {
+        const res = await get(app.port, requestPath);
+        assert.equal(res.status, 200, requestPath);
+        assert.equal(res.headers['cache-control'], 'no-cache', requestPath);
+      }
+      const sw = await get(app.port, '/sw.js?v=anything');
+      assert.equal(sw.headers['service-worker-allowed'], '/');
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('server: gateway shutdown', () => {
+  it('GW-T1: closing while the gateway import is still in flight refuses the upgrade and completes', async () => {
+    covers('GW-T1', ['SERVER-GATEWAY-SHUTDOWN']);
+    const app = await start();
+    const socket = net.connect(app.port, '127.0.0.1');
+    socket.on('error', () => {});
+    let received = Buffer.alloc(0);
+    socket.on('data', (chunk) => { received = Buffer.concat([received, chunk]); });
+    const socketClosed = new Promise((resolve) => socket.once('close', resolve));
+    try {
+      await new Promise((resolve) => socket.once('connect', resolve));
+      // A well-formed upgrade: the first one, so the gateway module is
+      // still being imported when close() runs.
+      socket.write(
+        'GET /wisp/ HTTP/1.1\r\n' +
+        `Host: 127.0.0.1:${app.port}\r\n` +
+        'Connection: Upgrade\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Sec-WebSocket-Version: 13\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+        `Origin: http://127.0.0.1:${app.port}\r\n` +
+        '\r\n'
+      );
+      const closing = app.close();
+      const outcome = await Promise.race([
+        Promise.all([closing, socketClosed]).then(() => 'closed'),
+        new Promise((resolve) => setTimeout(() => resolve('timed out'), 10000)),
+      ]);
+      assert.equal(outcome, 'closed', 'close() completes and the pending upgrade socket is dropped');
+      assert.ok(!received.toString('latin1').includes('101'), 'the upgrade was never accepted');
+    } finally {
+      socket.destroy();
+      await app.close();
+    }
+    // Nothing listens any more: a later upgrade cannot be accepted by
+    // a gateway that finished loading after the close.
+    await assert.rejects(
+      new Promise((resolve, reject) => {
+        const late = net.connect(app.port, '127.0.0.1');
+        late.once('connect', () => { late.destroy(); resolve(); });
+        late.once('error', reject);
+      }),
+      /ECONNREFUSED/
+    );
   });
 });

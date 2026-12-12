@@ -76,3 +76,14 @@ button[hidden] {
     outline-color: #3f8cff;
   }
 }
+
+@media (forced-colors: active) {
+  button {
+    border-color: ButtonText;
+  }
+
+  button:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

@@ -4,7 +4,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { isIgnorableNetworkError, statusForIgnorableError } from '../../../src/server/network-errors.js';
+import { isIgnorableNetworkError } from '../../../src/server/network-errors.js';
 import { covers } from '../../support/traceability.mjs';
 
 const withCode = (code, message = 'x') => Object.assign(new Error(message), { code });
@@ -49,9 +49,7 @@ describe('network error classification', () => {
     assert.equal(isIgnorableNetworkError(wrapped), true);
     const unrelated = new TypeError('fetch failed', { cause: withCode('ENOTFOUND') });
     assert.equal(isIgnorableNetworkError(unrelated), false);
-    assert.equal(statusForIgnorableError(new Error('x', { cause: withCode('ETIMEDOUT') })), 504);
-    assert.equal(statusForIgnorableError(withCode('ETIMEDOUT')), 504, 'a timeout is not a client abort');
-    assert.equal(statusForIgnorableError(withCode('ECONNRESET')), 499);
-    assert.equal(statusForIgnorableError(new Error('aborted')), 499);
+    assert.equal(isIgnorableNetworkError(new Error('x', { cause: withCode('ETIMEDOUT') })), true, 'a wrapped timeout');
+    assert.equal(isIgnorableNetworkError(new Error('x', { cause: new Error('y', { cause: withCode('EPIPE') }) })), true, 'a doubly wrapped cause');
   });
 });

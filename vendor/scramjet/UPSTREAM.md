@@ -13,7 +13,7 @@ The proxy engine consists of Scramjet + the libcurl transport on the browser sid
 
 Each bundle is the published build as-is, with only the `sourceMappingURL` comment removed and the libcurl patch below applied. Both wasm modules are vendored base64-encoded; the server decodes them at startup and serves them as `/scramjet/scramjet.wasm` and `/scramjet/libcurl.wasm` (the repository contains text files only, and the `.b64` sources themselves are not served).
 
-Patches applied to `libcurl.js` (each marked with a `Yoroxy patch` comment): the published build embeds its wasm module as a base64 `data:` URL assigned to `wasmBinaryFile`. That string is extracted to `libcurl.wasm.b64` and the assignment is `libcurl.wasm` instead - a bare name, because the loader resolves it against the script's own directory (`/scramjet/`) - so the module transfers as binary and compiles while it streams in. The build only starts loading its module on its own when `wasmBinaryFile` is a `data:` URL, and otherwise waits for a `load_wasm(url)` call that the transport never makes; two further patches make it start loading the file module immediately and keep `load_wasm` from restarting a load already under way.
+Patches applied to `libcurl.js` (each marked with a `Yoroxy patch` comment): the published build embeds its wasm module as a base64 `data:` URL assigned to `wasmBinaryFile`. That string is extracted to `libcurl.wasm.b64` and the assignment is changed to `libcurl.wasm` - a bare name, because the loader resolves it against the script's own directory (`/scramjet/`) - so the module transfers as binary and compiles while it streams in. The build only starts loading its module on its own when `wasmBinaryFile` is a `data:` URL, and otherwise waits for a `load_wasm(url)` call that the transport never makes; two further patches make it start loading the file module immediately and keep `load_wasm` from restarting a load already under way. A third patch records the load outcome on `globalThis.__yoroxyLibcurlState` (`loaded` / `aborted`): the `libcurl_load` / `libcurl_abort` document events can fire before the controller host registers its listeners, so the host needs a state it can query and poll instead of relying on the events alone.
 
 ## Wisp server (`src/server/wisp/`)
 
@@ -44,7 +44,7 @@ This compares the SHA-256 of every file under `public/scramjet/**` and `src/serv
 
 ## Updating
 
-1. Fetch the new package versions and replace the files in the layout above. Remove the bundles' `sourceMappingURL` comments and base64-encode the wasm. For `libcurl.js`, extract the base64 `data:` URL assigned to `wasmBinaryFile` into `libcurl.wasm.b64` (76-column lines) and set the assignment to `libcurl.wasm` (a bare name: the loader prepends the script's directory), and re-apply the two load-start patches described above, each with its `Yoroxy patch` comment.
+1. Fetch the new package versions and replace the files in the layout above. Remove the bundles' `sourceMappingURL` comments and base64-encode the wasm. For `libcurl.js`, extract the base64 `data:` URL assigned to `wasmBinaryFile` into `libcurl.wasm.b64` (76-column lines) and set the assignment to `libcurl.wasm` (a bare name: the loader prepends the script's directory), and re-apply the load-start and load-state patches described above, each with its `Yoroxy patch` comment.
 2. Re-apply the Wisp server patches to the new copy (the `Yoroxy patch` comments mark them).
 3. Re-record the checksums.
 

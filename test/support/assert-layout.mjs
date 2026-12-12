@@ -1,9 +1,8 @@
 /*
- * Numeric layout assertions, built on getBoundingClientRect(). These exist
- * because layout bugs found in this project so far (asymmetric sidebar
- * padding by 1px, a settings radio button off-center by <1px) were only
- * caught by hand-measuring rects — this module makes that measurement a
- * reusable, first-class assertion instead of an ad hoc debugging step.
+ * Numeric layout assertions, built on getBoundingClientRect(): centering,
+ * symmetric padding, overlap, and same-line checks at sub-pixel
+ * precision, where a screenshot diff or a visibility check cannot tell
+ * a 1px asymmetry from a correct layout.
  *
  * Every function takes Playwright `Locator`s (or a Page/Frame + selector
  * string, for convenience) and throws a descriptive AssertionError.

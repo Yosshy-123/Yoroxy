@@ -6319,6 +6319,7 @@ Several C libraries are used, and their licenses are listed below:
   }
   function main() {
     wasm_ready = true;
+    globalThis.__yoroxyLibcurlState = "loaded"; /* Yoroxy patch: queryable load state, see vendor/scramjet/UPSTREAM.md */
     _init_curl();
     if (!main_session && websocket_url) {
       setup_main_session();
@@ -6331,6 +6332,7 @@ Several C libraries are used, and their licenses are listed below:
     }
   }
   function abort_callback(reason) {
+    globalThis.__yoroxyLibcurlState = "aborted"; /* Yoroxy patch: queryable load state, see vendor/scramjet/UPSTREAM.md */
     let abort_event = new CustomEvent("libcurl_abort", { detail: reason });
     api.events.dispatchEvent(abort_event);
     if (ENVIRONMENT_IS_WEB) {

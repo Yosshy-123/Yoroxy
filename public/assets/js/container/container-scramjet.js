@@ -9,7 +9,10 @@
  *                                      document is created
  *     ensure(): Promise<void>          host loaded, worker registered,
  *                                      controller ready
- *     navigate(tab, url): Promise      load a real URL into the tab
+ *     navigate(tab, url, isValid): Promise
+ *                                      load a real URL into the tab,
+ *                                      unless isValid() has gone false
+ *                                      by the time the load would start
  *     ensureFrame(tab): string|null    the tab frame's proxied-URL prefix,
  *                                      synchronously when possible (a POST
  *                                      form target cannot wait)
@@ -29,10 +32,13 @@
 
     /* The host document is gone or being replaced: every cached prefix
      * belongs to its controller and must not be handed out again. The
-     * generation counter binds each cached prefix to its host. */
+     * generation counter binds each cached prefix to its host. Only the
+     * current host can be dropped: a stale frame's late failure must not
+     * take down the host that replaced it. */
     function dropHost(frame) {
-      if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
-      if (hostFrame === frame) hostFrame = null;
+      if (!frame || frame !== hostFrame) return;
+      if (frame.parentNode) frame.parentNode.removeChild(frame);
+      hostFrame = null;
       hostReady = null;
       hostGeneration++;
       prefixes = new WeakMap();
@@ -69,7 +75,7 @@
             try {
               var api = frame.contentWindow.__yoroxyControllerHost;
               if (!api) throw new Error('Controller host did not start');
-              settle(resolve, api);
+              settle(resolve, { api: api, frame: frame });
             } catch (err) {
               settle(reject, err);
             }
@@ -102,10 +108,14 @@
     }
 
     function ensure() {
-      var generation = hostGeneration;
-      return host().then(function (api) {
+      var frame = null;
+      return host().then(function (hostRef) {
+        frame = hostRef.frame;
+        /* The host this call waited on was already replaced: start over
+         * against the current one instead of ensuring a dead document. */
+        if (frame !== hostFrame) return ensure();
         return Promise.race([
-          api.ensure(),
+          hostRef.api.ensure(),
           new Promise(function (resolve, reject) {
             setTimeout(function () {
               reject(new Error('Controller ensure timed out'));
@@ -113,30 +123,42 @@
           })
         ]);
       }).then(function () {
-        if (generation !== hostGeneration) {
+        if (frame !== hostFrame) {
           throw new Error('Controller host was replaced while starting');
         }
       }, function (err) {
-        /* A failed controller build is retried with a fresh controller,
-         * whose frame prefixes differ: cached ones are stale. */
-        hostGeneration++;
-        prefixes = new WeakMap();
+        /* A host that failed to start is poisoned (its wasm modules
+         * cannot be retried in place): discard the whole iframe so the
+         * next ensure() builds a fresh host. Only when it is still the
+         * current host; a newer host is not this failure's to drop. */
+        dropHost(frame);
         throw err;
       });
     }
 
-    function navigate(tab, url) {
-      var generation = hostGeneration;
-      return host().then(function (api) {
-        return api.navigate(tab.iframe, url, deps.getShell).then(function () {
-          var prefix = api.ensureFrame(tab.iframe, deps.getShell);
+    function navigate(tab, url, isValid) {
+      var frame = null;
+      return host().then(function (hostRef) {
+        frame = hostRef.frame;
+        var generation = hostGeneration;
+        /* The host this call waited on was already replaced: load through
+         * the current one instead of a dead document's controller. */
+        if (frame !== hostFrame) return navigate(tab, url, isValid);
+        /* A navigation the caller has already superseded does not even
+         * wait for the controller, let alone load. */
+        if (isValid && !isValid()) return null;
+        return hostRef.api.navigate(tab.iframe, url, deps.getShell, isValid).then(function () {
+          var prefix = hostRef.api.ensureFrame(tab.iframe, deps.getShell);
           if (prefix && generation === hostGeneration) {
             prefixes.set(tab, { prefix: prefix, generation: generation });
           }
         });
       }).catch(function (err) {
-        /* Only this tab's cached prefix is in doubt, not every tab's. */
+        /* The host failed under this navigation (a poisoned controller
+         * or transport): discard it so the next navigation rebuilds,
+         * unless a newer host has already replaced it. */
         prefixes.delete(tab);
+        dropHost(frame);
         throw err;
       });
     }

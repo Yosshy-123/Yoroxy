@@ -10,8 +10,8 @@
  *   - the sender must be the one expected window (the interface frame, or the
  *     parent), and its origin the expected one;
  *   - the message must be a plain object whose `type` is on the allow-list
- *     below, whose fields are exactly the declared ones, each of the declared
- *     kind and within its length limit;
+ *     in ui-messages.js, whose fields are exactly the declared ones, each
+ *     of the declared kind and within its length limit;
  *   - the handler receives a fresh copy built from the validated fields, never
  *     the received object.
  *

@@ -23,7 +23,7 @@
   function displayFor(desc) {
     switch (desc.kind) {
       case 'internal':
-        return { kind: 'internal', url: 'yoroxy://' + desc.name + (desc.search || '') + (desc.hash || ''), title: INTERNAL_TITLES[desc.name] };
+        return { kind: 'internal', url: 'yoroxy://' + desc.name + (desc.search || '') + (desc.hash || ''), title: INTERNAL_TITLES[desc.name] || 'Untitled' };
       case 'error':
         return { kind: 'internal', url: 'yoroxy://error', title: INTERNAL_TITLES.error };
       case 'blank':

@@ -26,7 +26,7 @@ const ids = (reg) => Array.from(reg.list(), (t) => t.id); // an array of this re
 
 describe('tab registry', () => {
   it('R-UNIT-06: insertion position, lookups, window names, removal and moves', () => {
-    covers('R-UNIT-06', ['REFACTOR-UNITS']);
+    covers('R-UNIT-06', ['BROWSER-UNITS']);
     const Y = load('container/tab-registry.js');
     const reg = Y.tabRegistry.create();
     for (const id of ['a', 'b', 'c']) reg.insert({ id }, {});
@@ -61,8 +61,27 @@ describe('tab registry', () => {
     reg2.insert(newer, {});
     assert.equal(reg2.findByName('w', 'g1'), named, 'a name already taken in the group keeps pointing at its first tab');
     reg2.remove('n1');
-    assert.equal(reg2.findByName('w', 'g1'), null, 'removing the owner drops the name');
+    assert.equal(reg2.findByName('w', 'g1'), newer, 'removing the owner promotes the next tab carrying the name');
     reg2.remove('n2');
+    assert.equal(reg2.findByName('w', 'g1'), null, 'with no bearer left, the name resolves to nothing');
+
+    // Renaming moves the mapping, promotes a same-named tab left
+    // behind, and caps the stored name at 200 characters.
+    const first = { id: 'r1', name: 'old', groupId: 'g1' };
+    const second = { id: 'r2', name: 'old', groupId: 'g1' };
+    reg2.insert(first, {});
+    reg2.insert(second, {});
+    reg2.rename(first, 'new');
+    assert.equal(reg2.findByName('new', 'g1'), first, 'the new name resolves to the renamed tab');
+    assert.equal(reg2.findByName('old', 'g1'), second, 'the old name promotes the tab still carrying it');
+    reg2.rename(first, 'x'.repeat(250));
+    assert.equal(first.name.length, 200, 'names are capped at 200 characters');
+    assert.equal(reg2.findByName('x'.repeat(200), 'g1'), first);
+    reg2.rename(first, null);
+    assert.equal(first.name, null);
+    assert.equal(reg2.findByName('x'.repeat(200), 'g1'), null, 'renaming to nothing drops the mapping');
+    reg2.remove('r1');
+    reg2.remove('r2');
 
     reg2.insert({ id: 'i1', kind: 'internal', internalName: 'settings' }, {});
     reg2.insert({ id: 'w1', kind: 'web', internalName: 'settings' }, {});
@@ -84,7 +103,7 @@ describe('tab registry', () => {
   });
 
   it('R-UNIT-06: tabForWindow finds the tab of a nested frame and stops on odd parents', () => {
-    covers('R-UNIT-06b', ['REFACTOR-UNITS']);
+    covers('R-UNIT-06b', ['BROWSER-UNITS']);
     const Y = load('container/tab-registry.js');
     const reg = Y.tabRegistry.create();
     const top1 = {};
@@ -120,7 +139,7 @@ describe('tab traversal', () => {
   }
 
   it('R-UNIT-07: a step to another document loads its URL; no step, or a closed tab, does nothing', () => {
-    covers('R-UNIT-07', ['REFACTOR-UNITS']);
+    covers('R-UNIT-07', ['BROWSER-UNITS']);
     const { calls, traversal, tab } = setup();
     assert.equal(traversal.traverse(tab, -1), false, 'empty history');
     tab.history.observe('https://a.test/', {});
@@ -133,7 +152,7 @@ describe('tab traversal', () => {
   });
 
   it('R-UNIT-07: a step inside the document goes through the browser; the URL is loaded only if that does not settle', async () => {
-    covers('R-UNIT-07b', ['REFACTOR-UNITS']);
+    covers('R-UNIT-07b', ['BROWSER-UNITS']);
     const keys = [];
     const win = { navigation: { traverseTo: (k) => { keys.push(k); return { committed: Promise.resolve(), finished: Promise.resolve() }; } } };
     const first = setup(win);
@@ -170,7 +189,7 @@ describe('tab traversal', () => {
   });
 
   it('R-UNIT-07: without the Navigation API history.go is used, and with neither the URL is loaded', () => {
-    covers('R-UNIT-07c', ['REFACTOR-UNITS']);
+    covers('R-UNIT-07c', ['BROWSER-UNITS']);
     const gone = [];
     const viaHistory = setup({ history: { go: (d) => gone.push(d) } });
     viaHistory.tab.history.observe('https://a.test/', {});
@@ -186,7 +205,7 @@ describe('tab traversal', () => {
   });
 
   it('R-UNIT-07: describeUrl reopens web URLs as typed, and internal addresses as their page', () => {
-    covers('R-UNIT-07d', ['REFACTOR-UNITS']);
+    covers('R-UNIT-07d', ['BROWSER-UNITS']);
     const { Y } = setup();
     assert.deepEqual(JSON.parse(JSON.stringify(Y.tabTraversal.describeUrl('https://a.test/p?q=1'))), { kind: 'web', url: 'https://a.test/p?q=1', via: 'url' });
     assert.equal(Y.tabTraversal.describeUrl('yoroxy://newtab').kind, 'internal');

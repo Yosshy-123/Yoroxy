@@ -8,7 +8,10 @@
  * A fetch in flight belongs to the icon source it started for. Anything that
  * makes that source stale - the tab leaving the web, a different icon, an
  * icon that needs no fetch - aborts it and advances tab.faviconToken, so a
- * late response can never overwrite the current icon.
+ * late response can never overwrite the current icon. A fetch that does not
+ * finish within FETCH_TIMEOUT_MS (response, body and decoding included) is
+ * aborted and counts as a failed attempt, so a hanging icon server cannot
+ * pin the tab's icon state.
  */
 (function (global) {
   'use strict';
@@ -18,6 +21,7 @@
 
   var RETRY_DELAY_MS = 1500;
   var MAX_ATTEMPTS = 2; // per icon source: the first fetch and one retry
+  var FETCH_TIMEOUT_MS = 10000;
 
   function ignore(promise) {
     if (promise && typeof promise.catch === 'function') promise.catch(function () {});
@@ -182,7 +186,7 @@
        * still keeps a stale response from landing. */
       try { fetched = win.fetch(iconUrl); } catch (err2) { fetched = Promise.reject(err2); }
     }
-    Promise.resolve(fetched).then(function (res) {
+    var operation = Promise.resolve(fetched).then(function (res) {
       if (!res.ok) throw new Error('favicon ' + res.status);
       return readLimited(res);
     }).then(function (blob) {
@@ -198,7 +202,22 @@
         if (tab.closed || token !== tab.faviconToken) return;
         setFavicon(tab, url, onChange);
       });
-    }).catch(function () {
+    });
+    /* The timeout bounds the whole operation, not just the response: a
+     * body that trickles or a decode that hangs is cut off the same way.
+     * The timer is local to this fetch and is cleared when it settles; if
+     * the fetch was made stale meanwhile, the token guard in the handlers
+     * drops the outcome. */
+    var timeoutTimer = null;
+    var timedOut = new Promise(function (resolve, reject) {
+      timeoutTimer = setTimeout(function () {
+        if (controller) {
+          try { controller.abort(); } catch (err) { /* ignore */ }
+        }
+        reject(new Error('favicon timed out'));
+      }, FETCH_TIMEOUT_MS);
+    });
+    Promise.race([operation, timedOut]).catch(function () {
       if (tab.closed || token !== tab.faviconToken) return;
       if (tab.faviconAbort === controller) tab.faviconAbort = null;
       setFavicon(tab, null, onChange);
@@ -208,6 +227,8 @@
        * while this fetch was in flight. Bounded by MAX_ATTEMPTS. */
       if (tab.faviconSource === iconUrl) tab.faviconSource = null;
       if (tab.faviconAttempts < MAX_ATTEMPTS) scheduleRetry(tab, onChange);
+    }).then(function () {
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
     });
   }
 

@@ -51,6 +51,7 @@ export class ServerStream {
     this.hostname = hostname; // normalized, for the per-host limit
     this.socket = socket;
     this.send_buffer = new AsyncQueue();
+    this.send_buffer.on_bytes_change = (delta) => conn.adjust_queued_bytes(delta);
     this.packets_sent = 0;
     this.closed = false;
     this.budget_acquired = false;
@@ -58,6 +59,7 @@ export class ServerStream {
     // The upstream socket pauses when the whole connection is over its
     // byte budget, not only when this stream's own queue is full.
     this.socket.over_byte_budget = () => conn.over_byte_budget();
+    this.socket.on_queue_bytes = (delta) => conn.adjust_queued_bytes(delta);
   }
 
   touch() {
@@ -118,7 +120,9 @@ export class ServerStream {
 
   close_buffers() {
     this.closed = true;
-    this.send_buffer.close();
+    // Discard, not close: nobody drains these queues after teardown,
+    // and their bytes must leave the connection's budget total now.
+    this.send_buffer.discard();
     this.socket.close();
   }
 
@@ -167,21 +171,27 @@ export class ServerConnection {
     // the vendored server alone); per-connection limits still apply.
     this.stream_budget = streamBudget;
     this.ws.over_byte_budget = (extra) => this.over_byte_budget(extra);
+    // Every byte this connection is holding - inbound frames not yet
+    // routed, per-stream queues in both directions, WebSocket sends
+    // not yet flushed - as a running total. Each queue and the send
+    // reservation report their signed changes, so the budget check is
+    // O(1) however many streams are open.
+    this.queued_bytes_total = 0;
+    const adjust = (delta) => this.adjust_queued_bytes(delta);
+    this.ws.data_queue.on_bytes_change = adjust;
+    this.ws.on_reserved_change = adjust;
   }
 
-  // Every byte this connection is holding: inbound frames not yet
-  // routed, per-stream queues in both directions, and WebSocket sends
-  // not yet flushed.
+  adjust_queued_bytes(delta) {
+    this.queued_bytes_total += delta;
+  }
+
   queued_bytes() {
-    let total = this.ws.data_queue.bytes + this.ws.send_queued_bytes;
-    for (const stream of this.streams.values()) {
-      total += stream.send_buffer.bytes + stream.socket.data_queue.bytes;
-    }
-    return total;
+    return this.queued_bytes_total;
   }
 
   over_byte_budget(extra = 0) {
-    return this.queued_bytes() + extra > options.connection_byte_budget;
+    return this.queued_bytes_total + extra > options.connection_byte_budget;
   }
 
   async setup() {
@@ -304,14 +314,16 @@ export class ServerConnection {
         if (this.streams.get(stream_id) !== stream) return; // closed during lookup
         const allowed = filter.allowed_addresses(this, addresses);
         if (allowed.length === 0) {
-          logging.warn_limited("stream-refused", `(${this.conn_id}) refusing to create a stream to ${normalized}:${port}`);
+          // No destination in the log: it is the visitor's browsing
+          // history, and warnings are kept.
+          logging.warn_limited("stream-refused", `(${this.conn_id}) refusing to create a stream (destination blocked)`);
           await stream.close(close_reasons.HostBlocked);
           return;
         }
         await stream.setup(allowed);
       } catch (error) {
         if (this.streams.get(stream_id) !== stream) return;
-        logging.warn_limited("stream-failed", `(${this.conn_id}) creating a stream to ${normalized}:${port} failed - ${error.message}`);
+        logging.warn_limited("stream-failed", `(${this.conn_id}) creating a stream failed - ${error.code || error.name}`);
         await stream.close(close_reasons.NetworkError);
       }
     })();

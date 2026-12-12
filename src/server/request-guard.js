@@ -20,7 +20,6 @@
  */
 import { isLoopbackAddress, normalizeIp } from './ip-address.js';
 
-export { normalizeIp };
 
 /*
  * trustedProxy = number of reverse proxies in front of this server (0: none).

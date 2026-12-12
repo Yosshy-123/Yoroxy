@@ -192,6 +192,89 @@ describe('new-window: links', () => {
     });
   });
 
+it('T-31b: renaming a named tab moves the name; the new name reuses it and the old name opens fresh', async () => {
+    covers('T-31b', ['FR-NEW-05']);
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('T-31b', page, async () => {
+        let frame = await activeFrame(page);
+        await frame.click('#named'); // target="foo" -> new tab
+        await waitForTabCount(page, 2);
+        await waitForTabTitle(page, 'Page 3');
+        const namedId = (await tabsInfo(page))[1].id;
+
+        // The page in the named tab renames itself.
+        frame = await activeFrame(page);
+        await frame.evaluate(() => { window.name = 'baz'; });
+        await page.waitForFunction(
+          () => window.Yoroxy.shell.tabs.getTabs().some((t) => t.name === 'baz'),
+          null,
+          { timeout: 8000 }
+        );
+
+        // A link to the new name reuses that same tab.
+        await page.click('.tab:nth-child(1)');
+        frame = await activeFrame(page);
+        await frame.evaluate(() => {
+          const a = document.createElement('a');
+          a.href = '/p2';
+          a.target = 'baz';
+          a.id = 'to-baz';
+          a.textContent = 'to baz';
+          document.body.appendChild(a);
+        });
+        await frame.click('#to-baz');
+        await waitForTabTitle(page, 'Page 2');
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 400,
+          expected: 2,
+          message: 'the renamed tab must be reused under its new name',
+        });
+        let tabs = await tabsInfo(page);
+        assert.equal(tabs[1].id, namedId, 'the same tab was reused');
+        assert.equal(tabs[1].name, 'baz');
+        assert.ok(tabs[1].active);
+
+        // The old name no longer resolves to it: target="foo" opens a
+        // fresh tab instead of navigating the renamed one.
+        await page.click('.tab:nth-child(1)');
+        frame = await activeFrame(page);
+        await frame.click('#named');
+        await waitForTabCount(page, 3);
+        tabs = await tabsInfo(page);
+        const fresh = tabs.find((tab) => tab.name === 'foo');
+        assert.ok(fresh, 'a fresh foo tab opened');
+        assert.notEqual(fresh.id, namedId);
+        assert.equal(tabs.find((tab) => tab.id === namedId).name, 'baz', 'the renamed tab keeps its name');
+      });
+    });
+  });
+
+  it('T-25b: a link whose click the page cancels with preventDefault opens nothing and navigates nowhere', async () => {
+    covers('T-25b', ['FR-NEW-02']);
+    await withShellTest({ loadPath: '/' }, async (page, { context }) => {
+      let realPageOpened = false;
+      context.on('page', () => { realPageOpened = true; });
+      await withFailureArtifacts('T-25b', page, async () => {
+        const frame = await activeFrame(page);
+        // target=_blank, plain, and modifier clicks: the page cancels
+        // every one, so no shell tab and no navigation may follow.
+        await frame.click('#prevented-blank');
+        await frame.click('#prevented-self');
+        await frame.click('#prevented-blank', { modifiers: ['Control'] });
+        await frame.click('#prevented-blank', { button: 'middle' });
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 600,
+          expected: 1,
+          message: 'a cancelled link click must not open a tab',
+        });
+        const tabs = await tabsInfo(page);
+        assert.equal(tabs[0].title, 'Target Home', 'the opener did not navigate');
+        assert.equal(await frame.textContent('h1'), 'Target Home');
+        assert.equal(realPageOpened, false, 'no real browser tab/window should ever open');
+      });
+    });
+  });
+
   it('T-70: a page that sets a script-injected, HTML-tag-shaped title is shown as inert text', async () => {
     covers('T-70', ['FR-TAB-15']);
     await withShellTest({}, async (page, { fixtureBase }) => {

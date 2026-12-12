@@ -88,14 +88,14 @@ describe('security: Content-Security-Policy', () => {
         // Scramjet core and the libcurl transport.
         if (kind === 'controller-host') {
           assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+ 'wasm-unsafe-eval'$/, `${p}: hashes plus wasm-unsafe-eval`);
-          assert.equal(directive('connect-src'), "connect-src 'self' data:", `${p}: the transport fetches its wasm from a data: URL`);
+          assert.equal(directive('connect-src'), "connect-src 'self'", `${p}: the transport fetches its wasm from the same origin`);
         } else {
           assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+$/, `${p}: script-src lists hashes only`);
           assert.ok(!csp.includes('wasm-unsafe-eval'), `${p}: no wasm allowance on a page that compiles no wasm`);
           if (kind === 'sandboxed-ui') {
             assert.equal(directive('connect-src'), "connect-src 'none'", `${p}: the interface has no network`);
           } else {
-            assert.equal(directive('connect-src'), "connect-src 'self'", `${p}: no data: connect-src outside the controller host`);
+            assert.equal(directive('connect-src'), "connect-src 'self'", `${p}: same-origin connect-src only`);
           }
         }
         assert.doesNotMatch(csp, /'unsafe-eval'|unsafe-hashes|\*/, `${p}: no unsafe-eval / wildcards`);

@@ -11,7 +11,7 @@ npm install
 npm start          # http://localhost:8080
 ```
 
-To use it only for yourself on your own machine, run it in local mode.
+To run it only for yourself on your own machine, use local mode.
 
 ```sh
 npm run start:local
@@ -65,7 +65,7 @@ vendor/scramjet/   Provenance and checksums of the vendored files
 
 ## Development
 
-Each page loads a single minified bundle from `public/assets/dist/`, referenced by content hash (`?v=<hash>`). The bundles are built from the sources under `public/assets/js/` and `public/assets/css/` (the per-page source lists live in `scripts/build-assets.mjs`); after changing a source, regenerate them and commit the result:
+Each page loads its minified script bundle (and stylesheet bundle, where it has styles) from `public/assets/dist/`, referenced by content hash (`?v=<hash>`); the UI page's script bundle is inlined into its HTML, and the controller-host page loads the vendored scripts before its bundle. The bundles are built from the sources under `public/assets/js/` and `public/assets/css/` (the per-page source lists live in `scripts/build-assets.mjs`), and the sources themselves are not served. After changing a source, regenerate the bundles and commit the result:
 
 ```sh
 npm run build       # Rebuild public/assets/dist/ and the pages' bundle references
@@ -82,6 +82,8 @@ npm run audit       # Audit production dependencies
 ```
 
 Restart the server after changing scripts or bundles (CSP hashes and static files are loaded at startup).
+
+A single spec file runs standalone, with its own servers: `node --test test/specs/newwindow-links.spec.mjs`. The visual tests compare screenshots against committed baselines and are sensitive to the local font environment, so a small diff there is not by itself a layout change.
 
 ## License
 

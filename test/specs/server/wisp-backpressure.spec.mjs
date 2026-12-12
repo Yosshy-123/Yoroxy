@@ -22,6 +22,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { WISP, connectPacket, wispAttempt, closeWs } from '../../support/wisp-client.mjs';
+import { covers } from '../../support/traceability.mjs';
 import { createServer } from '../../../src/server/create-server.js';
 
 const TOTAL = 64 * 1024 * 1024;
@@ -68,7 +69,8 @@ async function startFastUpstream() {
 }
 
 describe('server: Wisp backpressure', () => {
-  it('a client that stops reading stalls the upstream instead of buffering the download', async () => {
+  it('BP-T1: a client that stops reading stalls the upstream instead of buffering the download', async () => {
+    covers('BP-T1', ['SERVER-WISP-BACKPRESSURE']);
     const upstream = await startFastUpstream();
     const app = createServer({ testOnly: { disableRateLimit: true } });
     await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));

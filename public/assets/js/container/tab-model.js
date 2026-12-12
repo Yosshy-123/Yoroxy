@@ -55,9 +55,13 @@
        * faviconSent is undefined when the next view must send the icon again */
       faviconSent: null,
       faviconId: null,
-      /* last href the poller parsed, for skipping unchanged background tabs */
+      /* change-detection keys of the last href the poller / refresh saw
+       * (tab-sync-poller.js hrefKey), for skipping unchanged tabs */
       lastPolledHref: null,
       lastRefreshHref: null,
+      /* last window.name the poller saw in the frame; a change is the
+       * page renaming itself, which the registry must follow */
+      lastWindowName: null,
       /* serialises async web navigations; see tab-manager navCtx */
       webNavChain: null,
       /* generation of the latest Back / Forward step; stale native-traversal

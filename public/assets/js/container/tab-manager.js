@@ -49,7 +49,7 @@
 
     /* ------------------------------------------------------------- proxy */
     /* Registration only: building the controller (and loading its transport)
-     * waits for the first web navigation. */
+     * is left to the caller's prewarm or the first web navigation. */
     function ensureSW() {
       var register = opts.scramjet.registerSW || opts.scramjet.ensure;
       return register.call(opts.scramjet);
@@ -81,6 +81,7 @@
       var iframe = iframePool.pop() || document.createElement('iframe');
       iframe.className = 'tab-frame';
       iframe.name = 'yoroxy-' + id;
+      /* Named after the page once it is known (tab-sync-poller.js). */
       iframe.title = 'Tab content';
       /* Deliberately not sandboxed: same-origin access is required. */
       iframe.setAttribute('allow', 'fullscreen; autoplay; clipboard-write; picture-in-picture');
@@ -108,8 +109,53 @@
       if (iframePool.length < C.MAX_TABS) iframePool.push(iframe);
     }
 
-    /* The descriptor a new tab may start from, re-checked at this boundary:
-     * only known internal pages, blank, error pages and http(s) URLs. */
+    /*
+     * The descriptor a tab may navigate to, re-checked and normalised at
+     * this boundary: only known internal pages, blank, known error pages
+     * and http(s) URLs. The result is always a fresh object carrying only
+     * the fields of its kind, with strings capped and shapes checked, so
+     * nothing a caller attached to the descriptor (an internal page's
+     * "search" that is really a path, an error's oversized name) reaches
+     * the frame. Normalising an already normalised descriptor returns an
+     * equal one.
+     */
+    var MAX_ERROR_NAME_CHARS = 512;
+    var ERROR_TYPES = { 'not-found': true, 'unsupported-scheme': true, 'credentials': true, 'sw-failed': true };
+    var WEB_VIA = { url: true, host: true, search: true };
+
+    /* An internal page's search ("?...") or hash ("#...") suffix, or ''.
+     * Anything else is dropped: the suffix is appended to the page's path,
+     * so it must not be able to become part of the path itself. */
+    function internalSuffix(value, prefix) {
+      if (typeof value !== 'string' || value.length > C.MAX_BRIDGE_URL ||
+          value.charAt(0) !== prefix || /\s/.test(value)) return '';
+      for (var i = 0; i < value.length; i++) {
+        var code = value.charCodeAt(i);
+        if (code < 0x20 || code === 0x7f) return '';
+      }
+      if (prefix === '?' && value.indexOf('#') !== -1) return '';
+      return value;
+    }
+
+    function validateError(target) {
+      var type = Object.prototype.hasOwnProperty.call(ERROR_TYPES, target.type)
+        ? target.type : 'not-found';
+      var desc = { kind: 'error', type: type };
+      if (type === 'not-found') {
+        desc.name = typeof target.name === 'string'
+          ? Y.text.truncate(target.name, MAX_ERROR_NAME_CHARS) : '';
+      } else if (type === 'unsupported-scheme') {
+        var scheme = typeof target.scheme === 'string' ? target.scheme.toLowerCase() : '';
+        desc.scheme = /^[a-z][a-z0-9+.-]{0,63}$/.test(scheme) ? scheme : '';
+      } else if (typeof target.url === 'string' && target.url.length <= C.MAX_BRIDGE_URL) {
+        try {
+          var url = new URL(target.url);
+          if (url.protocol === 'http:' || url.protocol === 'https:') desc.url = url.href;
+        } catch (err) { /* no retry address */ }
+      }
+      return desc;
+    }
+
     function validateTarget(target) {
       if (typeof target === 'string') {
         if (target === 'about:blank') return { kind: 'blank' };
@@ -117,18 +163,29 @@
       }
       if (!target || typeof target !== 'object') return { kind: 'internal', name: 'newtab' };
       if (target.kind === 'internal') {
-        return Object.prototype.hasOwnProperty.call(Model.INTERNAL_TITLES, target.name)
-          ? target
-          : { kind: 'error', type: 'not-found', name: String(target.name || '') };
+        if (!Object.prototype.hasOwnProperty.call(Model.INTERNAL_TITLES, target.name)) {
+          return validateError({ type: 'not-found', name: String(target.name || '') });
+        }
+        var desc = { kind: 'internal', name: target.name };
+        var search = internalSuffix(target.search, '?');
+        var hash = internalSuffix(target.hash, '#');
+        if (search) desc.search = search;
+        if (hash) desc.hash = hash;
+        return desc;
       }
-      if (target.kind === 'blank' || target.kind === 'error') return target;
+      if (target.kind === 'blank') return { kind: 'blank' };
+      if (target.kind === 'error') return validateError(target);
       if (target.kind === 'web') {
         try {
           var url = new URL(target.url);
           if (url.protocol === 'http:' || url.protocol === 'https:') {
-            return { kind: 'web', url: url.href, via: target.via || 'url' };
+            var via = Object.prototype.hasOwnProperty.call(WEB_VIA, target.via) ? target.via : 'url';
+            return { kind: 'web', url: url.href, via: via };
           }
-          return { kind: 'error', type: 'unsupported-scheme', scheme: url.protocol.replace(':', '') };
+          return validateError({
+            type: 'unsupported-scheme',
+            scheme: url.protocol.replace(':', '')
+          });
         } catch (err) {
           return { kind: 'error', type: 'not-found', name: '' };
         }
@@ -169,6 +226,7 @@
         }
         if (typeof o.title === 'string' && o.title) {
           tab.title = Y.text.truncate(o.title, C.MAX_TAB_TITLE);
+          tab.iframe.title = tab.title;
           if (tab.pending) tab.pendingTitle = tab.title;
         }
       }
@@ -198,7 +256,9 @@
             }, WEB_NAV_TIMEOUT_MS);
             var started;
             try {
-              started = opts.scramjet.navigate(tab, url);
+              started = opts.scramjet.navigate(tab, url, function () {
+                return !tab.closed && tab.navToken === token;
+              });
             } catch (err) {
               clearTimeout(timer);
               reject(err);
@@ -217,7 +277,7 @@
         tab.webNavChain = chain.then(function () {}, function () {});
         return chain;
       },
-      refresh: function (tab) { return Poller.refresh(tab); },
+      refresh: function (tab) { return Poller.refresh(tab, registry.rename); },
       /* A fragment step fires no load event, so it is recorded here. An
        * unchanged fragment records nothing unless a traversal is waiting to
        * settle on it. The step is remembered briefly so the navigation
@@ -235,9 +295,12 @@
 
     function navigate(tab, target) {
       if (!tab || tab.closed) return;
+      /* No target, or a descriptor that resolved to nothing, navigates
+       * nowhere; anything else is normalised at this boundary. */
+      if (!target || target.kind === 'none') return;
       tab.replaceNext = false;
       if (traversal) traversal.cancel(tab);
-      Nav.navigate(tab, target, navCtx);
+      Nav.navigate(tab, validateTarget(target), navCtx);
     }
 
     function onFaviconChange(tab) {
@@ -322,7 +385,7 @@
       }
       Poller.recordNavigation(tab, recordType, 'load');
       if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
-      Poller.refresh(tab);
+      Poller.refresh(tab, registry.rename);
       Favicon.updateFaviconWithRetry(tab, onFaviconChange);
       emit('update', tab);
     }
@@ -340,14 +403,15 @@
         if (tab.closed) return;
         Poller.recordNavigation(tab, event.navigationType, 'event');
         if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
-        if (Poller.refresh(tab)) emit('update', tab);
+        if (Poller.refresh(tab, registry.rename)) emit('update', tab);
       });
     }
 
     var pollerTimer = Poller.startSyncPoller(
       function () { return tabs; },
       function () { return activeId; },
-      function (tab) { emit('update', tab); }
+      function (tab) { emit('update', tab); },
+      registry.rename
     );
 
     /* --------------------------------------------------------- operations */
@@ -358,7 +422,7 @@
       activeId = id;
       if (previous && previous !== tab) previous.iframe.classList.remove('is-active');
       tab.iframe.classList.add('is-active');
-      Poller.refresh(tab);
+      Poller.refresh(tab, registry.rename);
       emit('active', tab);
     }
 
@@ -438,6 +502,8 @@
     }
 
     function closeOthers(id) {
+      /* Without this check an unknown id would close every tab. */
+      if (!find(id)) return;
       var wasActiveId = activeId;
       tabs.slice().forEach(function (t) { if (t.id !== id) close(t.id, { focus: false }); });
       var tab = find(id);
@@ -458,6 +524,9 @@
       var win = frameWindow(tab);
       if (!win) return;
       if (traversal) traversal.cancel(tab); // reloading supersedes a waiting step
+      /* A web navigation still resolving the controller host must not
+       * load over the reload: advancing the token invalidates it. */
+      tab.navToken = ++navSeq;
       tab.lateLoad = null;
       tab.fragmentRecorded = null;
       tab.loading = true;
@@ -487,7 +556,7 @@
       tab.lateLoad = null;
       tab.fragmentRecorded = null;
       if (traversal) traversal.cancel(tab);
-      Poller.refresh(tab);
+      Poller.refresh(tab, registry.rename);
       emit('update', tab);
     }
 
@@ -522,7 +591,7 @@
 
     traversal = Y.tabTraversal.create({
       navigate: function (tab, desc) { Nav.navigate(tab, desc, navCtx); },
-      refresh: function (tab) { return Poller.refresh(tab); },
+      refresh: function (tab) { return Poller.refresh(tab, registry.rename); },
       emitUpdate: function (tab) { emit('update', tab); },
       markNativeTraverse: markNativeTraverse,
       clearNativeTraverse: clearNativeTraverse,
@@ -560,6 +629,7 @@
       getActive: getActive,
       framePrefix: function (tab) { return opts.scramjet.ensureFrame(tab); },
       findByName: findByName,
+      rename: registry.rename,
       findInternal: findInternal,
       tabForWindow: tabForWindow,
       consumeNativeTraverse: consumeNativeTraverse,
@@ -567,7 +637,7 @@
         if (!tab || tab.closed) return;
         Poller.noteHistory(tab, type);
         if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
-        if (Poller.refresh(tab)) emit('update', tab);
+        if (Poller.refresh(tab, registry.rename)) emit('update', tab);
       },
       /* Stops the background poller. The tabs themselves are left as they are
        * (close them first if they should go): for a manager that is discarded,

@@ -21,12 +21,10 @@
   var Schema = Y.settingsSchema;
   var Persistence = Y.settingsPersistence;
 
-  /* Stored settings are small; anything far larger is not parsed at all. */
-  var MAX_STORED_LENGTH = 256 * 1024;
-
   function load() {
     var text = Persistence.readRaw();
-    if (!text || text.length > MAX_STORED_LENGTH) return Schema.defaults();
+    /* Stored settings are small; anything far larger is not parsed at all. */
+    if (!text || text.length > C.MAX_SETTINGS_LENGTH) return Schema.defaults();
     try {
       return Schema.sanitize(JSON.parse(text));
     } catch (err) {
@@ -53,7 +51,25 @@
 
   function save(settings) {
     var clean = Schema.sanitize(settings);
-    Persistence.writeRaw(JSON.stringify(clean));
+    var text = JSON.stringify(clean);
+    if (text.length >= C.MAX_SETTINGS_LENGTH) {
+      /*
+       * The schema's budgets keep the saved value below the read limit, so
+       * this is only a guard at the boundary: rather than write a value the
+       * next load would discard whole, write the known fields alone.
+       */
+      clean = Schema.sanitize({
+        tabLayout: clean.tabLayout,
+        search: {
+          defaultEngineId: clean.search.defaultEngineId,
+          customEngines: clean.search.customEngines.map(function (e) {
+            return { id: e.id, name: e.name, template: e.template };
+          })
+        }
+      });
+      text = JSON.stringify(clean);
+    }
+    Persistence.writeRaw(text);
     notify();
     return clean;
   }
@@ -92,6 +108,7 @@
     load: load,
     save: save,
     isPersistent: Persistence.isPersistent,
+    templateWarning: Schema.templateWarning,
     getEngines: engines.getEngines,
     getDefaultEngine: engines.getDefaultEngine,
     buildSearchUrl: engines.buildSearchUrl,

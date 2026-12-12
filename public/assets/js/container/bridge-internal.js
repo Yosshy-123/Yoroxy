@@ -15,7 +15,9 @@
  *      whose fields are exactly the expected ones, with the expected types
  *      (the rules are those of protocol/validators.js).
  *
- *   yoroxy:submit { text }     only from /internal/newtab.html; text: string,
+ *   yoroxy:submit { text }     only from /internal/newtab.html or
+ *                              /internal/error.html (the retry address);
+ *                              text: string,
  *                              at most MAX_BRIDGE_URL characters
  *   yoroxy:newTab              only from /internal/error.html
  *   yoroxy:settingsChanged     from any internal page; the shell only re-reads
@@ -38,7 +40,7 @@
   /* Which message exists, which internal page may send it, and its fields. */
   var ANY_INTERNAL = null;
   var FROM = {
-    'yoroxy:submit': 'newtab',
+    'yoroxy:submit': ['newtab', 'error'],
     'yoroxy:newTab': 'error',
     'yoroxy:settingsChanged': ANY_INTERNAL
   };
@@ -49,6 +51,7 @@
   };
 
   var MAX_MESSAGES_PER_SECOND = 30;
+  var MESSAGE_WINDOW_MS = 1000;
   var SETTINGS_COALESCE_MS = 100;
 
   function createBridgeInternal(deps) {
@@ -63,7 +66,7 @@
     function withinBudget(source) {
       var now = Date.now();
       var bucket = buckets.get(source);
-      if (!bucket || now - bucket.start >= 1000) {
+      if (!bucket || now - bucket.start >= MESSAGE_WINDOW_MS) {
         buckets.set(source, { start: now, count: 1 });
         return true;
       }
@@ -117,7 +120,8 @@
       if (!tab || tab.closed) return;
       var page = internalPageOf(ev.source);
       var from = FROM[msg.type];
-      if (!page || (from !== ANY_INTERNAL && from !== page)) return;
+      if (!page || (from !== ANY_INTERNAL &&
+          (Array.isArray(from) ? from.indexOf(page) === -1 : from !== page))) return;
 
       switch (msg.type) {
         case 'yoroxy:submit':

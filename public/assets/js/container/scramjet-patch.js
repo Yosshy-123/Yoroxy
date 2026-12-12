@@ -43,6 +43,7 @@
    * Installing once per document is the plugin's job (a WeakSet there).
    */
   function yoroxyPagePatch(boot) {
+    'use strict';
     var o = window;
     if (!o.document) return;
 
@@ -283,8 +284,8 @@
 
     function findFrameByName(name) {
       var queue = [tabTop];
-      while (queue.length) {
-        var w = queue.shift();
+      for (var head = 0; head < queue.length; head++) {
+        var w = queue[head];
         try {
           if (w.name === name) return w;
           for (var i = 0; i < w.frames.length; i++) queue.push(w.frames[i]);
@@ -295,11 +296,12 @@
 
     // Temporarily replaces the target attribute with _self so the browser's
     // own default action can never open a real window or navigate the shell.
-    function neutralize(el, attr) {
+    function neutralize(el, attr, value) {
+      var neutral = value || '_self';
       var had = hasAttr.call(el, attr);
       var old = had ? getAttr.call(el, attr) : null;
       var done = false;
-      setAttr.call(el, attr, '_self');
+      setAttr.call(el, attr, neutral);
       function restore(force) {
         if (done) return;
         done = true;
@@ -307,7 +309,7 @@
          * meantime, its value stands. `force` is for values we set
          * ourselves after neutralizing (a POST frame name). */
         try {
-          if (!force && getAttr.call(el, attr) !== '_self') return;
+          if (!force && getAttr.call(el, attr) !== neutral) return;
         } catch (err) { return; }
         if (had) setAttr.call(el, attr, old);
         else removeAttr.call(el, attr);
@@ -451,7 +453,7 @@
       /* Only the middle button is a link activation; right click and the
        * back / forward buttons must not produce a plan. */
       if (isAux && ev.button !== 1) return null;
-      var link = findLink(path || (typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target]));
+      var link = findLink(path || ev.composedPath());
       if (!link) return null;
       var rawHref = linkHref(link) || '';
       /* data: / blob: / about: documents are not proxied pages; letting
@@ -525,6 +527,14 @@
       var plan = pending.get(ev);
       if (!plan) return;
       pending.delete(ev);
+      /* The page cancelled the click: no tab, no navigation, exactly as
+       * a cancelled submit is respected. The capture phase already
+       * prevented the native default, so cancelling is all that remains. */
+      if (plan.removeCancelCheck) plan.removeCancelCheck();
+      if (plan.pagePrevented) {
+        plan.restore();
+        return;
+      }
       /* Restore first so the re-plan reads the target as the page left
        * it, not the neutralized _self. */
       plan.restore();
@@ -558,7 +568,7 @@
     function onLinkCapture(ev) {
       if (ev.defaultPrevented) return;
       var plan;
-      var path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
+      var path = ev.composedPath();
       try {
         plan = planLink(ev, ev.type === 'auxclick', path);
       } catch (err) {
@@ -568,15 +578,50 @@
       plan.path = path;
       /* The native default action must not run under the neutralized
        * target if propagation is stopped before the bubble phase; the
-       * settle step performs the navigation itself. */
-      ev.preventDefault();
-      plan.restore = neutralize(plan.holder, plan.attr);
+       * settle step performs the navigation itself. That makes
+       * ev.defaultPrevented useless for telling whether the page itself
+       * cancelled the click, so the page's own preventDefault calls are
+       * tracked through a wrapper for the rest of the dispatch. */
+      var nativePreventDefault = ev.preventDefault;
+      try {
+        ev.preventDefault = function () {
+          plan.pagePrevented = true;
+          return nativePreventDefault.call(ev);
+        };
+      } catch (err) { /* a frozen event: cancellation cannot be tracked */ }
+      /* An inline handler cancelling with `return false` never calls
+       * preventDefault, so the wrapper above cannot see it, and a
+       * capture-phase preventDefault of our own would mask it. So our
+       * preventDefault is deferred to a listener on the link itself:
+       * registered now, it runs after the page's own handlers on the
+       * link, where defaultPrevented already reflects a `return false`
+       * cancellation. Until then the neutralized target and href keep
+       * the native default action harmless if propagation is stopped
+       * before the check can run. */
+      var cancelCheck = null;
+      try {
+        cancelCheck = function (ev2) {
+          if (ev2 !== ev) return;
+          if (ev.defaultPrevented) plan.pagePrevented = true;
+          nativePreventDefault.call(ev);
+        };
+        plan.holder.addEventListener(ev.type, cancelCheck);
+        plan.removeCancelCheck = function () {
+          try { plan.holder.removeEventListener(ev.type, cancelCheck); } catch (err) { /* ignore */ }
+        };
+      } catch (err) {
+        cancelCheck = null;
+      }
+      if (!cancelCheck) nativePreventDefault.call(ev);
+      var restoreTarget = neutralize(plan.holder, plan.attr);
+      var restoreHref = neutralize(plan.holder, 'href', 'javascript:void(0)');
+      plan.restore = function (force) { restoreHref(force); restoreTarget(force); };
       pending.set(ev, plan);
       nativeSetTimeout.call(o, function () { settleLink(ev); }, 0);
     }
 
-    // Runs after the page's own handlers, so a page that cancels the click
-    // itself is respected.
+    // Runs after the page's own handlers; settleLink respects a click
+    // the page cancelled (see the tracking wrapper in onLinkCapture).
     function onLinkBubble(ev) {
       settleLink(ev);
     }
@@ -627,7 +672,7 @@
 
     var imageCoords = new WeakMap();
     o.addEventListener('click', function (ev) {
-      var path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
+      var path = ev.composedPath();
       for (var i = 0; i < path.length; i++) {
         var n = path[i];
         if (n && n.localName === 'input' &&
@@ -729,6 +774,14 @@
             userActivated: plan.source === 'script' ? claimActivation() : true
           }]);
         } catch (err) { /* ignore */ }
+        if (prep && prep.abort) {
+          /* The shell created a tab for this submission but could not
+           * give it a frame prefix, and closed it again: stop here
+           * rather than submit into the wrong browsing context. */
+          if (ev) ev.preventDefault();
+          plan.restore();
+          return 'handled';
+        }
         if (prep && prep.frameName) {
           /* Without the receiving tab's frame prefix the POST would be
            * owned by this tab's frame instead: stop the submission rather
@@ -803,7 +856,7 @@
      * host. A closed shadow tree hides its form from the path; such a
      * submission cannot be planned and proceeds natively. */
     function submitParts(ev) {
-      var path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
+      var path = ev.composedPath();
       var form = null;
       var submitter = ev.submitter || null;
       for (var i = 0; i < path.length; i++) {
@@ -1029,7 +1082,7 @@
         }
         var abs = toAbsolute(value);
         if (!abs) return;
-        if (w === tabTop && shell && typeof shell.replaceNext === 'function') {
+        if (w === tabTop && shell) {
           try { callShell('replaceNext', [w]); } catch (err) { /* ignore */ }
         }
         navigateWindow(w, abs);
@@ -1210,7 +1263,13 @@
           : t.kind === 'parent' ? (isTabTop() ? o : getParent(o))
           : o;
         if (t.kind !== 'self' && !isTabTop() && isOpaque()) return null;
-        if (!isBlank) navigateWindow(w, abs);
+        if (isBlank) {
+          /* An empty URL is about:blank, and naming an existing context
+           * navigates it there, _self included. */
+          try { nativeAssign(w, 'about:blank'); } catch (err) { /* ignore */ }
+        } else {
+          navigateWindow(w, abs);
+        }
         return wrapWindow(w);
       }
       if (isOpaque()) return null;
@@ -1221,7 +1280,11 @@
       if (t.kind === 'named' && !flags.noopener) {
         var frame = findFrameByName(t.name);
         if (frame) {
-          if (!isBlank) navigateWindow(frame, abs);
+          if (isBlank) {
+            try { nativeAssign(frame, 'about:blank'); } catch (err) { /* ignore */ }
+          } else {
+            navigateWindow(frame, abs);
+          }
           return wrapWindow(frame);
         }
       }
@@ -1249,13 +1312,12 @@
     // stays native; nested frames keep native behaviour.
     function shellTraverse(that, delta) {
       if (that !== o.history || !isTabTop()) return false;
-      if (!shell || typeof shell.traverse !== 'function') return false;
+      if (!shell) return false;
       // A traversal the shell itself started runs natively. Once the
       // shell is involved the call never falls back to the native
       // history, whose entries are not the tab's shown history.
       try {
-        if (typeof shell.consumeNativeTraverse === 'function' &&
-            callShell('consumeNativeTraverse', [o])) {
+        if (callShell('consumeNativeTraverse', [o])) {
           return false;
         }
       } catch (err) {
@@ -1293,18 +1355,29 @@
       var nativeReplaceState = o.History.prototype.replaceState;
       o.History.prototype.pushState = function () {
         var result = nativePushState.apply(this, arguments);
-        if (this === o.history && isTabTop() && shell && typeof shell.noteHistory === 'function') {
+        if (this === o.history && isTabTop() && shell) {
           try { callShell('noteHistory', [o, 'push']); } catch (err) { /* ignore */ }
         }
         return result;
       };
       o.History.prototype.replaceState = function () {
         var result = nativeReplaceState.apply(this, arguments);
-        if (this === o.history && isTabTop() && shell && typeof shell.noteHistory === 'function') {
+        if (this === o.history && isTabTop() && shell) {
           try { callShell('noteHistory', [o, 'replace']); } catch (err) { /* ignore */ }
         }
         return result;
       };
+      /* The replacements carry the native name and length, so page
+       * scripts inspecting them see the usual shape. */
+      [[back, nativeBack], [forward, nativeForward], [go, nativeGo],
+       [o.History.prototype.pushState, nativePushState],
+       [o.History.prototype.replaceState, nativeReplaceState]
+      ].forEach(function (pair) {
+        try {
+          Object.defineProperty(pair[0], 'name', { value: pair[1].name, configurable: true });
+          Object.defineProperty(pair[0], 'length', { value: pair[1].length, configurable: true });
+        } catch (err) { /* ignore */ }
+      });
       o.History.prototype.back = back;
       o.History.prototype.forward = forward;
       o.History.prototype.go = go;
@@ -1338,7 +1411,8 @@
          * no URL means reload the current one. */
         var match = /^\s*(\d+(?:\.\d+)?)\s*(?:;\s*(?:url\s*=\s*)?(.+?))?\s*$/i.exec(content);
         if (!match) return false;
-        var delay = Math.min(parseFloat(match[1]) || 0, 3600);
+        /* The stated delay stands; only the timer's own range caps it. */
+        var delay = Math.min(parseFloat(match[1]) || 0, 2147483);
         var rawUrl = match[2] ? match[2].replace(/^['"]|['"]$/g, '') : null;
         var target = null;
         if (rawUrl) {
@@ -1360,7 +1434,7 @@
         if (observer) observer.disconnect();
         if (!target) return true;
         o.setTimeout(function () {
-          if (shell && typeof shell.replaceNext === 'function') {
+          if (shell) {
             try { callShell('replaceNext', [o]); } catch (err) { /* ignore */ }
           }
           navigateWindow(o, target);
@@ -1374,7 +1448,8 @@
           take(node);
           return;
         }
-        var metas = node.querySelectorAll ? node.querySelectorAll('meta') : [];
+        if (!node.getElementsByTagName) return;
+        var metas = node.getElementsByTagName('meta');
         for (var i = 0; i < metas.length && !done; i++) take(metas[i]);
       }
 
@@ -1454,9 +1529,11 @@
                 }
               : null
           };
-          var evaluate = context.client && context.client.indirectEval;
-          if (typeof evaluate === 'function') evaluate(PATCH_SOURCE);
-          else win.eval(PATCH_SOURCE);
+          /* The client's native indirect eval runs the patch unrewritten
+           * in the page realm; without it the install fails and is
+           * retried on the next document instead of falling back to a
+           * rewritten eval. */
+          context.client.indirectEval(PATCH_SOURCE);
           installed.add(doc);
         } catch (err) {
           if (global.console) global.console.warn('[Yoroxy] patch install failed', err);

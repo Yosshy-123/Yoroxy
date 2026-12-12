@@ -67,14 +67,20 @@
   var MAX_URL_LENGTH = 8192;
   var MAX_KEY_LENGTH = 256;
 
-  /* Length + FNV-1a of a full URL, for entries whose URL was truncated. */
-  function hashUrl(url) {
+  /* 32-bit FNV-1a of a string, as a number. Shared with tab-sync-poller.js
+   * (loaded after this file), which keys long hrefs the same way. */
+  function hash32(text) {
     var hash = 0x811c9dc5;
-    for (var i = 0; i < url.length; i++) {
-      hash ^= url.charCodeAt(i);
+    for (var i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i);
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
-    return url.length.toString(36) + '-' + hash.toString(36);
+    return hash;
+  }
+
+  /* Length + FNV-1a of a full URL, for entries whose URL was truncated. */
+  function hashUrl(url) {
+    return url.length.toString(36) + '-' + hash32(url).toString(36);
   }
 
   /* { url, hash }: the stored form of `url` (truncated past the cap). */
@@ -275,5 +281,5 @@
     };
   }
 
-  Y.tabHistory = { create: create };
+  Y.tabHistory = { create: create, hash32: hash32 };
 })(window);

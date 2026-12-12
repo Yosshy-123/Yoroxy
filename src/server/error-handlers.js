@@ -43,15 +43,19 @@ export function watchStreams(req, res) {
   });
 }
 
-/** Last-resort handler for an error thrown while routing a plain request. */
-export function handleRoutingError(err, res) {
+/**
+ * Last-resort handler for an error thrown while routing a plain
+ * request. `req` is passed through so a HEAD request gets headers
+ * only, like every other error response.
+ */
+export function handleRoutingError(err, res, req = null) {
   if (isIgnorableNetworkError(err)) {
     if (res.headersSent) res.destroy();
     return;
   }
 
   errorLimited('routing', 'Request routing error:', err);
-  sendJsonError(null, res, 500, 'internal error');
+  sendJsonError(req, res, 500, 'internal error');
 }
 
 /** Last-resort handler for an error thrown while routing an upgrade. */

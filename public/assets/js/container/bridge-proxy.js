@@ -17,7 +17,7 @@
  *   consumeNativeTraverse(win)    -> boolean   the shell started this traversal itself
  *   noteHistory(win, type)        -> boolean   pushState / replaceState in the tab
  *   prepareFormTarget({ opener, name, noopener, source, userActivated })
- *                                 -> { frameName, tabId, framePrefix } | null
+ *                                 -> { frameName, tabId, framePrefix } | { abort } | null
  *
  * Nothing returned contains a Window, Document or Element of the shell.
  */
@@ -59,13 +59,15 @@
     }
 
     function isActiveTab(tab) {
-      return typeof tabs.getActive !== 'function' || tabs.getActive() === tab;
+      return tabs.getActive() === tab;
     }
 
     /* Names are exact: link / form targets are trimmed by the patch (as
      * browsers trim the target attribute), window.open names are not. */
     function normalizeName(name) {
-      if (typeof name !== 'string' || name.length > 200) return null;
+      if (typeof name !== 'string') return null;
+      /* The same 200-character cap the registry applies to w.name =. */
+      name = name.slice(0, 200);
       if (RESERVED_NAMES[name.toLowerCase()]) return null;
       return name;
     }
@@ -253,8 +255,16 @@
       });
       if (!tab) return null;
       /* The receiving tab needs its Scramjet frame before the form posts
-       * into it, so the request is owned by that tab. */
-      return { frameName: tab.iframe.name, tabId: tab.id, framePrefix: tabs.framePrefix(tab) };
+       * into it, so the request is owned by that tab. Without a prefix
+       * the submission cannot be owned by it: close the tab just created
+       * for it instead of leaving a stray blank tab, and tell the patch
+       * to stop the submission. */
+      var framePrefix = tabs.framePrefix(tab);
+      if (!framePrefix) {
+        tabs.close(tab.id);
+        return { abort: true };
+      }
+      return { frameName: tab.iframe.name, tabId: tab.id, framePrefix: framePrefix };
     }
 
     return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, prepareFormTarget: prepareFormTarget });

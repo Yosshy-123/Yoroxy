@@ -30,7 +30,7 @@ const MODES = [
 
 describe('new-window: window.open handle in both shell modes', () => {
   it('R-INT-01: handle.postMessage reaches the opened tab in the container and in the injected window', async () => {
-    covers('R-INT-01', ['REFACTOR-HANDLE-ORIGIN']);
+    covers('R-INT-01', ['HANDLE-POSTMESSAGE-ORIGIN']);
     for (const mode of MODES) {
       await withShellTest({ blockExternalNetwork: true }, async (firstPage, env) => {
         const { page } = await mode.open(firstPage, env);

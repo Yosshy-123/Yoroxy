@@ -42,6 +42,17 @@ function listFiles(dir, base = dir) {
 function measureFile(full) {
   const stat = fs.lstatSync(full);
   if (stat.isSymbolicLink()) return sha256('symlink:' + fs.readlinkSync(full));
+  if (!stat.isFile()) {
+    // A FIFO, socket or device is recorded by kind, never opened:
+    // reading one could block forever, and replacing a vendored file
+    // with one must still fail verification.
+    const kind = stat.isFIFO() ? 'fifo'
+      : stat.isSocket() ? 'socket'
+      : stat.isBlockDevice() ? 'block-device'
+      : stat.isCharacterDevice() ? 'character-device'
+      : 'special';
+    return sha256('special:' + kind);
+  }
   return sha256(fs.readFileSync(full));
 }
 
@@ -62,7 +73,16 @@ function update() {
     files: measure(),
   };
   fs.mkdirSync(path.dirname(RECORD), { recursive: true });
-  fs.writeFileSync(RECORD, JSON.stringify(record, null, 2) + '\n');
+  // Written beside the record and renamed over it, so an interrupted
+  // update never leaves a truncated baseline behind.
+  const tmp = `${RECORD}.tmp-${process.pid}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + '\n');
+    fs.renameSync(tmp, RECORD);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* nothing written yet */ }
+    throw err;
+  }
   console.log(`vendor/scramjet/checksums.json updated (${Object.keys(record.files).length} files)`);
 }
 

@@ -5,6 +5,12 @@
  *   Y.settingsEngineView.showError / setInvalid        DOM helpers
  *   Y.settingsEngineView.create(opts)                  -> { render(settings), stopEditing() }
  *     opts = { listEl, showNotice(message), rerender() }
+ *
+ * Rendering rebuilds the list, so it carries over what a rebuild would
+ * otherwise lose: the focused control (by its data-focus-key, with the text
+ * selection), and the edit form's unsaved values and errors (kept in a
+ * draft, not read back from the saved engine). A settings change from
+ * another tab therefore never eats typing or drops focus to the page body.
  */
 (function (global) {
   'use strict';
@@ -38,13 +44,33 @@
 
   function create(opts) {
     var editingId = null;
+    /* Unsaved edit-form state: { id, name, template, errors } or null. */
+    var draft = null;
+    /* The next render is the one that opens the edit form: focus its first
+     * field then, and only then (later renders keep the user's focus). */
+    var focusEditOnRender = false;
+
+    function stopEditing() {
+      editingId = null;
+      draft = null;
+      focusEditOnRender = false;
+    }
+
+    function warningLine(template) {
+      var warning = S.templateWarning(template);
+      if (!warning) return null;
+      return el('span', { class: 'engine-warning', text: 'Warning: ' + warning });
+    }
 
     function renderEngineRow(engine, settings) {
       var isDefault = settings.search.defaultEngineId === engine.id;
 
       if (editingId === engine.id) return renderEditRow(engine);
 
-      var radio = el('input', { type: 'radio', name: 'default-engine', value: engine.id });
+      var radio = el('input', {
+        type: 'radio', name: 'default-engine', value: engine.id,
+        'data-focus-key': 'default:' + engine.id
+      });
       radio.checked = isDefault;
       radio.addEventListener('change', function () {
         if (radio.checked) {
@@ -58,17 +84,27 @@
       if (isDefault) nameLine.appendChild(el('span', { class: 'pill pill-default', text: 'Default' }));
 
       var urlLine = el('span', { class: 'engine-url', text: engine.template });
+      var warning = warningLine(engine.template);
+      if (warning) urlLine.appendChild(warning);
       var row = el('div', { class: 'engine', 'data-id': engine.id }, [
         el('label', { class: 'engine-main' }, [radio, nameLine, urlLine])
       ]);
 
       if (!engine.builtin) {
-        var edit = el('button', { type: 'button', class: 'btn btn-small', text: 'Edit', 'aria-label': 'Edit ' + engine.name });
+        var edit = el('button', {
+          type: 'button', class: 'btn btn-small', text: 'Edit',
+          'aria-label': 'Edit ' + engine.name, 'data-focus-key': 'edit:' + engine.id
+        });
         edit.addEventListener('click', function () {
           editingId = engine.id;
+          draft = { id: engine.id, name: engine.name, template: engine.template, errors: {} };
+          focusEditOnRender = true;
           opts.rerender();
         });
-        var del = el('button', { type: 'button', class: 'btn btn-small btn-danger', text: 'Delete', 'aria-label': 'Delete ' + engine.name });
+        var del = el('button', {
+          type: 'button', class: 'btn btn-small btn-danger', text: 'Delete',
+          'aria-label': 'Delete ' + engine.name, 'data-focus-key': 'delete:' + engine.id
+        });
         del.addEventListener('click', function () {
           var res = S.deleteEngine(engine.id);
           var notice = '';
@@ -94,11 +130,32 @@
     }
 
     function renderEditRow(engine) {
-      var nameInput = el('input', { type: 'text', id: 'edit-name', value: engine.name, maxlength: String(C.MAX_ENGINE_NAME), autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-name-error' });
-      var urlInput = el('input', { type: 'text', id: 'edit-url', value: engine.template, maxlength: String(C.MAX_ENGINE_TEMPLATE), autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-url-help edit-url-error' });
+      if (!draft || draft.id !== engine.id) {
+        draft = { id: engine.id, name: engine.name, template: engine.template, errors: {} };
+      }
+      var nameInput = el('input', { type: 'text', id: 'edit-name', value: draft.name, maxlength: String(C.MAX_ENGINE_NAME), autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-name-error', 'data-focus-key': 'edit-name' });
+      var urlInput = el('input', { type: 'text', id: 'edit-url', value: draft.template, maxlength: String(C.MAX_ENGINE_TEMPLATE), autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-url-help edit-url-warning edit-url-error', 'data-focus-key': 'edit-url' });
       var nameError = el('p', { class: 'field-error', id: 'edit-name-error', role: 'alert', hidden: true });
       var urlError = el('p', { class: 'field-error', id: 'edit-url-error', role: 'alert', hidden: true });
+      var urlWarning = el('p', { class: 'field-warning', id: 'edit-url-warning', role: 'status', hidden: true });
       var generalError = el('p', { class: 'field-error', role: 'alert', tabindex: '-1', hidden: true });
+
+      function refreshWarning() {
+        var warning = S.templateWarning(urlInput.value);
+        urlWarning.textContent = warning ? 'Warning: ' + warning : '';
+        urlWarning.hidden = !warning;
+      }
+      nameInput.addEventListener('input', function () { draft.name = nameInput.value; });
+      urlInput.addEventListener('input', function () {
+        draft.template = urlInput.value;
+        refreshWarning();
+      });
+      showError(nameError, draft.errors.name);
+      showError(urlError, draft.errors.template);
+      showError(generalError, draft.errors.general);
+      setInvalid(nameInput, !!draft.errors.name);
+      setInvalid(urlInput, !!draft.errors.template);
+      refreshWarning();
 
       var form = el('form', { class: 'engine-edit', novalidate: true }, [
         el('div', { class: 'field' }, [el('label', { for: 'edit-name', text: 'Name' }), nameInput, nameError]),
@@ -106,12 +163,13 @@
           el('label', { for: 'edit-url', text: 'Search URL' }),
           urlInput,
           el('p', { class: 'field-help', id: 'edit-url-help', text: 'Use %s where the search terms should go. Example: https://example.com/search?q=%s' }),
+          urlWarning,
           urlError
         ]),
         generalError,
         el('div', { class: 'actions' }, [
-          el('button', { type: 'submit', class: 'btn btn-primary btn-small', text: 'Save' }),
-          el('button', { type: 'button', class: 'btn btn-small', text: 'Cancel', 'data-action': 'cancel' })
+          el('button', { type: 'submit', class: 'btn btn-primary btn-small', text: 'Save', 'data-focus-key': 'edit-save' }),
+          el('button', { type: 'button', class: 'btn btn-small', text: 'Cancel', 'data-action': 'cancel', 'data-focus-key': 'edit-cancel' })
         ])
       ]);
 
@@ -119,43 +177,95 @@
         ev.preventDefault();
         var res = S.updateEngine(engine.id, { name: nameInput.value, template: urlInput.value });
         if (res.ok) {
-          editingId = null;
+          stopEditing();
           opts.rerender();
           focusEditButton(engine.id);
           return;
         }
-        showError(nameError, res.errors.name);
-        showError(urlError, res.errors.template);
-        showError(generalError, res.errors.general);
-        setInvalid(nameInput, !!res.errors.name);
-        setInvalid(urlInput, !!res.errors.template);
-        if (res.errors.name) nameInput.focus();
-        else if (res.errors.template) urlInput.focus();
+        draft.errors = res.errors || {};
+        showError(nameError, draft.errors.name);
+        showError(urlError, draft.errors.template);
+        showError(generalError, draft.errors.general);
+        setInvalid(nameInput, !!draft.errors.name);
+        setInvalid(urlInput, !!draft.errors.template);
+        if (draft.errors.name) nameInput.focus();
+        else if (draft.errors.template) urlInput.focus();
         else generalError.focus();
       });
       form.querySelector('[data-action="cancel"]').addEventListener('click', function () {
-        editingId = null;
+        stopEditing();
         opts.rerender();
         focusEditButton(engine.id);
       });
 
       var row = el('div', { class: 'engine', 'data-id': engine.id }, [form]);
-      setTimeout(function () { nameInput.focus(); }, 0);
+      if (focusEditOnRender) {
+        focusEditOnRender = false;
+        /* After the row is in the document (renderEngines appends it). */
+        setTimeout(function () { nameInput.focus(); }, 0);
+      }
       return row;
     }
 
+    /*
+     * Where focus is inside the list, as a data-focus-key plus the text
+     * selection, or null when focus is elsewhere (a rebuild must not steal
+     * it). `index` is the control's place among controls of the same kind,
+     * so a control that vanished (its engine was deleted) can hand focus to
+     * the nearest surviving control of that kind instead of the page body.
+     */
+    function captureFocus() {
+      var active = document.activeElement;
+      if (!active || !opts.listEl.contains(active)) return null;
+      var key = active.getAttribute && active.getAttribute('data-focus-key');
+      if (!key) return null;
+      var kind = key.split(':')[0];
+      var sameKind = opts.listEl.querySelectorAll('[data-focus-key^="' + kind + ':"]');
+      var index = Array.prototype.indexOf.call(sameKind, active);
+      var selection = null;
+      try {
+        if (typeof active.selectionStart === 'number') {
+          selection = [active.selectionStart, active.selectionEnd];
+        }
+      } catch (err) { /* not a text field */ }
+      return { key: key, kind: kind, index: index, selection: selection };
+    }
+
+    function restoreFocus(captured) {
+      if (!captured) return;
+      var target = opts.listEl.querySelector('[data-focus-key="' + captured.key + '"]');
+      if (!target && captured.index >= 0 &&
+          (captured.kind === 'default' || captured.kind === 'edit' || captured.kind === 'delete')) {
+        var sameKind = opts.listEl.querySelectorAll('[data-focus-key^="' + captured.kind + ':"]');
+        target = sameKind[Math.min(captured.index, sameKind.length - 1)] || null;
+      }
+      if (!target) return;
+      target.focus();
+      if (captured.selection) {
+        try {
+          target.setSelectionRange(captured.selection[0], captured.selection[1]);
+        } catch (err) { /* not a text field any more */ }
+      }
+    }
+
     function renderEngines(settings) {
+      var engines = S.getEngines(settings);
+      /* The engine being edited is gone (deleted elsewhere): end the edit
+       * rather than keep a draft nothing can save. */
+      if (editingId && !engines.some(function (e) { return e.id === editingId; })) stopEditing();
+      var captured = focusEditOnRender ? null : captureFocus();
       var fragment = document.createDocumentFragment();
-      S.getEngines(settings).forEach(function (engine) {
+      engines.forEach(function (engine) {
         fragment.appendChild(renderEngineRow(engine, settings));
       });
       opts.listEl.textContent = '';
       opts.listEl.appendChild(fragment);
+      restoreFocus(captured);
     }
 
     return {
       render: renderEngines,
-      stopEditing: function () { editingId = null; }
+      stopEditing: stopEditing
     };
   }
 

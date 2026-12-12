@@ -30,7 +30,7 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
 
 describe('browser units', () => {
   it('R-UNIT-01: truncate cuts at the limit and never splits a surrogate pair', () => {
-    covers('R-UNIT-01', ['REFACTOR-UNITS']);
+    covers('R-UNIT-01', ['BROWSER-UNITS']);
     const { truncate } = load('common/text.js').text;
     assert.equal(truncate('', 5), '');
     assert.equal(truncate(null, 5), '');
@@ -52,7 +52,7 @@ describe('browser units', () => {
   });
 
   it('R-UNIT-02: validate accepts exactly the declared shape and returns a clean copy', () => {
-    covers('R-UNIT-02', ['REFACTOR-UNITS']);
+    covers('R-UNIT-02', ['BROWSER-UNITS']);
     const { validate, V, isPlainObject } = load('protocol/validators.js').validators;
     const table = {
       'm:a': { n: V.int(0, 10), s: V.str(3), flag: V.bool, pick: V.oneOf(['x', 'y']), maybe: V.nullable(V.str(2)) },
@@ -98,7 +98,7 @@ describe('browser units', () => {
   });
 
   it('R-UNIT-03: viewOf cuts every string, keeps only sane data: icons, and coerces flags', () => {
-    covers('R-UNIT-03', ['REFACTOR-UNITS']);
+    covers('R-UNIT-03', ['BROWSER-UNITS']);
     const Y = load('common/config.js', 'common/text.js', 'container/tab-view.js');
     const C = Y.config;
     const base = { id: 'tab-1', url: 'https://example.com/', title: 'T', favicon: null, loading: 1, canGoBack: 0, canGoForward: undefined, kind: 'web' };
@@ -127,7 +127,7 @@ describe('browser units', () => {
   });
 
   it('R-UNIT-04: toast actions run once, only the latest eight are kept, dismissed ones are dropped', () => {
-    covers('R-UNIT-04', ['REFACTOR-UNITS']);
+    covers('R-UNIT-04', ['BROWSER-UNITS']);
     const Y = load('common/text.js', 'container/toast-registry.js');
     const sent = [];
     const toasts = Y.toastRegistry.create((m) => sent.push(plain(m)));
@@ -159,7 +159,7 @@ describe('browser units', () => {
   });
 
   it('R-UNIT-05: custom engine ids have the documented form and do not repeat', () => {
-    covers('R-UNIT-05', ['REFACTOR-UNITS']);
+    covers('R-UNIT-05', ['BROWSER-UNITS']);
     const seen = new Set();
     for (let round = 0; round < 50; round++) {
       const Y = load('common/config.js', 'common/settings/schema.js', 'common/settings/engines.js');

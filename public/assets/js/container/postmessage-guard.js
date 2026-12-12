@@ -108,18 +108,15 @@
     /* A closed tab emits no 'update'; sweep its trusted origins when the
      * tab set changes so they cannot outlive the tab (tab ids are never
      * reused, but the entries would accumulate). */
-    if (typeof tabs.on === 'function') {
-      tabs.on('tabs', function () {
-        try {
-          if (typeof tabs.getTabs !== 'function') return;
-          var live = Object.create(null);
-          tabs.getTabs().forEach(function (t) { live[t.id] = true; });
-          Object.keys(trusted).forEach(function (id) {
-            if (!live[id]) delete trusted[id];
-          });
-        } catch (err) { /* sweeping failure only leaves stale entries */ }
-      });
-    }
+    tabs.on('tabs', function () {
+      try {
+        var live = Object.create(null);
+        tabs.getTabs().forEach(function (t) { live[t.id] = true; });
+        Object.keys(trusted).forEach(function (id) {
+          if (!live[id]) delete trusted[id];
+        });
+      } catch (err) { /* sweeping failure only leaves stale entries */ }
+    });
 
     /* targetOrigin as given to postMessage(message, targetOrigin |
      * { targetOrigin }). Returns the string, undefined for omitted, or

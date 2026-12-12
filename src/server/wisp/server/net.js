@@ -25,7 +25,14 @@ const KEEP_ALIVE_MS = 30_000;
 // sooner. Resume at half.
 const RECV_QUEUE_LIMIT_BYTES = 1024 * 1024;
 
+// Insertion order doubles as LRU order: hits re-insert at the back,
+// eviction takes from the front.
 const dns_cache = new Map(); // normalized hostname -> { expires, addresses } | { expires, error }
+const DNS_SWEEP_INTERVAL_MS = 10_000;
+let dns_last_sweep = 0;
+// Connection attempts per stream are capped: a name with hundreds of
+// answers must not fan out into hundreds of sockets.
+const MAX_CONNECT_ADDRESSES = 16;
 const dns_inflight = new Map(); // normalized hostname -> Promise<string[]>
 let lookups_running = 0;
 const lookup_waiters = [];
@@ -71,7 +78,11 @@ function release_lookup_slot() {
   }
 }
 
+// Expired entries are also dropped on access and by LRU eviction, so
+// the full sweep only needs to run occasionally, not on every store.
 function sweep_dns_cache(now) {
+  if (now - dns_last_sweep < DNS_SWEEP_INTERVAL_MS) return;
+  dns_last_sweep = now;
   for (const [key, entry] of dns_cache) {
     if (now > entry.expires) dns_cache.delete(key);
   }
@@ -116,6 +127,8 @@ export async function lookup_ip(hostname) {
   const now = performance.now();
   const cached = dns_cache.get(key);
   if (cached && now <= cached.expires) {
+    dns_cache.delete(key); // re-insert: most recently used last
+    dns_cache.set(key, cached);
     if (cached.error) throw cached.error;
     return cached.addresses;
   }
@@ -143,12 +156,30 @@ export async function lookup_ip(hostname) {
 
 function store_dns(key, entry) {
   sweep_dns_cache(performance.now());
-  if (!dns_cache.has(key)) {
-    while (dns_cache.size >= options.dns_cache_size) {
-      dns_cache.delete(dns_cache.keys().next().value);
-    }
+  dns_cache.delete(key); // a refresh counts as use, like a hit
+  while (dns_cache.size >= options.dns_cache_size) {
+    dns_cache.delete(dns_cache.keys().next().value);
   }
   dns_cache.set(key, entry);
+}
+
+/*
+ * The addresses actually attempted, capped at MAX_CONNECT_ADDRESSES.
+ * Families are interleaved in resolver order so the cap cannot spend
+ * every attempt on one family while the other - the one that might
+ * work - is cut off entirely.
+ */
+function select_addresses(addresses) {
+  if (addresses.length <= MAX_CONNECT_ADDRESSES) return addresses;
+  const queues = [[], []];
+  for (const address of addresses) queues[net.isIPv6(address) ? 1 : 0].push(address);
+  const selected = [];
+  while (selected.length < MAX_CONNECT_ADDRESSES && (queues[0].length || queues[1].length)) {
+    for (const queue of queues) {
+      if (queue.length && selected.length < MAX_CONNECT_ADDRESSES) selected.push(queue.shift());
+    }
+  }
+  return selected;
 }
 
 export class NodeTCPSocket {
@@ -162,6 +193,10 @@ export class NodeTCPSocket {
     // Set by the owning stream: () => true when the connection's byte
     // budget says stop reading. Checked after every chunk and on recv.
     this.over_byte_budget = null;
+    // Set by the owning stream: signed queue-byte changes, for the
+    // connection's O(1) byte-budget total. Applied to every attempt's
+    // queue, so bytes received before an attempt wins already count.
+    this.on_queue_bytes = null;
     this.attempts = new Set();
   }
 
@@ -174,7 +209,8 @@ export class NodeTCPSocket {
    * destroyed. Data a winning attempt received before the win is kept
    * in its queue and becomes the stream's queue.
    */
-  connect(addresses) {
+  connect(all_addresses) {
+    const addresses = select_addresses(all_addresses);
     if (addresses.length === 0) return Promise.reject(new Error("address not resolved"));
     return new Promise((resolve, reject) => {
       let next_index = 0;
@@ -208,13 +244,17 @@ export class NodeTCPSocket {
             this.data_queue = attempt.data_queue;
             this.connected = true;
             for (const other of this.attempts) {
-              if (other !== attempt) other.socket.destroy();
+              if (other !== attempt) {
+                other.socket.destroy();
+                other.data_queue.discard();
+              }
             }
             this.attempts.clear();
             resolve();
           },
           (error) => {
             this.attempts.delete(attempt);
+            attempt.data_queue.discard();
             failures += 1;
             last_error = error;
             if (settled) return;
@@ -254,13 +294,14 @@ export class NodeTCPSocket {
   connect_one(address) {
     const socket = new net.Socket();
     const data_queue = new AsyncQueue();
+    data_queue.on_bytes_change = this.on_queue_bytes;
     const attempt = { socket, data_queue, promise: null };
     attempt.promise = new Promise((resolve, reject) => {
       let connected = false;
       socket.setNoDelay(true);
       socket.setKeepAlive(true, KEEP_ALIVE_MS);
       const timer = setTimeout(() => {
-        socket.destroy(new Error(`connect to ${this.hostname} timed out`));
+        socket.destroy(new Error("connect timed out"));
       }, CONNECT_TIMEOUT_MS);
       timer.unref();
       socket.once("connect", () => {
@@ -281,9 +322,11 @@ export class NodeTCPSocket {
         clearTimeout(timer);
         if (!connected) reject(error);
         else if (this.socket === socket) {
+          // No destination and no error.message (it can embed the
+          // address): warnings are kept, browsing history is not.
           logging.warn_limited(
             "upstream-tcp",
-            `tcp stream to ${this.hostname} ended with error - ${error.message}`,
+            `tcp stream ended with error - ${error.code || error.name}`,
           );
         }
       });
@@ -296,7 +339,7 @@ export class NodeTCPSocket {
         } else if (this.destroyed) {
           data_queue.close();
         }
-        if (!connected) reject(new Error(`connect to ${this.hostname} closed`));
+        if (!connected) reject(new Error("connect closed"));
       });
       socket.connect({ host: address, port: this.port });
     });
@@ -338,8 +381,11 @@ export class NodeTCPSocket {
 
   close() {
     this.destroyed = true;
-    this.data_queue.close();
-    for (const attempt of this.attempts) attempt.socket.destroy();
+    this.data_queue.discard();
+    for (const attempt of this.attempts) {
+      attempt.socket.destroy();
+      attempt.data_queue.discard();
+    }
     this.attempts.clear();
     if (this.socket) {
       this.socket.destroy();

@@ -27,10 +27,11 @@
   });
 
   /*
-   * An icon id is "<length in base 36>-<hash in base 36>" (see
-   * container/tab-view.js). The interface keeps icons in a plain object keyed
-   * by this id, so the shape is pinned down exactly: names such as
-   * "__proto__" or "constructor" must never be usable as a key.
+   * An icon id is "<high 32 bits in base 36>-<low 32 bits in base 36>" of a
+   * 64-bit hash of the icon data (see container/tab-view.js). The interface
+   * keeps icons in a null-prototype object keyed by this id, and the shape
+   * is pinned down exactly anyway: names such as "__proto__" or
+   * "constructor" must never be usable as a key.
    */
   var FAVICON_ID = V.nullable(function (v) {
     return typeof v === 'string' && /^[a-z0-9]{1,12}-[a-z0-9]{1,12}$/.test(v) ? ok(v) : NO;
@@ -73,7 +74,7 @@
    */
   var TIMEOUT = function (v) {
     if (v === null || v === 0) return ok(null);
-    return typeof v === 'number' && isFinite(v) && Math.floor(v) === v && v >= 1 && v <= 60000
+    return typeof v === 'number' && isFinite(v) && Math.floor(v) === v && v >= 1 && v <= C.MAX_TOAST_TIMEOUT_MS
       ? ok(v)
       : NO;
   };
@@ -114,7 +115,7 @@
     'ui:active': TABS,
     'ui:update': { tab: TAB_VIEW, activeId: V.nullable(ID) },
     'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']) },
-    'ui:toast': { id: TOAST_ID, message: V.str(300), actionLabel: V.nullable(V.str(60)), timeout: TIMEOUT },
+    'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT },
     'ui:focusAddress': NONE,
     'ui:closeDrawer': NONE
   };

@@ -2,7 +2,7 @@
  * Lets every spec file be run either:
  *   (a) standalone — `node --test test/specs/foo.spec.mjs` — in which case
  *       this module starts its own app+fixture servers on first use and
- *       registers a node:test `after()` hook to stop them; or
+ *       stops them when the file's tests are done; or
  *   (b) orchestrated — via test/run-all.mjs, which starts one pair of
  *       servers up front and exports their base URLs through environment
  *       variables so every spec file just reuses them.
@@ -15,6 +15,17 @@ import { after } from 'node:test';
 import { startServers } from './harness.mjs';
 
 let cached = null;
+let stopOwnServers = null;
+
+/*
+ * Registered at module load, before any test runs, so the hook belongs
+ * to the file as a whole. Registering it inside ensureServers() would
+ * attach it to whichever test happened to call first, and node:test
+ * would then stop the servers as soon as that one test finished.
+ */
+after(async () => {
+  if (stopOwnServers) await stopOwnServers();
+});
 
 export async function ensureServers() {
   if (cached) return cached;
@@ -29,8 +40,6 @@ export async function ensureServers() {
 
   const { appBase, fixtureBase, stop } = await startServers();
   cached = { appBase, fixtureBase };
-  after(async () => {
-    await stop();
-  });
+  stopOwnServers = stop;
   return cached;
 }

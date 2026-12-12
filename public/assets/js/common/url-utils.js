@@ -41,6 +41,23 @@
   );
   /* Loopback hosts are served over plain http in practice. */
   var LOOPBACK_RE = /^(?:localhost\.?|(?:[\p{L}\p{N}-]+\.)+localhost\.?|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/iu;
+  /*
+   * Credential-shaped input without a scheme: user:password@host. It must
+   * never fall through to search, which would send the password to the
+   * search engine; it is read as the address it looks like instead. The
+   * host part may also be a single label (an intranet name), with the same
+   * optional port and path/query/fragment as HOST_RE.
+   */
+  var CREDENTIALS_RE = new RegExp(
+    '^[^\\s/@:?#]+:[^\\s/@?#]*@(' +
+      '(?:\\d{1,3}\\.){3}\\d{1,3}' +
+      '|\\[[0-9a-fA-F:]+\\]' +
+      '|(?:' + LABEL + '\\.)*localhost\\.?' +
+      '|(?:' + LABEL + '\\.)+\\p{L}{2,}\\.?' +
+      '|' + LABEL +
+    ')(:\\d+)?([/?#].*)?$',
+    'iu'
+  );
 
   /* Absolute URL for a site-relative path (works inside about:blank + <base>). */
   function abs(path) {
@@ -65,7 +82,7 @@
    * Returns one of
    *   { kind: 'none' }
    *   { kind: 'internal', name, search, hash }
-   *   { kind: 'error', type: 'not-found' | 'unsupported-scheme', name?, scheme? }
+   *   { kind: 'error', type: 'not-found' | 'unsupported-scheme' | 'credentials', name?, scheme? }
    *   { kind: 'blank' }
    *   { kind: 'web', url, via: 'url' | 'host' | 'search' }
    */
@@ -105,7 +122,21 @@
       var sm = UNSUPPORTED_SCHEME_RE.exec(text);
       if (sm) return { kind: 'error', type: 'unsupported-scheme', scheme: sm[1].toLowerCase() };
 
-      /* 7. host-like input */
+      /* 7. credential-shaped input (user:password@host): an address, never
+       * a search, so the password cannot leak to the search engine. */
+      if (!/\s/.test(text) && CREDENTIALS_RE.test(text)) {
+        try {
+          var hostPart = text.slice(text.indexOf('@') + 1);
+          var credScheme = LOOPBACK_RE.test(hostPart) ? 'http://' : 'https://';
+          var credUrl = new URL(credScheme + text);
+          if (credUrl.username && credUrl.hostname) {
+            return { kind: 'web', url: credUrl.href, via: 'host' };
+          }
+        } catch (err) { /* fall through to the error below */ }
+        return { kind: 'error', type: 'credentials' };
+      }
+
+      /* 8. host-like input */
       if (!/\s/.test(text) && HOST_RE.test(text)) {
         try {
           var scheme = LOOPBACK_RE.test(text) ? 'http://' : 'https://';
@@ -114,7 +145,7 @@
       }
     }
 
-    /* 8. search */
+    /* 9. search */
     var engine = Y.settings.getDefaultEngine(settings);
     return { kind: 'web', url: Y.settings.buildSearchUrl(engine, text), via: 'search', engine: engine };
   }

@@ -20,7 +20,8 @@ import { createServer } from '../../../src/server/create-server.js';
 import { readConfig } from '../../../src/server/config.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
 import { createRateLimiter } from '../../../src/server/rate-limit.js';
-import { normalizeIp, clientIp, isLocalUser } from '../../../src/server/request-guard.js';
+import { clientIp, isLocalUser } from '../../../src/server/request-guard.js';
+import { normalizeIp } from '../../../src/server/ip-address.js';
 
 async function start({ trustedProxy, local = false, testOnly = {} } = {}) {
   // Rate limiting is off unless a test supplies its own limit.
@@ -276,7 +277,10 @@ describe('server: routing', () => {
       for (const p of ['/CONTAINER.HTML', '/contain%65r.html', '/internal/newtab%2ehtml', '/internal/missing.html']) {
         assert.equal((await rawGet(app.port, p)).status, 404, p);
       }
-      assert.equal((await rawGet(app.port, '/assets/js/common/config.js')).status, 200);
+      assert.equal((await rawGet(app.port, '/assets/dist/container.js')).status, 200);
+      // The asset sources are not served; pages load the bundles.
+      assert.equal((await rawGet(app.port, '/assets/js/common/config.js')).status, 404);
+      assert.equal((await rawGet(app.port, '/assets/css/shell.css')).status, 404);
     } finally {
       await app.close();
     }

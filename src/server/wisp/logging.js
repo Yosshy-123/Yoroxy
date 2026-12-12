@@ -1,6 +1,7 @@
 // Leveled logging for the vendored Wisp server. The gateway sets the
 // level to WARN: destinations are the visitor's browsing history and are
 // only ever logged at info/debug.
+import { createLogLimiter } from "../log-limit.js";
 
 export const DEBUG = 0;
 export const INFO = 1;
@@ -33,34 +34,17 @@ export function warn(...messages) {
   console.warn(timestamp() + " warn:", ...messages);
 }
 
-// Rate-limited warning for events a client can trigger at will. Each key
-// gets a burst, then one line per refill interval; suppressed lines are
-// counted and reported on the next line that goes out.
-const WARN_BURST = 10;
-const WARN_REFILL_MS = 6_000;
-const warn_buckets = new Map();
+// Rate-limited warning for events a client can trigger at will,
+// using the same limiter as the rest of the server (log-limit.js):
+// a burst, then one line per refill interval, suppressed lines
+// counted on the next line that goes out.
+const warn_limiter = createLogLimiter();
 
 export function warn_limited(key, ...messages) {
   if (log_level > WARN) return;
-  const now = performance.now();
-  let bucket = warn_buckets.get(key);
-  if (!bucket) {
-    if (warn_buckets.size >= 256) warn_buckets.delete(warn_buckets.keys().next().value);
-    bucket = { tokens: WARN_BURST, updated: now, suppressed: 0 };
-    warn_buckets.set(key, bucket);
-  } else {
-    bucket.tokens = Math.min(WARN_BURST, bucket.tokens + (now - bucket.updated) / WARN_REFILL_MS);
-    bucket.updated = now;
-    warn_buckets.delete(key);
-    warn_buckets.set(key, bucket);
-  }
-  if (bucket.tokens < 1) {
-    bucket.suppressed += 1;
-    return;
-  }
-  bucket.tokens -= 1;
-  if (bucket.suppressed > 0) messages.push(`(${bucket.suppressed} similar suppressed)`);
-  bucket.suppressed = 0;
+  const suppressed = warn_limiter.take(key);
+  if (suppressed < 0) return;
+  if (suppressed > 0) messages.push(`(${suppressed} similar suppressed)`);
   console.warn(timestamp() + " warn:", ...messages);
 }
 

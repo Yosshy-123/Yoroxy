@@ -13,9 +13,13 @@
  * alone (see tab-history.js), never from the loading state.
  *
  * Displayed URLs are capped at MAX_BRIDGE_URL characters, and the hrefs kept
- * for change detection are capped the same way (a longer href is kept as its
- * length and hash), so a page with an enormous URL cannot pin it on the tab
- * several times over.
+ * for change detection are capped the same way: a longer href is kept as a
+ * cheap key (its length and a hash of sampled slices, see hrefKey), so a
+ * page with an enormous URL cannot pin it on the tab several times over,
+ * and polling it never hashes or compares the whole string.
+ *
+ * The tab's iframe title follows the page title, so assistive technology
+ * names the frame after the page in it.
  */
 (function (global) {
   'use strict';
@@ -24,17 +28,38 @@
   var C = Y.config;
   var INTERNAL_TITLES = Y.tabModel.INTERNAL_TITLES;
   var truncate = Y.text.truncate;
+  var hash32 = Y.tabHistory.hash32;
 
-  /* The form of an href kept for change detection: itself when short, else
-   * its length and FNV-1a hash. */
+  /* How long a fragment step the shell recorded itself suppresses the same
+   * step reported back by the navigation event or the poll. */
+  var FRAGMENT_RECORDED_MS = 2000;
+  var HREF_SAMPLE_CHARS = 64;
+
+  /*
+   * The form of an href kept for change detection: itself when short, else
+   * a cheap key - its length and the FNV-1a hash of slices sampled at the
+   * start, the quarter points and the end. Polling runs several times a
+   * second, so a long href is never hashed or compared in full; the price
+   * is that a same-document change confined to an unsampled stretch can be
+   * missed by the poll. Loads, navigation events and the patch's own
+   * pushState reports still record such a step.
+   */
   function hrefKey(href) {
     if (typeof href !== 'string' || href.length <= C.MAX_BRIDGE_URL) return href;
-    var hash = 0x811c9dc5;
-    for (var i = 0; i < href.length; i++) {
-      hash ^= href.charCodeAt(i);
-      hash = Math.imul(hash, 0x01000193) >>> 0;
-    }
-    return href.length.toString(36) + '-' + hash.toString(36);
+    var len = href.length;
+    var sample = len + '\n' +
+      href.slice(0, HREF_SAMPLE_CHARS) + '\n' +
+      href.slice(len >> 2, (len >> 2) + HREF_SAMPLE_CHARS) + '\n' +
+      href.slice(len >> 1, (len >> 1) + HREF_SAMPLE_CHARS) + '\n' +
+      href.slice((len >> 2) * 3, (len >> 2) * 3 + HREF_SAMPLE_CHARS) + '\n' +
+      href.slice(len - HREF_SAMPLE_CHARS);
+    return len.toString(36) + '-' + hash32(sample).toString(36);
+  }
+
+  /* The frame is named after the page in it. */
+  function syncFrameTitle(tab) {
+    var title = tab.title || 'Tab content';
+    if (tab.iframe && tab.iframe.title !== title) tab.iframe.title = title;
   }
 
   /* A document title, capped before it is trimmed and stored: titles come
@@ -61,8 +86,13 @@
     return truncate(loc.url, C.MAX_BRIDGE_URL);
   }
 
-  /* Recomputes the displayed fields from the iframe. Returns true if changed. */
-  function refresh(tab) {
+  /* Recomputes the displayed fields from the iframe. Returns true if
+   * changed. `onNameChanged(tab, name)`, when given, is told when the
+   * page renamed its own window (window.name = ...): the frame's
+   * browsing-context name starts as the iframe's name attribute, which
+   * is not the tab's window name, so only a change from the last seen
+   * value counts as a rename. */
+  function refresh(tab, onNameChanged) {
     var win, href;
     try {
       win = tab.iframe.contentWindow;
@@ -70,6 +100,20 @@
     } catch (err) {
       return false;
     }
+
+    var nameChanged = false;
+    try {
+      var winName = win.name;
+      if (typeof winName === 'string') {
+        if (tab.lastWindowName === null) {
+          tab.lastWindowName = winName;
+        } else if (winName !== tab.lastWindowName) {
+          tab.lastWindowName = winName;
+          nameChanged = true;
+          if (onNameChanged) onNameChanged(tab, winName);
+        }
+      }
+    } catch (err) { /* ignore */ }
 
     var kind, url, title, internalName = null;
 
@@ -82,11 +126,12 @@
       }
       var lightBack = tab.history.canGoBack();
       var lightForward = tab.history.canGoForward();
-      var lightChanged = tab.title !== lightTitle || tab.canGoBack !== lightBack ||
+      var lightChanged = nameChanged || tab.title !== lightTitle || tab.canGoBack !== lightBack ||
         tab.canGoForward !== lightForward;
       tab.title = lightTitle;
       tab.canGoBack = lightBack;
       tab.canGoForward = lightForward;
+      syncFrameTitle(tab);
       return lightChanged;
     }
 
@@ -132,7 +177,7 @@
     var canBack = tab.history.canGoBack();
     var canForward = tab.history.canGoForward();
 
-    var changed = loadingTimedOut || tab.kind !== kind || tab.url !== url || tab.title !== title ||
+    var changed = nameChanged || loadingTimedOut || tab.kind !== kind || tab.url !== url || tab.title !== title ||
       tab.internalName !== internalName || tab.canGoBack !== canBack ||
       tab.canGoForward !== canForward;
     tab.kind = kind;
@@ -142,6 +187,7 @@
     tab.canGoBack = canBack;
     tab.canGoForward = canForward;
     tab.lastRefreshHref = tab.pending ? null : hrefKey(href);
+    syncFrameTitle(tab);
     return changed;
   }
 
@@ -202,7 +248,7 @@
      * for the same URL, so it is never suppressed this way. */
     if ((source === 'event' || source === 'poll') && tab.fragmentRecorded &&
         shown === tab.fragmentRecorded.url &&
-        Date.now() - tab.fragmentRecorded.at < 2000) {
+        Date.now() - tab.fragmentRecorded.at < FRAGMENT_RECORDED_MS) {
       tab.fragmentRecorded = null;
       return;
     }
@@ -251,7 +297,7 @@
    * others every SYNC_BACKGROUND_MS. `onChanged(tab)` runs when a refresh
    * changed something. Returns the interval id (pass to clearInterval).
    */
-  function startSyncPoller(getTabs, getActiveId, onChanged) {
+  function startSyncPoller(getTabs, getActiveId, onChanged, onNameChanged) {
     var tickCount = 0;
     var ratio = Math.max(1, Math.round(C.SYNC_BACKGROUND_MS / C.SYNC_ACTIVE_MS));
     return setInterval(function () {
@@ -273,7 +319,7 @@
           }
           tab.lastPolledHref = key;
         }
-        if (refresh(tab)) onChanged(tab);
+        if (refresh(tab, onNameChanged)) onChanged(tab);
       });
     }, C.SYNC_ACTIVE_MS);
   }

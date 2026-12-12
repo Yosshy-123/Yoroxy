@@ -11,11 +11,14 @@
  *   - HTML pages are served from memory (pages/page-registry.js builds
  *     them) so that no page can be delivered without its
  *     Content-Security-Policy;
- *   - static files come from exactly two directories, /assets and
- *     /scramjet, preloaded into memory at start-up. Nothing else under
- *     public/ is reachable, whatever its extension: an allow-list of
- *     directories rather than a deny-list of file types. Dotfiles are
- *     skipped and the base64 wasm source is never served;
+ *   - static files come from exactly the served directories
+ *     (static-dirs.js: the asset bundles under /assets/dist and the
+ *     vendored files under /scramjet), preloaded into memory at
+ *     start-up. Nothing else under public/ is reachable, whatever its
+ *     extension - the asset sources under assets/js/ and assets/css/
+ *     included: an allow-list of directories rather than a deny-list
+ *     of file types. Dotfiles are skipped and the base64 wasm source
+ *     is never served;
  *   - /sw.js serves the service worker script (public/scramjet/sw.js) at
  *     the root, because the worker must control the root scope;
  *   - the wasm modules (/scramjet/scramjet.wasm and
@@ -31,17 +34,20 @@
  * pays for the files it actually fetches. The ETag hash is likewise
  * computed on first use, not at start-up.
  *
- * Caching: a static asset requested with a `v` query parameter (the
- * content-hash version the pages reference it by, `?v=<hash>`) is
- * immutable for a year - the URL changes when the content does. For the
- * asset bundles under /assets/dist/ the `v` value must be the body's
- * own hash (the first 12 hex digits of its SHA-256, as
- * scripts/build-assets.mjs writes into the pages); a mismatched `v`
- * gets no-cache instead, so a stale or invented version URL can never
- * pin a body it does not name. Everything else, pages and /sw.js
- * included, is no-cache: clients revalidate and get a 304 when nothing
- * changed. The query string is otherwise ignored; it never selects a
- * different body.
+ * Caching: a static asset requested with a `v` query parameter equal
+ * to its content-hash version (`?v=<hash>`, see versionHashOf in
+ * static-dirs.js) is immutable for a year - the URL changes when the
+ * content does. A mismatched or invented `v` gets no-cache instead,
+ * so a stale version URL can never pin a body it does not name.
+ * Everything else, pages and /sw.js included, is no-cache: clients
+ * revalidate and get a 304 when nothing changed. The query string is
+ * otherwise ignored; it never selects a different body.
+ *
+ * The large vendored bodies a first web navigation needs (both wasm
+ * modules, scramjet.js, libcurl.js) have their brotli variant built
+ * once the server is listening and idle (prewarmLargeVariants), so
+ * that first navigation does not pay the compression; start-up itself
+ * still compresses nothing.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -49,8 +55,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { notFound, sendJsonError } from './error-handlers.js';
 import { applyAssetHeaders, applyPageHeaders } from './security-headers.js';
-
-const STATIC_DIRS = ['assets', 'scramjet'];
+import { SERVED_DIRS, versionHashOf } from './static-dirs.js';
 // Below this, compression costs more in headers and CPU than it saves.
 const COMPRESS_MIN_BYTES = 1024;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
@@ -68,6 +73,13 @@ const CONTENT_TYPES = Object.freeze({
   '.woff2': 'font/woff2',
 });
 const COMPRESSIBLE = new Set(['.js', '.css', '.wasm', '.json', '.svg', '.txt']);
+// The large bodies a first web navigation needs, prewarmed after listen.
+const PREWARM_PATHS = [
+  '/scramjet/libcurl.wasm',
+  '/scramjet/scramjet.wasm',
+  '/scramjet/scramjet.js',
+  '/scramjet/libcurl.js',
+];
 
 /*
  * One servable body. `variants` fills in lazily: identity is always
@@ -77,15 +89,15 @@ const COMPRESSIBLE = new Set(['.js', '.css', '.wasm', '.json', '.svg', '.txt']);
  * variant into one compression. `etagBase` is the content hash every
  * variant's ETag is derived from, computed on first use.
  */
-function createEntry(body, contentType, { compressible = false, page = false, versionable = false, versionHash = null, stylesheet = false, headers = [] } = {}) {
+function createEntry(body, contentType, { compressible = false, page = false, versionable = false, stylesheet = false, headers = [] } = {}) {
   return {
     body,
     contentType,
     compressible: compressible && body.length >= COMPRESS_MIN_BYTES,
     page,
     versionable,
-    // When set, only a `v` equal to this hash earns immutable caching.
-    versionHash,
+    // Only a `v` equal to this hash earns immutable caching.
+    versionHash: versionable ? versionHashOf(body) : null,
     stylesheet,
     headers,
     etagBase: null,
@@ -189,10 +201,6 @@ function pickEncoding(header, available) {
 }
 
 async function sendEntry(req, res, entry, version) {
-  if (entry.page) applyPageHeaders(res);
-  else applyAssetHeaders(res, { stylesheet: entry.stylesheet });
-  for (const [name, value] of entry.headers) res.setHeader(name, value);
-
   const acceptEncoding = req.headers['accept-encoding'];
   let encoding = pickEncoding(acceptEncoding, {
     br: entry.compressible && entry.variants.br !== null,
@@ -220,10 +228,16 @@ async function sendEntry(req, res, entry, version) {
     }
   }
 
+  // Headers go on only once the response is known to be this entry:
+  // a 406 above carries the error body's headers and nothing of the
+  // page's (no CSP, no Permissions-Policy).
+  if (entry.page) applyPageHeaders(res);
+  else applyAssetHeaders(res, { stylesheet: entry.stylesheet });
+  for (const [name, value] of entry.headers) res.setHeader(name, value);
+
   const etag = etagFor(entry, encoding);
   res.setHeader('Content-Type', entry.contentType);
-  const immutable = entry.versionable && version !== null
-    && (entry.versionHash === null || version === entry.versionHash);
+  const immutable = entry.versionable && version !== null && version === entry.versionHash;
   res.setHeader('Cache-Control', immutable ? IMMUTABLE_CACHE_CONTROL : 'no-cache');
   res.setHeader('ETag', etag);
   if (entry.compressible) res.setHeader('Vary', 'Accept-Encoding');
@@ -351,7 +365,7 @@ export function createRequestHandler({ publicDir, pages }) {
   }
 
   let swBody = null;
-  for (const dir of STATIC_DIRS) {
+  for (const [dir, urlPrefix] of SERVED_DIRS) {
     for (const rel of listFiles(path.join(publicDir, dir))) {
       if (rel.endsWith('.b64')) continue; // sources, not served files
       const body = fs.readFileSync(path.join(publicDir, dir, rel));
@@ -363,14 +377,9 @@ export function createRequestHandler({ publicDir, pages }) {
         // origin it must not run any when navigated to directly.
         headers.push(['Content-Security-Policy', "default-src 'none'; sandbox"]);
       }
-      routes.set(`/${dir}/${rel}`, createEntry(body, CONTENT_TYPES[ext] || 'application/octet-stream', {
+      routes.set(`${urlPrefix}/${rel}`, createEntry(body, CONTENT_TYPES[ext] || 'application/octet-stream', {
         compressible: COMPRESSIBLE.has(ext),
         versionable: true,
-        // Bundles are referenced by content hash; only that hash may
-        // pin the body in a cache for a year (see the header comment).
-        versionHash: dir === 'assets' && rel.startsWith('dist/')
-          ? crypto.createHash('sha256').update(body).digest('hex').slice(0, 12)
-          : null,
         // The sandboxed interface document has an opaque origin; its
         // stylesheet fetch is cross-origin by construction (see
         // security-headers.js).
@@ -394,7 +403,7 @@ export function createRequestHandler({ publicDir, pages }) {
     }));
   }
 
-  return function handleRequest(req, res) {
+  function handleRequest(req, res) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       notFound(req, res);
       return;
@@ -408,5 +417,21 @@ export function createRequestHandler({ publicDir, pages }) {
     sendEntry(req, res, entry, version).catch(() => {
       sendJsonError(req, res, 500, 'internal error');
     });
+  }
+
+  /*
+   * Builds the brotli variants of the large vendored bodies a first
+   * web navigation fetches, one at a time so the compression does not
+   * compete with itself for the thread pool. Called by create-server.js
+   * once the server is listening and idle; a variant a request built
+   * meanwhile is reused, and a body that does not exist is skipped.
+   */
+  handleRequest.prewarmLargeVariants = async () => {
+    for (const urlPath of PREWARM_PATHS) {
+      const entry = routes.get(urlPath);
+      if (entry && entry.compressible) await buildVariant(entry, 'br');
+    }
   };
+
+  return handleRequest;
 }

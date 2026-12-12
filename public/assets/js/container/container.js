@@ -32,6 +32,21 @@
     return document.getElementById(id);
   }
 
+  /*
+   * Runs an independent start-up step (a bridge, a settings subscription):
+   * its failure is logged and the shell still starts, instead of the step
+   * taking the first tab and the interface wiring down with it. The core
+   * wiring (tabs, channel) is not run through this: without it there is
+   * no shell to continue with.
+   */
+  function tryStep(label, fn) {
+    try {
+      fn();
+    } catch (err) {
+      console.error('[Yoroxy] ' + label + ' failed', err);
+    }
+  }
+
   /* ------------------------------------------------------------- wiring */
 
   var shellBridge = null;
@@ -152,7 +167,10 @@
 
   /* ---- where the interface is: place the tab pages, stack the interface ---- */
 
-  var firstGeometry = null; // resolved when the interface has told us where the hole is
+  /* Resolved on the first geometry applied, whether the interface reported
+   * it or the fallback below supplied it. */
+  var firstGeometry = null;
+  var GEOMETRY_FALLBACK_MS = 3000;
 
   function px(n) {
     return Math.round(n * 100) / 100 + 'px';
@@ -162,6 +180,10 @@
    * The tab pages are placed over the hole. The interface frame is underneath
    * them (never clipped) except while it is "modal": then it is put on top,
    * unclipped, and the pages cannot be reached until the menu / drawer closes.
+   * Until the first geometry is applied the pages have no place to be:
+   * #content carries no "is-placed" class and the stylesheet keeps it
+   * hidden and unreachable (".content:not(.is-placed)"), so it cannot cover
+   * the interface at its unplaced full-window size.
    */
   function applyGeometry(geometry) {
     var c = geometry.content;
@@ -170,6 +192,7 @@
     contentEl.style.top = px(c.y);
     contentEl.style.width = px(c.w);
     contentEl.style.height = px(c.h);
+    contentEl.classList.add('is-placed');
 
     uiFrame.classList.toggle('is-modal', !!geometry.modal);
     if (firstGeometry) {
@@ -179,17 +202,75 @@
     }
   }
 
+  /*
+   * Builds the controller (host document, transport, wasm) in idle time so
+   * the first web navigation does not pay the whole start-up. It starts
+   * only once the interface has announced itself ("ui:ready") and reported
+   * its first geometry, so it never competes with the shell's own start-up;
+   * the delay and the idle wait keep it off that path, a hidden shell waits
+   * until it is shown, and a data-saver connection skips it altogether.
+   * Failure is silent here: the first navigation retries and surfaces the
+   * error.
+   */
+  var uiReady = false;
+  var geometryReported = false;
+  var prewarmStarted = false;
+
+  function saveData() {
+    try {
+      var connection = global.navigator && global.navigator.connection;
+      return !!(connection && connection.saveData);
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function maybePrewarmController() {
+    if (prewarmStarted || !uiReady || !geometryReported) return;
+    prewarmStarted = true;
+    if (saveData()) return;
+    schedulePrewarm();
+  }
+
+  function schedulePrewarm() {
+    var warm = function () {
+      if (document.hidden) {
+        document.addEventListener('visibilitychange', function onVisible() {
+          if (document.hidden) return;
+          document.removeEventListener('visibilitychange', onVisible);
+          schedulePrewarm();
+        });
+        return;
+      }
+      if (saveData()) return;
+      scramjet.ensure().catch(function () { /* surfaced on first navigation */ });
+    };
+    setTimeout(function () {
+      if (typeof global.requestIdleCallback === 'function') {
+        global.requestIdleCallback(warm, { timeout: C.CONTROLLER_PREWARM_IDLE_TIMEOUT_MS });
+      } else {
+        setTimeout(warm, 0);
+      }
+    }, C.CONTROLLER_PREWARM_DELAY_MS);
+  }
+
   /* ---- the channel ---- */
 
   var channel = Y.uiChannel.createContainerEnd({
     frame: uiFrame,
     handlers: {
       'ui:ready': function () {
+        uiReady = true;
         Y.tabView.resetFavicons(tabs.getTabs());
         sendLayout();
         sendTabs('ui:active');
+        maybePrewarmController();
       },
-      'ui:geometry': applyGeometry,
+      'ui:geometry': function (m) {
+        geometryReported = true;
+        applyGeometry(m);
+        maybePrewarmController();
+      },
       'ui:new': newTab,
       'ui:activate': function (m) { if (tabs.find(m.id)) tabs.activate(m.id); },
       'ui:close': function (m) { if (tabs.find(m.id)) tabs.close(m.id); },
@@ -217,7 +298,9 @@
     channel.send({ type: 'ui:layout', layout: Y.settings.load().tabLayout });
   }
 
-  Y.settings.onChange(sendLayout); // storage events from other windows
+  tryStep('settings subscription', function () {
+    Y.settings.onChange(sendLayout); // storage events from other windows
+  });
 
   /* ------------------------------------------------------------ tab events */
 
@@ -237,20 +320,24 @@
 
   /* For proxied pages (called by the Scramjet patch): tab requests only.
    * Read-only, so a page cannot swap it. */
-  shellBridge = Y.createBridgeProxy({ tabs: tabs, toast: toast });
-  Object.defineProperty(global, '__yoroxyShell', {
-    value: shellBridge,
-    writable: false,
-    configurable: false,
-    enumerable: false
+  tryStep('proxy bridge', function () {
+    shellBridge = Y.createBridgeProxy({ tabs: tabs, toast: toast });
+    Object.defineProperty(global, '__yoroxyShell', {
+      value: shellBridge,
+      writable: false,
+      configurable: false,
+      enumerable: false
+    });
   });
 
   /* For the New Tab / Error / Settings pages: validated postMessage requests. */
-  Y.createBridgeInternal({
-    tabs: tabs,
-    submitText: function (text, tab) { submitText(text, tab, false); },
-    newTab: newTab,
-    settingsChanged: sendLayout
+  tryStep('internal bridge', function () {
+    Y.createBridgeInternal({
+      tabs: tabs,
+      submitText: function (text, tab) { submitText(text, tab, false); },
+      newTab: newTab,
+      settingsChanged: sendLayout
+    });
   });
 
   /* ---------------------------------------------------------------- boot */
@@ -259,35 +346,12 @@
    * once the page has started, unless the page was served in test mode. */
   Y.shell = { tabs: tabs };
 
-  tabs.ensureSW().catch(function () { /* surfaced as an error page on first navigation */ });
-
-  /*
-   * Build the controller (host document, transport, wasm) in idle time
-   * shortly after the shell appears, so the first web navigation does
-   * not pay the whole start-up. The delay keeps it off the shell's own
-   * start-up path; a hidden shell waits until it is shown. Failure is
-   * silent here: the first navigation retries and surfaces the error.
-   */
-  (function prewarmController() {
-    var warm = function () {
-      if (document.hidden) {
-        document.addEventListener('visibilitychange', function onVisible() {
-          if (document.hidden) return;
-          document.removeEventListener('visibilitychange', onVisible);
-          prewarmController();
-        });
-        return;
-      }
-      scramjet.ensure().catch(function () { /* surfaced on first navigation */ });
-    };
-    setTimeout(function () {
-      if (typeof global.requestIdleCallback === 'function') {
-        global.requestIdleCallback(warm, { timeout: C.CONTROLLER_PREWARM_IDLE_TIMEOUT_MS });
-      } else {
-        setTimeout(warm, 0);
-      }
-    }, C.CONTROLLER_PREWARM_DELAY_MS);
-  })();
+  /* Registration only; the controller itself is built by the prewarm above
+   * or by the first web navigation. A synchronous failure is treated like
+   * the asynchronous one: surfaced as an error page on first navigation. */
+  Promise.resolve()
+    .then(function () { return tabs.ensureSW(); })
+    .catch(function () { /* surfaced as an error page on first navigation */ });
 
   /* The first tab is created once the interface has said where the pages go,
    * so that it loads at its real size. */
@@ -312,7 +376,7 @@
       content: { x: 0, y: 0, w: global.innerWidth || 0, h: global.innerHeight || 0 },
       modal: false
     });
-  }, 3000);
+  }, GEOMETRY_FALLBACK_MS);
   new Promise(function (resolve) { firstGeometry = resolve; }).then(function () {
     clearTimeout(geometryTimer);
     var target = initialTarget();

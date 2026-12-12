@@ -13,9 +13,8 @@
  *   - worker-src 'self' for pages that register the service worker;
  *     script-src (hashes only) would otherwise also govern the worker
  *     script. Pages that never register one get worker-src 'none'.
- * connect-src 'self' data: is likewise only for the WebAssembly page:
- * the libcurl transport fetches its embedded module from a data: URL,
- * which cannot reach the network.
+ * connect-src is 'self' on every page: the WebAssembly modules are
+ * fetched from this origin like everything else.
  * style-src is 'self' only: no page uses inline <style> or style="..."
  * markup (styles set from script go through the CSSOM, which the CSP
  * does not govern).
@@ -28,7 +27,7 @@
 /**
  * The policy for a page whose scripts have the given hashes.
  *   sandboxedUi     the interface page: postMessage only, no network
- *   wasm            compiles WebAssembly / fetches a data: module
+ *   wasm            compiles WebAssembly
  *   worker          registers the service worker
  *   frames          embeds same-origin frames (the shell's tabs)
  *   frameAncestors  "'none'" or "'self'": who may embed this page
@@ -69,7 +68,7 @@ export function buildCsp(hashes, {
     scriptSrc,
     "style-src 'self'",
     "img-src 'self' data: blob:",
-    wasm ? "connect-src 'self' data:" : "connect-src 'self'",
+    "connect-src 'self'",
     frames ? "frame-src 'self'" : "frame-src 'none'",
     worker ? "worker-src 'self'" : "worker-src 'none'",
     "object-src 'none'",

@@ -31,13 +31,12 @@ import { routeRequest } from './wisp/server/http.js';
 import { securityHeaderLines } from './security-headers.js';
 import { options as wispOptions } from './wisp/server/options.js';
 import * as wispLogging from './wisp/logging.js';
+import { WISP_PATH } from './wisp-path.js';
 
 // The vendored wisp server logs every connection and destination at info
 // level. Destinations are the visitor's browsing history: keep warnings
 // and errors only.
 wispLogging.set_level(wispLogging.WARN);
-
-export const WISP_PATH = '/wisp/';
 
 /*
  * Simultaneous Wisp connections allowed per client key. One shell holds
@@ -73,13 +72,13 @@ function isWebSocketUpgrade(req) {
   if (!hasToken(h.upgrade, 'websocket')) return false;
   if (h['sec-websocket-version'] !== '13') return false;
   const key = h['sec-websocket-key'];
-  if (typeof key !== 'string') return false;
-  // The key is a base64-encoded 16-byte nonce.
-  try {
-    return Buffer.from(key, 'base64').length === 16;
-  } catch {
-    return false;
-  }
+  // The key is a base64-encoded 16-byte nonce: exactly 24 characters,
+  // canonical alphabet and padding, decoding to 16 bytes that
+  // re-encode to the same text. Buffer.from alone is too forgiving -
+  // it skips characters outside the alphabet and tolerates missing
+  // padding - so spellings a real client never sends are refused.
+  if (typeof key !== 'string' || !/^[A-Za-z0-9+/]{22}==$/.test(key)) return false;
+  return Buffer.from(key, 'base64').toString('base64') === key;
 }
 
 /**
@@ -135,6 +134,10 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
     const forget = () => {
       if (forgotten) return;
       forgotten = true;
+      // close() has already zeroed the total and cleared the map;
+      // the close/error events its destroys cause must not subtract
+      // a second time.
+      if (closed) return;
       total -= 1;
       set.delete(socket);
       if (set.size === 0) connections.delete(key);
@@ -192,6 +195,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
 
   /** Closes every live Wisp connection and releases the limiter's timer. */
   function close() {
+    if (closed) return;
     closed = true;
     for (const set of connections.values()) {
       for (const socket of set) socket.destroy();

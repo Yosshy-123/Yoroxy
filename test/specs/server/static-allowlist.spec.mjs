@@ -1,5 +1,7 @@
 /*
- * R-SEC-01  Static files come from /assets and /scramjet only (plus /sw.js).
+ * R-SEC-01  Static files come from /assets/dist and /scramjet only (plus
+ *           /sw.js); the asset sources under assets/js and assets/css
+ *           are not served.
  * R-SEC-02  No page needs 'unsafe-inline' styles, and none carries inline
  *           style markup; the <meta> policy is the header policy without
  *           frame-ancestors (which a <meta> policy cannot carry).
@@ -45,7 +47,9 @@ function makeSite() {
   put('secret.txt', 'TOP-SECRET');
   put('.env', 'TOP-SECRET');
   put('private/data.json', 'TOP-SECRET');
-  put('assets/a.js', 'var a = 1;');
+  put('assets/dist/a.js', 'var a = 1;');
+  put('assets/js/a.js', 'TOP-SECRET');
+  put('assets/css/a.css', 'TOP-SECRET');
   put('assets/.hidden', 'TOP-SECRET');
   put('scramjet/b.js', 'var b = 2;');
   put('scramjet/sw.js', 'var sw = 3;');
@@ -54,12 +58,12 @@ function makeSite() {
 }
 
 describe('static files', () => {
-  it('R-SEC-01: only /assets and /scramjet are served; nothing else under public/, whatever its name', async () => {
-    covers('R-SEC-01', ['REFACTOR-STATIC-ALLOWLIST']);
+  it('R-SEC-01: only /assets/dist and /scramjet are served; nothing else under public/, whatever its name', async () => {
+    covers('R-SEC-01', ['STATIC-ALLOWLIST']);
     const site = makeSite();
     const app = await listen(site.dir);
     try {
-      for (const p of ['/secret.txt', '/.env', '/private/data.json', '/assets/.hidden', '/assets/', '/scramjet/', '/other/c.js', '/wisp/', '/bare/']) {
+      for (const p of ['/secret.txt', '/.env', '/private/data.json', '/assets/.hidden', '/assets/', '/assets/js/a.js', '/assets/css/a.css', '/scramjet/', '/other/c.js', '/wisp/', '/bare/']) {
         const res = await rawGet(app.port, p);
         assert.equal(res.status, 404, `${p} must be 404`);
         assert.ok(!res.body.includes('TOP-SECRET'), p);
@@ -69,7 +73,7 @@ describe('static files', () => {
         assert.notEqual(res.status, 200, `${p} must not be served`);
         assert.ok(!res.body.includes('TOP-SECRET'), p);
       }
-      const a = await rawGet(app.port, '/assets/a.js');
+      const a = await rawGet(app.port, '/assets/dist/a.js');
       assert.equal(a.status, 200);
       assert.equal(a.body, 'var a = 1;');
       assert.equal((await rawGet(app.port, '/scramjet/b.js')).status, 200);
@@ -86,7 +90,7 @@ describe('static files', () => {
   });
 
   it('R-SEC-01: the server refuses to start when assets/ or scramjet/ holds an HTML file', () => {
-    covers('R-SEC-01b', ['REFACTOR-STATIC-ALLOWLIST']);
+    covers('R-SEC-01b', ['STATIC-ALLOWLIST']);
     for (const where of ['assets/x.html', 'scramjet/y.html', 'assets/deep/z.HTML']) {
       const site = makeSite();
       site.put(where, '<!doctype html><html><head></head><body></body></html>');
@@ -95,7 +99,7 @@ describe('static files', () => {
   });
 
   it('R-SEC-02: no page allows inline styles; the <meta> policy is the header policy minus frame-ancestors', async () => {
-    covers('R-SEC-02', ['REFACTOR-CSP-STYLE']);
+    covers('R-SEC-02', ['CSP-STYLE-POLICY']);
     const app = await listen(realPublic);
     try {
       const pages = [];

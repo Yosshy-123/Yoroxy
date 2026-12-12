@@ -12,8 +12,11 @@
  * the parent window must be a shell document (the container page, or the
  * about:blank document the launcher writes it into) on this origin, and the
  * message must be one this page is allowed to send. Otherwise it returns
- * false and the caller runs its standalone fallback, so a page that merely
- * has some other parent window never reports a success that did not happen.
+ * false, so a page that merely has some other parent window never reports a
+ * success that did not happen. A standalone page then runs its fallback; a
+ * page inside the shell (inShell()) must not: navigating its own frame would
+ * replace the tab's page instead of asking the shell to navigate, so it
+ * keeps the input and reports the failure instead.
  * The messages carry no window references: the shell works out which tab
  * sent a message from the message's own source.
  */
@@ -22,9 +25,18 @@
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
-  /* Which internal page may send each message (null: any internal page). */
+  /*
+   * The longest text submit() will send: config.MAX_BRIDGE_URL where the
+   * page loads config.js. The Error page does not, so the value is repeated
+   * here; the two must stay equal, because the shell drops longer texts.
+   */
+  function maxSubmitLength() {
+    return (Y.config && Y.config.MAX_BRIDGE_URL) || 8192;
+  }
+
+  /* Which internal pages may send each message (null: any internal page). */
   var SENDER = {
-    'yoroxy:submit': '/internal/newtab.html',
+    'yoroxy:submit': ['/internal/newtab.html', '/internal/error.html'],
     'yoroxy:newTab': '/internal/error.html',
     'yoroxy:settingsChanged': null
   };
@@ -64,7 +76,9 @@
   function post(message) {
     if (!parentIsShell()) return false;
     var sender = SENDER[message.type];
-    if (sender && global.location.pathname !== sender) return false;
+    if (sender && (Array.isArray(sender)
+        ? sender.indexOf(global.location.pathname) === -1
+        : global.location.pathname !== sender)) return false;
     try {
       global.parent.postMessage(message, global.location.origin);
       return true;
@@ -75,11 +89,13 @@
 
   Y.shellClient = {
     inShell: inShell,
+    /* Exposed so a caller can tell "too long" apart from "no shell". */
+    get maxSubmitLength() { return maxSubmitLength(); },
     submit: function (text) {
       text = String(text);
       /* The shell drops over-long submissions; report that up front so the
-       * caller falls back instead of losing the input. */
-      if (Y.config && text.length > Y.config.MAX_BRIDGE_URL) return false;
+       * caller can keep the input and say so instead of losing it. */
+      if (text.length > maxSubmitLength()) return false;
       return post({ type: 'yoroxy:submit', text: text });
     },
     newTab: function () { return post({ type: 'yoroxy:newTab' }); },

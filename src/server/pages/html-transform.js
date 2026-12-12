@@ -45,8 +45,15 @@ function readScriptBytes(publicDir, htmlRel, src) {
     throw new Error(`${htmlRel}: script "${src}" resolves outside public/`);
   }
   try {
-    if (fs.lstatSync(resolved).isSymbolicLink()) {
-      throw new Error(`${htmlRel}: script "${src}" is a symlink; symlinked scripts are not allowed`);
+    // Every component below public/ is checked, not only the file: a
+    // symlinked directory would smuggle in a script from outside the
+    // tree the path check above approved.
+    let current = publicDir;
+    for (const part of path.relative(publicDir, resolved).split(path.sep)) {
+      current = path.join(current, part);
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        throw new Error(`${htmlRel}: script "${src}" is a symlink; symlinked scripts are not allowed`);
+      }
     }
     return fs.readFileSync(resolved);
   } catch (err) {

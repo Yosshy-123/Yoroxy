@@ -49,8 +49,8 @@ export function handleTopProbe(res) {
  * SEC-T1 probe. The script runs as the page's own <script>, so it goes through
  * Scramjet's JS rewriting like any real site's would. For each of 13 ways
  * of getting hold of the shell it reports whether the object it obtained is
- * the shell document (the one containing #address). The numbering is the one
- * in the refactoring spec's appendix A/B.
+ * the shell document (the one containing #address). The numbering matches
+ * test/specs/security/reach-paths.spec.mjs.
  */
 export function handleReachProbe(res) {
   send(

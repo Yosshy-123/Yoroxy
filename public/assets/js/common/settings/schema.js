@@ -49,6 +49,27 @@
     return null;
   }
 
+  /*
+   * A warning for a template that is allowed but worth flagging where it is
+   * shown or typed: plain http sends the search terms unencrypted, and
+   * credentials in the authority are sent to that site with every search
+   * (and sit in the saved settings in plain text). Null when neither
+   * applies. Read from the text alone, so it also works while the template
+   * is still being typed and does not parse yet.
+   */
+  function templateWarning(template) {
+    var text = String(template == null ? '' : template).trim();
+    var warnings = [];
+    if (/^http:\/\//i.test(text)) {
+      warnings.push('This search URL uses http://, so search terms are not encrypted on their way to the search engine.');
+    }
+    var authority = text.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0];
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) && authority.indexOf('@') !== -1) {
+      warnings.push('This search URL contains a username or password, which will be sent to that site with every search.');
+    }
+    return warnings.length ? warnings.join(' ') : null;
+  }
+
   function takenNames(customEngines, exceptId) {
     /* No prototype: "Constructor" and "__proto__" are ordinary engine names. */
     var taken = Object.create(null);
@@ -77,16 +98,50 @@
   /*
    * Fields this schema does not know are kept as they are, so saving never
    * discards data written by another version. The copy is bounded (depth,
-   * breadth, string length, total nodes) and prototype-mutating keys are
-   * dropped, so a crafted settings value cannot bloat storage or pollute
-   * Object.prototype through a later merge.
+   * breadth, string length, total nodes, and a total character budget) and
+   * prototype-mutating keys are dropped, so a crafted settings value cannot
+   * bloat storage or pollute Object.prototype through a later merge.
+   *
+   * The character budget is what the kept fields may add to the saved JSON,
+   * counted as JSON text (quotes and escapes included). Together with the
+   * reserve for the known fields - at most MAX_CUSTOM_ENGINES engines whose
+   * names and templates are length-capped, so their JSON stays well under
+   * the reserve even fully escaped - the saved value always stays below
+   * MAX_SETTINGS_LENGTH, the limit past which stored settings are not read
+   * back at all. Without it, kept fields could grow the saved value past
+   * that limit and the next load would discard everything, known fields
+   * included.
    */
-  var UNKNOWN_BUDGET = 500;
+  var UNKNOWN_NODE_BUDGET = 500;
+  var KNOWN_FIELDS_RESERVE = 90 * 1024;
+  var UNKNOWN_CHAR_BUDGET = Math.max(0, C.MAX_SETTINGS_LENGTH - KNOWN_FIELDS_RESERVE);
+
+  function newUnknownBudget() {
+    return { nodes: UNKNOWN_NODE_BUDGET, chars: UNKNOWN_CHAR_BUDGET };
+  }
+
+  /* Charges `cost` JSON characters; false when the budget cannot pay. */
+  function spend(budget, cost) {
+    if (cost > budget.chars) return false;
+    budget.chars -= cost;
+    return true;
+  }
 
   function copyUnknown(value, depth, budget) {
-    if (budget.left-- <= 0) return undefined;
-    if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
-    if (typeof value === 'string') return value.length <= 4096 ? value : undefined;
+    if (budget.nodes-- <= 0) return undefined;
+    /* Two characters per node cover its punctuation (brackets, commas). */
+    if (!spend(budget, 2)) return undefined;
+    if (value === null || typeof value === 'boolean') {
+      return spend(budget, String(value).length) ? value : undefined;
+    }
+    if (typeof value === 'number') {
+      /* Non-finite numbers serialise as null; count the longer spelling. */
+      return spend(budget, Math.max(String(value).length, 4)) ? value : undefined;
+    }
+    if (typeof value === 'string') {
+      if (value.length > 4096) return undefined;
+      return spend(budget, JSON.stringify(value).length) ? value : undefined;
+    }
     if (depth <= 0 || typeof value !== 'object') return undefined;
     var i;
     if (Array.isArray(value)) {
@@ -105,6 +160,7 @@
     for (i = 0; i < keys.length; i++) {
       var key = keys[i];
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (!spend(budget, JSON.stringify(key).length + 1)) continue; // key + colon
       var copied = copyUnknown(value[key], depth - 1, budget);
       if (copied !== undefined) obj[key] = copied;
     }
@@ -115,6 +171,7 @@
     Object.keys(from).forEach(function (key) {
       if (known.indexOf(key) !== -1) return;
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') return;
+      if (!spend(budget, JSON.stringify(key).length + 1)) return; // key + colon
       var copied = copyUnknown(from[key], 5, budget);
       if (copied !== undefined) into[key] = copied;
     });
@@ -127,7 +184,7 @@
   function sanitize(raw) {
     var out = defaults();
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-    var budget = { left: UNKNOWN_BUDGET };
+    var budget = newUnknownBudget();
 
     if (LAYOUTS.indexOf(raw.tabLayout) !== -1) out.tabLayout = raw.tabLayout;
     keepUnknown(raw, out, ['tabLayout', 'search'], budget);
@@ -168,6 +225,7 @@
     engineExists: engineExists,
     nameError: nameError,
     templateError: templateError,
+    templateWarning: templateWarning,
     takenNames: takenNames
   };
 })(window);

@@ -41,9 +41,10 @@
   --color-accent-text-on-tint: #1f5aa8;
 
   /* status (danger is text/border on the page background; danger-solid
-   * is the fill under white text) */
+   * is the fill under white text; warning is text on the page background) */
   --color-danger: #c81e1e;
   --color-danger-solid: #c81e1e;
+  --color-warning: #8a5a00;
 
   /* glass */
   --color-glass-bg: rgba(255, 255, 255, 0.72);
@@ -87,6 +88,7 @@
     /* status */
     --color-danger: #f97066;
     --color-danger-solid: #c81e1e;
+    --color-warning: #f0b429;
 
     /* glass */
     --color-glass-bg: rgba(12, 16, 24, 0.6);
@@ -140,10 +142,6 @@ button {
 /* Solid danger buttons carry white text on the danger-solid fill in both
  * themes; the plain danger color is for text on the page background. */
 .btn.btn-danger-solid {
-  background: var(--color-danger-solid);
-}
-
-.btn.btn-danger-solid:hover {
   background: var(--color-danger-solid);
 }
 
@@ -211,5 +209,23 @@ button {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* =========================
+   Forced colors (Windows High Contrast and friends)
+   Author colours and shadows are replaced by the system palette, so state
+   that was carried by a tint or a shadow alone gets an outline or border
+   in a system colour instead.
+========================= */
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .discord-btn {
+    border-color: ButtonText;
   }
 }

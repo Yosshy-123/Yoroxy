@@ -241,6 +241,14 @@ body {
   overflow-wrap: anywhere;
 }
 
+.engine-warning {
+  display: block;
+  margin-top: 2px;
+  color: var(--color-warning);
+  font-family: var(--font-ui);
+  font-size: 0.75rem;
+}
+
 .engine-actions {
   display: flex;
   gap: 4px;
@@ -312,6 +320,16 @@ body {
   display: none;
 }
 
+.field-warning {
+  margin: 0;
+  color: var(--color-warning);
+  font-size: 0.8125rem;
+}
+
+.field-warning[hidden] {
+  display: none;
+}
+
 /* ---- buttons ---- */
 
 .actions {
@@ -352,7 +370,6 @@ body {
 }
 
 .btn-primary:hover {
-  background: var(--color-accent-solid);
   filter: brightness(1.15);
 }
 
@@ -370,15 +387,14 @@ body {
   background: color-mix(in srgb, var(--color-danger) 10%, transparent);
 }
 
+/* The fill itself comes from tokens.css (.btn.btn-danger-solid). */
 .btn-danger-solid {
   border-color: transparent;
-  background: var(--color-danger);
   color: #fff;
   font-weight: 600;
 }
 
 .btn-danger-solid:hover {
-  background: var(--color-danger);
   filter: brightness(1.08);
 }
 
@@ -400,4 +416,17 @@ body {
 
 .dialog p {
   margin: 0;
+}
+
+@media (forced-colors: active) {
+  .seg input:checked + span {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .pill-default,
+  .btn-primary,
+  .btn-danger-solid {
+    border: 1px solid ButtonText;
+  }
 }

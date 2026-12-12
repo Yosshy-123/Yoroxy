@@ -15,7 +15,9 @@
    * handlers: { onBack, onForward, onReload, onStop, onHome, onSettings,
    *             onTabsToggle, onSubmit(text, { newTab }), maxLength? }
    * onSubmit may return false to reject the text (for example when it is too
-   * long); the typed text and the editing state are then kept.
+   * long); the typed text and the editing state are then kept, so it can be
+   * fixed and resent. An empty submission is not sent at all: the bar goes
+   * back to showing the current URL instead of staying blank and unedited.
    */
   function createToolbar(els, handlers) {
     var currentUrl = '';
@@ -69,7 +71,19 @@
     });
 
     function submit(newTab) {
-      var accepted = handlers.onSubmit(els.input.value, { newTab: newTab });
+      if (!els.input.value.trim()) {
+        revert();
+        return;
+      }
+      var accepted;
+      try {
+        accepted = handlers.onSubmit(els.input.value, { newTab: newTab });
+      } catch (err) {
+        /* A failed send keeps the typed text editable, like a rejection. */
+        editing = true;
+        markValidity();
+        throw err;
+      }
       editing = accepted === false;
       markValidity();
     }

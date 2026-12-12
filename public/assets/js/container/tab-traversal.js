@@ -2,7 +2,9 @@
  * Back / Forward for one tab: turns a step in the tab's history
  * (tab-history.js) into a navigation.
  *
- *   var traversal = Y.tabTraversal.create({ navigate, refresh, emitUpdate });
+ *   var traversal = Y.tabTraversal.create({ navigate, refresh, emitUpdate,
+ *                                           markNativeTraverse,
+ *                                           clearNativeTraverse, settle });
  *   traversal.traverse(tab, delta)  -> false when there is no such entry
  *   traversal.cancel(tab)           -> give up a step still waiting to settle
  *   Y.tabTraversal.describeUrl(url) -> navigation descriptor that reopens a
@@ -11,6 +13,11 @@
  *   navigate(tab, descriptor)   loads the descriptor in the tab
  *   refresh(tab)                re-reads the tab's state from its frame
  *   emitUpdate(tab)             tells listeners the tab changed
+ *   markNativeTraverse(tab)     lets the frame's next history traversal run
+ *                               natively (optional)
+ *   clearNativeTraverse(tab)    withdraws that mark (optional)
+ *   settle(tab, url)            records the step if the frame is already on
+ *                               url without an event the shell saw (optional)
  *
  * Steps `delta` entries back (negative) or forward (positive). Repeated calls
  * before the first has settled compose (two quick Backs go two entries back).

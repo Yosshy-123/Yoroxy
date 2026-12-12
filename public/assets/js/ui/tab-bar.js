@@ -9,7 +9,9 @@
  * are only ever written with textContent / attributes.
  *
  * Tabs are reordered by dragging, by Alt+Arrow keys on the focused tab, or
- * from the tab's context menu.
+ * from the tab's context menu. The focused tab closes with Delete (the
+ * close button is pointer-only; see buildTab), as well as Alt+W for the
+ * active tab and the context menu's "Close tab".
  *
  *   Y.ui.createTabBar(listEl, handlers)
  *     -> { render, updateTab, setLayout, setMenuOpen, hitElement }
@@ -84,19 +86,21 @@
       close.type = 'button';
       close.className = 'tab-close';
       /* Kept out of normal Tab order on purpose: the tablist uses a roving
-       * tabindex (one stop per tab, arrow-key navigated per FR-TAB-14), and
-       * adding a second independently-tabbable control per tab would break
-       * that. It's a completely ordinary, un-nested button now, so this is
-       * just an authoring choice, not a workaround: closing by keyboard
-       * still works via Alt+W or the "Close tab" context-menu item. */
+       * tabindex (one stop per tab, arrow-key navigated), and adding a
+       * second independently-tabbable control per tab would break that.
+       * It's a completely ordinary, un-nested button now, so this is just
+       * an authoring choice, not a workaround: closing by keyboard works
+       * via Delete on the focused tab, Alt+W, or the "Close tab"
+       * context-menu item. */
       close.tabIndex = -1;
       /* aria-hidden removes it from the accessibility tree entirely: with
        * role="presentation" on `el` (needed so #tablist sees `hit`, not
        * `el`, as its child - see the comment above), an *unhidden* sibling
        * button would itself get "seen through" onto #tablist too, and a
        * bare <button> isn't a child role tablist allows. It stays fully
-       * mouse/click operable; keyboard/AT users close a tab via Alt+W or
-       * the "Close tab" context-menu item instead. */
+       * mouse/click operable, with a title naming its tab for pointer
+       * users; keyboard/AT users close a tab via Delete, Alt+W or the
+       * "Close tab" context-menu item instead. */
       close.setAttribute('aria-hidden', 'true');
       close.title = 'Close tab';
       close.innerHTML = Y.icons.svg('close');
@@ -149,6 +153,7 @@
       el.tabHit = hit;
       el.tabTitle = title;
       el.tabFavicon = fav;
+      el.tabClose = close;
       el.tabSig = null;
       return el;
     }
@@ -194,6 +199,9 @@
       var tip = name + (tab.url && tab.url !== 'yoroxy://newtab' ? '\n' + tab.url : '');
       if (el.title !== tip) el.title = tip;
       if (el.tabTitle.textContent !== name) el.tabTitle.textContent = name;
+      /* The pointer label names the tab it closes. */
+      var closeLabel = 'Close tab: ' + name;
+      if (el.tabClose.title !== closeLabel) el.tabClose.title = closeLabel;
 
       /* The signature covers whether the icon data is actually present,
        * not only its id: a view can carry an id whose data has not arrived
@@ -264,7 +272,8 @@
     }
 
     function moveKeys() {
-      return layout === 'vertical' ? 'Alt+ArrowUp Alt+ArrowDown' : 'Alt+ArrowLeft Alt+ArrowRight';
+      var move = layout === 'vertical' ? 'Alt+ArrowUp Alt+ArrowDown' : 'Alt+ArrowLeft Alt+ArrowRight';
+      return move + ' Delete';
     }
 
     /* --- keyboard navigation (roving tabindex) --- */
@@ -274,6 +283,13 @@
       var i = ids.indexOf(id);
       if (i === -1) return;
       var vertical = layout === 'vertical';
+      /* Delete closes the focused tab: the keyboard counterpart of its
+       * pointer-only close button. */
+      if (ev.key === 'Delete' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+        ev.preventDefault();
+        handlers.onClose(id);
+        return;
+      }
       if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
         ev.preventDefault();
         var r = elements[id].tabHit.getBoundingClientRect();

@@ -41,6 +41,7 @@ import { createRequestHandler } from './static-routes.js';
 import { buildShellPages } from './pages/page-registry.js';
 import { createRateLimiter } from './rate-limit.js';
 import { isIgnorableNetworkError } from './network-errors.js';
+import { WISP_PATH } from './wisp-path.js';
 import {
   watchStreams,
   handleRoutingError,
@@ -74,9 +75,11 @@ const HEADERS_TIMEOUT_MS = 70_000;
 // capped separately in wisp-gateway.js, this caps everything else.
 const REQUEST_TIMEOUT_MS = 120_000;
 const MAX_CONNECTIONS = 1024;
-// The gateway's own path check is authoritative; this only decides
-// whether an upgrade is worth loading the gateway for.
-const WISP_PATH = '/wisp/';
+// How long after listen before the large vendored bodies are
+// pre-compressed (static-routes.js): long enough that a server created
+// and closed at once (tests) never pays for it, short enough to be
+// done before a first web navigation in real use.
+const PREWARM_DELAY_MS = 1_000;
 
 export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0, local = false, testOnly = {} } = {}) {
   const {
@@ -100,15 +103,23 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
   let closed = false;
   function loadGateway() {
     if (!gatewayLoading) {
-      gatewayLoading = import('./wisp-gateway.js').then(({ createWispGateway }) => {
-        gateway = createWispGateway({
-          limiter,
-          trustedProxy,
-          allowLocalTargets: allowLocalTargets || local,
-        });
-        if (closed) gateway.close();
-        return gateway;
-      });
+      gatewayLoading = import('./wisp-gateway.js').then(
+        ({ createWispGateway }) => {
+          gateway = createWispGateway({
+            limiter,
+            trustedProxy,
+            allowLocalTargets: allowLocalTargets || local,
+          });
+          if (closed) gateway.close();
+          return gateway;
+        },
+        (err) => {
+          // A failed import must not poison every later upgrade: the
+          // next one retries the load from scratch.
+          gatewayLoading = null;
+          throw err;
+        },
+      );
     }
     return gatewayLoading;
   }
@@ -119,7 +130,7 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
     try {
       handleRequest(req, res);
     } catch (err) {
-      handleRoutingError(err, res);
+      handleRoutingError(err, res, req);
     }
   });
 
@@ -161,6 +172,18 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
     );
   });
 
+  // Pre-compress the large vendored bodies once listening and idle, so
+  // a first web navigation does not wait on brotli. The timer is
+  // unref'd and cleared on close: it never keeps the process alive.
+  let prewarmTimer = null;
+  server.once('listening', () => {
+    prewarmTimer = setTimeout(() => {
+      prewarmTimer = null;
+      handleRequest.prewarmLargeVariants().catch(() => {});
+    }, PREWARM_DELAY_MS);
+    prewarmTimer.unref();
+  });
+
   installServerErrorHandlers(server);
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
   server.headersTimeout = HEADERS_TIMEOUT_MS;
@@ -178,6 +201,10 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
   function close() {
     if (closePromise) return closePromise;
     closed = true;
+    if (prewarmTimer) {
+      clearTimeout(prewarmTimer);
+      prewarmTimer = null;
+    }
     closePromise = (async () => {
       if (gateway) gateway.close();
       else if (gatewayLoading) await gatewayLoading.catch(() => {});

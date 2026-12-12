@@ -93,18 +93,34 @@
       }
     }
 
+    /* After the tab holding a name gives it up (renamed away or closed),
+     * another tab in the group carrying the same name takes the mapping
+     * over instead of the name going dead while a bearer remains. */
+    function promoteName(name, groupId) {
+      if (!name || !groupId || names[nameKey(name, groupId)]) return;
+      for (var i = 0; i < tabs.length; i++) {
+        if (tabs[i].name === name && tabs[i].groupId === groupId) {
+          names[nameKey(name, groupId)] = tabs[i].id;
+          return;
+        }
+      }
+    }
+
     /* The tab's window name changed (w.name = ...): keep the scoped
      * mapping in step. A name already taken in the group keeps pointing
-     * at its first tab. */
+     * at its first tab. Names are capped at 200 characters, the same cap
+     * the bridge applies to window.open / target names. */
     function rename(tab, name) {
-      if (tab.name && tab.groupId &&
-          names[nameKey(tab.name, tab.groupId)] === tab.id) {
-        delete names[nameKey(tab.name, tab.groupId)];
+      var oldName = tab.name;
+      var groupId = tab.groupId;
+      if (oldName && groupId && names[nameKey(oldName, groupId)] === tab.id) {
+        delete names[nameKey(oldName, groupId)];
       }
-      tab.name = name || null;
+      tab.name = name ? String(name).slice(0, 200) : null;
       if (tab.name && tab.groupId && !names[nameKey(tab.name, tab.groupId)]) {
         names[nameKey(tab.name, tab.groupId)] = tab.id;
       }
+      if (oldName && oldName !== tab.name) promoteName(oldName, groupId);
     }
 
     function remove(id) {
@@ -113,6 +129,7 @@
       var tab = tabs.splice(i, 1)[0];
       if (tab.name && tab.groupId && names[nameKey(tab.name, tab.groupId)] === id) {
         delete names[nameKey(tab.name, tab.groupId)];
+        promoteName(tab.name, tab.groupId);
       }
       return i;
     }

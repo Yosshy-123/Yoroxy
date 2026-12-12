@@ -16,6 +16,10 @@ export const options = {
   // bytes of unflushed WebSocket sends; senders reserve space before
   // handing a frame over, so the cap holds in aggregate
   send_buffer_limit_bytes: 2 * 1024 * 1024,
+  // outstanding control-frame bytes (close / continue / info bypass
+  // the send reservation); past this the client is not reading and
+  // the connection is terminated
+  control_buffer_limit_bytes: 64 * 1024,
 
   // DNS answer cache: answers live longer than failures, so a transient
   // resolver error does not blackhole a name for the full TTL

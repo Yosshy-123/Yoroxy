@@ -36,9 +36,17 @@
     MAX_ENGINE_NAME: 40,
     MAX_ENGINE_TEMPLATE: 2048,
     SETTINGS_KEY: 'yoroxy:settings',
+    /* Stored settings longer than this are not parsed at all, so saving
+     * keeps the whole value below it (see settings/schema.js). */
+    MAX_SETTINGS_LENGTH: 256 * 1024,
 
     /* bridge */
     MAX_BRIDGE_URL: 8192,
+
+    /* toasts (protocol/ui-messages.js enforces these on the wire) */
+    MAX_TOAST_MESSAGE: 300,
+    MAX_TOAST_ACTION_LABEL: 60,
+    MAX_TOAST_TIMEOUT_MS: 60000,
 
     /* launcher: where the original tab is sent once the shell has opened */
     CLOAK_REDIRECT_URL: 'https://www.google.com',

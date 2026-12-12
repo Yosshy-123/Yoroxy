@@ -22,9 +22,11 @@ import { tabsInfo, withShellTest } from '../support/shell.mjs';
 import AxeBuilder from '@axe-core/playwright';
 
 // Per-scan cap on moderate-impact axe violations (counted by rule, as
-// axe reports them). Critical/serious stay at zero; the cap keeps the
-// moderate count from growing silently while it is worked down.
-const MAX_MODERATE_VIOLATIONS = 10;
+// axe reports them). Critical/serious stay at zero. The cap is the
+// measured count: the shell scans report one moderate rule (region)
+// and the New Tab page one (page-has-heading-one), so any further
+// moderate rule fails the scan instead of accumulating unnoticed.
+const MAX_MODERATE_VIOLATIONS = 1;
 
 function seriousViolations(results) {
   return results.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious');
