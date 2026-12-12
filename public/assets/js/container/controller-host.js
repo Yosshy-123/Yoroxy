@@ -207,6 +207,7 @@
         transport: transport,
         config: {
           prefix: C.PROXY_PREFIX,
+          codec: Y.urlCodec,
           scramjetPath: new URL('/scramjet/scramjet.js', document.baseURI).pathname,
           injectPath: new URL('/scramjet/controller.inject.js', document.baseURI).pathname,
           wasmPath: new URL('/scramjet/scramjet.wasm', document.baseURI).pathname

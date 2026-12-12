@@ -496,12 +496,18 @@
   }
 
   /* The real origin of a document inside a tab, decoded from its
-   * proxied location, or null when it is not a proxied web page. */
+   * proxied location, or null when it is not a proxied web page. As
+   * in bridge-proxy.js requestingOrigin, the origin is decoded from
+   * the proxied path itself: a proxied form that does not decode, and
+   * any other page on this app's origin, yields null rather than this
+   * app's origin. */
   function documentOrigin(doc) {
     try {
-      var loc = Y.url.fromLocation(doc.location.href);
-      if (loc.kind !== 'web') return null;
-      var u = new URL(loc.url);
+      var here = new URL(doc.location.href);
+      if (here.origin !== Y.url.appOrigin()) return null;
+      var decoded = Y.url.decodeProxyPath(here.pathname, '', '');
+      if (!decoded) return null;
+      var u = new URL(decoded);
       return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
     } catch (err) {
       return null;

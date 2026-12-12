@@ -71,9 +71,12 @@ const BROWSER_TARGET = ['chrome111', 'firefox121', 'safari16.2'];
  * relative to public/. Vendored scripts (public/scramjet/) are not part
  * of a bundle; a page that loads them lists them under `vendored`, in
  * load order before its bundle; documents a page prefetches are listed
- * under `prefetch`; no other script or link tag may appear in the page. Exported, with the bundle builders below, so the
- * tests can check the manifest and that dist/ matches the sources
- * without rewriting files. */
+ * under `prefetch`; no other script or link tag may appear in the page.
+ * Exported, with the bundle builders below, so the tests can check the
+ * manifest and that dist/ matches the sources without rewriting files.
+ * The new-tab page loads url-utils.js without url-codec.js: it only
+ * resolves address-bar input, which needs no codec (see the note in
+ * common/url-utils.js). */
 export const PAGES = [
   {
     html: 'index.html',
@@ -98,6 +101,7 @@ export const PAGES = [
       'assets/js/common/settings/persistence.js',
       'assets/js/common/settings/engines.js',
       'assets/js/common/settings/store.js',
+      'assets/js/common/url-codec.js',
       'assets/js/common/url-utils.js',
       'assets/js/common/sw-register.js',
       'assets/js/protocol/validators.js',
@@ -154,6 +158,7 @@ export const PAGES = [
     js: [
       'assets/js/common/config.js',
       'assets/js/common/sw-register.js',
+      'assets/js/common/url-codec.js',
       'assets/js/container/scramjet-patch.js',
       'assets/js/container/controller-host.js',
       'assets/js/common/boot-seal.js',

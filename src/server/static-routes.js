@@ -40,9 +40,16 @@
  * static-dirs.js) is immutable for a year - the URL changes when the
  * content does. A mismatched or invented `v` gets no-cache instead,
  * so a stale version URL can never pin a body it does not name.
- * Everything else, pages and /sw.js included, is no-cache: clients
- * revalidate and get a 304 when nothing changed. The query string is
- * otherwise ignored; it never selects a different body.
+ * /sw.js is no-cache the same way. Pages are private, no-cache: a
+ * page body and its CSP spell the origin the page was requested from
+ * (pages/csp.js), so the response depends on the Host header - and,
+ * behind a trusted proxy, on X-Forwarded-Host / X-Forwarded-Proto -
+ * which the Vary header names (only the headers actually read: with
+ * no trusted proxy the forwarded ones are ignored and not named).
+ * Private keeps a shared cache from storing one host's rendering at
+ * all; the client's own cache revalidates and gets a 304 when
+ * nothing changed. The query string is otherwise ignored; it never
+ * selects a different body.
  *
  * The large vendored bodies a first web navigation needs (both wasm
  * modules, scramjet.js, libcurl.js) have their brotli variant built
@@ -57,6 +64,7 @@ import zlib from 'node:zlib';
 import { notFound, sendJsonError } from './error-handlers.js';
 import { applyAssetHeaders, applyPageHeaders } from './security-headers.js';
 import { SERVED_DIRS, VERSION_HASH_LENGTH } from './static-dirs.js';
+import { hasDuplicateHost, isSecureRequest, requestOrigin } from './request-guard.js';
 // Below this, compression costs more in headers and CPU than it saves.
 const COMPRESS_MIN_BYTES = 1024;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
@@ -130,12 +138,12 @@ function compress(fn, body, options) {
 
 /*
  * Brotli quality 5 and gzip level 6. Measured on the two large
- * vendored scripts (227 KB and 238 KB): brotli 6 saves a further
- * 0.5-1.4% and gzip 9 a further 0.1-0.6% over these settings, at
- * equal or greater compression time, which the first request for a
- * file would pay. Returns the compressed body, or null when it is
- * not smaller than identity (or compression failed): the variant
- * then does not exist and identity is served instead.
+ * vendored scripts (227 KB and 238 KB): brotli 6 makes the brotli
+ * body a further 0.5-1.4% smaller and gzip 9 the gzip body a further
+ * 0.1-0.6% smaller, each at longer compression time, which the first
+ * request for a file would pay. Returns the compressed body, or null
+ * when it is not smaller than identity (or compression failed): the
+ * variant then does not exist and identity is served instead.
  */
 function buildVariant(entry, encoding) {
   const existing = entry.variants[encoding];
@@ -210,7 +218,7 @@ function pickEncoding(header, available) {
   return candidates[0][0];
 }
 
-async function sendEntry(req, res, entry, version, secure) {
+async function sendEntry(req, res, entry, version, secure, varyHeaders) {
   const acceptEncoding = req.headers['accept-encoding'];
   let encoding = pickEncoding(acceptEncoding, {
     br: entry.compressible && entry.variants.br !== null,
@@ -219,6 +227,47 @@ async function sendEntry(req, res, entry, version, secure) {
   if (encoding === null) {
     sendJsonError(req, res, 406, 'not acceptable');
     return;
+  }
+
+  // Headers go on only once the response is known to be this entry:
+  // a 406 carries the error body's headers and nothing of the page's
+  // (no CSP, no Permissions-Policy). sendJsonError also strips
+  // anything already set, but not setting them is the clearer rule.
+  const applyHeaders = (forEncoding) => {
+    if (entry.page) applyPageHeaders(res, { container: entry.container, secure });
+    else applyAssetHeaders(res, { stylesheet: entry.stylesheet });
+    for (const [name, value] of entry.headers) res.setHeader(name, value);
+    res.setHeader('Content-Type', entry.contentType);
+    const immutable = entry.versionable && version !== null &&
+      version === hashOfEntry(entry).slice(0, VERSION_HASH_LENGTH);
+    // A page spells the requested origin into its body and CSP, so a
+    // shared cache must not store it for another host to be served;
+    // private, no-cache still lets the client's own cache revalidate.
+    res.setHeader('Cache-Control',
+      immutable ? IMMUTABLE_CACHE_CONTROL : entry.page ? 'private, no-cache' : 'no-cache');
+    res.setHeader('ETag', etagFor(entry, forEncoding));
+    const vary = [];
+    if (entry.compressible) vary.push('Accept-Encoding');
+    if (entry.page) vary.push(...varyHeaders);
+    if (vary.length) res.setHeader('Vary', vary.join(', '));
+    if (forEncoding !== 'identity') res.setHeader('Content-Encoding', forEncoding);
+  };
+
+  // Revalidation is answered before any compression variant is built:
+  // the ETag is a function of the body hash and the encoding, so a
+  // matching If-None-Match needs no variant to exist yet, and a first
+  // request that revalidates must not pay for compressing a body it
+  // will not receive.
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (typeof ifNoneMatch === 'string') {
+    const etag = etagFor(entry, encoding);
+    const tags = ifNoneMatch.split(',').map((t) => t.trim().replace(/^W\//, ''));
+    if (tags.includes('*') || tags.includes(etag)) {
+      applyHeaders(encoding);
+      res.statusCode = 304;
+      res.end();
+      return;
+    }
   }
 
   let body = entry.body;
@@ -238,30 +287,7 @@ async function sendEntry(req, res, entry, version, secure) {
     }
   }
 
-  // Headers go on only once the response is known to be this entry:
-  // a 406 above carries the error body's headers and nothing of the
-  // page's (no CSP, no Permissions-Policy).
-  if (entry.page) applyPageHeaders(res, { container: entry.container, secure });
-  else applyAssetHeaders(res, { stylesheet: entry.stylesheet });
-  for (const [name, value] of entry.headers) res.setHeader(name, value);
-
-  const etag = etagFor(entry, encoding);
-  res.setHeader('Content-Type', entry.contentType);
-  const immutable = entry.versionable && version !== null &&
-    version === hashOfEntry(entry).slice(0, VERSION_HASH_LENGTH);
-  res.setHeader('Cache-Control', immutable ? IMMUTABLE_CACHE_CONTROL : 'no-cache');
-  res.setHeader('ETag', etag);
-  if (entry.compressible) res.setHeader('Vary', 'Accept-Encoding');
-  if (encoding !== 'identity') res.setHeader('Content-Encoding', encoding);
-  const ifNoneMatch = req.headers['if-none-match'];
-  if (typeof ifNoneMatch === 'string') {
-    const tags = ifNoneMatch.split(',').map((t) => t.trim().replace(/^W\//, ''));
-    if (tags.includes('*') || tags.includes(etag)) {
-      res.statusCode = 304;
-      res.end();
-      return;
-    }
-  }
+  applyHeaders(encoding);
   res.setHeader('Content-Length', body.length);
   res.end(req.method === 'HEAD' ? undefined : body);
 }
@@ -345,26 +371,45 @@ function parseTarget(url) {
 export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
   const routes = new Map();
 
-  const pageEntries = new Map(); // rel -> entry, shared by its routes
-  for (const [urlPath, rel] of pages.routes) {
-    let entry = pageEntries.get(rel);
-    if (!entry) {
-      const page = pages.pages.get(rel);
-      entry = createEntry(Buffer.from(page.html, 'utf8'), 'text/html; charset=utf-8', {
-        compressible: true,
-        page: true,
-        container: rel === 'container.html',
-        headers: [
-          ['Content-Security-Policy', page.csp],
-          // The header twin of frame-ancestors, for browsers that
-          // honour only X-Frame-Options.
-          ['X-Frame-Options', page.framed ? 'SAMEORIGIN' : 'DENY'],
-        ],
-      });
-      pageEntries.set(rel, entry);
+  /*
+   * A page body depends on the origin it was requested from: the CSP
+   * spells that origin next to 'self' (pages/csp.js). Entries are
+   * therefore built per (page, origin) and cached; the cache is
+   * bounded because the origin comes from the Host header, which a
+   * client can vary at will. The origin-less rendering is the entry
+   * for a request whose host cannot be spelled (requestOrigin null).
+   */
+  const pageEntries = new Map(); // `${rel}\n${origin}` -> entry
+  const PAGE_ENTRY_LIMIT = 64;
+  function pageEntry(rel, origin) {
+    const key = `${rel}\n${origin ?? ''}`;
+    let entry = pageEntries.get(key);
+    if (entry) {
+      pageEntries.delete(key);
+      pageEntries.set(key, entry); // most recently used last
+      return entry;
     }
-    routes.set(urlPath, entry);
+    const page = pages.pages.get(rel);
+    const rendered = origin ? page.render(origin) : { html: page.html, csp: page.csp };
+    entry = createEntry(Buffer.from(rendered.html, 'utf8'), 'text/html; charset=utf-8', {
+      compressible: true,
+      page: true,
+      container: rel === 'container.html',
+      headers: [
+        ['Content-Security-Policy', rendered.csp],
+        // The header twin of frame-ancestors, for browsers that
+        // honour only X-Frame-Options.
+        ['X-Frame-Options', page.framed ? 'SAMEORIGIN' : 'DENY'],
+      ],
+    });
+    pageEntries.set(key, entry);
+    if (pageEntries.size > PAGE_ENTRY_LIMIT) {
+      pageEntries.delete(pageEntries.keys().next().value);
+    }
+    return entry;
   }
+  const pageRoutes = new Map(); // urlPath -> rel
+  for (const [urlPath, rel] of pages.routes) pageRoutes.set(urlPath, rel);
 
   for (const name of ['scramjet', 'libcurl']) {
     const wasm = loadWasm(publicDir, name);
@@ -415,24 +460,31 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
     }));
   }
 
-  // Whether the client reached this server over HTTPS: directly, or
-  // through a trusted proxy reporting the scheme it terminated.
-  // Only then does the page response carry HSTS (security-headers.js).
-  function isSecureRequest(req) {
-    if (req.socket?.encrypted) return true;
-    if (trustedProxy <= 0) return false;
-    const proto = req.headers['x-forwarded-proto'];
-    return typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https';
-  }
+  // The request headers a page rendering actually depends on, for
+  // Vary: the Host always (it is the fallback origin), the forwarded
+  // pair only when a trusted proxy makes them readable. Naming a
+  // header the server ignores would split caches for nothing.
+  const pageVaryHeaders = trustedProxy > 0
+    ? ['Host', 'X-Forwarded-Host', 'X-Forwarded-Proto']
+    : ['Host'];
 
   function handleRequest(req, res) {
+    // A duplicate Host header is refused before routing: which host
+    // the request was for is ambiguous (see request-guard.js).
+    if (hasDuplicateHost(req)) {
+      sendJsonError(req, res, 400, 'bad request');
+      return;
+    }
     const { pathname, version } = parseTarget(req.url);
-    const entry = routes.get(pathname);
+    const pageRel = pageRoutes.get(pathname);
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       // A known resource with a wrong method is a 405 naming the
       // methods it does take; an unknown path is a 404 whatever the
-      // method. No CORS headers either way.
-      if (entry) {
+      // method. No CORS headers either way. The method is judged
+      // before any page entry is built: a refused method must not
+      // spend a rendering (or a slot in the bounded entry cache) on
+      // a body it will never receive.
+      if (pageRel !== undefined || routes.has(pathname)) {
         res.setHeader('Allow', 'GET, HEAD');
         sendJsonError(req, res, 405, 'method not allowed');
       } else {
@@ -440,11 +492,17 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
       }
       return;
     }
+    const entry = pageRel !== undefined
+      ? pageEntry(pageRel, requestOrigin(req, trustedProxy))
+      : routes.get(pathname);
     if (!entry) {
       notFound(req, res);
       return;
     }
-    sendEntry(req, res, entry, version, isSecureRequest(req)).catch(() => {
+    // HSTS rides only on a page the client reached over HTTPS,
+    // directly or through a trusted proxy reporting the scheme it
+    // terminated (request-guard.js counts the hops).
+    sendEntry(req, res, entry, version, isSecureRequest(req, trustedProxy), pageVaryHeaders).catch(() => {
       sendJsonError(req, res, 500, 'internal error');
     });
   }

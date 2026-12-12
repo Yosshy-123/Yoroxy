@@ -1,6 +1,11 @@
-// Wisp server limits. Only settings the server actually reads live here;
-// per-connection permission to reach local destinations is decided by
-// src/server/wisp-gateway.js and carried on the connection object.
+// Wisp server limits.
+//
+// Yoroxy patch: only settings the server actually reads live here,
+// with the stream, connecting-stream and queued-byte budgets the
+// gateway aggregates per client and overall; per-connection
+// permission to reach local destinations is decided by
+// src/server/wisp-gateway.js and carried on the connection object,
+// not held here.
 export const options = {
   // streams per connection: total, and per destination host
   stream_limit_total: 256,
@@ -17,11 +22,16 @@ export const options = {
   connecting_limit_per_client: 128,
   connecting_limit_global: 512,
 
-  // bytes one connection may hold across every queue at once (inbound
-  // frames, per-stream queues both ways, unflushed WebSocket sends),
-  // and the same total aggregated per client and overall: the
-  // per-connection budget alone multiplies by the connection caps
-  // (512 connections x 16 MiB) into gigabytes of queued bytes
+  // queued bytes counted toward one connection's budget: inbound
+  // frames waiting to be routed, per-stream queues in both
+  // directions, and unflushed WebSocket sends (control frames
+  // included). Crossing the budget pauses the producers (upstream
+  // sockets stop reading, new data toward a destination is refused);
+  // it is a pause threshold, not a hard cap, so a frame or chunk
+  // already in hand can carry the total past it. The same counted
+  // total is aggregated per client and overall: the per-connection
+  // budget alone multiplies by the connection caps (512 connections
+  // x 16 MiB) into gigabytes of queued bytes
   connection_byte_budget: 16 * 1024 * 1024,
   client_byte_budget: 64 * 1024 * 1024,
   global_byte_budget: 256 * 1024 * 1024,

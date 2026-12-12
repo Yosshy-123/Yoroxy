@@ -30,6 +30,10 @@ import {
   handleMetaRefreshDelayed,
   handleFragmentLinks,
   handleFragmentTarget,
+  handleFragmentAnchors,
+  handleFragmentAnchorTarget,
+  handleMetaRefreshFragment,
+  handleMetaRefreshFragmentJapanese,
   handleHandleFacade,
   handleOpenParent,
   handleSvgLink,
@@ -76,6 +80,10 @@ const ROUTES = [
   { method: 'GET', path: '/meta-refresh-delayed', desc: '<meta http-equiv=refresh content="2;url=/p3"> (history: a delayed refresh replaces its entry)' },
   { method: 'GET', path: '/fragment-links', desc: 'Links to /fragment-target#section, same tab (#frag-other) and target=_blank (#frag-blank)' },
   { method: 'GET', path: '/fragment-target', desc: 'Tall page with <h2 id="section"> below the fold, the fragment links\' destination' },
+  { method: 'GET', path: '/fragment-anchors', desc: 'Same-page and cross-page anchors to ids with a space, non-ASCII, and a leading ~; buttons set location.hash to the same' },
+  { method: 'GET', path: '/fragment-anchor-target', desc: 'Tall page with space, non-ASCII, and leading-~ anchor ids below the fold' },
+  { method: 'GET', path: '/meta-refresh-fragment', desc: '<meta http-equiv=refresh content="0;url=/fragment-anchor-target?q=1#~AA">' },
+  { method: 'GET', path: '/meta-refresh-fragment-japanese', desc: 'Meta refresh to /fragment-anchor-target with a non-ASCII fragment' },
   { method: 'GET', path: '/handle-facade', desc: 'Button that opens /p2 and reports the window.open() handle\'s top/parent/self and location.assign realm' },
   { method: 'GET', path: '/open-parent', desc: 'Button that calls window.open(\'/p3\', \'_parent\') from the top-level page' },
   { method: 'GET', path: '/svg-link', desc: 'An SVG <a href="/p2" target="_blank"> link' },
@@ -127,6 +135,10 @@ const server = http.createServer((req, res) => {
   if (p === '/meta-refresh-delayed') return handleMetaRefreshDelayed(res);
   if (p === '/fragment-links') return handleFragmentLinks(res);
   if (p === '/fragment-target') return handleFragmentTarget(res);
+  if (p === '/fragment-anchors') return handleFragmentAnchors(res);
+  if (p === '/fragment-anchor-target') return handleFragmentAnchorTarget(res);
+  if (p === '/meta-refresh-fragment') return handleMetaRefreshFragment(res);
+  if (p === '/meta-refresh-fragment-japanese') return handleMetaRefreshFragmentJapanese(res);
   if (p === '/handle-facade') return handleHandleFacade(res);
   if (p === '/open-parent') return handleOpenParent(res);
   if (p === '/svg-link') return handleSvgLink(res);

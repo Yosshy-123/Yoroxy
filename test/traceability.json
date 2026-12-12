@@ -488,6 +488,10 @@
     {
       "id": "PROXY-FORM-FORMACTION",
       "description": "A submitter's formaction/formmethod decides a form submission's destination"
+    },
+    {
+      "id": "PROXY-URL-OBFUSCATION",
+      "description": "Proxied URLs contain no readable part of the real URL (host, path, query keywords), including under a plain base64 decode"
     }
   ]
 }

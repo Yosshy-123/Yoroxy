@@ -20,7 +20,8 @@ import { createServer } from '../../../src/server/create-server.js';
 import { readConfig } from '../../../src/server/config.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
 import { createRateLimiter } from '../../../src/server/rate-limit.js';
-import { clientIp, isLocalUser } from '../../../src/server/request-guard.js';
+import { clientIp, isLocalUser, isSameSiteRequest, isSecureRequest, requestOrigin } from '../../../src/server/request-guard.js';
+import { buildCsp } from '../../../src/server/pages/csp.js';
 import { normalizeIp } from '../../../src/server/ip-address.js';
 
 async function start({ trustedProxy, local = false, testOnly = {} } = {}) {
@@ -511,5 +512,90 @@ describe('server: /wisp/ guard', () => {
     assert.notEqual(normalizeIp('2001:db8:1:3::1'), normalizeIp('2001:db8:1:2::1'));
     assert.equal(clientIp({ socket: { remoteAddress: '10.0.0.1' }, headers: { 'x-forwarded-for': '9.9.9.9' } }, 0), '10.0.0.1');
     assert.equal(clientIp({ socket: { remoteAddress: '10.0.0.1' }, headers: { 'x-forwarded-for': '9.9.9.9' } }, 2), '10.0.0.1', 'chain shorter than the trusted hops');
+
+    // The origin spelled into the page CSP: rebuilt from validated
+    // parts, so a hostile Host header cannot inject policy text.
+    const req = (headers, socket = {}) => ({ socket, headers });
+    assert.equal(requestOrigin(req({ host: 'example.com:8080' })), 'http://example.com:8080');
+    assert.equal(requestOrigin(req({ host: 'Example.COM.' })), 'http://example.com');
+    assert.equal(requestOrigin(req({ host: '[2001:db8::1]:8443' }, { encrypted: true })), 'https://[2001:db8::1]:8443');
+    assert.equal(requestOrigin(req({ host: 'internal:3000', 'x-forwarded-host': 'proxy.example', 'x-forwarded-proto': 'https' }), 1), 'https://proxy.example');
+    assert.equal(requestOrigin(req({ host: 'internal:3000', 'x-forwarded-host': 'proxy.example', 'x-forwarded-proto': 'https' }), 0), 'http://internal:3000', 'forwarded headers ignored without a trusted proxy');
+    for (const host of ['evil.example; script-src *', 'a b.example', 'user@evil.example', 'evil.example:99999', 'evil.example:0', '-bad-.example', '']) {
+      assert.equal(requestOrigin(req({ host })), null, `unspellable host refused: ${JSON.stringify(host)}`);
+    }
+
+    // Normalization: the spelled origin is the one a browser would
+    // carry, whatever spelling the header used.
+    assert.equal(requestOrigin(req({ host: 'example.com:80' })), 'http://example.com', 'default port dropped');
+    assert.equal(requestOrigin(req({ host: 'example.com:443' }, { encrypted: true })), 'https://example.com', 'default https port dropped');
+    assert.equal(requestOrigin(req({ host: 'example.com:443' })), 'http://example.com:443', 'a non-default port stays');
+    assert.equal(requestOrigin(req({ host: '0x7f.1' })), 'http://127.0.0.1', 'hex IPv4 normalized');
+    assert.equal(requestOrigin(req({ host: '0177.0.0.01:8080' })), 'http://127.0.0.1:8080', 'octal IPv4 normalized');
+    assert.equal(requestOrigin(req({ host: '127.1' })), 'http://127.0.0.1', 'short IPv4 normalized');
+    assert.equal(requestOrigin(req({ host: '[0:0:0:0:0:0:0:1]' })), 'http://[::1]', 'IPv6 compressed');
+    assert.equal(requestOrigin(req({ host: '[::ffff:127.0.0.1]' })), 'http://[::ffff:7f00:1]', 'IPv4-mapped tail in hex groups');
+    assert.equal(requestOrigin(req({ host: 'm\u00fcnchen.de' })), 'http://xn--mnchen-3ya.de', 'IDN in punycode');
+    const label63 = 'a'.repeat(63);
+    assert.equal(requestOrigin(req({ host: `${label63}.example` })), `http://${label63}.example`, 'a 63-character label is allowed');
+    const name253 = [label63, label63, label63, 'b'.repeat(61)].join('.');
+    assert.equal(name253.length, 253);
+    assert.equal(requestOrigin(req({ host: name253 })), `http://${name253}`, 'a 253-character name is allowed');
+    for (const host of [
+      '::1', 'example.com:80:90', '[1::2::3]', '[::ffff:999.1.1.1]', '[fe80::1%25eth0]',
+      'a_b.example', 'example..com', '.example.com', '999.1.1.1', '%65xample.com',
+      `${'a'.repeat(64)}.example`, `${name253}x`,
+    ]) {
+      assert.equal(requestOrigin(req({ host })), null, `unspellable host refused: ${JSON.stringify(host)}`);
+    }
+
+    // The hop count applies to X-Forwarded-Host / -Proto exactly as
+    // to X-Forwarded-For: the rightmost trustedProxy entries are the
+    // trusted segment, its leftmost entry is adopted, and a shorter
+    // chain is not believed at all.
+    const proxied = (headers) => req({ host: 'internal:3000', ...headers });
+    assert.equal(
+      requestOrigin(proxied({ 'x-forwarded-host': 'evil.example, real.example', 'x-forwarded-proto': 'https, http' }), 1),
+      'http://real.example',
+      'one trusted hop: the entry the proxy appended, not the spoofed one to its left',
+    );
+    assert.equal(
+      requestOrigin(proxied({ 'x-forwarded-host': 'evil.example, real.example, inner.example', 'x-forwarded-proto': 'https, https, http' }), 2),
+      'https://real.example',
+      'two trusted hops: the leftmost of the trusted segment',
+    );
+    assert.equal(
+      requestOrigin(proxied({ 'x-forwarded-host': 'only.example', 'x-forwarded-proto': 'https' }), 2),
+      'http://internal:3000',
+      'a chain shorter than the hop count is not believed (fail-closed)',
+    );
+    assert.equal(
+      requestOrigin(proxied({ 'x-forwarded-host': 'a.example,,b.example', 'x-forwarded-proto': 'https' }), 1),
+      'https://internal:3000',
+      'an empty chain entry is not something an appending proxy produces',
+    );
+    assert.equal(isSecureRequest(proxied({ 'x-forwarded-proto': 'https, http' }), 1), false, 'HSTS follows the trusted segment, not the leftmost claim');
+    assert.equal(isSecureRequest(proxied({ 'x-forwarded-proto': 'https' }), 2), false, 'a short proto chain does not earn HSTS');
+    assert.equal(isSecureRequest(proxied({ 'x-forwarded-proto': 'https' }), 1), true);
+    assert.equal(
+      clientIp({ socket: { remoteAddress: '10.0.0.1' }, headers: { 'x-forwarded-for': '9.9.9.9,,8.8.8.8' } }, 1),
+      '10.0.0.1',
+      'an empty X-Forwarded-For entry voids the chain the same way',
+    );
+    // The same-site check reads the host through the same hop count.
+    assert.equal(isSameSiteRequest(proxied({
+      origin: 'https://real.example',
+      'x-forwarded-host': 'evil.example, real.example',
+    }), 1), true, 'Origin compared against the trusted-segment host');
+    assert.equal(isSameSiteRequest(proxied({
+      origin: 'https://evil.example',
+      'x-forwarded-host': 'evil.example, real.example',
+    }), 1), false, 'the spoofed entry to the left is not the host');
+
+    // buildCsp asserts the origin shape it interpolates.
+    assert.match(buildCsp([], { selfOrigin: 'https://example.com:8443' }).header, /style-src 'self' https:\/\/example\.com:8443/);
+    for (const selfOrigin of ['https://example.com; script-src *', 'example.com', 'https://exa mple.com', "'self'", 'https://example.com/path']) {
+      assert.throws(() => buildCsp([], { selfOrigin }), TypeError, `unspellable selfOrigin refused: ${selfOrigin}`);
+    }
   });
 });

@@ -6,14 +6,14 @@
  * Nothing here downloads anything.
  *
  * Two flavours, because the app ships a strict, hash-based CSP on its own
- * pages (SEC-02) and the two kinds of test need opposite things:
+ * pages and the two kinds of test need opposite things:
  *
  *   launchBrowser()            functional tests. Contexts bypass CSP, because
  *                              page.waitForFunction("...") evaluates a string
  *                              inside the page and a strict CSP forbids that.
  *                              Subresource Integrity is NOT affected by the
  *                              bypass, so SRI is still verified.
- *   launchBrowserStrictCsp()   tests of the CSP itself (SEC-T2, SEC-T7). Use
+ *   launchBrowserStrictCsp()   tests of the CSP itself. Use
  *                              page.evaluate() and waitForSelector() only.
  *
  * Browser engine: Chromium by default; set YOROXY_TEST_BROWSER=firefox to run
@@ -50,11 +50,22 @@ function launchOptions({ blockExternalNetwork = false, args: extraArgs = [] } = 
     }
     return { headless: true, args };
   }
-  const options = { headless: true };
+  const options = {
+    headless: true,
+    /* Fake media devices, so getUserMedia can succeed in tests the way
+     * Chromium's fake-device flags let it. The app's own permission
+     * prompt is what the tests exercise; the browser-level prompt is
+     * disabled so it cannot interfere. */
+    firefoxUserPrefs: {
+      'media.navigator.streams.fake': true,
+      'media.navigator.permission.disabled': true,
+    },
+  };
   if (blockExternalNetwork) {
     // Firefox has no host-resolver switch: send everything but loopback to a
     // proxy that is not listening.
     options.firefoxUserPrefs = {
+      ...options.firefoxUserPrefs,
       'network.proxy.type': 1,
       'network.proxy.http': '127.0.0.1',
       'network.proxy.http_port': 9,
@@ -69,7 +80,18 @@ function launchOptions({ blockExternalNetwork = false, args: extraArgs = [] } = 
 /** Makes `browser.newContext()` default to `defaults` (explicit options still win). */
 function withContextDefaults(browser, defaults) {
   const original = browser.newContext.bind(browser);
-  browser.newContext = (options) => original({ ...defaults, ...options });
+  const { name } = engine();
+  browser.newContext = (options) => {
+    const merged = { ...defaults, ...options };
+    /* Playwright's Firefox accepts only the geolocation permission name;
+     * other names (camera, microphone) make newContext throw. The tests
+     * that ask for them exercise the app's own prompt, which does not
+     * depend on the browser-level grant. */
+    if (name === 'firefox' && Array.isArray(merged.permissions)) {
+      merged.permissions = merged.permissions.filter((p) => p === 'geolocation');
+    }
+    return original(merged);
+  };
   return browser;
 }
 
@@ -83,6 +105,11 @@ export async function launchBrowser(options) {
 export async function launchBrowserStrictCsp(options) {
   const browser = await engine().type.launch(launchOptions(options));
   return withContextDefaults(browser, { bypassCSP: false });
+}
+
+/** The engine name this run uses: 'chromium' or 'firefox'. */
+export function browserEngineName() {
+  return engine().name;
 }
 
 export { chromium, firefox };

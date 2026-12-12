@@ -116,7 +116,7 @@ describe('static files', () => {
         assert.equal(res.status, 200, p);
         const header = res.headers['content-security-policy'];
         const meta = res.body.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
-        assert.match(header, /(?:^|; )frame-ancestors ('self'|'none')(?:;|$)/, `${p}: the header policy restricts who may frame the page`);
+        assert.match(header, /(?:^|; )frame-ancestors ('self' https?:\/\/[^\s;]+|'none')(?:;|$)/, `${p}: the header policy restricts who may frame the page`);
         assert.doesNotMatch(meta, /frame-ancestors/, `${p}: frame-ancestors is ignored in a <meta> policy, so it is not repeated there`);
         const headerWithoutFrameAncestors = header
           .split(';')
@@ -125,7 +125,7 @@ describe('static files', () => {
           .join('; ');
         assert.equal(meta, headerWithoutFrameAncestors, `${p}: apart from frame-ancestors, header and meta policy are the same`);
         assert.doesNotMatch(header, /unsafe-inline/, p);
-        assert.match(header, /style-src 'self'(?:;|$)/, p);
+        assert.match(header, /style-src 'self' https?:\/\/[^\s;]+(?:;|$)/, p);
         assert.doesNotMatch(res.body, /<style\b|\sstyle\s*=/i, `${p}: no inline style markup`);
       }
     } finally {
