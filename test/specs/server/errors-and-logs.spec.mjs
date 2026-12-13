@@ -70,14 +70,25 @@ describe('server errors, logs and configuration', () => {
       console[level] = (...args) => logged.push(util.format(...args.map((a) => (typeof a === 'string' ? a : util.inspect(a, { depth: 4 })))));
     }
     try {
+      // Wait until the clientError line has actually been logged (the
+      // socket closing alone does not order it), bounded so a server
+      // that never logs fails the assertions below instead of hanging.
+      const logDeadline = Date.now() + 10000;
       await new Promise((resolve) => {
         const socket = net.connect(port, '127.0.0.1', () => {
           socket.write('BAD / HTTP/1.1\r\nCookie: s3cr3t-cookie\r\nAuthorization: Bearer s3cr3t-token\r\n\r\n');
         });
         socket.on('data', () => {});
-        socket.on('close', resolve);
-        socket.on('error', resolve);
-        setTimeout(resolve, 1000);
+        socket.on('error', () => {});
+        const check = () => {
+          if (logged.some((line) => line.includes('clientError')) || Date.now() >= logDeadline) {
+            socket.destroy();
+            resolve();
+          } else {
+            setTimeout(check, 25);
+          }
+        };
+        check();
       });
     } finally {
       for (const [level, fn] of Object.entries(originals)) console[level] = fn;

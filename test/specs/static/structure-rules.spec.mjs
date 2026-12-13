@@ -85,7 +85,7 @@ describe('structure rules', () => {
 
   it('R-SUP-01: the vendored Scramjet / Wisp files match vendor/scramjet/checksums.json', () => {
     covers('R-SUP-01', ['VENDOR-CHECKSUMS']);
-    const run = spawnSync(process.execPath, [path.join(root, 'scripts/verify-vendor.mjs')], { encoding: 'utf8' });
+    const run = spawnSync(process.execPath, [path.join(root, 'scripts/verify-vendor.mjs')], { encoding: 'utf8', timeout: 30000 });
     assert.equal(run.status, 0, run.stderr || run.stdout);
   });
 

@@ -18,7 +18,7 @@
 import { after } from 'node:test';
 import { startServers } from './harness.mjs';
 
-let cached = null;
+let cached = null; // the start promise, so concurrent callers share one pair
 let stopOwnServers = null;
 
 /*
@@ -31,19 +31,26 @@ after(async () => {
   if (stopOwnServers) await stopOwnServers();
 });
 
-export async function ensureServers() {
+export function ensureServers() {
   if (cached) return cached;
 
   if (process.env.YOROXY_SERVERS_ALREADY_RUNNING === '1') {
-    cached = {
+    cached = Promise.resolve({
       appBase: process.env.YOROXY_APP_BASE,
       fixtureBase: process.env.YOROXY_FIXTURE_BASE,
-    };
+    });
     return cached;
   }
 
-  const { appBase, fixtureBase, stop } = await startServers();
-  cached = { appBase, fixtureBase };
-  stopOwnServers = stop;
+  cached = startServers().then(
+    ({ appBase, fixtureBase, stop }) => {
+      stopOwnServers = stop;
+      return { appBase, fixtureBase };
+    },
+    (err) => {
+      cached = null; // a later caller may retry a transient start failure
+      throw err;
+    }
+  );
   return cached;
 }

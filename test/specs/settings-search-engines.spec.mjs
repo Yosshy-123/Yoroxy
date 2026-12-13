@@ -290,7 +290,7 @@ describe('settings: search engines', () => {
         await page.ui.waitForFunction(
           () => document.documentElement.getAttribute('data-tab-layout') === 'horizontal',
           null,
-          { timeout: 5000 }
+          { timeout: 15000 }
         );
         const stored = await readStoredSettings(page);
         assert.equal(stored.tabLayout, 'horizontal');

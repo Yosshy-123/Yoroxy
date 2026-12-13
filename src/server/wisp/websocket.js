@@ -157,7 +157,12 @@ export class AsyncWebSocket {
 
   terminate() {
     this.closed = true;
-    this.data_queue.close();
+    // Discard, not close: a terminated connection's queued frames
+    // are not routed - the client is being dropped, and routing its
+    // backlog would open streams for it after the drop - and their
+    // bytes leave the connection's budget total at once. A peer
+    // that closes on its own keeps the draining close() above.
+    this.data_queue.discard();
     this.wake_send_waiters();
     this.ws.terminate();
   }

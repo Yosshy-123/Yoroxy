@@ -397,7 +397,7 @@
         Poller.recordNavigation(tab, 'push', 'note');
         try {
           var href = tab.iframe.contentWindow.location.href;
-          tab.fragmentRecorded = { url: Poller.displayUrl(href), at: Date.now() };
+          tab.fragmentRecorded = { url: Poller.displayUrl(href), at: performance.now() };
         } catch (err) { /* ignore */ }
       },
       emit: emit
@@ -474,7 +474,7 @@
           win.addEventListener('pagehide', function () {
             if (tab.closed || tab.iframe.__yoroxyTab !== tab) return;
             tab.loading = true;
-            tab.loadStarted = Date.now();
+            tab.loadStarted = performance.now();
             emit('update', tab);
           });
         } catch (err) { /* ignore */ }
@@ -656,7 +656,7 @@
       tab.lateLoad = null;
       tab.fragmentRecorded = null;
       tab.loading = true;
-      tab.loadStarted = Date.now();
+      tab.loadStarted = performance.now();
       try {
         win.location.reload();
       } catch (err) { /* the frame went away while closing: nothing to reload */ }

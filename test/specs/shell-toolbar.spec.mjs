@@ -66,11 +66,9 @@ describe('shell toolbar', () => {
         frame = await activeFrame(page);
         await frame.evaluate(() => { window.__marker = 1; });
         await page.click('#reload-btn');
-        await page.waitForFunction(
-          () => window.Yoroxy.shell.tabs.getActive().loading === false,
-          null,
-          { timeout: 15000 }
-        );
+        // Wait on the marker itself: loading is already false before the
+        // reload starts, so it cannot tell the two documents apart.
+        await frame.waitForFunction(() => window.__marker === undefined, null, { timeout: 15000 });
         frame = await activeFrame(page);
         assert.equal(await frame.evaluate(() => window.__marker), undefined);
       });
@@ -169,13 +167,23 @@ describe('shell toolbar', () => {
       await withFailureArtifacts('T-63', page, async () => {
         await typeAddress(page, fixtureBase + '/slow?ms=8000');
         await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().loading === true);
-        // Reload button should now read/behave as Stop.
-        assert.equal(await page.getAttribute('#reload-btn', 'aria-label'), 'Stop');
+        // Reload button should now read/behave as Stop. The label is
+        // interface state, a message behind the container state above,
+        // so it is waited on rather than read at once.
+        await page.ui.waitForFunction(
+          () => document.getElementById('reload-btn').getAttribute('aria-label') === 'Stop',
+          null,
+          { timeout: 15000 }
+        );
         await page.click('#reload-btn');
         await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().loading === false, null, {
-          timeout: 5000,
+          timeout: 15000,
         });
-        assert.equal(await page.getAttribute('#reload-btn', 'aria-label'), 'Reload');
+        await page.ui.waitForFunction(
+          () => document.getElementById('reload-btn').getAttribute('aria-label') === 'Reload',
+          null,
+          { timeout: 15000 }
+        );
         // The slow page's content must never have arrived.
         const frame = await activeFrame(page);
         const hasWaited = await frame.$('#waited').catch(() => null);

@@ -194,7 +194,7 @@ describe('structure', () => {
       return dir;
     };
     const build = (dir) =>
-      spawnSync(process.execPath, [path.join(dir, 'scripts/build-assets.mjs')], { encoding: 'utf8' });
+      spawnSync(process.execPath, [path.join(dir, 'scripts/build-assets.mjs')], { encoding: 'utf8', timeout: 60000 });
 
     // The unmodified copy builds: the failures below are the mutations,
     // not the harness.

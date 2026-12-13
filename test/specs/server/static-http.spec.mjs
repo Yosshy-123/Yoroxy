@@ -36,14 +36,14 @@ async function start(publicDir, { trustedProxy = 0 } = {}) {
 
 function rawRequest(port, method, requestPath, headers = {}) {
   return new Promise((resolve, reject) => {
-    http
-      .request({ host: '127.0.0.1', port, path: requestPath, method, headers }, (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
-      })
-      .on('error', reject)
-      .end();
+    const req = http.request({ host: '127.0.0.1', port, path: requestPath, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.setTimeout(30000, () => req.destroy(new Error(`${method} ${requestPath} timed out`)));
+    req.on('error', reject);
+    req.end();
   });
 }
 
@@ -588,7 +588,7 @@ describe('server: gateway shutdown', () => {
       const closing = app.close();
       const outcome = await Promise.race([
         Promise.all([closing, socketClosed]).then(() => 'closed'),
-        new Promise((resolve) => setTimeout(() => resolve('timed out'), 10000)),
+        new Promise((resolve) => setTimeout(() => resolve('timed out'), 30000)),
       ]);
       assert.equal(outcome, 'closed', 'close() completes and the pending upgrade socket is dropped');
       assert.ok(!received.toString('latin1').includes('101'), 'the upgrade was never accepted');

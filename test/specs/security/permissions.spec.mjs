@@ -20,6 +20,37 @@ import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { covers } from '../../support/traceability.mjs';
 import { decide, promptVisible, waitForPrompt } from '../../support/permission-dialog.mjs';
+
+/*
+ * decide() with the prompt's state attached to any failure: whether the
+ * backdrop is still up, whether the grant buttons still read
+ * aria-disabled, and whether the interface document is visible at all
+ * separates a withdrawn prompt, a guard that never lifted, and a page
+ * whose timers are not running - three failures that otherwise look
+ * identical from the timeout alone. Bringing the page to the front
+ * first keeps a backgrounded window from throttling the interface's
+ * timers while the prompt is answered.
+ */
+async function decideChecked(page, choice) {
+  await page.bringToFront().catch(() => {});
+  try {
+    await decide(page, choice);
+  } catch (err) {
+    const state = await Promise.race([
+      page.ui.evaluate(() => ({
+        backdropHidden: document.getElementById('permission-backdrop')?.hidden,
+        allowAriaDisabled: document.getElementById('permission-allow')?.getAttribute('aria-disabled'),
+        alwaysAriaDisabled: document.getElementById('permission-always')?.getAttribute('aria-disabled'),
+        title: document.getElementById('permission-title')?.textContent,
+        visibility: document.visibilityState,
+        hasFocus: document.hasFocus(),
+      })).catch((e) => ({ evaluateError: String(e) })),
+      new Promise((resolve) => setTimeout(() => resolve({ evaluateError: 'timed out' }), 5000)),
+    ]);
+    err.message += `; prompt state at failure: ${JSON.stringify(state)}`;
+    throw err;
+  }
+}
 import { activeFrame, loadFixturePath, withShellTest } from '../../support/shell.mjs';
 
 const FAKE_MEDIA = ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'];
@@ -40,7 +71,7 @@ function askMedia(frame, constraintsSource) {
 }
 
 function waitPerm(frame, timeout = 15000) {
-  return frame.waitForFunction(() => window.__perm !== 'pending', null, { timeout })
+  return frame.waitForFunction(() => window.__perm !== 'pending', null, { timeout, polling: 100 })
     .then(() => frame.evaluate(() => window.__perm));
 }
 
@@ -61,7 +92,7 @@ describe('security: site permissions', () => {
         assert.ok(!title.includes('microphone'), `prompt does not name the microphone: ${title}`);
         // The page rewrites its own constraints while the prompt is up.
         await frame.evaluate(() => { window.__constraints.audio = true; });
-        await decide(page, 'allow');
+        await decideChecked(page, 'allow');
         const outcome = await waitPerm(frame);
         assert.ok(
           outcome === 'granted:video' || outcome === 'NotAllowedError',
@@ -91,7 +122,7 @@ describe('security: site permissions', () => {
         await askSink();
         const title = await waitForPrompt(page);
         assert.ok(/audio output|speaker/i.test(title), `prompt names the output device: ${title}`);
-        await decide(page, 'allow');
+        await decideChecked(page, 'allow');
         const allowedOutcome = await waitPerm(frame);
         assert.ok(
           allowedOutcome === 'NotFoundError' || allowedOutcome === 'SecurityError',
@@ -101,7 +132,7 @@ describe('security: site permissions', () => {
 
         await askSink();
         await waitForPrompt(page);
-        await decide(page, 'block');
+        await decideChecked(page, 'block');
         assert.equal(await waitPerm(frame), 'NotAllowedError', 'blocked setSinkId is refused');
         assert.equal(await frame.evaluate(() => window.__audio.sinkId), '', 'sinkId is unchanged');
 
@@ -153,7 +184,7 @@ describe('security: site permissions', () => {
           );
         });
         await waitForPrompt(page);
-        await decide(page, 'always');
+        await decideChecked(page, 'always');
         assert.equal(await waitPerm(frame), 'granted');
         assert.equal(await query('geolocation'), 'prompt', 'still prompt after Always allow');
       });
@@ -176,7 +207,7 @@ describe('security: site permissions', () => {
 
         await askMedia(frame, '{ video: true }');
         await waitForPrompt(page);
-        await decide(page, 'block');
+        await decideChecked(page, 'block');
         assert.equal(await waitPerm(frame), 'NotAllowedError');
 
         // Asking again at once: refused, and no prompt appears.
@@ -194,7 +225,7 @@ describe('security: site permissions', () => {
         });
         const title = await waitForPrompt(page);
         assert.ok(title.includes('location'), `another feature still prompts: ${title}`);
-        await decide(page, 'block');
+        await decideChecked(page, 'block');
         assert.equal(await waitPerm(frame), 'error:1');
       });
     });
@@ -224,11 +255,11 @@ describe('security: site permissions', () => {
         });
         await askMedia(frame, '{ video: true }');
         await waitForPrompt(page);
-        await page.ui.waitForFunction(() => window.__guardClicked === true, null, { timeout: 15000 });
+        await page.ui.waitForFunction(() => window.__guardClicked === true, null, { timeout: 15000, polling: 100 });
         assert.equal(await promptVisible(page), true, 'the instant click did not dismiss the prompt');
         assert.equal(await frame.evaluate(() => window.__perm), 'pending', 'the request is still unanswered');
         // A deliberate answer after the guard interval works.
-        await decide(page, 'allow');
+        await decideChecked(page, 'allow');
         assert.equal(await waitPerm(frame), 'granted:video');
       });
     });

@@ -1,3 +1,12 @@
-# Visual baselines are base64 text generated from screenshots; they are
-# not hand-written source and must not count as such in language stats.
-*.png.b64 linguist-generated
+# Base64 text generated from binary files (visual baselines, bundled
+# test fonts, vendored wasm); it is not hand-written source and must
+# not count as such in language stats.
+*.b64 linguist-generated
+
+# The vendored files are verified byte-for-byte against
+# vendor/scramjet/checksums.json (npm run verify:vendor), so checkout
+# must not rewrite their line endings: the published bundles are taken
+# exactly as recorded, and the hand-patched Wisp sources are always
+# checked out with LF endings.
+public/scramjet/** -text
+src/server/wisp/** text eol=lf

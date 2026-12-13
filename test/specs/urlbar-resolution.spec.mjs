@@ -62,9 +62,9 @@ describe('address bar resolution', () => {
         const frame1 = await activeFrame(page);
         await frame1.evaluate(() => { window.__marker = 'alive'; });
         await typeAddress(page, fixtureBase + '/p2');
-        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().loading === false, null, {
-          timeout: 15000,
-        });
+        // Wait on the marker itself: loading is already false before the
+        // reload starts, so it cannot tell the two documents apart.
+        await frame1.waitForFunction(() => window.__marker === undefined, null, { timeout: 15000 });
         const frame2 = await activeFrame(page);
         assert.equal(await frame2.evaluate(() => window.__marker), undefined);
       });

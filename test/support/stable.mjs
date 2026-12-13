@@ -34,18 +34,30 @@ export async function assertStable(read, { windowMs, pollMs = 50, expected, mess
   }
   let last = first;
   // At least one more read, at or after the end of the window, even when
-  // a single read itself takes longer than the window.
+  // a single read itself takes longer than the window. A read that throws
+  // (a frame mid-navigation, say) is not a state change: it is retried
+  // until the window ends, and only a failure to read at all by then
+  // fails the check.
+  let readError = null;
   do {
     const remaining = windowMs - (Date.now() - started);
     if (remaining > 0) await delay(Math.min(pollMs, remaining));
-    last = await read();
+    try {
+      last = await read();
+      readError = null;
+    } catch (err) {
+      readError = err;
+      await delay(pollMs);
+      continue;
+    }
     assert.deepEqual(
       last,
       expected !== undefined ? expected : first,
       `${message}: changed from ${show(expected !== undefined ? expected : first)} to ${show(last)} ` +
         `within ${windowMs}ms`
     );
-  } while (Date.now() - started < windowMs);
+  } while (Date.now() - started < windowMs || readError !== null && Date.now() - started < windowMs + 5000);
+  if (readError !== null) throw readError;
   return last;
 }
 
@@ -56,13 +68,25 @@ export async function assertStable(read, { windowMs, pollMs = 50, expected, mess
  */
 export async function pollUntil(read, predicate, { timeoutMs = 5000, pollMs = 25, message = 'condition not met' } = {}) {
   const deadline = Date.now() + timeoutMs;
-  let last = await read();
-  while (!predicate(last)) {
+  let last;
+  let readError = null;
+  for (;;) {
+    try {
+      last = await read();
+      readError = null;
+      if (predicate(last)) return last;
+    } catch (err) {
+      // A transient read failure is not the condition failing; keep
+      // polling until the deadline, then report it.
+      readError = err;
+    }
     if (Date.now() >= deadline) {
-      assert.fail(`${message}: still ${show(last)} after ${timeoutMs}ms`);
+      assert.fail(
+        readError !== null
+          ? `${message}: reading kept failing for ${timeoutMs}ms: ${readError.message}`
+          : `${message}: still ${show(last)} after ${timeoutMs}ms`
+      );
     }
     await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())));
-    last = await read();
   }
-  return last;
 }

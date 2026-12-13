@@ -111,7 +111,7 @@ describe('security: what is exposed', () => {
         // The click must open the second tab; if it never appears that is
         // the failure to report, not something to swallow before reading
         // the handle.
-        await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2, null, { timeout: 15000 });
+        await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2, null, { timeout: 15000, polling: 100 });
         const report = await frame.evaluate(() => {
           const w = window.__w;
           // A DOM node, a window or a document found anywhere reachable from the handle.
@@ -163,7 +163,10 @@ describe('security: pop-up gate', () => {
         });
         // Condition wait for the timer's attempt to have run, however
         // long the activation expiry actually takes.
-        await frame.waitForFunction(() => window.__gate, null, { timeout: 15000 });
+        // The page timer itself is subject to timer throttling on a
+        // page that is not being rendered, so the wait allows well
+        // past the nominal delay.
+        await frame.waitForFunction(() => window.__gate, null, { timeout: 30000, polling: 100 });
         const gate = await frame.evaluate(() => window.__gate);
         assert.ok(gate, 'the attempt ran');
         assert.equal(gate.shellActive, false, 'precondition: the shell has no user activation at that moment');
@@ -205,7 +208,7 @@ describe('security: messages from internal pages (SEC-T11)', () => {
         await go(page, 'yoroxy://nope', 'Error');
         const errorFrame = await activeFrame(page);
         await errorFrame.click('#new-tab');
-        await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2);
+        await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2, null, { timeout: 15000, polling: 100 });
         assert.equal(await activeTitle(page), 'New Tab');
       });
     });
@@ -216,7 +219,7 @@ describe('security: messages from internal pages (SEC-T11)', () => {
     await withProdShell(async (page) => {
       await withFailureArtifacts('SEC-T11b', page, async () => {
         await page.click('#new-tab-btn'); // a second tab: the probe runs in it, the first (New Tab) is a bystander
-        await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2);
+        await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2, null, { timeout: 15000, polling: 100 });
         await go(page, fixtureBase + '/msg-probe', 'Msg Probe Done');
         // A delivered message would act within this window; poll the tab
         // titles unchanged throughout it.

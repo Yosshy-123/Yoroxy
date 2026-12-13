@@ -15,30 +15,47 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# No step is retried: a failure that a retry would hide is exactly the
+# flake that has to stay visible until its cause is fixed.
+
 jobs:
   lint-unit:
-    name: Lint and unit tests
+    name: Lint and unit tests (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      # engines allows every Node from 22 up, so the unit tests run on
+      # the oldest supported line and the newest LTS line. The browser
+      # jobs below run on 22; the server code they exercise is the same
+      # code this job covers on both lines.
+      fail-fast: false
+      matrix:
+        node: [22, 26]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
       - run: npm run lint
       - run: npm run verify:vendor
       - run: npm run test:unit
       # Report only: a coverage failure must not fail the job, and there
-      # are no thresholds to meet.
+      # are no thresholds to meet. It runs on one matrix line; the
+      # report would be the same on the other.
       - name: Server coverage (report only)
+        if: matrix.node == 22
         continue-on-error: true
         run: node test/run-coverage.mjs
+      # Uploaded whenever the report exists, pass or fail: it is a
+      # report to read, not failure evidence, and the coverage step
+      # above cannot fail the job, so a failure-only upload would
+      # never carry it.
       - uses: actions/upload-artifact@v7
-        if: failure()
+        if: ${{ !cancelled() && hashFiles('test/reports/lcov.info') != '' }}
         with:
           name: coverage-lcov
           path: test/reports/lcov.info
@@ -67,6 +84,15 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-chromium-${{ hashFiles('package-lock.json') }}
+          # A lockfile change that leaves the Playwright version alone
+          # restores the previous browsers; the install step below then
+          # finds them already present and only the system libraries
+          # are actually installed. A
+          # Playwright bump downloads the new browsers into the restored
+          # directory, and the exact-key cache saved at the end of the
+          # job carries them from then on.
+          restore-keys: |
+            playwright-${{ runner.os }}-chromium-
       - name: Install Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps chromium
@@ -80,12 +106,29 @@ jobs:
       # conservative because a development machine is shared with
       # everything else on it. A CI runner is dedicated to this job, so
       # 4 browser workers use it without contending with other work.
+      # npm test runs verify:vendor first (the pretest script), so the
+      # vendored checksums are checked in this job as well as in the
+      # lint job, where the step is explicit.
       - name: All tests
         env:
           YOROXY_TEST_JOBS: '4'
         run: npm test
-      - uses: actions/upload-artifact@v7
+      # The failed tests at the top of the run page, so the cause does
+      # not have to be dug out of the full test log. summary.json is
+      # written by test/run-all.mjs; when the run died before writing
+      # it (a timeout, a crash), there is nothing to summarise and the
+      # log and artifacts are the evidence.
+      - name: Failure summary
         if: failure()
+        run: |
+          if [ -f test/reports/summary.json ]; then
+            lines=$(jq -r '.failures[] | "- \(.file) \(.name): \(.error | gsub("[\n\r]+"; " "))"' test/reports/summary.json)
+            if [ -n "$lines" ]; then
+              { echo '## Failed tests'; echo; echo "$lines"; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() || cancelled() }}
         with:
           name: e2e-reports
           path: |
@@ -116,6 +159,15 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-firefox-${{ hashFiles('package-lock.json') }}
+          # A lockfile change that leaves the Playwright version alone
+          # restores the previous browsers; the install step below then
+          # finds them already present and only the system libraries
+          # are actually installed. A
+          # Playwright bump downloads the new browsers into the restored
+          # directory, and the exact-key cache saved at the end of the
+          # job carries them from then on.
+          restore-keys: |
+            playwright-${{ runner.os }}-firefox-
       - name: Install Firefox
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps firefox
@@ -146,8 +198,22 @@ jobs:
           urlbar-resolution
           security/csp
           security/permissions
-      - uses: actions/upload-artifact@v7
+      # The failed tests at the top of the run page, so the cause does
+      # not have to be dug out of the full test log. summary.json is
+      # written by test/run-all.mjs; when the run died before writing
+      # it (a timeout, a crash), there is nothing to summarise and the
+      # log and artifacts are the evidence.
+      - name: Failure summary
         if: failure()
+        run: |
+          if [ -f test/reports/summary.json ]; then
+            lines=$(jq -r '.failures[] | "- \(.file) \(.name): \(.error | gsub("[\n\r]+"; " "))"' test/reports/summary.json)
+            if [ -n "$lines" ]; then
+              { echo '## Failed tests'; echo; echo "$lines"; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() || cancelled() }}
         with:
           name: firefox-reports
           path: |

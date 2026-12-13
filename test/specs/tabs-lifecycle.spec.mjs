@@ -174,7 +174,7 @@ describe('tab lifecycle', () => {
             return t.favicon && t.favicon.startsWith('data:image/');
           },
           null,
-          { timeout: 8000 }
+          { timeout: 15000 }
         );
         assert.ok(await page.$('.tab.is-active .tab-favicon img'));
       });

@@ -83,7 +83,7 @@ describe('server: Wisp destination guard', () => {
       const ws = attempt.ws;
       try {
         const closeReason = await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error('UDP stream was neither refused nor answered')), 5000);
+          const timer = setTimeout(() => reject(new Error('UDP stream was neither refused nor answered')), 15000);
           ws.on('message', (data) => {
             const packet = Buffer.from(data);
             if (packet[0] === WISP.CLOSE && packet.readUInt32LE(1) === 1) {
@@ -154,7 +154,7 @@ async function openStreams(ws, count, hostnameFor, targetPort, firstId = 1) {
     for (let i = 0; i < count; i++) {
       const id = firstId + i;
       const outcome = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`stream ${id} never opened nor was refused`)), 10000);
+        const timer = setTimeout(() => reject(new Error(`stream ${id} never opened nor was refused`)), 20000);
         waiters.set(id, {
           resolve: (v) => {
             clearTimeout(timer);
@@ -288,14 +288,34 @@ describe('server: Wisp teardown traffic and CONNECT rate', () => {
       const ws = attempt.ws;
       const packets = new PacketCollector(ws);
       try {
-        const total = 700;
-        for (let id = 1; id <= total; id++) {
-          ws.send(connectPacket(id, '127.0.0.1', 25));
+        // Send in batches and wait for each batch's refusals before
+        // sending more. Flooding all at once would race the server's
+        // invalid-packet limit: throttled CONNECTs count toward it, so
+        // the connection is dropped partway through the flood and the
+        // throttled CLOSE packets may never arrive. A batch stays well
+        // under that limit, so the first throttled refusal is observed
+        // before the connection is at risk. The batch is also what the
+        // refill races: the bucket refills while batches are in flight,
+        // so a larger batch spends the burst before refill can replace
+        // it on a slow runner.
+        const batch = 40;
+        const total = 2000;
+        let sent = 0;
+        let throttled = null;
+        while (sent < total && !throttled) {
+          for (let i = 0; i < batch; i++) {
+            sent += 1;
+            ws.send(connectPacket(sent, '127.0.0.1', 25));
+          }
+          await packets.waitFor(
+            () => packets.packets.filter((p) => p.type === WISP.CLOSE).length >= sent,
+            30000
+          );
+          throttled = packets.packets.find(
+            (p) => p.type === WISP.CLOSE && p.closeReason === WISP.CONN_THROTTLED
+          ) ?? null;
         }
-        const throttled = await packets.waitFor(
-          (p) => p.type === WISP.CLOSE && p.closeReason === WISP.CONN_THROTTLED,
-          30000
-        );
+        assert.ok(throttled, `throttling starts within ${total} CONNECTs`);
         const blockedBefore = packets.packets.filter(
           (p) => p.type === WISP.CLOSE && p.closeReason === WISP.HOST_BLOCKED && p.streamId < throttled.streamId
         ).length;

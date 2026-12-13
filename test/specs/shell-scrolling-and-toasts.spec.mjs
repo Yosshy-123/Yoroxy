@@ -40,7 +40,8 @@ async function wheelOverPage(page) {
   // returned scroll position.
   await page
     .waitForFunction(() => window.Yoroxy.shell.tabs.getActive().iframe.contentWindow.scrollY > 0, null, {
-      timeout: 3000,
+      timeout: 10000,
+      polling: 100,
     })
     .catch(() => {
       /* no scroll within the window: reported by the return value below */

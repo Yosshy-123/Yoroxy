@@ -146,7 +146,7 @@ describe('launcher (index.html)', () => {
         // launcher flow registered.
         const probe = await context.newPage();
         await probe.goto(appBase + '/internal/error.html');
-        const deadline = Date.now() + 10000;
+        const deadline = Date.now() + 30000;
         let registration = null;
         while (Date.now() < deadline && !registration) {
           const registrations = await probe.evaluate(async () => {

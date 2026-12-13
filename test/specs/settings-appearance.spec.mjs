@@ -55,7 +55,13 @@ describe('settings: appearance', () => {
         const settingsFrame = await activeFrame(page1);
         await settingsFrame.click('input[name="tab-layout"][value="vertical"]');
 
-        await page1.ui.waitForFunction(() => document.documentElement.getAttribute('data-tab-layout') === 'vertical');
+        // Timer polling: with a second shell window open, neither
+        // window is reliably the one painting.
+        await page1.ui.waitForFunction(
+          () => document.documentElement.getAttribute('data-tab-layout') === 'vertical',
+          null,
+          { timeout: 15000, polling: 100 }
+        );
         const box = await rectOf(page1, '#tabbar');
         assert.equal(Math.round(box.width), 240);
         await assertSymmetricPadding(
@@ -75,7 +81,7 @@ describe('settings: appearance', () => {
         await page2.ui.waitForFunction(
           () => document.documentElement.getAttribute('data-tab-layout') === 'vertical',
           null,
-          { timeout: 5000 }
+          { timeout: 15000, polling: 100 }
         );
       });
     });

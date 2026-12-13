@@ -18,6 +18,7 @@ import { ensureServers } from '../../support/ensure-servers.mjs';
 import { launchBrowser } from '../../support/browser.mjs';
 import { covers } from '../../support/traceability.mjs';
 import { appPages } from '../../support/pages.mjs';
+import { pollUntil } from '../../support/stable.mjs';
 
 describe('security: script integrity', () => {
   it('SEC-T5: integrity attributes and CSP hashes match the served scripts', async () => {
@@ -78,7 +79,18 @@ describe('security: script integrity', () => {
         await route.fulfill({ response, body: (await response.text()) + '\n' + 'window.__tampered = 1;' });
       });
       await page.goto(appBase + '/container.html');
-      await page.waitForTimeout(1500);
+      // The integrity refusal is reported on the console; wait for that
+      // report rather than sampling after a fixed interval. If the
+      // tampered script runs instead, no report comes and this wait is
+      // what fails.
+      await pollUntil(
+        () => messages.some((m) => /integrity/i.test(m)),
+        (seen) => seen,
+        { timeoutMs: 15000, message: 'the browser should report the integrity failure' }
+      ).catch((err) => {
+        err.message += `; console: ${messages.join(' | ')}`;
+        throw err;
+      });
 
       assert.equal(await page.evaluate(() => window.__tampered), undefined, 'the modified script must not run');
       assert.equal(await page.locator('#tablist .tab').count(), 0, 'the shell must not boot with a refused script');

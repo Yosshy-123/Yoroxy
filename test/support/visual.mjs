@@ -93,15 +93,20 @@ export async function pinFonts(page) {
     const required = isShellFrame(page, frame);
     try {
       await frame.addStyleTag({ content: cachedFontCss });
-      const loaded = await frame.evaluate(async () => {
-        const faces = await Promise.all([
-          document.fonts.load('16px YoroxyTestSans'),
-          document.fonts.load('bold 16px YoroxyTestSans'),
-          document.fonts.load('16px YoroxyTestMono'),
-        ]);
-        await document.fonts.ready;
-        return faces.map((matches) => matches.length);
-      });
+      const loaded = await Promise.race([
+        frame.evaluate(async () => {
+          const faces = await Promise.all([
+            document.fonts.load('16px YoroxyTestSans'),
+            document.fonts.load('bold 16px YoroxyTestSans'),
+            document.fonts.load('16px YoroxyTestMono'),
+          ]);
+          await document.fonts.ready;
+          return faces.map((matches) => matches.length);
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('pinned fonts did not load within 15s')), 15000)
+        ),
+      ]);
       if (loaded.some((count) => count === 0)) {
         throw new Error('a pinned test font did not load');
       }

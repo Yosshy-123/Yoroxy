@@ -37,6 +37,33 @@ const CHUNK = Buffer.alloc(64 * 1024, 0x61);
 const VOLUNTARY = 0x02; // Wisp CLOSE reason: the destination ended the stream
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/*
+ * Waits until `queued()` has been flat for a full window and stays flat
+ * (within one chunk) for a second one, and returns the plateau. One
+ * flat window alone is not a stall: on a starved runner the upstream
+ * may simply not have been scheduled yet, and it would resume filling
+ * during the next window. That case re-enters the wait instead of
+ * failing; only a count that never settles hits the deadline.
+ */
+async function waitForPlateau(queued, deadlineMs, label) {
+  const deadline = Date.now() + deadlineMs;
+  for (;;) {
+    let plateau = queued();
+    let stableSince = Date.now();
+    while (Date.now() - stableSince < 600) {
+      assert.ok(Date.now() < deadline, `${label} (queued ${mib(queued())})`);
+      await sleep(100);
+      const now = queued();
+      if (now !== plateau) {
+        plateau = now;
+        stableSince = Date.now();
+      }
+    }
+    await sleep(600);
+    if (queued() - plateau <= CHUNK.length) return plateau;
+  }
+}
 const mib = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
 
 /*
@@ -106,20 +133,12 @@ describe('server: Wisp backpressure', () => {
 
       // Wait for the upstream's queued count to stop growing: the
       // relay's buffers and the kernel windows are full and the
-      // upstream is parked on drain. A count that is merely slow
-      // would keep creeping; require 600 ms of no growth at all.
-      const deadline = Date.now() + 15000;
-      let plateau = upstream.queued();
-      let stableSince = Date.now();
-      while (Date.now() - stableSince < 600) {
-        assert.ok(Date.now() < deadline, `upstream never stalled (queued ${mib(upstream.queued())} of ${mib(TOTAL)})`);
-        await sleep(100);
-        const now = upstream.queued();
-        if (now !== plateau) {
-          plateau = now;
-          stableSince = Date.now();
-        }
-      }
+      // upstream is parked on drain.
+      const plateau = await waitForPlateau(
+        () => upstream.queued(),
+        30000,
+        `upstream never stalled (of ${mib(TOTAL)} offered)`
+      );
       assert.ok(plateau > 0, 'the upstream did start sending');
       assert.ok(
         plateau < TOTAL / 2,
@@ -127,10 +146,8 @@ describe('server: Wisp backpressure', () => {
       );
       assert.equal(received, 0, 'the paused client consumed nothing while the upstream stalled');
 
-      // Still flat after another interval (one chunk of slack for a
-      // late window update): the buffered amount is bounded, it does
-      // not grow for as long as the client stays paused.
-      await sleep(600);
+      // The plateau held for a second flat window (waitForPlateau):
+      // the buffered amount is bounded while the client stays paused.
       assert.ok(
         upstream.queued() - plateau <= CHUNK.length,
         `queued grew from ${mib(plateau)} to ${mib(upstream.queued())} while the client stayed paused`
@@ -145,7 +162,7 @@ describe('server: Wisp backpressure', () => {
         await sleep(100);
       }
       assert.equal(received, TOTAL, 'every offered byte was delivered after the pause');
-      const closeDeadline = Date.now() + 5000;
+      const closeDeadline = Date.now() + 15000;
       while (closeReason === null && Date.now() < closeDeadline) await sleep(50);
       assert.equal(closeReason, VOLUNTARY, 'the stream closed because the upstream ended, not by throttling');
     } finally {
@@ -209,17 +226,11 @@ describe('server: Wisp backpressure', () => {
 
       // The upstreams stall far below the offered total: the shared byte
       // budget bounds what the connection holds across all streams.
-      const deadline = Date.now() + 20000;
-      let plateau = queued;
-      let stableSince = Date.now();
-      while (Date.now() - stableSince < 600) {
-        assert.ok(Date.now() < deadline, `upstreams never stalled (queued ${mib(queued)} of ${mib(offered)})`);
-        await sleep(100);
-        if (queued !== plateau) {
-          plateau = queued;
-          stableSince = Date.now();
-        }
-      }
+      const plateau = await waitForPlateau(
+        () => queued,
+        30000,
+        `upstreams never stalled (of ${mib(offered)} offered)`
+      );
       assert.ok(plateau > 0, 'the upstreams did start sending');
       assert.ok(
         plateau < offered / 2,
@@ -242,7 +253,7 @@ describe('server: Wisp backpressure', () => {
       for (let id = 1; id <= STREAMS; id++) {
         assert.equal(received.get(id), PER_STREAM, `stream ${id} delivered in full`);
       }
-      const closeDeadline = Date.now() + 5000;
+      const closeDeadline = Date.now() + 15000;
       while (closeReasons.size < STREAMS && Date.now() < closeDeadline) await sleep(50);
       for (let id = 1; id <= STREAMS; id++) {
         assert.equal(closeReasons.get(id), VOLUNTARY, `stream ${id} closed because its upstream ended`);

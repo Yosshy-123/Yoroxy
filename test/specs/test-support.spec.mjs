@@ -32,7 +32,7 @@ describe('test support', () => {
     // the child a nested reporter that always exits 0.
     const env = { ...process.env, YOROXY_COVERAGE_FILE: coverage };
     delete env.NODE_TEST_CONTEXT;
-    const run = spawnSync(process.execPath, ['--test', spec], { env, encoding: 'utf8' });
+    const run = spawnSync(process.execPath, ['--test', spec], { env, encoding: 'utf8', timeout: 60000 });
     assert.notEqual(run.status, 0, 'the sample suite must fail overall');
     const lines = fs.readFileSync(coverage, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.deepEqual(lines.map((l) => l.testId), ['SAMPLE-PASS']);

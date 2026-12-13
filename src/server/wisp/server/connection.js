@@ -426,9 +426,11 @@ export class ServerConnection {
         // Refused CONNECTs count as invalid packets as well as
         // earning a throttled close: a client that keeps flooding
         // past the rate limit loses the connection, not just the
-        // streams.
-        this.note_invalid("CONNECT rate limit exceeded");
+        // streams. The close goes out first: at the invalid limit
+        // note_invalid drops the connection, and a close queued
+        // after that would never be sent.
         this.send_close_packet(packet.stream_id, close_reasons.ConnThrottled);
+        this.note_invalid("CONNECT rate limit exceeded");
         return;
       }
       const { stream_type, port, hostname } = packet.payload;
@@ -488,6 +490,13 @@ export class ServerConnection {
     for (const stream of [...this.streams.values()]) {
       await this.close_stream(stream);
     }
+    // Inbound frames still queued - pipelined behind a failed
+    // handshake, or left when routing stopped at the invalid-packet
+    // limit - are discarded, not drained: nobody routes them now,
+    // and their bytes must leave the connection's budget total and
+    // the gateway's aggregate totals with the connection, instead
+    // of counting against every later connection.
+    this.ws.data_queue.discard();
     logging.info(`(${this.conn_id}) wisp connection closed`);
     this.stream_budget?.dispose();
     this.ws.close();

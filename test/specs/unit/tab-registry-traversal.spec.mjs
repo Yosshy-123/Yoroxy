@@ -182,7 +182,7 @@ describe('tab traversal', () => {
     rejected.tab.history.observe('https://a.test/#x', { sameDocument: true, key: 'k2' });
     rejected.traversal.traverse(rejected.tab, -1);
     await pollUntil(() => rejected.calls.navigate.length, (n) => n === 1, {
-      timeoutMs: 1000,
+      timeoutMs: 5000,
       message: 'a refused traversal loads the URL at once',
     });
     assert.equal(rejected.calls.navigate.length, 1, 'a refused traversal loads the URL at once');

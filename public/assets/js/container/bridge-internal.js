@@ -64,7 +64,7 @@
     /* True when this source is within its message budget. Every message
      * from the source counts, valid or not. */
     function withinBudget(source) {
-      var now = Date.now();
+      var now = performance.now();
       var bucket = buckets.get(source);
       if (!bucket || now - bucket.start >= MESSAGE_WINDOW_MS) {
         buckets.set(source, { start: now, count: 1 });

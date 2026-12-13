@@ -112,7 +112,7 @@
     tab.awaiting = true;
     tab.wantBlank = desc.kind === 'blank';
     tab.loading = true;
-    tab.loadStarted = Date.now();
+    tab.loadStarted = performance.now();
     tab.pending = disp.url;
     tab.pendingKind = disp.kind;
     tab.pendingTitle = disp.title;

@@ -48,10 +48,11 @@ function launchOptions({ blockExternalNetwork = false, args: extraArgs = [] } = 
     if (blockExternalNetwork) {
       args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1');
     }
-    return { headless: true, args };
+    return { headless: true, args, timeout: 60000 };
   }
   const options = {
     headless: true,
+    timeout: 60000,
     /* Fake media devices, so getUserMedia can succeed in tests the way
      * Chromium's fake-device flags let it. The app's own permission
      * prompt is what the tests exercise; the browser-level prompt is

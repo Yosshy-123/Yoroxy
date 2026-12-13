@@ -35,7 +35,7 @@ describe('security: reaching the shell from a proxied page', () => {
     await withShellTest({ loadPath: '/reach-probe' }, async (page) => {
       await withFailureArtifacts('SEC-T1', page, async () => {
         const frame = await activeFrame(page);
-        await frame.waitForFunction(() => document.title === 'Reach Probe Done');
+        await frame.waitForFunction(() => document.title === 'Reach Probe Done', null, { timeout: 15000, polling: 100 });
         const seen = JSON.parse(await frame.textContent('#result'));
         assert.deepEqual(seen.container, EXPECTED, 'which techniques obtain the container document');
         // SEC-T10: none of the 13 reaches the interface document, the residual one included
@@ -54,7 +54,7 @@ describe('security: reaching the shell from a proxied page', () => {
     await withShellTest({ loadPath: '/reach-probe' }, async (page) => {
       await withFailureArtifacts('SEC-T1b', page, async () => {
         const frame = await activeFrame(page);
-        await frame.waitForFunction(() => document.title === 'Reach Probe Done');
+        await frame.waitForFunction(() => document.title === 'Reach Probe Done', null, { timeout: 15000, polling: 100 });
         // 'constructor' / 'toString' / '__proto__' are inherited names that a plain-object lookup would wrongly treat as guarded.
         const same = await frame.evaluate(() => ({
           constructor: Reflect.get(window, 'constructor') === window.constructor,

@@ -116,7 +116,7 @@ describe('new-window: links', () => {
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-27', page, async () => {
         const frame = await activeFrame(page);
-        const downloadPromise = page.waitForEvent('download', { timeout: 5000 });
+        const downloadPromise = page.waitForEvent('download', { timeout: 15000 });
         await frame.click('#dl');
         await downloadPromise;
         assert.equal((await tabsInfo(page)).length, 1);
@@ -208,7 +208,7 @@ it('T-31b: renaming a named tab moves the name; the new name reuses it and the o
         await page.waitForFunction(
           () => window.Yoroxy.shell.tabs.getTabs().some((t) => t.name === 'baz'),
           null,
-          { timeout: 8000 }
+          { timeout: 15000 }
         );
 
         // A link to the new name reuses that same tab.

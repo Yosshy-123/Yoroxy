@@ -46,9 +46,9 @@ function spawnEntry(script, env = {}) {
   return { child, ready, output: () => output };
 }
 
-function httpStatus(host, port, requestPath = '/container.html') {
+function httpStatus(host, port, requestPath = '/container.html', timeoutMs = 3000) {
   return new Promise((resolve) => {
-    const req = http.get({ host, port, path: requestPath, timeout: 3000 }, (res) => {
+    const req = http.get({ host, port, path: requestPath, timeout: timeoutMs }, (res) => {
       res.resume();
       resolve(res.statusCode);
     });
@@ -68,7 +68,7 @@ describe('server: start:local', () => {
     const { child, ready } = spawnEntry('scripts/start-local.mjs');
     try {
       const port = await ready;
-      assert.equal(await httpStatus('127.0.0.1', port), 200, 'reachable on loopback');
+      assert.equal(await httpStatus('127.0.0.1', port, '/container.html', 10000), 200, 'reachable on loopback');
 
       // Not reachable on a non-loopback interface of this machine.
       const external = Object.values(os.networkInterfaces())
@@ -90,13 +90,13 @@ describe('server: start:local', () => {
       child.kill('SIGTERM');
       const { code, signal } = await Promise.race([
         exited,
-        new Promise((resolve) => setTimeout(() => resolve({ code: 'timeout', signal: null }), 10000)),
+        new Promise((resolve) => setTimeout(() => resolve({ code: 'timeout', signal: null }), 15000)),
       ]);
       assert.notEqual(code, 'timeout', 'SIGTERM stops the process');
       assert.ok(code === 0 || signal === 'SIGTERM', `clean stop (code ${code}, signal ${signal})`);
       assert.equal(await httpStatus('127.0.0.1', port), null, 'the port is closed after SIGTERM');
     } finally {
-      if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await new Promise((resolve) => target.close(resolve));
     }
   });
@@ -107,13 +107,13 @@ describe('server: start:local', () => {
     const { child, ready, output } = spawnEntry('index.js', { HOST: '127.0.0.1' });
     try {
       const port = await ready;
-      assert.equal(await httpStatus('127.0.0.1', port), 200, 'the server runs');
+      assert.equal(await httpStatus('127.0.0.1', port, '/container.html', 10000), 200, 'the server runs');
 
       const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
       child.kill('SIGINT');
       const { code, signal } = await Promise.race([
         exited,
-        new Promise((resolve) => setTimeout(() => resolve({ code: 'timeout', signal: null }), 10000)),
+        new Promise((resolve) => setTimeout(() => resolve({ code: 'timeout', signal: null }), 15000)),
       ]);
       assert.notEqual(code, 'timeout', `SIGINT stops the process; output:\n${output()}`);
       // Exit code 0 with no signal: the lifecycle handler shut the
@@ -123,7 +123,7 @@ describe('server: start:local', () => {
       assert.equal(code, 0, 'a clean shutdown exit code');
       assert.equal(await httpStatus('127.0.0.1', port), null, 'the port is closed after SIGINT');
     } finally {
-      if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     }
   });
 
@@ -136,7 +136,7 @@ describe('server: start:local', () => {
     const { child, ready } = spawnEntry('index.js', { LOCAL: '1', HOST: '127.0.0.1' });
     try {
       const port = await ready;
-      assert.equal(await httpStatus('127.0.0.1', port), 200, 'the server runs');
+      assert.equal(await httpStatus('127.0.0.1', port, '/container.html', 10000), 200, 'the server runs');
       // A request that looks like it came through a reverse proxy must
       // still be refused a loopback target: normal mode, not local mode.
       const res = await wispFetch(port, '127.0.0.1', target.address().port, {
@@ -146,7 +146,7 @@ describe('server: start:local', () => {
       assert.equal(res.closeReason, WISP.HOST_BLOCKED, 'a local target is refused despite LOCAL=1');
       assert.doesNotMatch(res.body, /hello/);
     } finally {
-      if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await new Promise((resolve) => target.close(resolve));
     }
   });

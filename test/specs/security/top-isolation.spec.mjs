@@ -22,7 +22,7 @@ describe('security: top-frame isolation', () => {
         // Playwright-injected evaluate(), which would bypass that pipeline
         // entirely and prove nothing about real page scripts.
         const frame = await activeFrame(page);
-        await frame.waitForFunction(() => document.title === 'Top Probe Done');
+        await frame.waitForFunction(() => document.title === 'Top Probe Done', null, { timeout: 15000, polling: 100 });
         const probe = JSON.parse(await frame.textContent('#result'));
 
         assert.notEqual(probe.hasYoroxyShell, true, 'proxied script must not see the real __yoroxyShell bridge');
