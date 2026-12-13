@@ -39,7 +39,7 @@
     },
     {
       "id": "FR-TAB-16",
-      "description": "Shortcuts Alt+T/W/L/1-9"
+      "description": "Shell shortcuts (Alt-based chords and F5) in the interface, proxied pages and internal pages"
     },
     {
       "id": "FR-URL-01",
@@ -516,6 +516,10 @@
     {
       "id": "FR-SAVED-PAGES",
       "description": "Opt-in bookmarks, closed tabs, and session restore store nothing while off; tab close offers Undo"
+    },
+    {
+      "id": "FR-BROWSER-CHROME",
+      "description": "Browser chrome behaviour: main menu, tab list, strip gestures, dropped text, Back/Forward history list, reopen closed tab, bookmark star state, settings search, error-page Back"
     }
   ]
 }

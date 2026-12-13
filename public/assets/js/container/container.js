@@ -82,7 +82,28 @@
 
   /* ---- to the interface: views of tabs (what the tab bar and toolbar need) ---- */
 
-  var viewOf = Y.tabView.viewOf;
+  var baseViewOf = Y.tabView.viewOf;
+
+  /* Whether a tab's page is bookmarked, for the star. The bookmark
+   * list is read into a set when it may have changed (a toggle here,
+   * a settings change), not on every view: views are built on every
+   * tab update, and the list lives in storage. */
+  var bookmarkedUrls = Object.create(null);
+  function refreshBookmarks() {
+    bookmarkedUrls = Object.create(null);
+    Y.settings.getBookmarks().forEach(function (b) {
+      bookmarkedUrls[b.url] = true;
+    });
+  }
+  refreshBookmarks();
+
+  function viewOf(tab) {
+    var view = baseViewOf(tab);
+    var url = tab.kind === 'web' && tab.url
+      ? Y.url.stripCredentials(tab.url) : null;
+    view.bookmarked = !!(url && bookmarkedUrls[url]);
+    return view;
+  }
 
   function activeId() {
     var active = tabs.getActive();
@@ -220,6 +241,8 @@
         return true;
       }
       var result = Y.settings.toggleBookmark(url, target.title);
+      refreshBookmarks();
+      sendTabs('ui:tabs');
       if (result === 'added') toast({ message: 'Bookmarked: ' + (target.title || Y.url.hostOf(url)) });
       else if (result === 'removed') toast({ message: 'Bookmark removed.' });
       else {
@@ -370,7 +393,16 @@
     };
   }
 
-  function restoreTabs(snapshots) {
+  /* Tabs the user closed, most recent last, for reopening
+   * (Alt+Shift+T and the menus). Snapshots live in memory only -
+   * nothing is written to storage for this, whatever the saved-pages
+   * settings say - and the stack is bounded like the stored
+   * closed-tab list. One entry is one close action, so closing
+   * several tabs at once reopens them together. */
+  var closedStack = [];
+  var MAX_CLOSED_STACK = 25;
+
+  function restoreTabs(snapshots, forceActive) {
     var restored = 0;
     snapshots.forEach(function (snap) {
       var desc;
@@ -385,7 +417,7 @@
       }
       var tab = tabs.createTab({
         target: desc,
-        active: snap.wasActive,
+        active: !!forceActive || snap.wasActive,
         origin: 'user',
         index: Math.min(snap.index, tabs.getTabs().length),
         history: snap.history,
@@ -416,13 +448,57 @@
     }
     var undoable = snapshots.filter(function (snap) { return !snap.truncated; });
     if (undoable.length) {
+      closedStack.push(undoable);
+      while (closedStack.length > MAX_CLOSED_STACK) closedStack.shift();
       toast({
         message: message,
         actionLabel: 'Undo',
         timeout: 10000,
-        onAction: function () { restoreTabs(undoable); }
+        onAction: function () {
+          /* Undone tabs leave the reopen stack: they are open again,
+           * and reopening would duplicate them. */
+          var at = closedStack.indexOf(undoable);
+          if (at !== -1) closedStack.splice(at, 1);
+          restoreTabs(undoable);
+        }
       });
     }
+  }
+
+  function reopenClosed() {
+    var snapshots = closedStack.pop();
+    if (!snapshots) {
+      toast({ message: 'No closed tab to reopen.' });
+      return;
+    }
+    if (restoreTabs(snapshots, true)) {
+      var active = tabs.getActive();
+      if (active) focusContent(active);
+    }
+  }
+
+  /* The entries for the Back / Forward list: at most fifteen,
+   * nearest first, the current entry first and marked. Labels are
+   * the addresses without passwords, capped; an internal page names
+   * itself. The step is relative to the current entry, which is
+   * what 'ui:historyGo' carries back. */
+  function historyEntries(direction) {
+    var tab = tabs.getActive();
+    if (!tab) return [];
+    var snapshot = tab.history.snapshot();
+    var index = snapshot.index;
+    var out = [];
+    var step = direction === 'back' ? -1 : 1;
+    for (var i = index; i >= 0 && i < snapshot.urls.length &&
+        out.length < 15; i += step) {
+      out.push({
+        label: Y.url.stripPassword(snapshot.urls[i]).slice(0, 300),
+        delta: i - index,
+        current: i === index
+      });
+      if (step < 0 && i === 0) break;
+    }
+    return out;
   }
 
   function contextAction(id, action) {
@@ -1221,6 +1297,17 @@
     'ui:stop': function () { withActive(tabs.stop); },
     'ui:home': function () { withActive(function (t) { tabs.navigate(t, { kind: 'internal', name: 'newtab' }); }); },
     'ui:settings': openSettings,
+    'ui:settingsAt': function (m) { openSettingsAt(m.hash); },
+    'ui:reopenClosed': reopenClosed,
+    'ui:historyMenu': function (m) {
+      sendToUi({
+        type: 'ui:historyEntries', direction: m.direction,
+        entries: historyEntries(m.direction)
+      });
+    },
+    'ui:historyGo': function (m) {
+      withActive(function (t) { tabs.go(t, m.delta); });
+    },
     'ui:submit': function (m) { withActive(function (t) { submitText(m.text, t, m.newTab); }); },
     'ui:addressInput': function (m) {
       sendToUi({ type: 'ui:suggestions', items: suggestionsFor(m.text) });
@@ -1356,8 +1443,16 @@
     sendToUi({ type: 'ui:layout', layout: Y.settings.load().tabLayout });
   }
 
+  /* Settings changed (in a Settings tab, or another window): the
+   * layout, the bookmark star and the tab limit all follow. */
+  function settingsChanged() {
+    refreshBookmarks();
+    sendLayout();
+    if (uiReady) sendTabs('ui:tabs');
+  }
+
   tryStep('settings subscription', function () {
-    Y.settings.onChange(sendLayout); // storage events from other windows
+    Y.settings.onChange(settingsChanged); // storage events from other windows
   });
 
   /* ------------------------------------------------------------ tab events */
@@ -1540,7 +1635,7 @@
       tabs: tabs,
       submitText: function (text, tab) { submitText(text, tab, false); },
       newTab: newTab,
-      settingsChanged: sendLayout,
+      settingsChanged: settingsChanged,
       suggestions: suggestionsFor,
       historyList: historyListData,
       openHistory: function (tabId, delta) {
@@ -1549,6 +1644,17 @@
         tabs.activate(tab.id);
         if (delta) tabs.go(tab, delta);
         focusContent(tab);
+      },
+      /* A shortcut pressed inside an internal page, as one pressed
+       * inside a proxied page: only the active tab can be focused,
+       * so only its shortcuts run, and the interface performs them. */
+      shortcut: function (tab, action, index) {
+        if (uiSwapped || tabs.getActive() !== tab) return;
+        sendToUi({ type: 'ui:shortcut', action: action, index: index });
+      },
+      back: function (tab) {
+        if (tab.canGoBack) tabs.back(tab);
+        else toast({ message: 'There is no previous page in this tab.' });
       }
     });
   });

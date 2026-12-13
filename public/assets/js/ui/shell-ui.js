@@ -78,6 +78,7 @@
       'ui:suggestions': function (m) {
         toolbar.renderSuggestions(m.items || []);
       },
+      'ui:historyEntries': showHistoryEntries,
       'ui:shortcut': runShortcut,
       'ui:permissionRequest': requestPermission,
       'ui:permissionCancel': function (m) { if (permissionPrompt) permissionPrompt.cancel(m.id); }
@@ -235,8 +236,30 @@
     },
     onClose: function (id) { send('ui:close', { id: id }); },
     onMove: function (id, index) { send('ui:move', { id: id, index: index }); },
-    onContext: function (id, x, y) { openContextMenu(id, x, y); }
+    onContext: function (id, x, y) { openContextMenu(id, x, y); },
+    onNewTab: function () { closeDrawer(); send('ui:new'); },
+    onEmptyContext: function (x, y) { openStripMenu(x, y); },
+    onDropText: dropText
   });
+
+  /* Text or a link dropped on the tab strip or the New Tab button:
+   * on a tab it opens in that tab, elsewhere in a new one. The text
+   * goes through the same submission rules as typed text. */
+  function dropText(text, tabId) {
+    var trimmed = String(text || '').trim();
+    if (!trimmed) return;
+    if (trimmed.length > C.MAX_BRIDGE_URL) {
+      Y.ui.toast({ message: 'That address is too long to open.' });
+      return;
+    }
+    closeDrawer();
+    if (tabId) {
+      send('ui:activate', { id: tabId });
+      send('ui:submit', { text: trimmed, newTab: false });
+    } else {
+      send('ui:submit', { text: trimmed, newTab: true });
+    }
+  }
 
   var toolbar = Y.createToolbar({
     back: $('back-btn'),
@@ -244,6 +267,7 @@
     reload: $('reload-btn'),
     home: $('home-btn'),
     settings: $('settings-btn'),
+    menu: $('menu-btn'),
     tabs: $('tabs-btn'),
     tabCount: $('tab-count'),
     form: $('address-form'),
@@ -259,13 +283,17 @@
     onStop: function () { send('ui:stop'); },
     onHome: function () { send('ui:home'); },
     onSettings: function () { closeDrawer(); send('ui:settings'); },
-    onTabsToggle: function () { toggleDrawer(); },
+    onMenu: function () { openMainMenu(); },
+    onTabsToggle: function () {
+      if (drawerAvailable()) toggleDrawer();
+      else openTabList();
+    },
     onSite: function () { toggleSitePanel(); },
     onBookmark: function () {
       if (activeId) send('ui:submit', { text: 'yoroxy://bookmark?tab=' + activeId, newTab: false });
     },
-    onHistory: function () {
-      send('ui:submit', { text: 'yoroxy://settings#history', newTab: true });
+    onHistory: function (direction) {
+      send('ui:historyMenu', { direction: direction });
     },
     onAddressInput: function (text) {
       /* Suggestions come from the container (bookmarks, closed
@@ -293,7 +321,78 @@
   });
 
   $('new-tab-btn').addEventListener('click', function () { closeDrawer(); send('ui:new'); });
+  $('new-tab-btn').addEventListener('contextmenu', function (ev) {
+    ev.preventDefault();
+    openStripMenu(ev.clientX, ev.clientY);
+  });
+  $('new-tab-btn').addEventListener('dragover', function (ev) {
+    var types = ev.dataTransfer ? ev.dataTransfer.types : null;
+    if (types && (types.indexOf('text/uri-list') !== -1 ||
+        types.indexOf('text/plain') !== -1)) {
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = 'copy';
+    }
+  });
+  $('new-tab-btn').addEventListener('drop', function (ev) {
+    if (!ev.dataTransfer) return;
+    var text = ev.dataTransfer.getData('text/uri-list') ||
+      ev.dataTransfer.getData('text/plain');
+    text = String(text || '').split(/\r?\n/).filter(function (line) {
+      return line && line.charAt(0) !== '#';
+    })[0] || '';
+    if (!text.trim()) return;
+    ev.preventDefault();
+    dropText(text, null);
+  });
   $('drawer-backdrop').addEventListener('click', closeDrawer);
+
+  /* The empty strip beyond the tabs and the New Tab button (the
+   * tab list itself sizes to its tabs): the same gestures as on the
+   * list's own empty area, which tab-bar.js handles. */
+  (function () {
+    var bar = $('tabbar');
+    function onEmpty(ev) {
+      return !(ev.target.closest &&
+        (ev.target.closest('#tablist') ||
+         ev.target.closest('#new-tab-btn')));
+    }
+    bar.addEventListener('dblclick', function (ev) {
+      if (onEmpty(ev)) { closeDrawer(); send('ui:new'); }
+    });
+    bar.addEventListener('auxclick', function (ev) {
+      if (ev.button === 1 && onEmpty(ev)) {
+        ev.preventDefault();
+        closeDrawer();
+        send('ui:new');
+      }
+    });
+    bar.addEventListener('contextmenu', function (ev) {
+      if (onEmpty(ev)) {
+        ev.preventDefault();
+        openStripMenu(ev.clientX, ev.clientY);
+      }
+    });
+    bar.addEventListener('dragover', function (ev) {
+      var types = ev.dataTransfer ? ev.dataTransfer.types : null;
+      if (onEmpty(ev) && types &&
+          (types.indexOf('text/uri-list') !== -1 ||
+           types.indexOf('text/plain') !== -1)) {
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = 'copy';
+      }
+    });
+    bar.addEventListener('drop', function (ev) {
+      if (!onEmpty(ev) || !ev.dataTransfer) return;
+      var text = ev.dataTransfer.getData('text/uri-list') ||
+        ev.dataTransfer.getData('text/plain');
+      text = String(text || '').split(/\r?\n/).filter(function (line) {
+        return line && line.charAt(0) !== '#';
+      })[0] || '';
+      if (!text.trim()) return;
+      ev.preventDefault();
+      dropText(text, null);
+    });
+  })();
 
   /*
    * One set of shortcut actions for both entrances: keys pressed with
@@ -302,11 +401,32 @@
    * context menu owns the interface while it is open, so a forwarded
    * shortcut does not run then either.
    */
+  function activateRelative(delta) {
+    if (!tabsView.length) return;
+    var at = -1;
+    for (var i = 0; i < tabsView.length; i++) {
+      if (tabsView[i].id === activeId) at = i;
+    }
+    var next = tabsView[(at + delta + tabsView.length) % tabsView.length];
+    if (next) {
+      send('ui:activate', { id: next.id });
+      closeDrawer();
+    }
+  }
+
   var shortcutActions = {
     newTab: function () { closeDrawer(); send('ui:new'); },
     closeActive: function () { if (activeId) send('ui:close', { id: activeId }); },
     focusAddress: function () { closeDrawer(); toolbar.focusAddress(); },
     closeDrawer: closeDrawer,
+    stopLoading: function () {
+      /* Escape dismisses the site panel before it stops the page,
+       * as it dismisses a browser's site-information popup. */
+      var panel = $('site-panel');
+      if (panel && !panel.hidden) { hideSitePanel(); return; }
+      var tab = activeTab();
+      if (tab && tab.loading) send('ui:stop');
+    },
     activateAt: function (n) {
       var target = n === 9 ? tabsView[tabsView.length - 1] : tabsView[n - 1];
       if (target) {
@@ -315,7 +435,25 @@
       }
     },
     back: function () { closeDrawer(); send('ui:back'); },
-    forward: function () { closeDrawer(); send('ui:forward'); }
+    forward: function () { closeDrawer(); send('ui:forward'); },
+    reload: function () { send('ui:reload'); },
+    home: function () { closeDrawer(); send('ui:home'); },
+    bookmarkPage: function () {
+      if (activeId) {
+        send('ui:submit', { text: 'yoroxy://bookmark?tab=' + activeId, newTab: false });
+      }
+    },
+    openHistory: function () {
+      closeDrawer();
+      send('ui:settingsAt', { hash: '#history' });
+    },
+    openBookmarks: function () {
+      closeDrawer();
+      send('ui:settingsAt', { hash: '#bookmarks' });
+    },
+    reopenClosed: function () { closeDrawer(); send('ui:reopenClosed'); },
+    nextTab: function () { activateRelative(1); },
+    prevTab: function () { activateRelative(-1); }
   };
 
   Y.installShortcuts(shortcutActions);
@@ -329,7 +467,8 @@
      * stays attributed to the tab that asked. */
     if (prompt && !prompt.hidden &&
         m.action !== 'activateAt' && m.action !== 'newTab' &&
-        m.action !== 'closeActive') return;
+        m.action !== 'closeActive' && m.action !== 'nextTab' &&
+        m.action !== 'prevTab') return;
     if (m.action === 'activateAt') shortcutActions.activateAt(m.index);
     else if (shortcutActions[m.action]) shortcutActions[m.action]();
   }
@@ -434,8 +573,12 @@
     setDrawer(!root.hasAttribute('data-drawer-open'));
   }
 
+  /* True when a drawer was open and is now closed, so Escape can
+   * tell closing it apart from stopping the page. */
   function closeDrawer() {
-    if (root.hasAttribute('data-drawer-open')) setDrawer(false);
+    if (!root.hasAttribute('data-drawer-open')) return false;
+    setDrawer(false);
+    return true;
   }
 
   /* Leaving the narrow layout ends the drawer instead of leaving its
@@ -475,6 +618,7 @@
     toolbar.setUrl(tab.address, force);
     toolbar.setNav(tab);
     toolbar.setLoading(tab.loading);
+    toolbar.setBookmarked(tab.bookmarked);
   }
 
   function activeTab() {
@@ -523,9 +667,12 @@
     tabBar.render(tabsView, activeId);
     toolbar.setTabCount(tabsView.length);
     var active = activeTab();
-    if (activated && active) {
-      syncToolbar(active, true);
-      toolbar.restoreDraft(addressDrafts[activeId] || null);
+    if (active) {
+      /* Also on a plain list update: the bookmark star and the
+       * navigation state follow the active tab even when it did not
+       * change. The address draft is only swapped on activation. */
+      syncToolbar(active, activated);
+      if (activated) toolbar.restoreDraft(addressDrafts[activeId] || null);
     }
   }
 
@@ -534,7 +681,7 @@
       a.faviconId === b.faviconId && a.favicon === b.favicon &&
       a.loading === b.loading &&
       a.canGoBack === b.canGoBack && a.canGoForward === b.canGoForward &&
-      a.address === b.address;
+      a.address === b.address && a.bookmarked === b.bookmarked;
   }
 
   function updateTab(m) {
@@ -597,7 +744,7 @@
     }
     contextId = id;
     Y.ui.showContextMenu(x, y, [
-      { label: 'Reload', action: act('reload') },
+      { label: 'Reload', hint: 'Alt+R', action: act('reload') },
       { label: 'Duplicate', action: act('duplicate') },
       {
         label: 'Bookmark tab',
@@ -613,9 +760,8 @@
       },
       {
         label: 'History',
-        action: function () {
-          send('ui:submit', { text: 'yoroxy://settings#history', newTab: true });
-        }
+        hint: 'Alt+H',
+        action: function () { send('ui:settingsAt', { hash: '#history' }); }
       },
       {
         label: vertical ? 'Move tab up' : 'Move tab left',
@@ -627,7 +773,8 @@
         disabled: index === tabsView.length - 1,
         action: move(1)
       },
-      { label: 'Close tab', action: act('close') },
+      { separator: true },
+      { label: 'Close tab', hint: 'Alt+W', action: act('close') },
       { label: 'Close other tabs', disabled: tabsView.length < 2, action: act('closeOthers') },
       {
         label: vertical ? 'Close tabs below' : 'Close tabs to the right',
@@ -642,6 +789,136 @@
       }
     });
     tabBar.setMenuOpen(id);
+  }
+
+
+  /* ------------------------------------------------------ shell menus */
+
+  /* A menu anchored to a toolbar button: it opens below the button,
+   * aligned to the edge the button sits at, and the button reports
+   * itself expanded while the menu is open. */
+  function anchoredMenu(button, items) {
+    var r = button.getBoundingClientRect();
+    button.setAttribute('aria-expanded', 'true');
+    Y.ui.showContextMenu(r.right, r.bottom + 4, items, {
+      returnFocus: button,
+      onClose: function () { button.setAttribute('aria-expanded', 'false'); }
+    });
+  }
+
+  function openMainMenu() {
+    hideSitePanel();
+    anchoredMenu($('menu-btn'), [
+      { label: 'New tab', hint: 'Alt+T', action: shortcutActions.newTab },
+      {
+        label: 'Reopen closed tab', hint: 'Alt+Shift+T',
+        action: shortcutActions.reopenClosed
+      },
+      { separator: true },
+      { label: 'History', hint: 'Alt+H', action: shortcutActions.openHistory },
+      {
+        label: 'Bookmarks', hint: 'Alt+B',
+        action: shortcutActions.openBookmarks
+      },
+      { separator: true },
+      {
+        label: 'Bookmark this page',
+        action: shortcutActions.bookmarkPage
+      },
+      {
+        label: 'Copy address',
+        action: function () {
+          if (activeId) {
+            send('ui:submit', {
+              text: 'yoroxy://copy?tab=' + activeId, newTab: false
+            });
+          }
+        }
+      },
+      { separator: true },
+      {
+        label: 'Keyboard shortcuts',
+        action: function () {
+          closeDrawer();
+          send('ui:settingsAt', { hash: '#shortcuts' });
+        }
+      },
+      {
+        label: 'Settings',
+        action: function () { closeDrawer(); send('ui:settings'); }
+      }
+    ]);
+  }
+
+  /* Every open tab by name, the current one checked, for reaching a
+   * tab the strip has scrolled away. Typing a name jumps to it (the
+   * menu's type-ahead). */
+  function openTabList() {
+    var items = tabsView.map(function (tab) {
+      return {
+        label: tab.title && tab.title.trim() ? tab.title : 'Untitled',
+        checked: tab.id === activeId,
+        action: function () { send('ui:activate', { id: tab.id }); }
+      };
+    });
+    items.push({ separator: true });
+    items.push({
+      label: 'New tab', hint: 'Alt+T', action: shortcutActions.newTab
+    });
+    items.push({
+      label: 'Reopen closed tab', hint: 'Alt+Shift+T',
+      action: shortcutActions.reopenClosed
+    });
+    anchoredMenu($('tabs-btn'), items);
+  }
+
+  /* The empty tab strip's menu. */
+  function openStripMenu(x, y) {
+    Y.ui.showContextMenu(x, y, [
+      { label: 'New tab', hint: 'Alt+T', action: shortcutActions.newTab },
+      {
+        label: 'Reopen closed tab', hint: 'Alt+Shift+T',
+        action: shortcutActions.reopenClosed
+      },
+      { separator: true },
+      { label: 'History', hint: 'Alt+H', action: shortcutActions.openHistory },
+      {
+        label: 'Bookmarks', hint: 'Alt+B',
+        action: shortcutActions.openBookmarks
+      },
+      { separator: true },
+      {
+        label: 'Settings',
+        action: function () { closeDrawer(); send('ui:settings'); }
+      }
+    ]);
+  }
+
+  /* The Back / Forward list the container answered with: entries
+   * nearest first, the current one checked, and the full history
+   * below them. */
+  function showHistoryEntries(m) {
+    var button = $(m.direction === 'back' ? 'back-btn' : 'forward-btn');
+    var items = (m.entries || []).map(function (entry) {
+      return {
+        label: entry.label,
+        checked: !!entry.current,
+        disabled: !!entry.current,
+        action: function () { send('ui:historyGo', { delta: entry.delta }); }
+      };
+    });
+    if (!items.length) {
+      items.push({ label: 'No history in this direction', disabled: true, action: function () {} });
+    }
+    items.push({ separator: true });
+    items.push({
+      label: 'Show full history', hint: 'Alt+H',
+      action: shortcutActions.openHistory
+    });
+    var r = button.getBoundingClientRect();
+    Y.ui.showContextMenu(r.left, r.bottom + 4, items, {
+      returnFocus: button
+    });
   }
 
   /* --------------------------------------------- where we are on screen */

@@ -23,8 +23,9 @@
  *     are reported to it through the bridge's notify method;
  *   - alert / confirm / prompt name the real site in the message and
  *     are suppressed while the document is hidden;
- *   - shell shortcuts pressed inside the page (Alt+T/W/L, Alt+1..9, the
- *     mouse back / forward buttons) are forwarded to the shell;
+ *   - shell shortcuts pressed inside the page (the Alt-based chords
+ *     of ui/shortcuts.js, F5, and the mouse back / forward buttons)
+ *     are forwarded to the shell;
  *   - window.opener, when the bridge supplies an opener handle, is a
  *     facade exposing postMessage and closed and nothing else;
  *   - Reflect / Object descriptor routes to top / parent / frameElement
@@ -4511,22 +4512,23 @@
 
     /* ---- shell shortcuts ------------------------------------------------- */
     /*
-     * The shell's shortcuts, pressed with focus inside the page:
-     * Alt+T new tab, Alt+W close tab, Alt+L address bar, Alt+1..9 tab
-     * by position (9 is the last tab), and the mouse back / forward
-     * buttons. Only trusted events are forwarded, so a page cannot
-     * drive the shell by dispatching its own. A key the page claims
-     * with an accesskey is left to the page: Alt+key is the accesskey
-     * chord, and the page's own shortcut wins over the shell's.
+     * The shell's shortcuts, pressed with focus inside the page: the
+     * Alt-based chords of ui/shortcuts.js (new / close / reopen tab,
+     * address bar, tab by position and next / previous, history,
+     * reload, home, bookmarks), F5 for reload, and the mouse back /
+     * forward buttons. Only trusted events are forwarded, so a page
+     * cannot drive the shell by dispatching its own. A key the page
+     * claims with an accesskey is left to the page: Alt+key is the
+     * accesskey chord, and the page's own shortcut wins over the
+     * shell's.
      *
      * Forwarding goes through the bridge's shortcut method:
      *   shortcut({ opener, action, index }) -> boolean handled
-     * with action one of newTab / closeActive / focusAddress /
-     * activateAt / back / forward and index the digit for activateAt,
-     * null otherwise. Without it, the actions the rest of the bridge
-     * already covers are performed through it (a new tab, closing
-     * this tab where the bridge allows it, history traversal), and
-     * the rest are left to the page.
+     * with action one of the names ui/shortcuts.js uses and index the
+     * digit for activateAt, null otherwise. Without it, the actions
+     * the rest of the bridge already covers are performed through it
+     * (a new tab, closing this tab where the bridge allows it,
+     * history traversal), and the rest are left to the page.
      */
     install(function () {
       if (!shell) return;
@@ -4576,19 +4578,34 @@
       }
       o.addEventListener('keydown', function (ev) {
         if (!ev.isTrusted || ev.repeat || ev.isComposing || ev.keyCode === 229) return;
-        if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
         var action = null;
         var index = null;
         var key = null;
-        if (ev.code === 'KeyT') { action = 'newTab'; key = 't'; }
-        else if (ev.code === 'KeyW') { action = 'closeActive'; key = 'w'; }
-        else if (ev.code === 'KeyL') { action = 'focusAddress'; key = 'l'; }
-        else if (/^Digit[1-9]$/.test(ev.code || '')) {
-          action = 'activateAt';
-          index = Number(ev.code.slice(5));
-          key = String(index);
+        if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+          action = 'reload';
+        } else {
+          if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
+          if (ev.shiftKey && ev.code !== 'KeyT') return;
+          if (ev.code === 'KeyT') {
+            action = ev.shiftKey ? 'reopenClosed' : 'newTab'; key = 't';
+          } else if (ev.code === 'KeyW') { action = 'closeActive'; key = 'w'; }
+          else if (ev.code === 'KeyL') { action = 'focusAddress'; key = 'l'; }
+          else if (ev.code === 'KeyD') { action = 'focusAddress'; key = 'd'; }
+          else if (ev.code === 'KeyR') { action = 'reload'; key = 'r'; }
+          else if (ev.code === 'KeyB') { action = 'openBookmarks'; key = 'b'; }
+          else if (ev.code === 'KeyH') { action = 'openHistory'; key = 'h'; }
+          else if (ev.code === 'ArrowLeft') action = 'back';
+          else if (ev.code === 'ArrowRight') action = 'forward';
+          else if (ev.code === 'Home') action = 'home';
+          else if (ev.code === 'PageDown') action = 'nextTab';
+          else if (ev.code === 'PageUp') action = 'prevTab';
+          else if (/^Digit[1-9]$/.test(ev.code || '')) {
+            action = 'activateAt';
+            index = Number(ev.code.slice(5));
+            key = String(index);
+          }
         }
-        if (!action || hasAccesskey(key)) return;
+        if (!action || (key && hasAccesskey(key))) return;
         if (forward(action, index)) {
           ev.preventDefault();
           ev.stopPropagation();

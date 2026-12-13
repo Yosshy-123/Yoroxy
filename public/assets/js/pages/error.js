@@ -1,6 +1,6 @@
 /*
  * Error page (yoroxy://error): explains why an address could not be opened
- * and offers a new tab, plus a reload when reloading can retry something
+ * and offers going back and a new tab, plus a reload when reloading can retry something
  * (the proxy failing to start, with the address that failed). The
  * parameters come from the address bar, so they are only ever written with
  * textContent, and the ones shown are length-capped first.
@@ -75,6 +75,15 @@
     actionError.hidden = false;
   }
 
+  document.getElementById('back').addEventListener('click', function () {
+    if (Y.shellClient.back()) return;
+    if (Y.shellClient.inShell()) {
+      showActionError('Going back is not available from here.');
+      return;
+    }
+    if (global.history.length > 1) global.history.back();
+    else location.href = '/internal/newtab.html';
+  });
   document.getElementById('new-tab').addEventListener('click', function () {
     if (Y.shellClient.newTab()) return;
     if (Y.shellClient.inShell()) {

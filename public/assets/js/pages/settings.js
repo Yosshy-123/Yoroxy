@@ -902,7 +902,8 @@
   function scrollToHash() {
     var id = hashParams().name;
     var known = ['appearance', 'search', 'permissions', 'about', 'features',
-      'bookmarks', 'closed-tabs', 'session', 'history', 'site', 'share'];
+      'bookmarks', 'closed-tabs', 'session', 'history', 'site', 'share',
+      'shortcuts'];
     if (known.indexOf(id) === -1) return;
     renderSite();
     renderShare();
@@ -911,6 +912,33 @@
     target.scrollIntoView({ block: 'start' });
     /* Keyboard and assistive-technology focus follows the jump. */
     target.focus({ preventScroll: true });
+  }
+
+  /* Search settings: sections whose text does not match are hidden
+   * until the search is cleared. The site and share sections show
+   * only for their own addresses and never take part. */
+  var searchInput = $('settings-search');
+  if (searchInput) {
+    searchInput.addEventListener('input', function () {
+      var query = searchInput.value.trim().toLowerCase();
+      var sections = document.querySelectorAll(
+        '.sections > .section:not(#site):not(#share)');
+      var shown = 0;
+      sections.forEach(function (section) {
+        var match = !query ||
+          section.textContent.toLowerCase().indexOf(query) !== -1;
+        section.hidden = !match;
+        if (match) shown++;
+      });
+      $('settings-no-results').hidden = shown !== 0;
+    });
+    searchInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape' && searchInput.value) {
+        ev.preventDefault();
+        searchInput.value = '';
+        searchInput.dispatchEvent(new Event('input'));
+      }
+    });
   }
 
   Y.pages.initDiscordLink($('discord-link'));

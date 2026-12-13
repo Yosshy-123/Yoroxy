@@ -29,6 +29,12 @@
  *   yoroxy:openHistory { tabId, delta }
  *                              from Settings; bring that tab forward and
  *                              step it through its history
+ *   yoroxy:shortcut { action, index }
+ *                              from any internal page; a shell shortcut
+ *                              pressed with focus in that page, carried
+ *                              out only for the active tab
+ *   yoroxy:back                only from /internal/error.html; step the
+ *                              tab back to the page before the error
  *
  * A source window may send at most MAX_MESSAGES_PER_SECOND messages (counted
  * before validation, so malformed floods are dropped as cheaply as valid
@@ -37,7 +43,8 @@
  *
  * deps: { tabs, submitText(text, tab), newTab(), settingsChanged(),
  *         suggestions?(text) -> data, historyList?() -> data,
- *         openHistory?(tabId, delta) }
+ *         openHistory?(tabId, delta), shortcut?(tab, action, index),
+ *         back?(tab) }
  */
 (function (global) {
   'use strict';
@@ -54,7 +61,9 @@
     'yoroxy:settingsChanged': ANY_INTERNAL,
     'yoroxy:suggestions': ['newtab', 'settings'],
     'yoroxy:historyList': 'settings',
-    'yoroxy:openHistory': 'settings'
+    'yoroxy:openHistory': 'settings',
+    'yoroxy:shortcut': ANY_INTERNAL,
+    'yoroxy:back': 'error'
   };
   var REQUEST_ID = function (v) {
     return typeof v === 'string' && /^req-\d{1,9}$/.test(v)
@@ -70,7 +79,22 @@
     'yoroxy:settingsChanged': {},
     'yoroxy:suggestions': { id: REQUEST_ID, text: V.str(512) },
     'yoroxy:historyList': { id: REQUEST_ID },
-    'yoroxy:openHistory': { tabId: TAB_ID, delta: V.int(-200, 200) }
+    'yoroxy:openHistory': { tabId: TAB_ID, delta: V.int(-200, 200) },
+    'yoroxy:shortcut': Y.validators.entry(
+      {
+        action: V.oneOf(['newTab', 'closeActive', 'focusAddress',
+          'activateAt', 'back', 'forward', 'reload', 'home',
+          'openHistory', 'openBookmarks',
+          'reopenClosed', 'nextTab', 'prevTab']),
+        index: V.nullable(V.int(1, 9))
+      },
+      function (msg) {
+        return msg.action === 'activateAt'
+          ? msg.index !== null
+          : msg.index === null;
+      }
+    ),
+    'yoroxy:back': {}
   };
 
   var MAX_MESSAGES_PER_SECOND = 30;
@@ -172,6 +196,12 @@
         }
         case 'yoroxy:openHistory':
           if (deps.openHistory) deps.openHistory(msg.tabId, msg.delta);
+          break;
+        case 'yoroxy:shortcut':
+          if (deps.shortcut) deps.shortcut(tab, msg.action, msg.index);
+          break;
+        case 'yoroxy:back':
+          if (deps.back) deps.back(tab);
           break;
       }
     }

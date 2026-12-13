@@ -1,5 +1,6 @@
 /*
- * Toolbar: Back / Forward / Reload(Stop) / Home / address bar / Settings.
+ * Toolbar: Back / Forward / Reload(Stop) / Home / address bar /
+ * bookmark star / Settings / main menu.
  *
  * The address bar shows the *real* URL of the active tab (decoded from the
  * proxy path) and only overwrites what the user typed when they are not
@@ -13,12 +14,13 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
   /*
-   * els: { back, forward, reload, home, settings, tabs, form, input,
-   *        tabCount, main, site?, bookmark?, suggestions? }
+   * els: { back, forward, reload, home, settings, menu?, tabs, form,
+   *        input, tabCount, main, site?, bookmark?, suggestions? }
    * handlers: { onBack, onForward, onReload, onStop, onHome, onSettings,
-   *             onTabsToggle, onSubmit(text, { newTab }), maxLength?,
-   *             onSite?, onBookmark?, onHistory?,
-   *             onAddressInput?(text), onSuggestion?(item) }
+   *             onMenu?, onTabsToggle, onSubmit(text, { newTab }),
+   *             maxLength?, onSite?, onBookmark?,
+   *             onHistory?(direction), onAddressInput?(text),
+   *             onSuggestion?(item) }
    * onSubmit may return false to reject the text (for example when it is too
    * long); the typed text and the editing state are then kept, so it can be
    * fixed and resent. An empty submission is not sent at all: the bar goes
@@ -33,14 +35,26 @@
     var reloadIcon = els.reload.querySelector('[data-icon]');
     var loadingStatus = document.getElementById('loading-status');
 
-    els.back.addEventListener('click', function () { handlers.onBack(); });
-    els.forward.addEventListener('click', function () { handlers.onForward(); });
+    /* Set by a long press that opened the history list: the click
+     * that follows the release must not also step. */
+    var suppressStep = { back: false, forward: false };
+    els.back.addEventListener('click', function () {
+      if (suppressStep.back) { suppressStep.back = false; return; }
+      handlers.onBack();
+    });
+    els.forward.addEventListener('click', function () {
+      if (suppressStep.forward) { suppressStep.forward = false; return; }
+      handlers.onForward();
+    });
     els.reload.addEventListener('click', function () {
       if (loading) handlers.onStop();
       else handlers.onReload();
     });
     els.home.addEventListener('click', function () { handlers.onHome(); });
     els.settings.addEventListener('click', function () { handlers.onSettings(); });
+    if (els.menu && handlers.onMenu) {
+      els.menu.addEventListener('click', function () { handlers.onMenu(); });
+    }
     els.tabs.addEventListener('click', function () { handlers.onTabsToggle(); });
     if (els.site && handlers.onSite) {
       els.site.addEventListener('click', function () { handlers.onSite(); });
@@ -48,13 +62,43 @@
     if (els.bookmark && handlers.onBookmark) {
       els.bookmark.addEventListener('click', function () { handlers.onBookmark(); });
     }
-    /* Right-clicking (or long-pressing) Back / Forward opens the
-     * history list instead of stepping. */
-    [els.back, els.forward].forEach(function (btn) {
+    /* Right-clicking, long-pressing or Alt+ArrowDown on Back /
+     * Forward opens that direction's history list instead of
+     * stepping, as in a browser. A long press that opened the list
+     * must not also step when the pointer is released. */
+    [['back', els.back], ['forward', els.forward]].forEach(function (pair) {
+      var direction = pair[0];
+      var btn = pair[1];
+      var pressTimer = null;
+      function cancelPress() {
+        if (pressTimer !== null) {
+          clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+      }
       btn.addEventListener('contextmenu', function (ev) {
         if (!handlers.onHistory) return;
         ev.preventDefault();
-        handlers.onHistory();
+        cancelPress();
+        handlers.onHistory(direction);
+      });
+      btn.addEventListener('pointerdown', function (ev) {
+        if (!handlers.onHistory || ev.button !== 0) return;
+        cancelPress();
+        pressTimer = setTimeout(function () {
+          pressTimer = null;
+          suppressStep[direction] = true;
+          handlers.onHistory(direction);
+        }, 500);
+      });
+      ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (type) {
+        btn.addEventListener(type, cancelPress);
+      });
+      btn.addEventListener('keydown', function (ev) {
+        if (handlers.onHistory && ev.altKey && ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          handlers.onHistory(direction);
+        }
       });
     });
 
@@ -235,10 +279,51 @@
          * input's native "submit the form" default action: Chromium does
          * not perform that default action while Alt is held, so Alt+Enter
          * would otherwise silently do nothing. Plain Enter is handled here
-         * too, for one consistent code path. */
+         * too, for one consistent code path. Ctrl+Enter completes a
+         * single word to www.<word>.com (Shift: .net, Ctrl+Shift:
+         * .org), as in a browser's address bar; Alt still opens the
+         * result in a new tab. */
         ev.preventDefault();
+        var word = els.input.value.trim();
+        if ((ev.ctrlKey || ev.shiftKey) && /^[a-z0-9-]+$/i.test(word)) {
+          var suffix = ev.ctrlKey && ev.shiftKey ? '.org'
+            : ev.shiftKey ? '.net' : '.com';
+          els.input.value = 'www.' + word + suffix;
+          editing = true;
+        }
         submit(ev.altKey);
       }
+    });
+
+    /* Dropping text or a link on the address bar opens it, as in a
+     * browser, instead of merely inserting the text. Only the first
+     * line is an address; the rest of a multi-line drop is not. */
+    var internalDrag = false;
+    els.input.addEventListener('dragstart', function () { internalDrag = true; });
+    els.input.addEventListener('dragend', function () { internalDrag = false; });
+    els.input.addEventListener('dragover', function (ev) {
+      if (internalDrag) return;
+      var types = ev.dataTransfer ? ev.dataTransfer.types : [];
+      if (types && (types.indexOf('text/uri-list') !== -1 ||
+          types.indexOf('text/plain') !== -1)) {
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = 'copy';
+      }
+    });
+    els.input.addEventListener('drop', function (ev) {
+      /* Dragging the address bar's own selection within it moves
+       * text; only a drop from elsewhere opens. */
+      if (internalDrag || !ev.dataTransfer) return;
+      var text = ev.dataTransfer.getData('text/uri-list') ||
+        ev.dataTransfer.getData('text/plain');
+      text = String(text || '').split(/\r?\n/).filter(function (line) {
+        return line && line.charAt(0) !== '#';
+      })[0] || '';
+      if (!text.trim()) return;
+      ev.preventDefault();
+      els.input.value = text.trim();
+      editing = true;
+      submit(false);
     });
 
     els.input.addEventListener('blur', function () {
@@ -353,6 +438,18 @@
       }
     }
 
+    /* The star is filled while the active page is bookmarked, and
+     * says so; pressing it then removes the bookmark. */
+    function setBookmarked(value) {
+      if (!els.bookmark) return;
+      value = !!value;
+      els.bookmark.classList.toggle('is-bookmarked', value);
+      els.bookmark.setAttribute('aria-pressed', value ? 'true' : 'false');
+      var label = value ? 'Edit bookmark' : 'Bookmark this page';
+      els.bookmark.title = label + ' (Alt+B lists bookmarks)';
+      els.bookmark.setAttribute('aria-label', label);
+    }
+
     function setTabCount(n) {
       var text = String(n);
       if (els.tabCount.textContent !== text) els.tabCount.textContent = text;
@@ -389,6 +486,7 @@
       setUrl: setUrl,
       setNav: setNav,
       setLoading: setLoading,
+      setBookmarked: setBookmarked,
       setTabCount: setTabCount,
       focusAddress: focusAddress,
       draft: draft,

@@ -14,3 +14,4 @@ security/reach-paths
 security/exposure
 security/ui-isolation
 security/top-isolation
+browser-chrome
