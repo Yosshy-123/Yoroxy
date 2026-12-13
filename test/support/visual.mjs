@@ -85,7 +85,7 @@ function isShellFrame(page, frame) {
  * including a font that injects but does not load; failure in any other
  * frame is skipped, as those frames carry no shell text.
  */
-async function pinFonts(page) {
+export async function pinFonts(page) {
   cachedFontCss ??= fontFaceCss();
   for (const frame of page.frames()) {
     const required = isShellFrame(page, frame);

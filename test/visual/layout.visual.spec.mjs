@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { covers } from '../support/traceability.mjs';
 import { assertCentered, assertSymmetricPadding } from '../support/assert-layout.mjs';
-import { assertScreenshotMatches } from '../support/visual.mjs';
+import { assertScreenshotMatches, pinFonts } from '../support/visual.mjs';
 import { activeFrame, withShellTest } from '../support/shell.mjs';
 
 /** Context options that keep screenshots identical across hosts. */
@@ -58,6 +58,10 @@ describe('visual regression', () => {
             () => window.Yoroxy.shell.tabs.getActive().internalName === 'settings' && !window.Yoroxy.shell.tabs.getActive().loading
           );
           const frame = await activeFrame(page);
+          // Pin the test fonts before scrolling: pinning swaps glyph
+          // metrics and changes the content height, so a scroll offset
+          // chosen with host fonts lands elsewhere once pinned.
+          await pinFonts(page);
           // Scroll to the very bottom: a fixed end position, unlike
           // scrollIntoView({ block: 'center' }), whose resting offset
           // depends on how much content fits and varies by host.
