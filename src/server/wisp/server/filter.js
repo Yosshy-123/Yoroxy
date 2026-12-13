@@ -1,15 +1,20 @@
 // Which destinations a stream may reach: the SSRF guard.
 //
-// Yoroxy patch: an allow-list, not a block-list. Only globally routable
-// unicast addresses are reachable by everyone, and not even those
-// when the address is one of this host's own interfaces. Loopback,
-// unspecified, private, link-local and carrier-grade NAT addresses
-// need the connection's local permission (decided per connection by
-// src/server/wisp-gateway.js, default off). Every other
-// range ipaddr.js knows - reserved, multicast, broadcast, 6to4, Teredo,
-// NAT64/SIIT embeddings (rfc6052), discard, benchmarking, documentation,
-// and anything added later - is refused for everyone, as is an address
-// that does not parse at all.
+// Yoroxy patch: an allow-list, not a block-list. Only addresses
+// ipaddr.js classifies as unicast are reachable by everyone, and not
+// even those when the address is one of this host's own interfaces.
+// Loopback, unspecified, private, link-local and carrier-grade NAT
+// addresses need the connection's local permission (decided per
+// connection by src/server/wisp-gateway.js, default off). Every
+// other range ipaddr.js knows is refused for everyone, as is an
+// address that does not parse at all: reserved, multicast,
+// broadcast, 6to4, Teredo, NAT64/SIIT embeddings (rfc6052), discard,
+// benchmarking, documentation, segment routing, the deprecated
+// ranges - and the anycast ranges (as112, amt, as112v6), which are
+// globally routable but are DNS / multicast-relay infrastructure,
+// not web destinations, so they get no exception from the
+// allow-list. Anything ipaddr.js classifies in future is refused
+// until it is judged here.
 
 import ipaddr from "ipaddr.js";
 import os from "node:os";

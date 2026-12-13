@@ -67,6 +67,13 @@ export class ServerStream {
     // when this stream's own queue is full.
     this.socket.budget_pause_active = () => conn.budget_pause_active();
     this.socket.on_queue_bytes = (delta) => conn.adjust_queued_bytes(delta);
+    // Simultaneous connection attempts beyond the first spend
+    // connecting-budget units (net.js); the stream's own unit,
+    // acquired at CONNECT, covers the first.
+    if (conn.stream_budget) {
+      this.socket.acquire_attempt = () => conn.stream_budget.tryAcquireConnecting();
+      this.socket.release_attempt = () => conn.stream_budget.releaseConnecting();
+    }
   }
 
   touch() {
@@ -153,7 +160,7 @@ export class ServerStream {
 }
 
 export class ServerConnection {
-  constructor(ws, { wisp_version, allowLocalTargets = false, streamBudget = null } = {}) {
+  constructor(ws, { wisp_version, allowLocalTargets = false, streamBudget = null, clientKey = null } = {}) {
     this.ws = new AsyncWebSocket(ws);
     // Whether this connection may reach this machine's own addresses
     // is decided per connection by the gateway (the person on this
@@ -176,6 +183,12 @@ export class ServerConnection {
     // Null only when a connection is built without a gateway (tests of
     // the vendored server alone); per-connection limits still apply.
     this.stream_budget = streamBudget;
+    // The gateway's identity for this client (rate limits and
+    // budgets are counted against it there); DNS lookups carry it
+    // so resolver slots are capped per client (net.js). Null when
+    // built without a gateway, which the slot pool caps as one
+    // shared bucket.
+    this.client_key = clientKey;
     this.ws.on_text_frame = () => this.note_invalid("received a text frame, the protocol is binary");
     // Every byte this connection is holding - inbound frames not yet
     // routed, per-stream queues in both directions, WebSocket sends
@@ -202,7 +215,7 @@ export class ServerConnection {
       this.budget_paused = true;
     } else if (
       this.budget_paused &&
-      this.queued_bytes_total <= options.connection_byte_budget * 0.75
+      this.queued_bytes_total <= options.connection_byte_budget * options.budget_resume_fraction
     ) {
       this.budget_paused = false;
       this.notify_budget_cleared();
@@ -352,7 +365,7 @@ export class ServerConnection {
     this.last_activity = performance.now();
     (async () => {
       try {
-        const addresses = await lookup_ip(normalized);
+        const addresses = await lookup_ip(normalized, this.client_key);
         if (this.streams.get(stream_id) !== stream) return; // closed during lookup
         const allowed = filter.allowed_addresses(this, addresses);
         if (allowed.length === 0) {

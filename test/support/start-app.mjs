@@ -12,15 +12,18 @@
  *     the limiter on a server of its own).
  *   - test hooks on: window.Yoroxy stays reachable from the tests.
  *
- * PORT is the only environment variable used.
+ * PORT is the only environment variable read: HOST and TRUSTED_PROXY in
+ * the environment do not reach readConfig, and the server listens on
+ * 127.0.0.1 only, so a test run never exposes the app (with its test-only
+ * switches) on a network interface.
  */
 import { readConfig } from '../../src/server/config.js';
 import { createServer } from '../../src/server/create-server.js';
 import { installLifecycle } from '../../src/server/lifecycle.js';
 
-const { port } = readConfig(process.env);
+const { port, host } = readConfig({ PORT: process.env.PORT, HOST: '127.0.0.1' });
 const app = createServer({ testOnly: { allowLocalTargets: true, disableRateLimit: true, exposeTestHooks: true } });
 installLifecycle(app);
-app.server.listen(port, () => {
+app.server.listen(port, host, () => {
   console.log(`Server Listening on ${app.server.address().port}`);
 });

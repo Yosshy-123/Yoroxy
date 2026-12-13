@@ -113,6 +113,16 @@ describe('server: wasm delivery', () => {
       () => createServer({ publicDir: dir, testOnly: { disableRateLimit: true } }),
       /scramjet\/scramjet\.wasm is not a WebAssembly module/
     );
+    // The magic bytes alone do not pass: a truncated module with a
+    // valid header fails validation at start-up too.
+    fs.writeFileSync(
+      path.join(dir, 'scramjet/scramjet.wasm'),
+      Buffer.concat([Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), Buffer.from('truncated')])
+    );
+    assert.throws(
+      () => createServer({ publicDir: dir, testOnly: { disableRateLimit: true } }),
+      /scramjet\/scramjet\.wasm is not a WebAssembly module/
+    );
     fs.rmSync(path.join(dir, 'scramjet/scramjet.wasm'));
     const app = createServer({ publicDir: dir, testOnly: { disableRateLimit: true } });
     await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));

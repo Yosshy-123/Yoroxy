@@ -161,6 +161,7 @@ describe('controller prewarm', () => {
     let wasmRequests = 0;
     await withShellTest(
       {
+        allowPageErrors: ['Aborted(RuntimeError: Aborted(both async and sync fetching of the wasm failed))'],
         beforeShell: async (context) => {
           await context.route('**/scramjet/libcurl.wasm*', async (route) => {
             wasmRequests++;

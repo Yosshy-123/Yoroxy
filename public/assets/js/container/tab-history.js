@@ -298,6 +298,25 @@
       pendingIndex: function () { return target; },
       currentUrl: function () { return index === NONE ? null : entries[index].url; },
       pendingUrl: function () { return target === NONE ? null : entries[target].url; },
+      /* Whether `url` (in full, however long) is the entry at `at`,
+       * the committed entry, or the traversal target, judged in the
+       * stored form: a caller comparing a displayed URL - capped far
+       * below this module's cap - against currentUrl() /
+       * pendingUrl() would call two URLs that differ only past the
+       * display cap the same, and one URL past that cap different
+       * from itself. */
+      matchesAt: function (at, url) {
+        return typeof url === 'string' && at >= 0 && at < entries.length &&
+          sameStored(entries[at], storedUrl(url));
+      },
+      matchesCurrent: function (url) {
+        return typeof url === 'string' && index !== NONE &&
+          sameStored(entries[index], storedUrl(url));
+      },
+      matchesPending: function (url) {
+        return typeof url === 'string' && target !== NONE &&
+          sameStored(entries[target], storedUrl(url));
+      },
       canGoBack: function () { return effective() > 0; },
       canGoForward: function () { var e = effective(); return e !== NONE && e < entries.length - 1; },
       /* plain data, for tests and for duplicating a tab */
@@ -312,5 +331,15 @@
     };
   }
 
-  Y.tabHistory = { create: create, hash32: hash32 };
+  Y.tabHistory = {
+    create: create,
+    hash32: hash32,
+    /* The stored form of a URL as one comparable string, for a
+     * caller keeping a URL only to tell whether a later report
+     * names the same one (tab-sync-poller.js fragmentRecorded). */
+    storedKey: function (url) {
+      var stored = storedUrl(String(url));
+      return JSON.stringify([stored.url, stored.hash]);
+    }
+  };
 })(window);

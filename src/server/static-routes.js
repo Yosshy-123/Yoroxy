@@ -4,8 +4,8 @@
  * to a preloaded body, matched case-sensitively: /CONTAINER.HTML and
  * /container.html/ are not the page, they are 404s. One canonical URL
  * per resource keeps caches and the CSP story unambiguous. Only GET and
- * HEAD are served; another method on a known resource is a 405, on an
- * unknown path a 404. Wisp (/wisp/) is a WebSocket
+ * HEAD are served; another method on a known resource (or OPTIONS *)
+ * is a 405, on an unknown path a 404. Wisp (/wisp/) is a WebSocket
  * upgrade handled in create-server.js, and there are no CORS headers on
  * purpose - every page that loads these assets is on this same origin.
  *
@@ -50,10 +50,12 @@
  * selects a different body.
  *
  * The large vendored bodies a first web navigation needs (both wasm
- * modules, scramjet.js, libcurl.js) have their brotli variant built
- * once the server is listening and idle (prewarmLargeVariants), so
- * that first navigation does not pay the compression; start-up itself
- * still compresses nothing.
+ * modules, scramjet.js, libcurl.js) have both compressed variants
+ * built once the server is listening and idle
+ * (prewarmLargeVariants): brotli is offered only in secure contexts,
+ * so a plain-HTTP first navigation asks for gzip instead, and
+ * neither should pay the compression. Start-up itself still
+ * compresses nothing.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -62,7 +64,7 @@ import zlib from 'node:zlib';
 import { notFound, sendJsonError } from './error-handlers.js';
 import { applyAssetHeaders, applyPageHeaders } from './security-headers.js';
 import { SERVED_DIRS, VERSION_HASH_LENGTH } from './static-dirs.js';
-import { hasDuplicateHost, isSecureRequest, requestOrigin } from './request-guard.js';
+import { hasDuplicateHost, isMissingHost, isSecureRequest, requestOrigin } from './request-guard.js';
 // Below this, compression costs more in headers and CPU than it saves.
 const COMPRESS_MIN_BYTES = 1024;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
@@ -218,10 +220,15 @@ function pickEncoding(header, available) {
 
 async function sendEntry(req, res, entry, version, secure, varyHeaders) {
   const acceptEncoding = req.headers['accept-encoding'];
-  let encoding = pickEncoding(acceptEncoding, {
+  // Which compressed variants may still be selected. A variant
+  // found not to beat identity is struck from this set and the
+  // choice is made again, so the other coding the client offered
+  // is tried before identity (or a 406) settles it.
+  const available = {
     br: entry.compressible && entry.variants.br !== null,
     gzip: entry.compressible && entry.variants.gzip !== null,
-  });
+  };
+  let encoding = pickEncoding(acceptEncoding, available);
   if (encoding === null) {
     sendJsonError(req, res, 406, 'not acceptable');
     return;
@@ -231,11 +238,21 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
   // a 406 carries the error body's headers and nothing of the page's
   // (no CSP, no Permissions-Policy). sendJsonError also strips
   // anything already set, but not setting them is the clearer rule.
-  const applyHeaders = (forEncoding) => {
+  //
+  // A 304 carries only the header fields RFC 9110 15.4.5 names for
+  // it that this server sends (Cache-Control, ETag, Vary; Date is
+  // Node's) plus the security headers: representation metadata
+  // (Content-Type, Content-Encoding, Service-Worker-Allowed)
+  // describes a body the 304 does not carry, and a cache updating
+  // its stored response from the 304 keeps the stored values.
+  const applyHeaders = (forEncoding, { notModified = false } = {}) => {
     if (entry.page) applyPageHeaders(res, { container: entry.container, secure });
     else applyAssetHeaders(res, { stylesheet: entry.stylesheet });
-    for (const [name, value] of entry.headers) res.setHeader(name, value);
-    res.setHeader('Content-Type', entry.contentType);
+    for (const [name, value] of entry.headers) {
+      if (notModified && name !== 'Content-Security-Policy' && name !== 'X-Frame-Options') continue;
+      res.setHeader(name, value);
+    }
+    if (!notModified) res.setHeader('Content-Type', entry.contentType);
     const immutable = entry.versionable && version !== null &&
       version === hashOfEntry(entry).slice(0, VERSION_HASH_LENGTH);
     // A page spells the requested origin into its body and CSP, so a
@@ -248,7 +265,7 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
     if (entry.compressible) vary.push('Accept-Encoding');
     if (entry.page) vary.push(...varyHeaders);
     if (vary.length) res.setHeader('Vary', vary.join(', '));
-    if (forEncoding !== 'identity') res.setHeader('Content-Encoding', forEncoding);
+    if (!notModified && forEncoding !== 'identity') res.setHeader('Content-Encoding', forEncoding);
   };
 
   // Revalidation is answered before any compression variant is built:
@@ -261,7 +278,7 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
     const etag = etagFor(entry, encoding);
     const tags = ifNoneMatch.split(',').map((t) => t.trim().replace(/^W\//, ''));
     if (tags.includes('*') || tags.includes(etag)) {
-      applyHeaders(encoding);
+      applyHeaders(encoding, { notModified: true });
       res.statusCode = 304;
       res.end();
       return;
@@ -269,20 +286,22 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
   }
 
   let body = entry.body;
-  if (encoding !== 'identity') {
+  while (encoding !== 'identity') {
     // The first request to select a variant waits for that one
     // compression rather than silently getting identity.
     body = await buildVariant(entry, encoding);
-    if (body === null) {
-      // The variant does not beat identity, so it does not exist:
-      // fall back to identity if the client accepts it at all.
-      encoding = pickEncoding(acceptEncoding, { br: false, gzip: false });
-      if (encoding === null) {
-        sendJsonError(req, res, 406, 'not acceptable');
-        return;
-      }
-      body = entry.body;
+    if (body !== null) break;
+    // The variant does not beat identity, so it does not exist:
+    // strike only that coding and choose again - the other coding
+    // may shrink the body where this one did not, and identity is
+    // the fallback only when no acceptable coding remains.
+    available[encoding] = false;
+    encoding = pickEncoding(acceptEncoding, available);
+    if (encoding === null) {
+      sendJsonError(req, res, 406, 'not acceptable');
+      return;
     }
+    body = entry.body;
   }
 
   applyHeaders(encoding);
@@ -310,7 +329,10 @@ function listFiles(dir, base = dir) {
 /*
  * A wasm module under public/scramjet/, validated at start-up.
  * Returns null when there is no module (a fixture tree); a module
- * that exists but is not a wasm binary throws.
+ * that exists but does not validate throws. Validation is the
+ * engine's own (WebAssembly.validate): a truncated or corrupt
+ * module fails the start-up here, before it can fail in a
+ * visitor's browser.
  */
 function loadWasm(publicDir, name) {
   const source = path.join(publicDir, 'scramjet', `${name}.wasm`);
@@ -320,7 +342,7 @@ function loadWasm(publicDir, name) {
   } catch {
     return null;
   }
-  if (body.length < 4 || body[0] !== 0x00 || body[1] !== 0x61 || body[2] !== 0x73 || body[3] !== 0x6d) {
+  if (!WebAssembly.validate(body)) {
     throw new Error(`scramjet/${name}.wasm is not a WebAssembly module`);
   }
   return body;
@@ -462,9 +484,10 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
     : ['Host'];
 
   function handleRequest(req, res) {
-    // A duplicate Host header is refused before routing: which host
-    // the request was for is ambiguous (see request-guard.js).
-    if (hasDuplicateHost(req)) {
+    // A duplicate or missing Host header is refused before routing:
+    // which host the request was for is ambiguous or unstated (see
+    // request-guard.js).
+    if (hasDuplicateHost(req) || isMissingHost(req)) {
       sendJsonError(req, res, 400, 'bad request');
       return;
     }
@@ -473,11 +496,15 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       // A known resource with a wrong method is a 405 naming the
       // methods it does take; an unknown path is a 404 whatever the
-      // method. No CORS headers either way. The method is judged
-      // before any page entry is built: a refused method must not
-      // spend a rendering (or a slot in the bounded entry cache) on
-      // a body it will never receive.
-      if (pageRel !== undefined || routes.has(pathname)) {
+      // method. The asterisk-form target (OPTIONS *, RFC 9110
+      // 9.3.7) asks about the server as a whole, so it is answered
+      // like a known resource: 405 with the methods served, never
+      // a CORS grant. No CORS headers either way. The method is
+      // judged before any page entry is built: a refused method
+      // must not spend a rendering (or a slot in the bounded entry
+      // cache) on a body it will never receive.
+      if (pageRel !== undefined || routes.has(pathname) ||
+          (req.method === 'OPTIONS' && pathname === '*')) {
         res.setHeader('Allow', 'GET, HEAD');
         sendJsonError(req, res, 405, 'method not allowed');
       } else {
@@ -501,16 +528,21 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
   }
 
   /*
-   * Builds the brotli variants of the large vendored bodies a first
-   * web navigation fetches, one at a time so the compression does not
-   * compete with itself for the thread pool. Called by create-server.js
-   * once the server is listening and idle; a variant a request built
-   * meanwhile is reused, and a body that does not exist is skipped.
+   * Builds both compressed variants of the large vendored bodies a
+   * first web navigation fetches, one at a time so the compression
+   * does not compete with itself for the thread pool. Brotli is
+   * offered only in secure contexts, so the gzip variant is the one
+   * a plain-HTTP first navigation selects. Called by
+   * create-server.js once the server is listening and idle; a
+   * variant a request built meanwhile is reused, and a body that
+   * does not exist is skipped.
    */
   handleRequest.prewarmLargeVariants = async () => {
     for (const urlPath of PREWARM_PATHS) {
       const entry = routes.get(urlPath);
-      if (entry && entry.compressible) await buildVariant(entry, 'br');
+      if (!entry || !entry.compressible) continue;
+      await buildVariant(entry, 'br');
+      await buildVariant(entry, 'gzip');
     }
   };
 

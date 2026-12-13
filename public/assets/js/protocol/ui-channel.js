@@ -17,7 +17,12 @@
  *
  * Anything that fails a check is dropped without a reply.
  *
- *   Y.uiChannel.createContainerEnd({ frame, handlers }) -> { send(msg) }
+ *   Y.uiChannel.createContainerEnd({ frame, handlers, acceptReady })
+ *     -> { send(msg) }
+ *     acceptReady(msg) decides whether a 'ui:ready' announcement is
+ *     the interface document the container loaded; only an accepted
+ *     announcement releases the held messages and reaches the
+ *     handler. Without it, the first announcement is accepted.
  *   Y.uiChannel.createUiEnd({ handlers })               -> { send(msg) }
  *
  * The message tables are in ui-messages.js, the checks in validators.js.
@@ -154,11 +159,14 @@
         if (!permissions.has(msg.id)) return;
         permissions.release(msg.id);
       }
-      if (msg.type === 'ui:ready' && !ready) {
-        ready = true;
-        var held = queue;
-        queue = [];
-        held.forEach(post);
+      if (msg.type === 'ui:ready') {
+        if (opts.acceptReady && !opts.acceptReady(msg)) return;
+        if (!ready) {
+          ready = true;
+          var held = queue;
+          queue = [];
+          held.forEach(post);
+        }
       }
       if (hasOwn(handlers, msg.type)) handlers[msg.type](msg);
     }

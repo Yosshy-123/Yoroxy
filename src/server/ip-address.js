@@ -35,10 +35,13 @@ function parseIpv4Loose(text) {
 
 /** The eight 16-bit groups of an IPv6 address, or null. */
 function expandIpv6(text) {
-  if (typeof text !== 'string' || !net.isIPv6(text)) return null;
+  if (typeof text !== 'string') return null;
   let name = text.toLowerCase();
+  // A zone id names a local interface, not part of the address
+  // identity; net.isIPv6 does not accept one, so strip it first.
   const zone = name.indexOf('%');
   if (zone !== -1) name = name.slice(0, zone);
+  if (!net.isIPv6(name)) return null;
   // An embedded IPv4 tail counts as two groups.
   const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(name);
   let tailGroups = [];
@@ -91,18 +94,32 @@ export function isLoopbackAddress(text) {
 }
 
 /*
+ * True when the text is an IP address in any spelling this module
+ * recognizes (inet_aton forms and bracketed IPv6 included). A value
+ * that is not an address - a forwarded header entry a proxy filled
+ * with something else, say - must never become an identity of its
+ * own: every distinct string would be a distinct rate-limit bucket.
+ */
+export function isIpAddress(text) {
+  if (typeof text !== 'string') return false;
+  const ip = text.trim().replace(/^\[(.*)\]$/, '$1');
+  return parseIpv4Loose(ip.replace(/%.*$/, '')) !== null || expandIpv6(ip) !== null;
+}
+
+/*
  * Rate-limit key for an IP. Every spelling of one address collapses to
  * one key; an IPv6 client is keyed by its /64, because one subscriber
  * normally owns a whole /64 and could otherwise rotate through
- * addresses to dodge the limit.
+ * addresses to dodge the limit. Text that is not an address keys as
+ * 'unknown', shared by every such caller, never as itself.
  */
 export function normalizeIp(address) {
   if (!address) return 'unknown';
-  const ip = String(address).trim();
+  const ip = String(address).trim().replace(/^\[(.*)\]$/, '$1');
   const v4 = parseIpv4Loose(ip.replace(/%.*$/, ''));
   if (v4) return v4.join('.');
   const groups = expandIpv6(ip);
-  if (!groups) return ip.toLowerCase();
+  if (!groups) return 'unknown';
   const mapped = ipv4MappedBytes(groups);
   if (mapped) return mapped.join('.');
   return groups.slice(0, 4).map((g) => g.toString(16)).join(':') + '::/64';

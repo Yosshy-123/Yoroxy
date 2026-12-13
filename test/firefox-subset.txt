@@ -1,0 +1,16 @@
+launcher
+newwindow-standalone-fallback
+newwindow-handle-modes
+tab-history-e2e
+discord-cta
+settings-appearance
+settings-search-engines
+settings-storage-fallback
+i18n-english-ui
+urlbar-resolution
+security/csp
+security/permissions
+security/reach-paths
+security/exposure
+security/ui-isolation
+security/top-isolation

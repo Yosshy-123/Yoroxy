@@ -16,9 +16,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const traceabilityModule = path.resolve(here, '../support/traceability.mjs');
 
 describe('test support', () => {
-  it('TST-T1: a failing test leaves its requirement uncovered, a passing one covers it', () => {
+  it('TST-T1: a failing test leaves its requirement uncovered, a passing one covers it', (t) => {
     covers('TST-T1', ['TEST-TRACEABILITY']);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-trace-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const coverage = path.join(dir, 'coverage.ndjson');
     const spec = path.join(dir, 'sample.spec.mjs');
     fs.writeFileSync(

@@ -159,7 +159,7 @@
     },
     {
       "id": "SECURITY-REACH-PATHS",
-      "description": "Reach paths from proxied pages to the shell (only 2 residual paths out of 13)"
+      "description": "Reach paths from proxied pages to the shell (only 1 residual path out of 13)"
     },
     {
       "id": "SECURITY-CSP",

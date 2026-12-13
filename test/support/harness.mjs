@@ -197,15 +197,21 @@ export async function startServers() {
 
 async function startServersOnce() {
   const { appPort, fixturePort } = await resolvePorts();
-  const appBase = `http://localhost:${appPort}`;
+  const appBase = `http://127.0.0.1:${appPort}`;
   const fixtureBase = `http://127.0.0.1:${fixturePort}`;
 
+  // HOST / TRUSTED_PROXY describe a production deployment; the test
+  // servers bind loopback on the ports chosen here and must not inherit
+  // either setting from the caller's environment.
+  const childEnv = { ...process.env };
+  delete childEnv.HOST;
+  delete childEnv.TRUSTED_PROXY;
   const app = spawnServer(process.execPath, [appEntry], {
     cwd: repoRoot,
-    env: { ...process.env, PORT: String(appPort) },
+    env: { ...childEnv, PORT: String(appPort) },
   });
   const fixture = spawnServer(process.execPath, [fixtureEntry], {
-    env: { ...process.env, PORT: String(fixturePort) },
+    env: { ...childEnv, PORT: String(fixturePort) },
   });
 
   let stopped = false;

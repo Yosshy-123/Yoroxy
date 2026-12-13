@@ -397,7 +397,10 @@
         Poller.recordNavigation(tab, 'push', 'note');
         try {
           var href = tab.iframe.contentWindow.location.href;
-          tab.fragmentRecorded = { url: Poller.displayUrl(href), at: performance.now() };
+          tab.fragmentRecorded = {
+            url: Y.tabHistory.storedKey(Poller.identityUrl(href)),
+            at: performance.now()
+          };
         } catch (err) { /* ignore */ }
       },
       emit: emit
@@ -482,9 +485,9 @@
       }
 
       var recordType = startedByShell ? 'push' : (replaceAsked ? 'replace' : undefined);
-      var displayUrl = Poller.displayUrl(href);
+      var identityUrl = Poller.identityUrl(href);
       if (!startedByShell && tab.history.pendingIndex() !== -1 &&
-          displayUrl !== tab.history.pendingUrl()) {
+          !tab.history.matchesPending(identityUrl)) {
         /* The page started this load itself while a same-document Back /
          * Forward step was still waiting to settle (the shell had not
          * loaded anything for the step yet). The step is abandoned and the
@@ -497,7 +500,8 @@
          * it is still that navigation, so it pushes a new entry - or, when
          * it lands on the traversal target it was heading for, settles on
          * that entry, forward entries intact. */
-        if (displayUrl === late.url && late.targetIndex !== -1 &&
+        if (late.targetIndex !== -1 &&
+            tab.history.matchesAt(late.targetIndex, identityUrl) &&
             tab.history.resumeTraversal(late.targetIndex)) {
           recordType = undefined;
         } else {
@@ -721,10 +725,13 @@
       emitUpdate: function (tab) { emit('update', tab); },
       markNativeTraverse: markNativeTraverse,
       clearNativeTraverse: clearNativeTraverse,
-      settle: function (tab, expectedUrl) {
+      settle: function (tab) {
         try {
           var href = tab.iframe.contentWindow.location.href;
-          if (Poller.displayUrl(href) === expectedUrl) {
+          /* Judged on the full URL in the history's stored form,
+           * not the capped display form: a step to a URL past the
+           * display cap has still landed when the frame is on it. */
+          if (tab.history.matchesPending(Poller.identityUrl(href))) {
             Poller.recordNavigation(tab, undefined, 'poll');
           }
         } catch (err) { /* ignore */ }

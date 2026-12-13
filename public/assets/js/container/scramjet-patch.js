@@ -239,6 +239,46 @@
       }
     }
 
+    /* The scheme a raw href / action / window.open argument names, as
+     * the URL parser reads it: tabs and newlines anywhere in the value
+     * and leading C0 controls and spaces are stripped by the parser,
+     * so the scheme is taken from the parsed form, never matched
+     * against the raw text. A relative reference resolves against the
+     * dummy base and reports its scheme. */
+    function schemeOf(raw) {
+      try {
+        return new URL(String(raw), 'http://scheme.invalid/').protocol;
+      } catch (err) {
+        return null;
+      }
+    }
+
+    /* data: / blob: / about: documents are not proxied pages; letting
+     * one load would put an unpatched document in the tab. */
+    function isBlockedScheme(raw) {
+      var scheme = schemeOf(raw);
+      return scheme === 'data:' || scheme === 'blob:' || scheme === 'about:';
+    }
+
+    /* Schemes a link keeps its native behaviour for: they name no
+     * proxied page, and the browser (or the blocked plan above, for
+     * data: / blob: / about:) decides what they do. */
+    function isNonHttpScheme(raw) {
+      var scheme = schemeOf(raw);
+      return scheme === 'javascript:' || scheme === 'mailto:' ||
+        scheme === 'tel:' || scheme === 'sms:' ||
+        scheme === 'data:' || scheme === 'blob:' || scheme === 'about:';
+    }
+
+    /* Exactly about:blank, as the URL parser reads the value. */
+    function isAboutBlank(raw) {
+      try {
+        return new URL(String(raw), 'http://scheme.invalid/').href === 'about:blank';
+      } catch (err) {
+        return false;
+      }
+    }
+
     /* The origin of a real URL, or null when it does not parse. */
     function originOf(url) {
       try { return new URL(url).origin; } catch (err) { return null; }
@@ -475,8 +515,6 @@
       return null;
     }
 
-    var NON_HTTP_HREF = /^\s*(javascript:|mailto:|tel:|sms:|data:|blob:|about:)/i;
-
     // The real URL of this document, decoded from the proxied location.
     function currentRealUrl() {
       try {
@@ -493,8 +531,6 @@
       if (ev.ctrlKey || ev.metaKey) return 'bg';
       return null;
     }
-
-    var BLOCKED_HREF = /^\s*(data:|blob:|about:)/i;
 
     /* ping targets are notified when the navigation is handled here,
      * since the browser's own ping only fires with its default action. */
@@ -562,10 +598,10 @@
       var linkTarget = overridden ? override.target : elementTarget(link, 'target');
       /* data: / blob: / about: documents are not proxied pages; letting
        * the native click run would put an unpatched document in the tab. */
-      if (BLOCKED_HREF.test(rawHref)) {
+      if (isBlockedScheme(rawHref)) {
         return { holder: link, attr: 'target', mode: 'blocked', url: null, source: 'link' };
       }
-      if (NON_HTTP_HREF.test(rawHref)) return null;
+      if (isNonHttpScheme(rawHref)) return null;
       /* Resolve the attribute against the real base: the href property
        * is not hooked inside shadow trees. An absolute http(s) attribute
        * is already the real URL. */
@@ -801,7 +837,7 @@
       var rawAction = submitter && hasAttr.call(submitter, 'formaction')
         ? getAttr.call(submitter, 'formaction')
         : getAttr.call(form, 'action');
-      if (rawAction && BLOCKED_HREF.test(rawAction)) {
+      if (rawAction && isBlockedScheme(rawAction)) {
         return {
           form: form, submitter: submitter || null, holder: holder, attr: attr,
           mode: 'blocked', name: null, method: method,
@@ -1409,7 +1445,7 @@
       if (existing) return existing;
       var facade = {};
       function assign(value) {
-        if (String(value).toLowerCase() === 'about:blank') {
+        if (isAboutBlank(value)) {
           try { nativeAssign(w, 'about:blank'); } catch (err) { /* ignore */ }
           return;
         }
@@ -1426,7 +1462,7 @@
         navigateWindow(w, abs);
       }
       function replace(value) {
-        if (String(value).toLowerCase() === 'about:blank') {
+        if (isAboutBlank(value)) {
           assign(value);
           return;
         }
@@ -1522,7 +1558,7 @@
         return callHost(function () { return loc.href; }, null, []);
       }
       function assign(value) {
-        if (String(value).toLowerCase() === 'about:blank') {
+        if (isAboutBlank(value)) {
           var blank = shellLocation();
           callHost(blank.assign, blank, ['about:blank']);
           return;
@@ -1534,7 +1570,7 @@
         }
       }
       function replace(value) {
-        if (String(value).toLowerCase() === 'about:blank') {
+        if (isAboutBlank(value)) {
           var blank = shellLocation();
           callHost(blank.replace, blank, ['about:blank']);
           return;
@@ -1600,9 +1636,9 @@
 
     o.open = function (url, name, features) {
       var flags = parseFeatures(features);
-      var isBlank = url === undefined || url === null || String(url) === '' ||
-        String(url).toLowerCase() === 'about:blank';
-      var abs = isBlank ? 'about:blank' : toAbsolute(url);
+      var urlText = url === undefined || url === null ? '' : String(url);
+      var isBlank = urlText === '' || isAboutBlank(urlText);
+      var abs = isBlank ? 'about:blank' : toAbsolute(urlText);
       if (!abs) return null; // javascript:, data:, blob: ... are not supported
 
       var nameText = name == null ? '' : String(name);
@@ -1914,14 +1950,21 @@
      * site can be named in a prompt for it.
      *
      * Arguments are snapshotted before the shell is asked and the
-     * snapshot is what the native API receives: plain objects and
-     * arrays are deep-copied with each getter evaluated once, buffers
-     * are copied, and host objects (an AbortSignal, a Blob, a
-     * credential instance, a callback) pass by reference. Mutating the
-     * original arguments while the prompt is up therefore cannot widen
+     * snapshot is what the native API receives, in the form the
+     * native WebIDL conversion would read: dictionary objects are
+     * plain-copied whatever their prototype (a class instance is a
+     * dictionary to the native call, so it is one here too), arrays
+     * are deep-copied with each getter evaluated once, buffers are
+     * copied, string and enum positions are replaced by the one
+     * String() conversion of their value, sequence positions by an
+     * array of converted strings, and only host objects whose
+     * identity the native call needs (an AbortSignal, a Blob, a
+     * credential instance, a callback, ...) pass by reference.
+     * Mutating the original arguments, or a getter or toString
+     * answering differently on a later read, therefore cannot widen
      * the request beyond what was confirmed; after an allow the
-     * feature set is also re-derived from the snapshot and must be a
-     * subset of the confirmed set.
+     * request is also re-derived from the snapshot and its features
+     * and detail must match the confirmed ones exactly.
      *
      * Some requests carry a detail object beside the feature list
      * (MIDI sysex, XR session features, the origin a storage-access
@@ -1958,10 +2001,50 @@
      * worker's base URL and break relative importScripts.
      */
 
+    /* Host objects whose identity a native call needs: an options
+     * member naming one of these (a signal, a credential to store, a
+     * promise of payment details, a stream in notification data, ...)
+     * must reach the native call as itself, so the snapshot passes it
+     * by reference. Everything else that is not an array, a buffer, a
+     * Date, a RegExp, a Map or a Set is plain-copied below, whatever
+     * its prototype: the native dictionary conversion reads members
+     * off a class instance exactly as off a plain object, and a copy
+     * is the only form whose members cannot answer differently when
+     * the native call reads them. A dictionary position whose
+     * members decide the request is plain-copied even when the value
+     * is one of these (plainDictionary below), so subclassing or
+     * re-prototyping a host class cannot put a live getter where the
+     * request is derived from. */
+    var HOST_TYPES = [
+      'AbortSignal', 'Blob', 'Promise', 'Credential',
+      'PasswordCredential', 'FederatedCredential', 'PublicKeyCredential',
+      'OTPCredential', 'DigitalCredential', 'MediaStream',
+      'MediaStreamTrack', 'Node', 'MessagePort', 'ImageBitmap',
+      'OffscreenCanvas', 'VideoFrame', 'AudioData', 'CryptoKey',
+      'ReadableStream', 'WritableStream', 'TransformStream',
+      'FileSystemHandle', 'URL', 'Error', 'Event', 'Window', 'Location'
+    ];
+    /* Captured as the patch installs, before page scripts run: a
+     * constructor the page later replaces (or gives a
+     * Symbol.hasInstance that answers true for everything) must not
+     * decide what passes by reference. */
+    var HOST_CTORS = HOST_TYPES.map(function (name) { return o[name]; })
+      .filter(function (ctor) { return typeof ctor === 'function'; });
+    function isHostObject(value) {
+      for (var i = 0; i < HOST_CTORS.length; i++) {
+        try {
+          if (value instanceof HOST_CTORS[i]) return true;
+        } catch (err) { /* a revoked proxy: not a host object */ }
+      }
+      return false;
+    }
+
     /* Deep snapshot of an argument list, as described above. Throws a
      * TypeError for a structure too deep or too large to snapshot,
-     * which the wrappers shape as the API's own rejection. */
-    function snapshotValue(value, memo, depth, budget) {
+     * which the wrappers shape as the API's own rejection.
+     * `forcePlain` plain-copies this one value even when it is a host
+     * object; nested values keep the usual rule. */
+    function snapshotValue(value, memo, depth, budget, forcePlain) {
       if (value === null || typeof value !== 'object') return value;
       if (memo.has(value)) return memo.get(value);
       if (depth > 64 || --budget.count < 0) {
@@ -2011,9 +2094,20 @@
         });
         return copy;
       }
-      var proto = Object.getPrototypeOf(value);
-      var plain = proto === null || Object.getPrototypeOf(proto) === null;
-      if (!plain && !Array.isArray(value)) return value; // host object
+      if (!forcePlain && !Array.isArray(value) && isHostObject(value)) {
+        return value;
+      }
+      /* An iterable or thenable the native conversion consumes as
+       * one (a sequence given as a generator, payment details given
+       * as a promise-like) keeps its identity for the same reason; a
+       * dictionary position that decides a request is forced plain
+       * by plainDictionary, iterator or not. */
+      if (!forcePlain && !Array.isArray(value) &&
+          ((typeof o.Symbol === 'function' && o.Symbol.iterator &&
+            typeof value[o.Symbol.iterator] === 'function') ||
+           typeof value.then === 'function')) {
+        return value;
+      }
       copy = Array.isArray(value) ? [] : {};
       memo.set(value, copy);
       if (Array.isArray(value)) copy.length = value.length;
@@ -2050,34 +2144,141 @@
       return snapshotArgs([arg])[0];
     }
 
-    /* The detail object sent with a request: only strings, booleans
-     * and short string lists, capped, so the bridge can validate and
-     * display it without trusting the page. The keys and their exact
-     * shapes are the shell's one definition (common/config.js
-     * Y.permissionDetail, validated in container/bridge-proxy.js);
-     * this function runs in the page realm and cannot read it, so the
-     * detail objects built below name only those keys, within these
-     * caps. */
-    function cleanDetail(detail) {
-      if (!detail || typeof detail !== 'object') return null;
-      var out = {};
-      var any = false;
-      Object.keys(detail).slice(0, 8).forEach(function (key) {
-        var value = detail[key];
-        if (typeof value === 'boolean') {
-          out[key] = value;
-          any = true;
-        } else if (typeof value === 'string') {
-          out[key] = value.slice(0, 256);
-          any = true;
-        } else if (Array.isArray(value)) {
-          out[key] = value.filter(function (item) {
-            return typeof item === 'string';
-          }).slice(0, 32).map(function (item) { return item.slice(0, 100); });
-          any = true;
+    /*
+     * A dictionary argument whose members decide the request, in the
+     * plain form the native conversion reads: plain-copied even when
+     * the value is a host object or an iterable, with each named
+     * member read into the copy whether or not it is enumerable (a
+     * class getter is not, and the native conversion reads it all
+     * the same). The copy is what the request is derived from and
+     * what the native call receives, so no member can answer one way
+     * for the derivation and another for the native call. A member
+     * whose read throws is absent from the copy, for both.
+     */
+    function plainDictionary(value, members) {
+      if (!value || typeof value !== 'object') return value;
+      var copy = snapshotValue(value, new WeakMap(), 0,
+        { count: 50000 }, true);
+      (members || []).forEach(function (member) {
+        try {
+          if (member in value) copy[member] = snapshotArg(value[member]);
+          else delete copy[member];
+        } catch (err) {
+          try { delete copy[member]; } catch (ignore) { /* keep the copy */ }
         }
       });
-      return any ? out : null;
+      return copy;
+    }
+
+    /* A string or enum position, fixed as the one String() conversion
+     * the native conversion would perform: an object whose toString
+     * answers differently on a later call is converted here, once,
+     * and the converted value is both derived from and passed on.
+     * undefined stays undefined, so an omitted argument keeps the
+     * native default (or the native missing-argument error). */
+    function stringPosition(value) {
+      return value === undefined ? undefined : String(value);
+    }
+
+    /* A sequence-of-strings position, fixed as an array of converted
+     * strings: a Set, a generator or any other iterable is consumed
+     * here, once, and each element is converted once, so the list
+     * the request names is the list the native call receives. A
+     * value that is no sequence at all (null, a number) is left for
+     * the native conversion to refuse. */
+    function sequencePosition(value) {
+      if (value === undefined || value === null ||
+          (typeof value !== 'object' && typeof value !== 'function' &&
+           typeof value !== 'string')) {
+        return value;
+      }
+      var size = typeof value.length === 'number' ? value.length
+        : (typeof value.size === 'number' ? value.size : null);
+      if (size !== null && size > 10000) {
+        throw new o.TypeError('The argument is too large to confirm.');
+      }
+      return Array.from(value, function (item) { return String(item); });
+    }
+
+    /* The detail object sent with a request: only strings, booleans
+     * and short string lists, so the bridge can validate and display
+     * it without trusting the page. The keys, their exact shapes and
+     * their caps are the shell's one definition (common/config.js
+     * Y.permissionDetail and its MAX_PERMISSION_DETAIL_LIST /
+     * MAX_PERMISSION_DETAIL_ITEM / MAX_PERMISSION_ORIGIN caps,
+     * validated in container/bridge-proxy.js); this function runs in
+     * the page realm and cannot read it, so the caps are restated
+     * here at the same values. A detail past a cap, or of a shape
+     * the definition does not allow, is invalid (undefined), never
+     * truncated into a narrower request than the one being made:
+     * the caller denies it instead of asking about part of it. */
+    var DETAIL_MAX_STRING = 512; // config MAX_PERMISSION_ORIGIN
+    var DETAIL_MAX_LIST = 32; // config MAX_PERMISSION_DETAIL_LIST
+    var DETAIL_MAX_ITEM = 100; // config MAX_PERMISSION_DETAIL_ITEM
+    function detailItemOk(text) {
+      if (!text || text.length > DETAIL_MAX_ITEM) return false;
+      for (var i = 0; i < text.length; i++) {
+        var code = text.charCodeAt(i);
+        if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
+            (code >= 0x200b && code <= 0x200f) ||
+            (code >= 0x202a && code <= 0x202e) ||
+            code === 0x2060 || (code >= 0x2066 && code <= 0x2069) ||
+            code === 0xfeff) return false;
+        if (code >= 0xd800 && code <= 0xdbff) {
+          var next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+          if (next < 0xdc00 || next > 0xdfff) return false;
+          i++;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return false;
+        }
+      }
+      return true;
+    }
+    function cleanDetail(detail) {
+      if (detail === null || detail === undefined) return null;
+      if (typeof detail !== 'object' || Array.isArray(detail)) return undefined;
+      var keys = Object.keys(detail);
+      if (!keys.length) return null;
+      if (keys.length > 8) return undefined;
+      var out = {};
+      for (var i = 0; i < keys.length; i++) {
+        var value = detail[keys[i]];
+        if (typeof value === 'boolean') {
+          out[keys[i]] = value;
+        } else if (typeof value === 'string') {
+          if (value.length > DETAIL_MAX_STRING) return undefined;
+          out[keys[i]] = value;
+        } else if (Array.isArray(value)) {
+          if (value.length > DETAIL_MAX_LIST) return undefined;
+          for (var j = 0; j < value.length; j++) {
+            if (typeof value[j] !== 'string' || !detailItemOk(value[j])) {
+              return undefined;
+            }
+          }
+          out[keys[i]] = value.slice();
+        } else {
+          return undefined;
+        }
+      }
+      return out;
+    }
+
+    /* Two requests name the same thing: the same feature set and a
+     * detail that cleans to the same object. */
+    function sameRequest(a, b) {
+      if (!a || !b) return false;
+      var features = function (list) { return list.slice().sort().join(','); };
+      if (features(a.features) !== features(b.features)) return false;
+      var detailA = cleanDetail(a.detail);
+      var detailB = cleanDetail(b.detail);
+      if (detailA === undefined || detailB === undefined) return false;
+      var canonical = function (detail) {
+        if (!detail) return '';
+        return Object.keys(detail).sort().map(function (key) {
+          return key + '=' + JSON.stringify(detail[key]);
+        }).join('\n');
+      };
+      return canonical(detailA) === canonical(detailB);
     }
 
     function confirmPermission(features, detail) {
@@ -2087,8 +2288,14 @@
           return;
         }
         try {
-          var req = { opener: o, features: features.slice() };
           var cleaned = cleanDetail(detail);
+          /* An invalid detail is denied here, not asked about in a
+           * truncated form (see cleanDetail). */
+          if (cleaned === undefined) {
+            resolve(false);
+            return;
+          }
+          var req = { opener: o, features: features.slice() };
           if (cleaned) req.detail = cleaned;
           callShell('requestPermission', [
             req,
@@ -2121,17 +2328,11 @@
       if (Array.isArray(result)) return { features: result, detail: null };
       return result;
     }
-    function isSubset(features, confirmed) {
-      return features.every(function (feature) {
-        return confirmed.indexOf(feature) !== -1;
-      });
-    }
-
     /* Runs the native call only when the shell allows the request.
      * onDeny either throws the API's denial error or returns its
      * denial value ('denied', false, an empty device list, null).
      * verify, when given, re-derives the request from the snapshot
-     * after an allow and must still be within the confirmed set. */
+     * after an allow and must still match the confirmed request. */
     function gated(thisArg, nativeFn, args, features, onDeny, detail, verify) {
       var snapshot;
       try {
@@ -2209,8 +2410,13 @@
      * the native call would reject with. It receives the snapshot,
      * and the snapshot is what the native call receives. onDeny(args)
      * shapes the denial; the default is NotAllowedError.
+     * normalizeArgs, when given, fixes the arguments' dictionary,
+     * string and sequence positions in the form the native
+     * conversion reads (plainDictionary / stringPosition /
+     * sequencePosition) before they are snapshotted and the request
+     * is derived from the snapshot.
      */
-    function wrapPromiseMethod(obj, key, ctor, featuresFor, onDeny) {
+    function wrapPromiseMethod(obj, key, ctor, featuresFor, onDeny, normalizeArgs) {
       install(function () {
         if (!obj || typeof obj[key] !== 'function') return;
         var nativeFn = obj[key];
@@ -2227,6 +2433,7 @@
           var snapshot;
           var request;
           try {
+            if (normalizeArgs) normalizeArgs(args);
             snapshot = snapshotArgs(args);
             request = normalizeRequest(featuresFor(snapshot));
           } catch (err) {
@@ -2250,15 +2457,16 @@
           return confirmPermission(request.features, request.detail)
             .then(function (allowed) {
               if (!allowed) return denyFor(request, snapshot);
-              /* Re-derive from the snapshot: the confirmed set must
-               * still cover the request that reaches the native API. */
+              /* Re-derive from the snapshot: the request that
+               * reaches the native API must be the confirmed one,
+               * features and detail alike. */
               var again;
               try {
                 again = normalizeRequest(featuresFor(snapshot));
               } catch (err) {
                 return denyFor(request, snapshot);
               }
-              if (again && !isSubset(again.features, request.features)) {
+              if (!sameRequest(again, request)) {
                 return denyFor(request, snapshot);
               }
               return nativeFn.apply(that, snapshot);
@@ -2272,6 +2480,13 @@
 
     function fixedFeatures(features) {
       return function () { return features; };
+    }
+    /* A normalizeArgs fixing the first argument as a plain
+     * dictionary with the named members (see plainDictionary). */
+    function dictionaryArg(members) {
+      return function (args) {
+        args[0] = plainDictionary(args[0], members);
+      };
     }
     function devicePickerDenied() {
       throw deniedError('NotFoundError', 'No device was selected.');
@@ -2296,7 +2511,8 @@
 
     install(function () {
       wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
-        'getUserMedia', o.MediaDevices, mediaFeatures);
+        'getUserMedia', o.MediaDevices, mediaFeatures, null,
+        dictionaryArg(['video', 'audio']));
     });
     install(function () {
       wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
@@ -2334,7 +2550,7 @@
           var snapshot;
           var features;
           try {
-            snapshot = snapshotArg(constraints);
+            snapshot = plainDictionary(constraints, ['video', 'audio']);
             features = mediaFeatures([snapshot]);
           } catch (err) {
             if (typeof error === 'function') {
@@ -2362,7 +2578,7 @@
               if (typeof error === 'function') error(notAllowed(features.join(' and ')));
               return;
             }
-            if (!isSubset(again, features)) {
+            if (!sameRequest({ features: again }, { features: features })) {
               if (typeof error === 'function') error(notAllowed(features.join(' and ')));
               return;
             }
@@ -2547,6 +2763,14 @@
         return ['credential-management'];
       };
     };
+    var credentialArgs = function (args) {
+      args[0] = plainDictionary(args[0],
+        ['publicKey', 'password', 'federated', 'otp', 'digital',
+         'mediation', 'signal']);
+      if (args[0] && typeof args[0] === 'object' && 'mediation' in args[0]) {
+        args[0].mediation = stringPosition(args[0].mediation);
+      }
+    };
     install(function () {
       wrapPromiseMethod(
         o.CredentialsContainer && o.CredentialsContainer.prototype, 'get',
@@ -2557,12 +2781,13 @@
             throw notAllowed('publickey-credentials-get');
           }
           return null;
-        });
+        }, credentialArgs);
     });
     install(function () {
       wrapPromiseMethod(
         o.CredentialsContainer && o.CredentialsContainer.prototype, 'create',
-        o.CredentialsContainer, credentialFeatures('create'));
+        o.CredentialsContainer, credentialFeatures('create'), null,
+        credentialArgs);
     });
     install(function () {
       wrapPromiseMethod(
@@ -2595,7 +2820,7 @@
             features: ['midi'],
             detail: { sysex: !!(options && typeof options === 'object' && options.sysex) }
           };
-        });
+        }, null, dictionaryArg(['sysex']));
     });
     install(function () {
       wrapPromiseMethod(o.Navigator && o.Navigator.prototype,
@@ -2716,6 +2941,20 @@
                 ? options.optionalFeatures : []
             }
           };
+        }, null, function (args) {
+          args[0] = stringPosition(args[0]);
+          args[1] = plainDictionary(args[1],
+            ['requiredFeatures', 'optionalFeatures']);
+          if (args[1] && typeof args[1] === 'object') {
+            if ('requiredFeatures' in args[1]) {
+              args[1].requiredFeatures =
+                sequencePosition(args[1].requiredFeatures);
+            }
+            if ('optionalFeatures' in args[1]) {
+              args[1].optionalFeatures =
+                sequencePosition(args[1].optionalFeatures);
+            }
+          }
         });
     });
 
@@ -2750,7 +2989,7 @@
             features: ['storage-access'],
             detail: { all: !!(options && typeof options === 'object' && options.all) }
           };
-        });
+        }, null, dictionaryArg(['all']));
     });
     /* The origin whose storage access is requested is named in the
      * detail, so the prompt can show which site's storage the page
@@ -2763,6 +3002,8 @@
             features: ['storage-access'],
             detail: { storageAccessFor: target || '' }
           };
+        }, null, function (args) {
+          args[0] = stringPosition(args[0]);
         });
     });
 
@@ -2796,7 +3037,12 @@
               fileSystemAccess: mode === 'readwrite' ? 'readwrite' : 'read'
             }
           };
-        }, function () { return 'denied'; });
+        }, function () { return 'denied'; }, function (args) {
+          args[0] = plainDictionary(args[0], ['mode']);
+          if (args[0] && typeof args[0] === 'object' && 'mode' in args[0]) {
+            args[0].mode = stringPosition(args[0].mode);
+          }
+        });
     });
     install(function () {
       var proto = o.FileSystemHandle && o.FileSystemHandle.prototype;
@@ -2807,12 +3053,12 @@
         }
         var snapshot;
         try {
-          snapshot = snapshotArg(descriptor);
+          snapshot = plainDictionary(descriptor, ['mode']);
         } catch (err) {
           return o.Promise.reject(err);
         }
-        var mode = snapshot && typeof snapshot === 'object'
-          ? snapshot.mode : undefined;
+        var mode = snapshot && typeof snapshot === 'object' && 'mode' in snapshot
+          ? stringPosition(snapshot.mode) : undefined;
         if (mode !== undefined && mode !== 'read' && mode !== 'readwrite') {
           return o.Promise.reject(new o.TypeError(
             "The provided value '" + String(mode) +
@@ -2997,7 +3243,10 @@
         }
         var snapshot;
         try {
-          snapshot = snapshotArg(descriptor);
+          snapshot = plainDictionary(descriptor, ['name']);
+          if (snapshot && typeof snapshot === 'object' && 'name' in snapshot) {
+            snapshot.name = stringPosition(snapshot.name);
+          }
         } catch (err) {
           return o.Promise.reject(err);
         }
@@ -3024,7 +3273,10 @@
         }
         var snapshot;
         try {
-          snapshot = snapshotArg(descriptor);
+          snapshot = plainDictionary(descriptor, ['name']);
+          if (snapshot && typeof snapshot === 'object' && 'name' in snapshot) {
+            snapshot.name = stringPosition(snapshot.name);
+          }
         } catch (err) {
           return o.Promise.reject(err);
         }

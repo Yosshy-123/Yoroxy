@@ -13,7 +13,7 @@
     "pretest": "npm run verify:vendor",
     "test": "node test/run-all.mjs",
     "lint": "eslint .",
-    "test:unit": "node --test 'test/specs/server/*.spec.mjs' 'test/specs/static/*.spec.mjs' 'test/specs/unit/*.spec.mjs' test/specs/tab-history.spec.mjs",
+    "test:unit": "node --test 'test/specs/server/*.spec.mjs' 'test/specs/static/*.spec.mjs' 'test/specs/unit/*.spec.mjs'",
     "build": "node scripts/build-assets.mjs",
     "verify:vendor": "node scripts/verify-vendor.mjs",
     "check": "npm run lint && npm run verify:vendor && npm run test:unit",
