@@ -219,6 +219,7 @@ jobs:
           path: |
             test/reports/junit.xml
             test/reports/summary.json
+            test/reports/traceability-report.json
             test/reports/failures/
           if-no-files-found: ignore
           retention-days: 14
