@@ -3,7 +3,7 @@
  * the destination classes and port/CIDR rules they drive, the byte
  * rate, the static request rate, and the metrics counters.
  *
- *   SRV-T7  readConfig: defaults, every variable, invalid values
+ *   SRV-T13 readConfig: defaults, every variable, invalid values
  *   SRV-T8  destination filter: classes, metadata, CIDR, ports
  *   SRV-T9  byte-rate limiter and metrics counters
  *   SRV-T10 static requests are rate-limited per client
@@ -28,8 +28,8 @@ import {
 import { parseCidr } from '../../../src/server/ip-address.js';
 
 describe('server: operator configuration', () => {
-  it('SRV-T7: readConfig parses every variable and refuses invalid values', () => {
-    covers('SRV-T7', ['SERVER-CREATE']);
+  it('SRV-T13: readConfig parses every variable and refuses invalid values', () => {
+    covers('SRV-T13', ['SERVER-CREATE']);
     const defaults = readConfig({});
     assert.equal(defaults.port, 8080);
     assert.equal(defaults.trustedProxy, 0);
