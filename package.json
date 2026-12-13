@@ -25,7 +25,7 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@axe-core/playwright": "^4.13.0",
+    "@axe-core/playwright": "^4.14.1",
     "@eslint/js": "^9.0.0",
     "esbuild": "0.28.2",
     "eslint": "^10.16.0",
