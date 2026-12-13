@@ -32,7 +32,7 @@ import {
 describe('new-window: standalone fallback and internal races', () => {
   it('T-33: a standalone New Tab page hands its destination to a shell via #goto=', async () => {
     covers('T-33', ['FR-NEW-20']);
-    await withShellTest({ loadPath: '/' }, async (shellPage, { context, appBase, fixtureBase }) => {
+    await withShellTest({ loadPath: '/' }, async (_shellPage, { context, appBase, fixtureBase }) => {
       const realPagesBefore = context.pages().length;
       const solo = await context.newPage();
       await withFailureArtifacts('T-33', solo, async () => {

@@ -101,7 +101,7 @@ describe('consistency', () => {
 
     // The tab frame's allow delegation: prompted features with a
     // Permissions-Policy name are delegated to 'self' alongside the
-    // unprompted ones; the five prompted features without such a name
+    // unprompted ones; the six prompted features without such a name
     // are absent, controlled by the prompt alone.
     const tabManager = read('public/assets/js/container/tab-manager.js');
     const allow = matchOne(tabManager, /var TAB_ALLOW = \[([\s\S]*?)\]\.join/, 'TAB_ALLOW')[1];

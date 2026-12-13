@@ -14,7 +14,7 @@
  * tightens per client as the aggregate fills (wisp-gateway.js).
  */
 
-export const LIMIT_PROFILES = Object.freeze({
+const LIMIT_PROFILES = Object.freeze({
   standard: Object.freeze({
     maxWispConnectionsPerClient: 32,
     maxWispConnectionsTotal: 512,
