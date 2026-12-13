@@ -29,6 +29,7 @@ export default [
       // except arguments prefixed with `_`, which mark a parameter that
       // exists only to keep a signature's shape.
       'no-unused-vars': ['error', { caughtErrors: 'none', args: 'after-used', argsIgnorePattern: '^_' }],
+      'no-useless-assignment': 'error',
     },
   },
   {

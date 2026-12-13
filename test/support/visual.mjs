@@ -87,7 +87,7 @@ function isShellFrame(page, frame) {
  * including a font that injects but does not load; failure in any other
  * frame is skipped, as those frames carry no shell text.
  */
-export async function pinFonts(page) {
+async function pinFonts(page) {
   cachedFontCss ??= fontFaceCss();
   for (const frame of page.frames()) {
     const required = isShellFrame(page, frame);
@@ -190,7 +190,7 @@ function literalsIn(source) {
   return out;
 }
 
-export function assertNoOrphanBaselines() {
+function assertNoOrphanBaselines() {
   if (!fs.existsSync(baselineDir)) return;
   const sources = specFilesUsingVisual(testDir);
   const literals = new Set();
@@ -236,7 +236,7 @@ function writeActual(safeName, buffer) {
  * baseline instead of compared. Throws on a missing baseline or a size
  * change outside that mode.
  */
-export async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}) {
+async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}) {
   if (!orphanCheckDone) {
     assertNoOrphanBaselines();
     orphanCheckDone = true;

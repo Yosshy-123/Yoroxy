@@ -1498,8 +1498,7 @@
               ? (currentRealUrl() && currentRealUrl().origin)
               : originOf(target);
           } catch (err) { /* ignore */ }
-          var actual = null;
-          actual = real === 'about:blank' ? null : originOf(real);
+          var actual = real === 'about:blank' ? null : originOf(real);
           if (!want || want !== actual) return;
           try { target = getLocation(o).origin; } catch (err) { return; }
         }

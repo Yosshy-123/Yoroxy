@@ -15,7 +15,7 @@ import net from 'node:net';
  * 0) or hex (0x). The last part fills the remaining bytes. Returns the
  * four bytes, or null when the text is not such an address.
  */
-export function parseIpv4Loose(text) {
+function parseIpv4Loose(text) {
   if (typeof text !== 'string' || text === '') return null;
   const parts = text.split('.');
   if (parts.length > 4) return null;
@@ -34,7 +34,7 @@ export function parseIpv4Loose(text) {
 }
 
 /** The eight 16-bit groups of an IPv6 address, or null. */
-export function expandIpv6(text) {
+function expandIpv6(text) {
   if (typeof text !== 'string' || !net.isIPv6(text)) return null;
   let name = text.toLowerCase();
   const zone = name.indexOf('%');
@@ -63,7 +63,7 @@ export function expandIpv6(text) {
 
 /** The IPv4 bytes of an IPv4-mapped IPv6 address (::ffff:a.b.c.d and the
  * ::ffff:0:xxxx:xxxx spelling), or null. */
-export function ipv4MappedBytes(groups) {
+function ipv4MappedBytes(groups) {
   if (!groups) return null;
   const [a, b, c, d, e, f, g, h] = groups;
   if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0xffff) {

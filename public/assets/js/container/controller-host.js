@@ -154,7 +154,7 @@
     if (!(timeoutMs > 0)) return work;
     return Promise.race([
       work,
-      new Promise(function (resolve, reject) {
+      new Promise(function (_resolve, reject) {
         timer = setTimeout(function () {
           if (abort) abort.abort();
           reject(new Error('Failed to load ' + path + ': timed out'));
@@ -218,7 +218,7 @@
     var timer = null;
     ensuring = Promise.race([
       work,
-      new Promise(function (resolve, reject) {
+      new Promise(function (_resolve, reject) {
         timer = setTimeout(function () {
           reject(new Error('Controller start timed out'));
         }, budget);

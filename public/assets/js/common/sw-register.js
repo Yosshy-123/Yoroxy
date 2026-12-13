@@ -104,7 +104,7 @@
       win.navigator.serviceWorker
         .register(new URL(SCRIPT, base).href, { scope: new URL(scope(), base).href })
         .then(whenActivated),
-      new Promise(function (resolve, reject) {
+      new Promise(function (_resolve, reject) {
         timer = setTimeout(function () {
           reject(new Error('Service worker registration timed out'));
         }, TIMEOUT);

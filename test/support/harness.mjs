@@ -7,9 +7,6 @@
  * set; otherwise a free port is allocated per server at startServers()
  * time, so parallel runs on one machine do not collide. The bases actually
  * in use are the { appBase, fixtureBase } startServers() resolves with.
- * The APP_PORT / FIXTURE_PORT / APP_BASE / FIXTURE_BASE exports mirror the
- * pinned values before a start and the actual values once startServers()
- * has resolved (null while unpinned and not yet started).
  *
  * Readiness is marker-based, not just "something answered": the app must
  * serve its own container.html and the fixture its own /__test/health
@@ -43,11 +40,6 @@ function pinnedPort(name) {
   }
   return port;
 }
-
-export let APP_PORT = pinnedPort('YOROXY_TEST_APP_PORT');
-export let FIXTURE_PORT = pinnedPort('YOROXY_TEST_FIXTURE_PORT');
-export let APP_BASE = APP_PORT === null ? null : `http://localhost:${APP_PORT}`;
-export let FIXTURE_BASE = FIXTURE_PORT === null ? null : `http://127.0.0.1:${FIXTURE_PORT}`;
 
 /** Asks the OS for a currently-free TCP port. */
 function freePort() {
@@ -251,11 +243,6 @@ async function startServersOnce() {
       `${err.message}\n--- app output ---\n${app.getOutput()}\n--- fixture output ---\n${fixture.getOutput()}`
     );
   }
-
-  APP_PORT = appPort;
-  FIXTURE_PORT = fixturePort;
-  APP_BASE = appBase;
-  FIXTURE_BASE = fixtureBase;
 
   return { appBase, fixtureBase, stop };
 }

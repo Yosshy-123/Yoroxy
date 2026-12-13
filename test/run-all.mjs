@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /*
  * Orchestrates the whole suite:
  *   1. Runs every *.spec.mjs under specs/, visual/, a11y/ via node:test's

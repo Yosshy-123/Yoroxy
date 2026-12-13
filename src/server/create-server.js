@@ -62,7 +62,7 @@ const DEFAULT_PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.u
  * connections against the server. Simultaneous connections are capped
  * separately in wisp-gateway.js.
  */
-export const DEFAULT_RATE_LIMIT = Object.freeze({ capacity: 300, refillPerSecond: 60 });
+const DEFAULT_RATE_LIMIT = Object.freeze({ capacity: 300, refillPerSecond: 60 });
 
 /*
  * Keep-alive and header timeouts exceed the 60 s idle timeout common to load

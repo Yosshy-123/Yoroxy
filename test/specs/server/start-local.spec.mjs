@@ -101,7 +101,8 @@ describe('server: start:local', () => {
     }
   });
 
-  it('the public entry point stops cleanly on SIGINT', async () => {
+  it('SRV-T7c: the public entry point stops cleanly on SIGINT', async () => {
+    covers('SRV-T7c', ['SERVER-SHUTDOWN']);
     // Bound to loopback only so the test itself stays local; the signal
     // handling under test is the lifecycle both entry points install.
     const { child, ready, output } = spawnEntry('index.js', { HOST: '127.0.0.1' });

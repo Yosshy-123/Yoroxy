@@ -5,7 +5,3 @@ node_modules/
 Thumbs.db
 .vscode/
 .idea/
-
-# Local environment
-.env
-.env.*

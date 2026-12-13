@@ -154,7 +154,7 @@
       });
     Promise.race([
       fetched,
-      new Promise(function (resolve, reject) {
+      new Promise(function (_resolve, reject) {
         setTimeout(function () { reject(new Error('fetch timed out')); }, FETCH_TIMEOUT_MS);
       })
     ]).then(function (html) {

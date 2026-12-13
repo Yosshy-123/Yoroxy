@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /*
  * Server unit tests with Node's built-in coverage, report only: no
  * thresholds, so the exit status is the tests' own. Writes an lcov

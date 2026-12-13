@@ -63,7 +63,7 @@ const FRAMES = () =>
     );
   });
 
-export async function settle(page) {
+async function settle(page) {
   try {
     const ui = uiFrameOf(page);
     if (!ui) return;
@@ -91,7 +91,7 @@ function wrapInput(target, input, methods) {
 }
 const INPUT_METHODS = new Set(['press', 'type', 'down', 'up', 'insertText', 'click', 'dblclick', 'wheel']);
 
-export function uiFrameOf(page) {
+function uiFrameOf(page) {
   const main = page.mainFrame();
   // The interface frame carries no name (a named frame is a navigation
   // target); it is identified by the document it shows.
@@ -193,7 +193,7 @@ export async function openShell(context, base, path = '/container.html', { viaDo
  * Returns { page: the injected shell, opener, logs } with the same log
  * collection as openShell.
  */
-export async function openInjectedShell(context, base, { path = '/', viaDom = false } = {}) {
+async function openInjectedShell(context, base, { path = '/', viaDom = false } = {}) {
   const opener = await context.newPage();
   // Attach log collection the moment the popup exists, before its scripts
   // run, matching openShell's before-navigation attachment.
@@ -236,7 +236,7 @@ export function tabsInfo(page) {
   });
 }
 
-export function activeTabId(page) {
+function activeTabId(page) {
   return page.evaluate(() => window.Yoroxy.shell.tabs.getActive()?.id ?? null);
 }
 
@@ -316,7 +316,6 @@ export async function readStoredSettings(page) {
   });
 }
 
-export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * withShellTest(opts, fn) - the one setup/teardown every spec shares.

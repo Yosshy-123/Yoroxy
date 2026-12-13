@@ -92,7 +92,16 @@ Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>
 
 ```text
 index.js           Server entry point (`npm start`)
+package.json       Scripts, engines, and dependencies (package-lock.json pins them)
+eslint.config.js   Lint configuration (`npm run lint`)
+SECURITY.md        Security model and operator warnings
+LICENSE            AGPL-3.0 license text
+.gitignore         Ignored paths (node_modules/, OS/editor files)
+.gitattributes     Line-ending rules for text files
 public/            Shell pages and static files
+  index.html       Launcher page
+  container.html   Shell container page
+  shell-ui.html    Shell user-interface page
   assets/js/       Scripts for the shell, UI, and internal pages (sources)
   assets/css/      Stylesheets (sources)
   assets/dist/     Per-page minified bundles built from the sources
@@ -103,6 +112,8 @@ src/server/        HTTP server and Wisp gateway
   wisp/            Vendored Wisp server (see vendor/scramjet/UPSTREAM.md)
 scripts/           Asset bundling, start:local, vendored-file checksum verification
 test/              Unit / E2E / visual / a11y tests
+  run-all.mjs      Test orchestrator (`npm test`)
+  run-coverage.mjs Server/unit coverage run (report only)
   specs/           Spec files (server/, security/, static/, unit/ subdirectories)
   support/         Test harness, browser/shell helpers, traceability, visual checks
   visual/          Visual spec and baselines/ (base64 screenshots)

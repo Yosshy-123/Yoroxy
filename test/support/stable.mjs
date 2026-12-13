@@ -38,7 +38,7 @@ export async function assertStable(read, { windowMs, pollMs = 50, expected, mess
   // (a frame mid-navigation, say) is not a state change: it is retried
   // until the window ends, and only a failure to read at all by then
   // fails the check.
-  let readError = null;
+  let readError;
   do {
     const remaining = windowMs - (Date.now() - started);
     if (remaining > 0) await delay(Math.min(pollMs, remaining));
@@ -69,7 +69,7 @@ export async function assertStable(read, { windowMs, pollMs = 50, expected, mess
 export async function pollUntil(read, predicate, { timeoutMs = 5000, pollMs = 25, message = 'condition not met' } = {}) {
   const deadline = Date.now() + timeoutMs;
   let last;
-  let readError = null;
+  let readError;
   for (;;) {
     try {
       last = await read();

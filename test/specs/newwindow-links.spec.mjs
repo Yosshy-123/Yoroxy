@@ -81,7 +81,7 @@ describe('new-window: links', () => {
   });
 
   it('T-25: a plain link with no target navigates the same tab', async () => {
-    covers('T-25', []);
+    covers('T-25', ['PROXY-LINK-SAME-TAB']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-25', page, async () => {
         const frame = await activeFrame(page);
@@ -93,7 +93,7 @@ describe('new-window: links', () => {
   });
 
   it('T-26: an in-page hash link scrolls without reloading or opening a tab', async () => {
-    covers('T-26', []);
+    covers('T-26', ['PROXY-FRAGMENT-NAV']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-26', page, async () => {
         const frame = await activeFrame(page);
@@ -112,7 +112,7 @@ describe('new-window: links', () => {
   });
 
   it('T-27: download and mailto links are left to native handling (no tab opened)', async () => {
-    covers('T-27', []);
+    covers('T-27', ['PROXY-LINK-NATIVE']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-27', page, async () => {
         const frame = await activeFrame(page);
