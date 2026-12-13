@@ -143,7 +143,7 @@ test/              Unit / E2E / visual / a11y tests
   fixtures/        Target site the proxy tests navigate to
   fonts/           Bundled test fonts (woff2) pinned for screenshots
   traceability.json  Requirement IDs the specs declare coverage of
-  firefox-subset.txt The 16 spec files in the Firefox subset (one path substring per line)
+  firefox-subset.txt The 17 spec files in the Firefox subset (one path substring per line)
 vendor/scramjet/   Provenance and checksums of the vendored files
 .github/workflows/ CI workflow (ci.yml)
 .github/dependabot.yml Dependency update pull requests (npm and GitHub Actions)
@@ -184,7 +184,7 @@ A single spec file runs standalone, with its own servers: `node --test test/spec
 
 CI (`.github/workflows/ci.yml`) runs on pushes to `main`, on pull requests, and weekly on a schedule, in four job definitions: lint, `verify:vendor`, and unit tests on the oldest supported Node line and the newest LTS line, with report-only coverage on the oldest line; the full suite on Chromium, visual tests included; a Firefox subset of 17 spec files — the launcher and its standalone fallback, `window.open` handle modes, tab history, browser-chrome behaviour, the Discord call to action, settings (appearance, search engines, storage fallback), the English UI, address-bar resolution, and the six security specs (CSP, site permissions, reach paths, exposure, UI isolation, top isolation), the routes whose behaviour differs by engine; and `npm audit`, failing on moderate-or-higher advisories in any dependency. The weekly run executes every job, so a new advisory or a browser/Node change is noticed even in a week with no commits. No step is retried, so a flaky failure stays visible until its cause is fixed. The coverage report is uploaded whenever it is produced; test reports and failure artifacts are uploaded when a browser job fails or is cancelled, and failed tests are listed in the run summary when a summary was produced. Playwright's browser binaries are cached between runs, keyed by OS, browser, and `package-lock.json`. The workflow's actions are pinned by commit SHA, and Dependabot (`.github/dependabot.yml`) proposes npm and GitHub Actions updates as weekly pull requests, so every bump runs the full suite before it lands.
 
-To run the Firefox subset locally, install the browser once and select the engine. The subset is the 16 spec files whose path substrings are listed in `test/firefox-subset.txt`, the same list CI passes:
+To run the Firefox subset locally, install the browser once and select the engine. The subset is the 17 spec files whose path substrings are listed in `test/firefox-subset.txt`, the same list CI passes:
 
 ```sh
 npx playwright install firefox
