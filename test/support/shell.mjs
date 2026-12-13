@@ -164,6 +164,7 @@ function collectLogs(page) {
 export async function openShell(context, base, path = '/container.html', { viaDom = false } = {}) {
   const page = wrapShellPage(await context.newPage());
   const logs = collectLogs(page);
+  page.testLogs = logs; // read by withFailureArtifacts on failure
   await page.goto(base + path);
   await waitForInterface(page);
   if (!viaDom) {
@@ -206,6 +207,7 @@ async function openInjectedShell(context, base, { path = '/', viaDom = false } =
   await opener.goto(base + path);
   const page = wrapShellPage(await popupPromise);
   context.off('page', onPage);
+  page.testLogs = logs; // read by withFailureArtifacts on failure
   await waitForInterface(page);
   if (!viaDom) {
     await page.waitForFunction(
@@ -350,6 +352,18 @@ export async function readStoredSettings(page) {
  *   loadPath           string   load fixtureBase + loadPath in the first tab
  *   extraTabs          number   click "new tab" this many times afterwards
  *   setup              async (page, env) => void      extra arrangement (more tabs, ...)
+ *   allowPageErrors    boolean | string[]  a pageerror (an uncaught
+ *                               exception in any frame of the shell page)
+ *                               fails the test by default, even when the
+ *                               test body itself passes: it is a defect
+ *                               the assertions did not happen to observe.
+ *                               A test that provokes one on purpose lists
+ *                               the expected message substrings here (or
+ *                               passes true to allow any); pageerrors
+ *                               matching none of them still fail. Console
+ *                               errors/warnings are collected in env.logs
+ *                               and the failure artifacts but do not fail
+ *                               a test: proxied pages log them legitimately.
  *
  * env = { browser, context, appBase, fixtureBase, logs }
  * Returns whatever `fn` returns.
@@ -369,6 +383,7 @@ export async function withShellTest(opts, fn) {
     injected = false,
     launcherPath = '/',
     browserArgs,
+    allowPageErrors = false,
   } = opts || {};
   const { appBase, fixtureBase } = await ensureServers();
   const launch = strictCsp ? launchBrowserStrictCsp : launchBrowser;
@@ -393,7 +408,19 @@ export async function withShellTest(opts, fn) {
     if (loadPath !== undefined && !strictCsp) await loadFixturePath(page, fixtureBase, loadPath);
     for (let i = 0; i < extraTabs; i++) await page.click('#new-tab-btn');
     if (setup) await setup(page, env);
-    return await fn(page, env);
+    const result = await fn(page, env);
+    const unexpected = logs.filter((line) => {
+      if (!line.startsWith('pageerror: ')) return false;
+      if (allowPageErrors === true) return false;
+      const allowed = Array.isArray(allowPageErrors) ? allowPageErrors : [];
+      return !allowed.some((substring) => line.includes(substring));
+    });
+    assert.deepEqual(
+      unexpected,
+      [],
+      'uncaught page error(s) during the test (allowPageErrors opts out for expected ones)'
+    );
+    return result;
   } finally {
     await browser.close();
   }

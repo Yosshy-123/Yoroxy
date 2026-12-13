@@ -1,5 +1,7 @@
 /*
- * On test failure, saves a screenshot and the current tab list next to the
+ * On test failure, saves a screenshot, the current tab list, and the
+ * page logs collected by shell.mjs (console errors/warnings and
+ * pageerrors, attached to the page as page.testLogs) next to the
  * test's name under test/reports/failures/<test-name>/, then rethrows.
  * Wrap the body of an `it(...)` in this to get automatic failure artifacts
  * without every test having to remember to do it.
@@ -38,10 +40,12 @@ export async function withFailureArtifacts(name, page, fn) {
         }).catch((e) => ({ error: String(e) })),
         new Promise((resolve) => setTimeout(() => resolve({ error: 'timed out reading tab state' }), 5000)),
       ]);
+      const logs = Array.isArray(page.testLogs) ? page.testLogs : [];
       await fs.writeFile(
         path.join(dir, 'state.json'),
-        JSON.stringify({ error: String(err && err.message || err), tabs, url: page.url() }, null, 2)
+        JSON.stringify({ error: String(err && err.message || err), tabs, url: page.url(), logs }, null, 2)
       );
+      await fs.writeFile(path.join(dir, 'logs.txt'), logs.length ? logs.join('\n') + '\n' : '');
     } catch (artifactErr) {
       // Never let artifact collection mask the original failure.
       console.error('Failed to save failure artifacts:', artifactErr);

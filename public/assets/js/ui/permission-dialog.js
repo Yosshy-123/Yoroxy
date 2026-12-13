@@ -35,6 +35,9 @@
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
   Y.ui = Y.ui || {};
+  function displayOrigin(origin) {
+    return Y.originDisplay.displayOrigin(origin);
+  }
 
   /* Requests waiting at once, the one on screen included. A site can ask
    * again; a queue nobody can work through only buries the answer. */
@@ -135,82 +138,6 @@
     });
     if (parts.length < 2) return parts[0] || '';
     return parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1];
-  }
-
-  /*
-   * An origin's host is ASCII (internationalised names arrive in punycode,
-   * "xn--..."). The prompt shows the decoded name so the site can be
-   * recognised, with the exact origin after it, so a look-alike decoded
-   * name never stands alone. common/settings/schema.js shows stored
-   * grants the same way.
-   */
-  function punycodeDecode(input) {
-    var output = [];
-    var n = 128;
-    var i = 0;
-    var bias = 72;
-    var index = input.lastIndexOf('-');
-    var pos;
-    if (index > 0) {
-      for (pos = 0; pos < index; pos++) output.push(input.charCodeAt(pos));
-      index++;
-    } else {
-      index = 0;
-    }
-    function digitValue(ch) {
-      var code = ch.charCodeAt(0);
-      if (code >= 48 && code <= 57) return code - 22; // 0-9 -> 26-35
-      if (code >= 97 && code <= 122) return code - 97; // a-z -> 0-25
-      if (code >= 65 && code <= 90) return code - 65; // A-Z -> 0-25
-      return -1;
-    }
-    function adapt(delta, numPoints, first) {
-      delta = first ? Math.floor(delta / 700) : Math.floor(delta / 2);
-      delta += Math.floor(delta / numPoints);
-      var k = 0;
-      while (delta > 455) { // ((36 - 1) * 26) / 2
-        delta = Math.floor(delta / 35);
-        k += 36;
-      }
-      return k + Math.floor(36 * delta / (delta + 38));
-    }
-    while (index < input.length) {
-      var oldI = i;
-      var w = 1;
-      for (var k = 36; ; k += 36) {
-        if (index >= input.length) return null;
-        var digit = digitValue(input.charAt(index++));
-        if (digit < 0) return null;
-        i += digit * w;
-        if (i > 0x7fffffff) return null;
-        var t = k <= bias ? 1 : (k >= bias + 26 ? 26 : k - bias);
-        if (digit < t) break;
-        w *= 36 - t;
-        if (w > 0x7fffffff) return null;
-      }
-      var outLength = output.length + 1;
-      bias = adapt(i - oldI, outLength, oldI === 0);
-      n += Math.floor(i / outLength);
-      i %= outLength;
-      if (n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) return null;
-      output.splice(i, 0, n);
-      i++;
-    }
-    return String.fromCodePoint.apply(null, output);
-  }
-
-  function displayOrigin(origin) {
-    var url;
-    try { url = new URL(origin); } catch (err) { return origin; }
-    if (url.hostname.indexOf('xn--') === -1) return origin;
-    var labels = url.hostname.split('.').map(function (label) {
-      if (label.indexOf('xn--') !== 0) return label;
-      var decoded = punycodeDecode(label.slice(4));
-      return decoded === null || decoded === '' ? label : decoded;
-    });
-    var shown = url.protocol + '//' + labels.join('.') +
-      (url.port ? ':' + url.port : '');
-    return shown === origin ? origin : shown + ' (' + origin + ')';
   }
 
   function el(tag, id, className, text) {

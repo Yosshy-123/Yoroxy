@@ -240,7 +240,7 @@ describe('settings: search engines', () => {
               ],
             },
           });
-          window.localStorage.setItem('yoroxy:settings', raw);
+          try { window.localStorage.setItem('yoroxy:settings', raw); } catch { /* sandboxed frames have no storage */ }
         });
       },
     }, async (page) => {

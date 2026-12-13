@@ -43,7 +43,7 @@ import { createRateLimiter } from './rate-limit.js';
 import { isIgnorableNetworkError } from './network-errors.js';
 import { warnLimited } from './log-limit.js';
 import { WISP_PATH } from './wisp-path.js';
-import { hasDuplicateHost } from './request-guard.js';
+import { hasDuplicateHost, isMissingHost } from './request-guard.js';
 import {
   watchStreams,
   handleRoutingError,
@@ -83,6 +83,12 @@ const MAX_CONNECTIONS = 1024;
 // and closed at once (tests) never pays for it, short enough to be
 // done before a first web navigation in real use.
 const PREWARM_DELAY_MS = 1_000;
+// While close() waits for the HTTP server, idle connections are
+// dropped on this cadence: a request that was in flight when close
+// began finishes into a keep-alive connection that is idle only
+// afterwards, and without a later sweep it would hold shutdown for
+// the whole keep-alive timeout.
+const CLOSE_IDLE_SWEEP_MS = 100;
 
 export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0, local = false, testOnly = {} } = {}) {
   if (local && trustedProxy > 0) {
@@ -165,10 +171,11 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
       }
     };
 
-    // A duplicate Host header is a malformed request, refused the
-    // same way as on the plain-HTTP path (static-routes.js): the
-    // same-site check reads that host, and Node kept only the first.
-    if (hasDuplicateHost(req)) {
+    // A duplicate or missing Host header is a malformed request,
+    // refused the same way as on the plain-HTTP path
+    // (static-routes.js): the same-site check reads that host, and
+    // Node kept only the first of a duplicate.
+    if (hasDuplicateHost(req) || isMissingHost(req)) {
       const headers = securityHeaderLines().join('\r\n');
       socket.end(`HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\nCache-Control: no-store\r\n${headers}\r\n\r\n`);
       setTimeout(() => socket.destroy(), 1000).unref();
@@ -200,7 +207,7 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
   });
 
   // Pre-compress the large vendored bodies once listening and idle, so
-  // a first web navigation does not wait on brotli. The timer is
+  // a first web navigation does not wait on compression. The timer is
   // unref'd and cleared on close: it never keeps the process alive.
   let prewarmTimer = null;
   server.once('listening', () => {
@@ -222,7 +229,8 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
    * Shutdown: stop accepting first, so no new connection or upgrade
    * can arrive while the rest is being torn down; then close Wisp
    * (its sockets are upgraded connections the HTTP server would
-   * otherwise wait on) and drop idle HTTP connections. A gateway
+   * otherwise wait on) and drop idle HTTP connections, repeatedly
+   * while waiting (CLOSE_IDLE_SWEEP_MS). A gateway
    * still loading is closed as soon as it arrives; upgrades after
    * close are refused above. A closed server cannot listen again:
    * its gateway, limiter and pages are gone, so a second listen
@@ -251,7 +259,13 @@ export function createServer({ publicDir = DEFAULT_PUBLIC_DIR, trustedProxy = 0,
       if (gateway) gateway.close();
       else if (limiter) limiter.dispose();
       server.closeIdleConnections();
-      await httpClosed;
+      const sweep = setInterval(() => server.closeIdleConnections(), CLOSE_IDLE_SWEEP_MS);
+      sweep.unref();
+      try {
+        await httpClosed;
+      } finally {
+        clearInterval(sweep);
+      }
     })();
     return closePromise;
   }

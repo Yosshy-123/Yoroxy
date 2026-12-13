@@ -112,6 +112,9 @@
    * dialog to close.
    */
   var uiSwapped = false;
+  /* The token in the URL query of the interface document this
+   * shell last loaded (loadUi below): its 'ui:ready' must name it. */
+  var uiToken = null;
   var uiSendQueue = [];
   var MAX_UI_SEND_QUEUE = 32;
   function sendToUi(msg) {
@@ -720,7 +723,6 @@
 
   var uiHandlers = {
     'ui:ready': function () {
-      uiReady = true;
       if (uiSwapped) {
         /* The restored interface: held toasts and cancels go out, then
          * the fresh layout and tab state below supersede anything the
@@ -762,26 +764,48 @@
   };
 
   /*
-   * While the interface document is replaced (uiSwapped, above), the
-   * channel still delivers whatever the frame sends - a sandboxed frame
-   * keeps its opaque origin and its window across documents, so the
-   * channel cannot tell the documents apart - and every handler but
-   * 'ui:ready' is gated off here. 'ui:ready' is the restored
-   * interface announcing itself; geometry only follows it, because the
-   * interface reports geometry once it has the layout the ready
-   * handler sends.
+   * Which document in the interface frame is the interface. The
+   * channel cannot tell documents apart - a sandboxed frame keeps
+   * its opaque origin and its window across documents - so the
+   * announcement is what names it: loadUi puts a fresh token in the
+   * query of the interface URL it loads (a query, so loading it
+   * again is a document load, never a fragment change), and only a
+   * 'ui:ready' naming that token, arriving while no interface is
+   * currently accepted, is accepted. That ordering closes the
+   * races around a replacement: a document swapped in before the interface ever
+   * announced itself, or after it did but before the frame's load
+   * event is seen here, either cannot name the token or announces
+   * itself a second time, and both are treated as the replacement
+   * they are (uiDocumentReplaced below: gate, withdraw, reload).
+   * While a restore is already loading (uiSwapped), a wrong-token
+   * announcement is only dropped: reloading again on each one would
+   * let the replaced document keep the interface from ever loading.
+   * Nothing else the frame sends is acted on before an announcement
+   * is accepted, or while the document is replaced: geometry,
+   * decisions and actions only ever follow an accepted 'ui:ready'
+   * from the genuine interface, in that order.
    */
+  function acceptUiReady(m) {
+    if (!uiReady && uiToken && m.token === uiToken) {
+      uiReady = true;
+      return true;
+    }
+    if (!uiSwapped) uiDocumentReplaced();
+    return false;
+  }
+
   var gatedHandlers = {};
   Object.keys(uiHandlers).forEach(function (type) {
     gatedHandlers[type] = function (m) {
-      if (uiSwapped && type !== 'ui:ready') return;
+      if (type !== 'ui:ready' && (!uiReady || uiSwapped)) return;
       uiHandlers[type](m);
     };
   });
 
   var channel = Y.uiChannel.createContainerEnd({
     frame: uiFrame,
-    handlers: gatedHandlers
+    handlers: gatedHandlers,
+    acceptReady: acceptUiReady
   });
 
   /*
@@ -793,8 +817,11 @@
    * the channel is gated (uiSwapped), the modal stacking and the toast
    * actions the old interface held are dropped, a showing permission
    * dialog is withdrawn, and the interface document is loaded again.
-   * The restored interface announces itself with 'ui:ready', which
-   * lifts the gate. A load this shell started is counted in
+   * The restored interface announces itself with 'ui:ready' naming
+   * the token loadUi gave it, which lifts the gate; an announcement
+   * that cannot name it, or a second one from a document already
+   * accepted, is a replacement too (acceptUiReady above). A load
+   * this shell started is counted in
    * expectedUiLoads and is never a replacement, unless the frame's
    * address says otherwise: a document loaded from a srcdoc attribute
    * or from any src but the interface's own is a replacement even
@@ -806,28 +833,50 @@
    */
   var uiLoads = 0;
   var expectedUiLoads = 0;
+  function newUiToken() {
+    var bytes = new Uint8Array(16);
+    try {
+      global.crypto.getRandomValues(bytes);
+    } catch (err) {
+      for (var i = 0; i < bytes.length; i++) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    return Array.prototype.map.call(bytes, function (b) {
+      return (b < 16 ? '0' : '') + b.toString(16);
+    }).join('');
+  }
   function loadUi() {
     expectedUiLoads++;
-    uiFrame.src = Y.url.abs('/shell-ui.html');
+    uiToken = newUiToken();
+    uiFrame.src = Y.url.abs('/shell-ui.html') + '?' + uiToken;
     uiFrame.removeAttribute('srcdoc');
+  }
+  /* The document in the frame is not the interface: gate the
+   * channel, drop what the old interface held, withdraw a showing
+   * permission dialog, and load the interface again. */
+  function uiDocumentReplaced() {
+    uiSwapped = true;
+    uiReady = false;
+    uiFrame.classList.remove('is-modal');
+    toasts.clear();
+    if (permissionActive) cancelPermission(permissionActive);
+    /* Any restore this superseded will never arrive. */
+    expectedUiLoads = 0;
+    loadUi();
   }
   uiFrame.addEventListener('load', function () {
     uiLoads++;
     var foreignAddress = uiFrame.hasAttribute('srcdoc') ||
       (uiFrame.getAttribute('src') !== null &&
-        uiFrame.getAttribute('src') !== Y.url.abs('/shell-ui.html'));
+        uiFrame.getAttribute('src') !==
+          Y.url.abs('/shell-ui.html') + '?' + uiToken);
     if (!foreignAddress && expectedUiLoads > 0) {
       expectedUiLoads--;
       return;
     }
     if (!foreignAddress && uiLoads < 2) return;
-    uiSwapped = true;
-    uiFrame.classList.remove('is-modal');
-    toasts.clear();
-    if (permissionActive) cancelPermission(permissionActive);
-    /* Any restore this load superseded will never arrive. */
-    expectedUiLoads = 0;
-    loadUi();
+    uiDocumentReplaced();
   });
 
   /* Only now, with the listener in place (see container.html). */

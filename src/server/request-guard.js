@@ -20,7 +20,7 @@
  */
 import net from 'node:net';
 import { domainToASCII } from 'node:url';
-import { isLoopbackAddress, normalizeIp, normalizeIpExact } from './ip-address.js';
+import { isIpAddress, isLoopbackAddress, normalizeIp, normalizeIpExact } from './ip-address.js';
 
 
 /*
@@ -47,8 +47,18 @@ function trustedChainValue(header, trustedProxy) {
 }
 
 export function clientIp(req, trustedProxy = 0) {
-  return trustedChainValue(req.headers['x-forwarded-for'], trustedProxy) ??
-    (req.socket && req.socket.remoteAddress);
+  const forwarded = trustedChainValue(req.headers['x-forwarded-for'], trustedProxy);
+  // The trusted entry is believed only when it is an address. An
+  // entry that is not one - a proxy writing a name, a placeholder,
+  // or arbitrary text - would otherwise become a rate-limit key of
+  // its own, and a client that can vary it (through a proxy that
+  // copies a client header into the trusted position, or a chain
+  // shorter in fact than configured) could mint buckets without
+  // bound. Such a request keys by the socket's own address instead:
+  // shared with everyone behind the same proxy, which is the safe
+  // side of a deployment that does not match its configuration.
+  if (forwarded !== null && isIpAddress(forwarded)) return forwarded;
+  return req.socket && req.socket.remoteAddress;
 }
 
 /*
@@ -73,6 +83,25 @@ export function hasDuplicateHost(req) {
 
 export function clientKey(req, trustedProxy = 0) {
   return normalizeIp(clientIp(req, trustedProxy));
+}
+
+/*
+ * True when the request has no usable Host header: absent on an
+ * HTTP/1.1 (or later) request, which RFC 9112 3.2 makes a 400, or
+ * present but empty at any version. Node's parser refuses the
+ * absent case on the plain-HTTP path before routing, but an
+ * upgrade request reaches the upgrade handler with it, and an
+ * empty value passes the parser on both paths - so both paths
+ * judge it here and refuse it the same way. An HTTP/1.0 request
+ * without Host is served: it predates the header, and the page
+ * rendering falls back to the origin-less policy.
+ */
+export function isMissingHost(req) {
+  const host = req.headers.host;
+  if (typeof host === 'string') return host.trim() === '';
+  const major = req.httpVersionMajor ?? 1;
+  const minor = req.httpVersionMinor ?? 1;
+  return major > 1 || (major === 1 && minor >= 1);
 }
 
 function expectedHost(req, trustedProxy) {

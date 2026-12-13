@@ -15,6 +15,10 @@
  * STRUCT-T5    The asset build fails on a page whose tags match neither
  *              its source list nor its bundle, and on a source file that
  *              belongs to no bundle.
+ * STRUCT-T6    The build's page check reads attribute values as the
+ *              HTML parser does (character references decoded) and
+ *              refuses formaction, external poster and external SVG
+ *              image/use references.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -25,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { covers } from '../../support/traceability.mjs';
 import { scanBrowserScripts } from '../../support/namespace-scan.mjs';
-import { PAGES, bundleCss, bundleJs, hashOf } from '../../../scripts/build-assets.mjs';
+import { PAGES, assertKnownTags, bundleCss, bundleJs, hashOf } from '../../../scripts/build-assets.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -164,7 +168,7 @@ describe('structure', () => {
     );
   });
 
-  it('STRUCT-T5: the asset build fails on mismatched page tags and on a source in no bundle', () => {
+  it('STRUCT-T5: the asset build fails on mismatched page tags and on a source in no bundle', (t) => {
     covers('STRUCT-T5', ['STRUCTURE']);
     // A scratch copy of the build inputs: the script resolves its root
     // from its own location, so copying scripts/ + public/ (assets and
@@ -172,6 +176,7 @@ describe('structure', () => {
     // node_modules is symlinked for esbuild.
     const scratch = () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-build-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
       fs.mkdirSync(path.join(dir, 'scripts'));
       fs.copyFileSync(path.join(root, 'scripts/build-assets.mjs'), path.join(dir, 'scripts/build-assets.mjs'));
       // The build imports the shared version-hash definition from the server.
@@ -230,6 +235,38 @@ describe('structure', () => {
       const run = build(dir);
       assert.notEqual(run.status, 0, 'an unlisted source must fail the build');
       assert.match(run.stderr + run.stdout, /sources in no bundle: assets\/js\/common\/unlisted\.js/);
+    }
+  });
+
+  it('STRUCT-T6: the page check decodes character references and refuses formaction, poster and SVG references', () => {
+    covers('STRUCT-T6', ['STRUCTURE']);
+    const page = { html: 'x.html' };
+    const expected = { scripts: [[]], stylesheets: [[]], prefetches: [[]] };
+    const refused = [
+      '<img src="https&#58;//evil.example/x.png">',
+      '<img src="&#104;ttps://evil.example/x.png">',
+      '<img src="&Tab;https://evil.example/x.png">',
+      '<meta http-equiv="ref&#114;esh" content="0;url=https://evil.example/">',
+      '<button formaction="https://evil.example/">go</button>',
+      '<input type="submit" formaction="/local">',
+      '<video poster="//evil.example/poster.png"></video>',
+      '<svg><image href="https://evil.example/i.png"/></svg>',
+      '<svg><use xlink:href="https&colon;//evil.example/u"/></svg>',
+      '<svg><use href="https://evil.example/u"/></svg>',
+    ];
+    for (const html of refused) {
+      assert.throws(() => assertKnownTags(html, page, expected), /x\.html:/, html);
+    }
+    const allowed = [
+      '<img src="/local.png">',
+      '<img src="data:image/png;base64,AAAA">',
+      '<video poster="/poster.png"></video>',
+      '<svg><use href="#icon"/></svg>',
+      '<svg><image href="/i.png"/></svg>',
+      '<form><button type="submit">go</button></form>',
+    ];
+    for (const html of allowed) {
+      assert.doesNotThrow(() => assertKnownTags(html, page, expected), html);
     }
   });
 });

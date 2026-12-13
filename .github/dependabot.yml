@@ -1,0 +1,19 @@
+# Dependency updates arrive as pull requests, so every bump runs the
+# full CI suite before it lands. The weekly schedule matches the
+# weekly CI run that audits the tree as it stands.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+  # The workflow actions are pinned by commit SHA in ci.yml;
+  # Dependabot updates the SHA and its version comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5

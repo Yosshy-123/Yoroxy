@@ -3,10 +3,15 @@
 // Yoroxy patch: lookup returns every answer (all: true) so the caller can
 // filter them through the SSRF guard and fall back across addresses;
 // identical lookups coalesce, resolver concurrency and the wait queue
-// are bounded, each lookup has a deadline, and failures are cached for
-// far less time than answers. Connection attempts to the surviving
-// addresses start staggered (Happy Eyeballs style) instead of waiting
-// for each to fail in turn. The socket keeps the connection alive,
+// are bounded overall and per client (the caller passes its client
+// key, so one client cannot hold every resolver slot or fill the
+// wait queue), each lookup has a deadline, and failures are cached
+// for far less time than answers. Connection attempts to the
+// surviving addresses start staggered (Happy Eyeballs style) instead
+// of waiting for each to fail in turn, and every simultaneous
+// attempt beyond the first spends a unit of the gateway's
+// connecting budget (options.js), so attempts are bounded in total,
+// not only per stream. The socket keeps the connection alive,
 // pauses when its queue or the connection's byte budget says so, and
 // resumes when the reason that paused it clears.
 
@@ -20,8 +25,13 @@ import { options } from "./options.js";
 // Resolver concurrency is small: lookups coalesce per name and
 // answers cache, so a handful of slots serves page loads, and a
 // flood of distinct names queues (bounded, with its own deadline)
-// instead of fanning out into the resolver.
+// instead of fanning out into the resolver. One client may hold at
+// most half the slots and a bounded share of the wait queue, so a
+// flood of distinct names from one client delays its own lookups,
+// not everyone else's.
 const MAX_CONCURRENT_LOOKUPS = 6;
+const MAX_LOOKUPS_PER_CLIENT = 3;
+const MAX_LOOKUP_WAITERS_PER_CLIENT = 32;
 const CONNECT_TIMEOUT_MS = 10_000;
 const CONNECT_STAGGER_MS = 250;
 const KEEP_ALIVE_MS = 30_000;
@@ -39,8 +49,6 @@ let dns_last_sweep = 0;
 // answers must not fan out into hundreds of sockets.
 const MAX_CONNECT_ADDRESSES = 16;
 const dns_inflight = new Map(); // normalized hostname -> Promise<string[]>
-let lookups_running = 0;
-const lookup_waiters = [];
 
 /*
  * Canonical form for cache keys, per-host limits and dialing: trimmed,
@@ -67,34 +75,95 @@ function local_lookup_failure(message) {
   return error;
 }
 
-function acquire_lookup_slot() {
-  const deadline = performance.now() + options.dns_queue_timeout_ms;
-  if (lookups_running < MAX_CONCURRENT_LOOKUPS) {
-    lookups_running += 1;
-    return Promise.resolve(true);
+/*
+ * Resolver slots, bounded overall and per client. acquire(key,
+ * timeout_ms) resolves true when a slot is held for that client,
+ * false when the wait queue (overall or the client's share of it)
+ * is full or the queue deadline passes. Waiters are granted in
+ * arrival order among those whose client is under its cap: a
+ * waiter held back only by its own client's cap does not block
+ * clients behind it. A missing key is one shared bucket, so a
+ * caller without a client identity is capped like any client.
+ */
+export class LookupSlotPool {
+  constructor({ max_concurrent, max_per_client, max_waiters, max_waiters_per_client }) {
+    this.max_concurrent = max_concurrent;
+    this.max_per_client = max_per_client;
+    this.max_waiters = max_waiters;
+    this.max_waiters_per_client = max_waiters_per_client;
+    this.running = 0;
+    this.running_by_client = new Map(); // client key -> slots held
+    this.waiters = []; // { key, resolve, timer } in arrival order
   }
-  if (lookup_waiters.length >= options.dns_max_waiters) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const waiter = { resolve, timer: null };
-    waiter.timer = setTimeout(() => {
-      const index = lookup_waiters.indexOf(waiter);
-      if (index !== -1) lookup_waiters.splice(index, 1);
-      resolve(false);
-    }, Math.max(0, deadline - performance.now()));
-    waiter.timer.unref();
-    lookup_waiters.push(waiter);
-  });
+
+  can_run(key) {
+    return this.running < this.max_concurrent &&
+      (this.running_by_client.get(key) || 0) < this.max_per_client;
+  }
+
+  grant(key) {
+    this.running += 1;
+    this.running_by_client.set(key, (this.running_by_client.get(key) || 0) + 1);
+  }
+
+  acquire(client_key, timeout_ms) {
+    const key = String(client_key ?? "");
+    // A new arrival may take a free slot only when no queued waiter
+    // could: the queue is not jumped by a client that happens to be
+    // under its cap while an eligible waiter is ahead of it.
+    if (this.can_run(key) && this.waiters.every((waiter) => !this.can_run(waiter.key))) {
+      this.grant(key);
+      return Promise.resolve(true);
+    }
+    const queued_for_client = this.waiters.reduce(
+      (count, waiter) => count + (waiter.key === key ? 1 : 0),
+      0,
+    );
+    if (this.waiters.length >= this.max_waiters ||
+        queued_for_client >= this.max_waiters_per_client) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      const waiter = { key, resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        const index = this.waiters.indexOf(waiter);
+        if (index !== -1) this.waiters.splice(index, 1);
+        resolve(false);
+      }, Math.max(0, timeout_ms));
+      waiter.timer.unref();
+      this.waiters.push(waiter);
+    });
+  }
+
+  release(client_key) {
+    const key = String(client_key ?? "");
+    this.running = Math.max(0, this.running - 1);
+    const held = (this.running_by_client.get(key) || 1) - 1;
+    if (held <= 0) this.running_by_client.delete(key);
+    else this.running_by_client.set(key, held);
+    // Grant every waiter that can now run, in arrival order. One
+    // release frees one slot overall, but it can also unblock a
+    // waiter whose client was at its cap while slots sat free.
+    for (let i = 0; i < this.waiters.length;) {
+      const waiter = this.waiters[i];
+      if (!this.can_run(waiter.key)) {
+        i += 1;
+        continue;
+      }
+      this.waiters.splice(i, 1);
+      clearTimeout(waiter.timer);
+      this.grant(waiter.key);
+      waiter.resolve(true);
+    }
+  }
 }
 
-function release_lookup_slot() {
-  const next = lookup_waiters.shift();
-  if (next) {
-    clearTimeout(next.timer);
-    next.resolve(true); // the slot passes straight to the waiter
-  } else {
-    lookups_running -= 1;
-  }
-}
+const lookup_slots = new LookupSlotPool({
+  max_concurrent: MAX_CONCURRENT_LOOKUPS,
+  max_per_client: MAX_LOOKUPS_PER_CLIENT,
+  max_waiters: options.dns_max_waiters,
+  max_waiters_per_client: MAX_LOOKUP_WAITERS_PER_CLIENT,
+});
 
 // Expired entries are also dropped on access and by LRU eviction, so
 // the full sweep only needs to run occasionally, not on every store.
@@ -106,8 +175,8 @@ function sweep_dns_cache(now) {
   }
 }
 
-async function perform_lookup(hostname) {
-  if (!(await acquire_lookup_slot())) {
+async function perform_lookup(hostname, client_key) {
+  if (!(await lookup_slots.acquire(client_key, options.dns_queue_timeout_ms))) {
     throw local_lookup_failure("DNS lookup queue full or timed out");
   }
   // The lookup deadline starts when the lookup does, not when it
@@ -117,7 +186,8 @@ async function perform_lookup(hostname) {
   // caller has already timed out: releasing it early would let timed-out
   // lookups pile up past the concurrency bound inside the resolver.
   const lookup = dns.lookup(hostname, { all: true, order: "verbatim" });
-  lookup.then(release_lookup_slot, release_lookup_slot);
+  const release = () => lookup_slots.release(client_key);
+  lookup.then(release, release);
   let timer = null;
   try {
     const answers = await Promise.race([
@@ -140,8 +210,12 @@ async function perform_lookup(hostname) {
 
 // Every address the hostname resolves to, in resolver order. A literal IP
 // answers itself. Throws when resolution fails; failures are cached
-// briefly (dns_failure_ttl), answers for dns_ttl.
-export async function lookup_ip(hostname) {
+// briefly (dns_failure_ttl), answers for dns_ttl. `client_key`
+// identifies the client the lookup is for, for the per-client slot
+// cap; joining a lookup already in flight for the same name starts
+// no resolver work and spends no slot, so the starting client's key
+// is the one counted.
+export async function lookup_ip(hostname, client_key = null) {
   if (net.isIP(hostname)) return [hostname];
   const key = normalize_hostname(hostname);
   const now = performance.now();
@@ -158,7 +232,7 @@ export async function lookup_ip(hostname) {
   if (!inflight) {
     inflight = (async () => {
       try {
-        const addresses = await perform_lookup(key);
+        const addresses = await perform_lookup(key, client_key);
         logging.debug(`Domain resolved: ${key} -> ${addresses.join(", ")}`);
         store_dns(key, { expires: performance.now() + options.dns_ttl * 1000, addresses });
         return addresses;
@@ -233,10 +307,28 @@ export class NodeTCPSocket {
     // connection's O(1) byte-budget total. Applied to every attempt's
     // queue, so bytes received before an attempt wins already count.
     this.on_queue_bytes = null;
+    // Set by the owning stream: the gateway's connecting budget.
+    // The stream's own unit (acquired when its CONNECT arrived)
+    // covers the first attempt; acquire_attempt() spends another
+    // unit for each further simultaneous attempt and returns false
+    // when the budget is exhausted, and release_attempt() returns
+    // one. Null when there is no gateway budget (the vendored
+    // server alone in tests), where per-connection limits apply.
+    this.acquire_attempt = null;
+    this.release_attempt = null;
     this.attempts = new Set();
     // The attempt that won connect(); its pause state is the one recv()
     // and budget_cleared() act on.
     this.current_attempt = null;
+  }
+
+  // Returns an attempt's connecting-budget unit, once: an attempt
+  // can end by failing, by losing to the winner, or by the stream
+  // closing under it, and whichever comes first releases it.
+  release_attempt_unit(attempt) {
+    if (!attempt.budget_acquired) return;
+    attempt.budget_acquired = false;
+    if (this.release_attempt) this.release_attempt();
   }
 
   /*
@@ -247,32 +339,61 @@ export class NodeTCPSocket {
    * once when one fails, and the first to connect wins. Losers are
    * destroyed. Data a winning attempt received before the win is kept
    * in its queue and becomes the stream's queue.
+   *
+   * Every attempt beyond the first spends a connecting-budget unit
+   * while it runs (acquire_attempt, set by the owning stream). When
+   * the budget is exhausted no further addresses are attempted: the
+   * attempts already running decide the outcome, and if they all
+   * fail the stream fails rather than queueing for budget - under
+   * that much connecting load, refusing is the bound working.
    */
   connect(all_addresses) {
+    if (this.destroyed) return Promise.reject(new Error("stream closed while connecting"));
     const addresses = select_addresses(all_addresses);
     if (addresses.length === 0) return Promise.reject(new Error("address not resolved"));
     return new Promise((resolve, reject) => {
       let next_index = 0;
-      let failures = 0;
+      let started = 0;
+      let in_flight = 0;
+      let no_more = false; // every address attempted, or the budget said no
       let last_error = null;
       let settled = false;
       let stagger_timer = null;
 
       const start_next = () => {
-        if (settled || next_index >= addresses.length) return;
+        if (settled || no_more || this.destroyed) return;
+        if (next_index >= addresses.length) {
+          no_more = true;
+          return;
+        }
+        let budget_acquired = false;
+        if (started > 0 && this.acquire_attempt) {
+          if (!this.acquire_attempt()) {
+            no_more = true;
+            clearTimeout(stagger_timer);
+            return;
+          }
+          budget_acquired = true;
+        }
         const address = addresses[next_index];
         next_index += 1;
+        started += 1;
+        in_flight += 1;
         const attempt = this.connect_one(address);
+        attempt.budget_acquired = budget_acquired;
         this.attempts.add(attempt);
         attempt.promise.then(
           () => {
+            in_flight -= 1;
             if (settled) {
+              this.release_attempt_unit(attempt);
               attempt.socket.destroy();
               return;
             }
             if (this.destroyed) {
               settled = true;
               clearTimeout(stagger_timer);
+              this.release_attempt_unit(attempt);
               attempt.socket.destroy();
               reject(new Error("stream closed while connecting"));
               return;
@@ -283,7 +404,11 @@ export class NodeTCPSocket {
             this.socket = attempt.socket;
             this.data_queue = attempt.data_queue;
             this.connected = true;
+            // The connecting phase is over: every attempt's unit is
+            // returned (the winner's socket is an established stream
+            // now, counted there), and losers are destroyed.
             for (const other of this.attempts) {
+              this.release_attempt_unit(other);
               if (other !== attempt) {
                 other.socket.destroy();
                 other.data_queue.discard();
@@ -293,9 +418,10 @@ export class NodeTCPSocket {
             resolve();
           },
           (error) => {
+            in_flight -= 1;
             this.attempts.delete(attempt);
+            this.release_attempt_unit(attempt);
             attempt.data_queue.discard();
-            failures += 1;
             last_error = error;
             if (settled) return;
             if (this.destroyed) {
@@ -304,11 +430,13 @@ export class NodeTCPSocket {
               reject(new Error("stream closed while connecting"));
               return;
             }
-            if (next_index < addresses.length) {
+            if (!no_more && next_index < addresses.length) {
               clearTimeout(stagger_timer);
               start_next();
               schedule_stagger();
-            } else if (failures >= addresses.length) {
+            }
+            if (!settled && in_flight === 0 &&
+                (no_more || next_index >= addresses.length)) {
               settled = true;
               clearTimeout(stagger_timer);
               reject(last_error ?? new Error("address not resolved"));
@@ -318,7 +446,7 @@ export class NodeTCPSocket {
       };
       const schedule_stagger = () => {
         clearTimeout(stagger_timer);
-        if (next_index >= addresses.length) return;
+        if (settled || no_more || next_index >= addresses.length) return;
         stagger_timer = setTimeout(() => {
           start_next();
           schedule_stagger();
@@ -339,7 +467,10 @@ export class NodeTCPSocket {
     // limit clears as recv() drains, the connection byte budget clears
     // when the connection says so (budget_cleared), and reading resumes
     // only when neither holds.
-    const attempt = { socket, data_queue, promise: null, queue_paused: false, budget_paused: false };
+    const attempt = {
+      socket, data_queue, promise: null, queue_paused: false, budget_paused: false,
+      budget_acquired: false,
+    };
     attempt.promise = new Promise((resolve, reject) => {
       let connected = false;
       socket.setNoDelay(true);
@@ -455,6 +586,7 @@ export class NodeTCPSocket {
     this.current_attempt = null;
     this.data_queue.discard();
     for (const attempt of this.attempts) {
+      this.release_attempt_unit(attempt);
       attempt.socket.destroy();
       attempt.data_queue.discard();
     }

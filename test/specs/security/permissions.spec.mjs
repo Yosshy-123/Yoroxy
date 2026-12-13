@@ -14,6 +14,13 @@
  *            without a prompt for a cooldown; other features still ask.
  *   PERM-T5  Allow / Always allow clicked the moment the prompt appears
  *            do not answer it.
+ *   PERM-T6  the request is derived from the arguments in the form the
+ *            native WebIDL conversion reads: a class instance, a
+ *            flipping getter or toString, and a Set sequence cannot
+ *            name one request to the prompt and a wider one to the
+ *            native call.
+ *   PERM-T7  a detail past its caps is denied outright, never shown
+ *            or stored in a truncated form.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -261,6 +268,153 @@ describe('security: site permissions', () => {
         // A deliberate answer after the guard interval works.
         await decideChecked(page, 'allow');
         assert.equal(await waitPerm(frame), 'granted:video');
+      });
+    });
+  });
+
+  it('PERM-T6: class instances, flipping getters and toString, and Set sequences cannot widen a request', async () => {
+    covers('PERM-T6', ['SECURITY-SITE-PERMISSIONS']);
+    await withShellTest({
+      injected: true,
+      browserArgs: FAKE_MEDIA,
+      contextOptions: { permissions: ['camera', 'microphone'] },
+    }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('PERM-T6', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const frame = await activeFrame(page);
+        const ask = (src) => frame.evaluate((source) => {
+          window.__perm = 'pending';
+          Promise.resolve()
+            .then(() => eval(source))
+            .then(
+              (value) => { window.__perm = 'resolved:' + String(value); },
+              (err) => { window.__perm = 'error:' + (err && err.name); },
+            );
+        }, src);
+        const desc = () => page.ui.textContent('#permission-desc');
+        const present = (expr) => frame.evaluate((e) => {
+          try { return !!eval(e); } catch { return false; }
+        }, expr);
+        const flipping = (member, first, later) =>
+          `new (class { constructor() { this.calls = 0; } ` +
+          `get ${member}() { this.calls++; return this.calls > 1 ? ${later} : ${first}; } })`;
+
+        // permissions.query: the descriptor is a class instance whose
+        // name getter flips from a gated feature to an unknown one.
+        // The name is fixed before the native query, so the answer is
+        // the gated feature's 'prompt', not the unknown name's error.
+        const queried = await frame.evaluate((src) =>
+          navigator.permissions.query(eval(src)).then(
+            (status) => status.name + ':' + status.state,
+            (err) => 'error:' + err.name,
+          ), flipping('name', "'camera'", "'no-such-permission'"));
+        assert.equal(queried, 'camera:prompt');
+
+        // getUserMedia: a class instance whose audio getter flips on
+        // after the first read. Only the camera is prompted for, and
+        // only the camera is granted.
+        await askMedia(frame,
+          'new (class { constructor() { this.calls = 0; } ' +
+          'get video() { return true; } ' +
+          'get audio() { this.calls++; return this.calls > 1; } })');
+        let title = await waitForPrompt(page);
+        assert.ok(title.includes('camera'), `prompt names the camera: ${title}`);
+        assert.ok(!title.includes('microphone'), `prompt does not name the microphone: ${title}`);
+        await decideChecked(page, 'allow');
+        assert.equal(await waitPerm(frame), 'granted:video');
+
+        // credentials.get: a publicKey getter that appears only on a
+        // later read does not turn the prompted credential request
+        // into a passkey ceremony.
+        await ask(`navigator.credentials.get(${flipping('publicKey', 'undefined', '{ challenge: new Uint8Array(1) }')})`);
+        title = await waitForPrompt(page);
+        assert.ok(title.includes('saved credentials'), `prompt names saved credentials: ${title}`);
+        assert.ok(!title.includes('passkey'), `prompt does not name a passkey: ${title}`);
+        await decideChecked(page, 'block');
+        assert.equal(await waitPerm(frame), 'resolved:null');
+
+        // MIDI: a sysex getter that flips on does not widen the
+        // prompted form.
+        if (await present('navigator.requestMIDIAccess')) {
+          await ask(`navigator.requestMIDIAccess(${flipping('sysex', 'false', 'true')})`);
+          await waitForPrompt(page);
+          assert.ok((await desc()).includes('does not include MIDI system-exclusive'),
+            'the prompt names MIDI without sysex');
+          await decideChecked(page, 'block');
+          assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+        }
+
+        // XR: the mode is an object whose toString flips to inline,
+        // and the required features are a Set holding an object whose
+        // toString flips to another feature. The prompt names the
+        // immersive mode and the first feature, as converted once.
+        if (await present('navigator.xr')) {
+        await ask(
+          'navigator.xr.requestSession(' +
+          '{ calls: 0, toString() { this.calls++; return this.calls > 1 ? "inline" : "immersive-vr"; } }, ' +
+          '{ requiredFeatures: new Set([{ calls: 0, toString() { this.calls++; ' +
+          'return this.calls > 1 ? "bounded-floor" : "local-floor"; } }]) })');
+        await waitForPrompt(page);
+        const xrDesc = await desc();
+        assert.ok(xrDesc.includes('immersive-vr'), `the prompt names the mode: ${xrDesc}`);
+        assert.ok(xrDesc.includes('Required session features: local-floor'),
+          `the prompt names the Set's feature: ${xrDesc}`);
+        assert.ok(!xrDesc.includes('bounded-floor'), `no flipped feature: ${xrDesc}`);
+        await decideChecked(page, 'block');
+        assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+        }
+
+        // File system handle: a mode whose toString flips from read
+        // to readwrite is prompted (and denied) as read.
+        if (await present('navigator.storage && navigator.storage.getDirectory && window.FileSystemHandle && FileSystemHandle.prototype.requestPermission')) {
+        await ask(
+          '(async () => { const root = await navigator.storage.getDirectory(); ' +
+          'return root.requestPermission({ mode: { calls: 0, toString() { ' +
+          'this.calls++; return this.calls > 1 ? "readwrite" : "read"; } } }); })()');
+        await waitForPrompt(page);
+        assert.ok((await desc()).includes('for reading only'),
+          'the prompt names read-only access');
+        await decideChecked(page, 'block');
+        assert.equal(await waitPerm(frame), 'resolved:denied');
+        }
+
+        // Storage access: an all getter that flips on does not
+        // widen the prompted form to all sites.
+        await ask(`document.requestStorageAccess(${flipping('all', 'false', 'true')})`);
+        await waitForPrompt(page);
+        assert.ok((await desc()).includes('for this site only'),
+          'the prompt names this-site-only storage access');
+        await decideChecked(page, 'block');
+        assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+      });
+    });
+  });
+
+  it('PERM-T7: a detail past its caps is denied without a prompt, not truncated', async () => {
+    covers('PERM-T7', ['SECURITY-SITE-PERMISSIONS']);
+    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('PERM-T7', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const frame = await activeFrame(page);
+        const askXr = (featuresSource) => frame.evaluate((src) => {
+          window.__perm = 'pending';
+          navigator.xr.requestSession('immersive-vr', { requiredFeatures: eval(src) }).then(
+            () => { window.__perm = 'resolved'; },
+            (err) => { window.__perm = 'error:' + err.name; },
+          );
+        }, featuresSource);
+
+        // More required features than the detail list cap, and one
+        // feature name past the item cap: both are refused as asked,
+        // with no prompt naming a shortened list.
+        if (!await frame.evaluate(() => !!navigator.xr)) return;
+        await askXr("Array.from({ length: 33 }, (_, i) => 'feature-' + i)");
+        assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+        assert.equal(await promptVisible(page), false, 'no prompt for an over-long list');
+
+        await askXr("['x'.repeat(101)]");
+        assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+        assert.equal(await promptVisible(page), false, 'no prompt for an over-long item');
       });
     });
   });

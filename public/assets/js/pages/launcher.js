@@ -79,7 +79,20 @@
   }
 
   function cloakOriginalTab() {
-    global.location.replace(C.CLOAK_REDIRECT_URL);
+    /* The redirect target is a config constant, checked before it is
+     * used: only an https URL without credentials is ever navigated
+     * to, so a damaged or substituted value cannot send the original
+     * tab somewhere else (a javascript: or data: URL, say). An
+     * unusable value leaves the tab where it is; the shell tab has
+     * already opened either way. */
+    var target = null;
+    try {
+      var parsed = new URL(C.CLOAK_REDIRECT_URL);
+      if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
+        target = parsed.href;
+      }
+    } catch (err) { /* no usable target */ }
+    if (target) global.location.replace(target);
   }
 
   /*
