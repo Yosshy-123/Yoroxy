@@ -333,7 +333,7 @@ export function createServer({
     res.once('finish', done);
     res.once('close', done);
   });
-  server.on('upgrade', (req, socket) => {
+  server.on('upgrade', (_req, socket) => {
     const state = socketState.get(socket);
     if (!state) return;
     // A Wisp connection is long-lived by design; the header

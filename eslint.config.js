@@ -11,15 +11,26 @@
  *                          Node ES modules (the HTTP server, maintenance scripts)
  *   - test/**              Node ES modules that also embed browser code inside
  *                          page.evaluate(), hence both sets of globals
- * public/scramjet/** and src/server/wisp/** are vendored Scramjet / wisp-js
- * and are not linted.
+ * The vendored bundles in public/scramjet/ and src/server/wisp/** are not
+ * linted; public/scramjet/sw.js is this repository's own service worker
+ * entry and is.
  */
 import js from '@eslint/js';
 import globals from 'globals';
 
 export default [
   {
-    ignores: ['node_modules/**', 'public/scramjet/**', 'public/assets/dist/**', 'src/server/wisp/**', 'test/reports/**'],
+    ignores: [
+      'node_modules/**',
+      'public/scramjet/controller.api.js',
+      'public/scramjet/controller.inject.js',
+      'public/scramjet/controller.sw.js',
+      'public/scramjet/libcurl.js',
+      'public/scramjet/scramjet.js',
+      'public/assets/dist/**',
+      'src/server/wisp/**',
+      'test/reports/**',
+    ],
   },
   js.configs.recommended,
   {
@@ -38,6 +49,14 @@ export default [
       ecmaVersion: 2022,
       sourceType: 'script',
       globals: { ...globals.browser },
+    },
+  },
+  {
+    files: ['public/scramjet/sw.js'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: 'script',
+      globals: { ...globals.serviceworker, $scramjetController: 'readonly' },
     },
   },
   {

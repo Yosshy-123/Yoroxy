@@ -56,7 +56,7 @@ function trustedChainValue(header, trustedProxy) {
  * Without source ranges any connection may present them, which is
  * safe only when nothing but the proxies can reach the server.
  */
-export function trustedProxyApplies(req, trustedProxy = 0, trustedProxySources = null) {
+function trustedProxyApplies(req, trustedProxy = 0, trustedProxySources = null) {
   if (trustedProxy <= 0) return false;
   if (!trustedProxySources) return true;
   const address = req.socket && req.socket.remoteAddress;

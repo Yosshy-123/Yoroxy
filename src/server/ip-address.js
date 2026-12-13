@@ -180,7 +180,7 @@ export function parseCidr(text) {
 }
 
 /** True when `address` (any spelling) lies in a parsed CIDR range. */
-export function ipInCidr(address, cidr) {
+function ipInCidr(address, cidr) {
   if (typeof address !== 'string' || !cidr) return false;
   const text = address.trim().replace(/^\[(.*)\]$/, '$1');
   let bytes;

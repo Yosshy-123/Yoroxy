@@ -24,12 +24,12 @@ concurrency:
 # flake that has to stay visible until its cause is fixed.
 
 jobs:
-  lint-unit:
-    name: Lint and unit tests (Node ${{ matrix.node }})
+  lint-node:
+    name: Lint and Node tests (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
-      # engines allows every Node from 22 up, so the unit tests run on
+      # engines allows every Node from 22 up, so the Node tests run on
       # the oldest supported line and the newest LTS line. The browser
       # jobs below run on 22; the server code they exercise is the same
       # code this job covers on both lines.
@@ -47,7 +47,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run verify:vendor
-      - run: npm run test:unit
+      - run: npm run test:node
       # Report only: a coverage failure must not fail the job, and there
       # are no thresholds to meet. It runs on one matrix line; the
       # report would be the same on the other.
