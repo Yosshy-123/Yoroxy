@@ -86,7 +86,13 @@
       /* the fragment step the shell just recorded itself, { url, at }: the
        * navigation event / poll reporting the same step must not record it
        * a second time */
-      fragmentRecorded: null
+      fragmentRecorded: null,
+      /* set by the poller when a load runs past the loading timeout;
+       * the shell consumes it to show the timeout notice once */
+      loadTimeoutNotice: false,
+      /* when page notices (clipboard, fullscreen, download) were
+       * last shown for this tab, for rate limiting */
+      noticeTimes: []
     };
   }
 

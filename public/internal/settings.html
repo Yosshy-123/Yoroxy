@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Settings</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/settings.css?v=c13c61bab98d" />
+  <link rel="stylesheet" href="/assets/dist/settings.css?v=bb12560d2dda" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -16,6 +16,12 @@
 
     <div id="storage-warning" class="banner" role="alert" hidden>
       Settings can't be saved in this browser session. Changes will be lost when you close this tab.
+    </div>
+
+    <div id="settings-broken" class="banner" role="alert" hidden>
+      Your saved settings could not be read, so defaults are in use. The
+      unreadable value is untouched until you save a setting, which
+      replaces it.
     </div>
 
     <main class="sections">
@@ -36,6 +42,16 @@
             </label>
           </div>
         </div>
+        <div class="row">
+          <div class="row-title" id="max-tabs-label">Maximum open tabs</div>
+          <div class="max-tabs-control">
+            <input id="max-tabs" type="number" min="5" max="100" step="1"
+              aria-labelledby="max-tabs-label" />
+          </div>
+        </div>
+        <p class="row-desc">Open tabs stay loaded in the background, so a
+          higher limit uses more memory. Lowering it closes nothing; it
+          only stops new tabs until enough are closed.</p>
       </section>
 
       <!-- Search -->
@@ -75,6 +91,86 @@
         </div>
       </section>
 
+
+      <!-- Features -->
+      <section id="features" class="section" tabindex="-1" aria-labelledby="features-title">
+        <h2 id="features-title">Saved pages</h2>
+        <p class="row-desc">These are off until you turn them on. Nothing
+          is stored for a feature that is off, turning one off deletes
+          what it stored, and addresses with credentials are never
+          stored.</p>
+        <div class="row">
+          <label class="feature-toggle">
+            <input type="checkbox" id="feature-bookmarks" />
+            <span>Bookmarks</span>
+          </label>
+        </div>
+        <div class="row">
+          <label class="feature-toggle">
+            <input type="checkbox" id="feature-closed-tabs" />
+            <span>Restore closed tabs</span>
+          </label>
+        </div>
+        <div class="row">
+          <label class="feature-toggle">
+            <input type="checkbox" id="feature-session-restore" />
+            <span>Restore the previous session's tabs</span>
+          </label>
+        </div>
+      </section>
+
+      <section id="bookmarks" class="section" tabindex="-1" aria-labelledby="bookmarks-title">
+        <h2 id="bookmarks-title">Bookmarks</h2>
+        <div id="bookmark-list" class="saved-list"></div>
+        <div class="actions actions-end">
+          <button type="button" id="bookmark-clear" class="btn btn-danger">Delete all bookmarks</button>
+        </div>
+      </section>
+
+      <section id="closed-tabs" class="section" tabindex="-1" aria-labelledby="closed-tabs-title">
+        <h2 id="closed-tabs-title">Closed tabs</h2>
+        <div id="closed-list" class="saved-list"></div>
+        <div class="actions actions-end">
+          <button type="button" id="closed-clear" class="btn btn-danger">Delete closed-tab list</button>
+        </div>
+      </section>
+
+      <section id="session" class="section" tabindex="-1" aria-labelledby="session-title">
+        <h2 id="session-title">Saved session</h2>
+        <div id="session-list" class="saved-list"></div>
+        <div class="actions actions-end">
+          <button type="button" id="session-clear" class="btn btn-danger">Delete saved session</button>
+        </div>
+      </section>
+
+      <section id="history" class="section" tabindex="-1" aria-labelledby="history-title">
+        <h2 id="history-title">History</h2>
+        <p class="row-desc">The open tabs and the pages each has visited
+          in this session. Choosing an entry brings that tab forward
+          and steps it to the entry.</p>
+        <div id="history-list" class="saved-list"></div>
+      </section>
+
+      <section id="site" class="section" tabindex="-1" aria-labelledby="site-title" hidden>
+        <h2 id="site-title">Site settings and data</h2>
+        <div id="site-detail"></div>
+      </section>
+
+      <section id="share" class="section" tabindex="-1" aria-labelledby="share-title" hidden>
+        <h2 id="share-title">Share link</h2>
+        <p class="row-desc">Anyone with this link opens the page in
+          Yoroxy. The address inside it is encoded, not readable as
+          text, and credentials are left out.</p>
+        <div class="field">
+          <label for="share-link">Link</label>
+          <input id="share-link" type="text" readonly />
+        </div>
+        <div class="actions">
+          <button type="button" id="share-copy" class="btn btn-primary">Copy link</button>
+        </div>
+        <p id="share-status" class="notice" role="status" aria-live="polite" hidden></p>
+      </section>
+
       <!-- About -->
       <section id="about" class="section" tabindex="-1" aria-labelledby="about-title">
         <h2 id="about-title">About</h2>
@@ -96,6 +192,12 @@
     </main>
   </div>
 
+  <div id="undo-bar" class="undo-bar" role="status" hidden>
+    <span id="undo-text"></span>
+    <button type="button" id="undo-btn" class="btn btn-small">Undo</button>
+    <button type="button" id="undo-close" class="btn btn-small" aria-label="Dismiss">Dismiss</button>
+  </div>
+
   <dialog id="reset-dialog" class="dialog" aria-labelledby="reset-text">
     <form method="dialog">
       <p id="reset-text">Reset all settings to their defaults? Custom search engines and site permissions will be removed.</p>
@@ -106,6 +208,6 @@
     </form>
   </dialog>
 
-  <script src="/assets/dist/settings.js?v=f3e89e34f600"></script>
+  <script src="/assets/dist/settings.js?v=b73fabc61644"></script>
 </body>
 </html>

@@ -1,5 +1,5 @@
 /*
- * Tab creation, activation, closing, the 30-tab limit, background-tab
+ * Tab creation, activation, closing, the configurable tab limit, background-tab
  * polling and favicon handling.
  */
 import { describe, it } from 'node:test';
@@ -70,42 +70,45 @@ describe('tab lifecycle', () => {
     });
   });
 
-  it('T-10 / T-53 / T-54 / T-55: the 30-tab limit is enforced for UI clicks and scripted opens alike, and is re-evaluated after closing', async () => {
+  it('T-10 / T-53 / T-54 / T-55: the configured tab limit is enforced for UI clicks and scripted opens alike, and is re-evaluated after closing', async () => {
     covers('T-10', ['FR-TAB-07']);
     covers('T-53', ['FR-TAB-07', 'FR-NEW-23']);
     covers('T-54', ['FR-TAB-07']);
     covers('T-55', ['FR-TAB-07', 'FR-NEW-21']);
-    await withShellTest({}, async (page, { fixtureBase }) => {
+    // The limit is a setting (50 by default, 5 to 100); the smallest
+    // value exercises the same enforcement without opening 50 tabs.
+    await withShellTest({ settingsOverrides: { maxTabs: 5 } }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-10_T-53_54_55', page, async () => {
-        // T-10: UI-driven creation stops exactly at 30 and shows the toast.
-        for (let i = 0; i < 35; i++) await page.click('#new-tab-btn');
+        // T-10: UI-driven creation stops exactly at the limit and
+        // shows the toast naming it.
+        for (let i = 0; i < 8; i++) await page.click('#new-tab-btn');
         let tabs = await tabsInfo(page);
-        assert.equal(tabs.length, 30);
-        assert.match(await page.textContent('#toasts'), /Tab limit reached \(30\)/);
+        assert.equal(tabs.length, 5);
+        assert.match(await page.textContent('#toasts'), /Tab limit reached \(5\)/);
 
         // T-54: closing one tab frees exactly one slot (limit is evaluated
         // against the current count, not a one-time flag).
         await page.click('.tab:last-child .tab-close');
-        assert.equal((await tabsInfo(page)).length, 29);
+        assert.equal((await tabsInfo(page)).length, 4);
         await page.click('#new-tab-btn');
-        assert.equal((await tabsInfo(page)).length, 30);
+        assert.equal((await tabsInfo(page)).length, 5);
 
         // T-53: a script-initiated window.open() from a proxied page is
         // subject to the very same limit.
         await loadFixturePath(page, fixtureBase, '/');
         const frame = await activeFrame(page);
         await frame.click('#open'); // one user-activated window.open()
-        // We were already at 30 before navigating this tab away from
-        // newtab, so the fixture page itself occupies one of the 30 slots;
+        // We were already at the limit before navigating this tab away
+        // from newtab, so the fixture page itself occupies one slot;
         // the click above must therefore be rejected. Proving that
         // absence has no positive DOM condition to wait on, so poll the
         // count unchanged over the window.
         await assertStable(async () => (await tabsInfo(page)).length, {
           windowMs: 300,
-          expected: 30,
+          expected: 5,
           message: 'window.open() must not exceed the tab limit',
         });
-        assert.equal((await tabsInfo(page)).length, 30, 'must not exceed the limit via window.open()');
+        assert.equal((await tabsInfo(page)).length, 5, 'must not exceed the limit via window.open()');
       });
     });
   });
@@ -127,7 +130,7 @@ describe('tab lifecycle', () => {
           message: 'one click must open at most one tab',
         });
         const tabs = await tabsInfo(page);
-        assert.equal(tabs.length, 2, 'only one tab should be opened for the whole click, well under the 30 limit');
+        assert.equal(tabs.length, 2, 'only one tab should be opened for the whole click, well under the tab limit');
       });
     });
   });

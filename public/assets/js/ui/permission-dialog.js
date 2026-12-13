@@ -3,8 +3,10 @@
  * powerful feature (camera, location, ...) and the user answers here, in
  * this document, where no page can draw over it, read it or click it.
  *
- *   var prompt = Y.ui.createPermissionDialog({ onDecision(id, decision) })
- *   prompt.request({ id, origin, features, detail })   queue one request
+ *   var prompt = Y.ui.createPermissionDialog({
+ *     onDecision(id, decision, features?) })
+ *   prompt.request({ id, origin, topOrigin?, features, detail })
+ *                                      queue one request
  *   prompt.cancel(id)                          withdraw it, no decision
  *
  * `detail` is the granularity inside the one feature (config.js
@@ -12,18 +14,24 @@
  * join only when origin, features and detail all match, so one
  * answer never covers a wider form of the feature than was shown.
  *
- * decision is 'allow' (this once), 'always' (remember for this origin) or
- * 'block'. Escape, a click on the backdrop, and a request that arrives
- * while the queue is full all answer 'block'. Nothing is remembered here:
- * an 'always' answer is stored by the container, which owns the settings.
+ * decision is 'allow' (this once), 'always' (remember for this origin),
+ * 'block', or 'dismiss' (Escape or a click outside the prompt: no
+ * answer, and no block cooldown). With several features, each has a
+ * checkbox and an allowing answer names the checked subset in
+ * `features`; the unchecked ones are refused. A request that arrives
+ * while the queue is full answers 'block'. Nothing is remembered
+ * here: an 'always' answer is stored by the container, which owns
+ * the settings. When the asking frame is embedded in another site,
+ * topOrigin names that top site and the prompt shows both.
  *
  * One prompt is shown at a time. Requests for the same origin and the same
  * features join the prompt already waiting for them and share its answer;
- * different requests queue in arrival order. While a prompt is shown the
- * rest of the interface is inert and the keyboard belongs to the prompt:
- * Tab cycles its three buttons and shell shortcuts do not run. Closing the
- * last prompt returns focus to the control that had it when the first one
- * appeared.
+ * different requests queue in arrival order. While a prompt is shown
+ * the tab bar stays usable - switching tabs does not answer or move
+ * the prompt, which stays attributed to the tab that asked - and
+ * Tab cycles the prompt's controls only while focus is inside it.
+ * Closing the last prompt returns focus to the control that had it
+ * when the first one appeared, when focus is still in the prompt.
  *
  * For a short interval after a prompt appears, Allow and Always allow do
  * not answer it (by pointer or by key): a click or a key press that was
@@ -48,7 +56,7 @@
   var GRANT_GUARD_MS = 750;
 
   /* What each feature is called in the prompt, as the end of the sentence
-   * "<origin> wants to ...". The feature names are the 26 names defined
+   * "<origin> wants to ...". The feature names are the 30 names defined
    * in common/config.js (PERMISSION_FEATURES); pages/settings.js labels
    * the same names for the stored-grant list. */
   var FEATURE_PHRASES = {
@@ -77,7 +85,11 @@
     'xr-spatial-tracking': 'track your position in immersive XR',
     'encrypted-media': 'play protected (DRM) media',
     'speaker-selection': 'choose an audio output device',
-    'persistent-storage': 'store data on this device persistently'
+    'persistent-storage': 'store data on this device persistently',
+    'gamepad': 'read your gamepads',
+    'otp-credentials': 'read a one-time code sent to you',
+    'identity-credentials-get': 'sign in with a federated identity',
+    'device-enumeration': 'list your media devices'
   };
 
   /*
@@ -181,6 +193,8 @@
   announcer.setAttribute('aria-live', 'polite');
   dialog.appendChild(announcer);
 
+  var featureList = el('div', null, 'permission-features');
+  dialog.appendChild(featureList);
   var actions = el('div', null, 'permission-actions');
   var blockBtn = el('button', 'permission-block', 'permission-btn', 'Block');
   var alwaysBtn = el('button', 'permission-always', 'permission-btn', 'Always allow');
@@ -222,7 +236,8 @@
     }
 
     function keyOf(req) {
-      return req.origin + '\n' + req.features.slice().sort().join(',') +
+      return req.origin + '\n' + (req.topOrigin || '') + '\n' +
+        req.features.slice().sort().join(',') +
         '\n' + Y.permissionDetail.key(req.detail || null);
     }
 
@@ -231,7 +246,10 @@
     }
 
     function setInert(on) {
-      ['app', 'ctxmenu', 'drawer-backdrop'].forEach(function (id) {
+      /* The toolbar, context menu and drawer backdrop stay out of
+       * the way, but the tab bar remains usable while a prompt is
+       * shown: switching tabs neither answers nor moves it. */
+      ['toolbar', 'ctxmenu', 'drawer-backdrop'].forEach(function (id) {
         var node = document.getElementById(id);
         if (!node) return;
         node.inert = on;
@@ -262,9 +280,34 @@
       originEl.textContent = displayOrigin(entry.origin);
       featureEl.textContent = phraseFor(entry.features);
       var notes = ['Allow this once, always allow it for this site, or block it.'];
+      if (entry.topOrigin && entry.topOrigin !== entry.origin) {
+        notes.push('This request comes from a frame embedded in ' +
+          displayOrigin(entry.topOrigin) + '.');
+      }
       notes = notes.concat(detailNotes(entry.detail));
+      /* One checkbox per feature when several are asked for: an
+       * allowing answer covers the checked ones only. A single
+       * feature needs no checkbox; Block is its refusal. */
+      featureList.textContent = '';
+      entry.checkboxes = [];
+      if (entry.features.length > 1) {
+        entry.features.forEach(function (feature) {
+          var label = el('label', null, 'permission-feature-choice');
+          var box = document.createElement('input');
+          box.type = 'checkbox';
+          box.checked = true;
+          box.setAttribute('data-feature', feature);
+          label.appendChild(box);
+          label.appendChild(document.createTextNode(
+            ' ' + (FEATURE_PHRASES[feature] || feature)));
+          featureList.appendChild(label);
+          entry.checkboxes.push(box);
+        });
+      }
       if (entry.origin.indexOf('http://') === 0) {
-        notes.push('This site uses http://, so its connection is not encrypted.');
+        notes.push('This site uses http://, so its connection is not ' +
+          'encrypted, and Always allow is not saved for it: the answer ' +
+          'covers this request only.');
       }
       if (entry.features.some(function (f) {
         return f === 'camera' || f === 'microphone' || f === 'display-capture';
@@ -320,13 +363,22 @@
        * past the interval the attempt itself is judged by. */
       reflectGuard();
       /* A granting answer inside the guard interval is dropped, not
-       * queued: the prompt stays up for a deliberate answer. */
-      if (decision !== 'block' && grantGuarded()) return;
+       * queued: the prompt stays up for a deliberate answer. Block
+       * and dismiss grant nothing and answer at once. */
+      if ((decision === 'allow' || decision === 'always') &&
+          grantGuarded()) return;
       var entry = queue.shift();
       if (!entry) return;
+      var features = null;
+      if ((decision === 'allow' || decision === 'always') &&
+          entry.checkboxes && entry.checkboxes.length) {
+        features = entry.checkboxes.filter(function (box) {
+          return box.checked;
+        }).map(function (box) { return box.getAttribute('data-feature'); });
+      }
       if (queue.length) show(queue[0]);
       else hide();
-      entry.ids.forEach(function (id) { onDecision(id, decision); });
+      entry.ids.forEach(function (id) { onDecision(id, decision, features); });
     }
 
     function onKey(ev) {
@@ -334,12 +386,18 @@
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
-        decide('block');
+        decide('dismiss');
         return;
       }
-      /* Modified keys are shell shortcuts; none of them run while the
-       * prompt is open. */
+      /* Modified keys are shell shortcuts. Tab switching (Alt+1..9,
+       * Alt+T, Alt+W) still runs while the prompt is open; the rest
+       * do not, so a shortcut cannot answer or bypass the prompt. */
       if (ev.altKey || ev.ctrlKey || ev.metaKey) {
+        if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey &&
+            (/^Digit[1-9]$/.test(ev.code) || ev.code === 'KeyT' ||
+             ev.code === 'KeyW')) {
+          return; /* the shortcut handler runs it */
+        }
         ev.preventDefault();
         ev.stopPropagation();
         return;
@@ -354,6 +412,9 @@
         return;
       }
       if (ev.key === 'Tab') {
+        /* Focus outside the prompt (the tab bar, say) keeps its own
+         * Tab order; the cycle applies inside the prompt. */
+        if (!dialog.contains(document.activeElement)) return;
         ev.preventDefault();
         ev.stopPropagation();
         var buttons = [blockBtn, alwaysBtn, allowBtn];
@@ -373,7 +434,7 @@
     alwaysBtn.addEventListener('click', function () { decide('always'); });
     allowBtn.addEventListener('click', function () { decide('allow'); });
     backdrop.addEventListener('pointerdown', function (ev) {
-      if (ev.target === backdrop) decide('block');
+      if (ev.target === backdrop) decide('dismiss');
     });
 
     return {
@@ -393,7 +454,7 @@
           onDecision(req.id, 'block');
           return;
         }
-        var entry = { ids: [req.id], origin: req.origin, features: req.features.slice(), detail: req.detail || null, key: key };
+        var entry = { ids: [req.id], origin: req.origin, topOrigin: req.topOrigin || null, features: req.features.slice(), detail: req.detail || null, key: key, checkboxes: [] };
         queue.push(entry);
         if (queue.length === 1) show(entry);
       },

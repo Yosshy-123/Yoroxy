@@ -21,17 +21,22 @@ import { domainToASCII } from "node:url";
 import * as logging from "../logging.js";
 import { AsyncQueue } from "../websocket.js";
 import { options } from "./options.js";
+import { count } from "../../metrics.js";
 
-// Resolver concurrency is small: lookups coalesce per name and
-// answers cache, so a handful of slots serves page loads, and a
-// flood of distinct names queues (bounded, with its own deadline)
-// instead of fanning out into the resolver. One client may hold at
-// most half the slots and a bounded share of the wait queue, so a
+// Resolver concurrency: lookups coalesce per name and answers
+// cache, so the slots serve distinct names only. A client key is
+// an egress address, and behind shared NAT that is a whole school
+// or office browsing at once, so the pool and the wait queue are
+// sized for many simultaneous page loads, while one client may
+// still hold only a bounded share of the slots and the queue: a
 // flood of distinct names from one client delays its own lookups,
-// not everyone else's.
-const MAX_CONCURRENT_LOOKUPS = 6;
-const MAX_LOOKUPS_PER_CLIENT = 3;
-const MAX_LOOKUP_WAITERS_PER_CLIENT = 32;
+// not everyone else's. Waiters are granted to the client holding
+// the fewest slots first (arrival order within that), so a client
+// that queued a burst does not keep the pool while a client with
+// one lookup waits behind the whole burst.
+const MAX_CONCURRENT_LOOKUPS = 16;
+const MAX_LOOKUPS_PER_CLIENT = 6;
+const MAX_LOOKUP_WAITERS_PER_CLIENT = 64;
 const CONNECT_TIMEOUT_MS = 10_000;
 const CONNECT_STAGGER_MS = 250;
 const KEEP_ALIVE_MS = 30_000;
@@ -79,11 +84,14 @@ function local_lookup_failure(message) {
  * Resolver slots, bounded overall and per client. acquire(key,
  * timeout_ms) resolves true when a slot is held for that client,
  * false when the wait queue (overall or the client's share of it)
- * is full or the queue deadline passes. Waiters are granted in
- * arrival order among those whose client is under its cap: a
+ * is full or the queue deadline passes. Waiters are granted to
+ * the client holding the fewest slots first, arrival order
+ * breaking ties, among those whose client is under its cap: a
  * waiter held back only by its own client's cap does not block
- * clients behind it. A missing key is one shared bucket, so a
- * caller without a client identity is capped like any client.
+ * clients behind it, and one client's burst does not hold the
+ * pool against another client's single lookup. A missing key is
+ * one shared bucket, so a caller without a client identity is
+ * capped like any client.
  */
 export class LookupSlotPool {
   constructor({ max_concurrent, max_per_client, max_waiters, max_waiters_per_client }) {
@@ -141,16 +149,27 @@ export class LookupSlotPool {
     const held = (this.running_by_client.get(key) || 1) - 1;
     if (held <= 0) this.running_by_client.delete(key);
     else this.running_by_client.set(key, held);
-    // Grant every waiter that can now run, in arrival order. One
-    // release frees one slot overall, but it can also unblock a
-    // waiter whose client was at its cap while slots sat free.
-    for (let i = 0; i < this.waiters.length;) {
-      const waiter = this.waiters[i];
-      if (!this.can_run(waiter.key)) {
-        i += 1;
-        continue;
+    // Grant every waiter that can now run. One release frees one
+    // slot overall, but it can also unblock a waiter whose client
+    // was at its cap while slots sat free. Among the waiters that
+    // can run, the client holding the fewest slots goes first and
+    // arrival order breaks ties, so slots spread across clients
+    // instead of following one client's burst to the end.
+    while (this.running < this.max_concurrent) {
+      let best = -1;
+      let best_held = Infinity;
+      for (let i = 0; i < this.waiters.length; i += 1) {
+        const waiter = this.waiters[i];
+        if (!this.can_run(waiter.key)) continue;
+        const waiter_held = this.running_by_client.get(waiter.key) || 0;
+        if (waiter_held < best_held) {
+          best = i;
+          best_held = waiter_held;
+          if (best_held === 0) break; // earliest waiter of an idle client
+        }
       }
-      this.waiters.splice(i, 1);
+      if (best === -1) break;
+      const [waiter] = this.waiters.splice(best, 1);
       clearTimeout(waiter.timer);
       this.grant(waiter.key);
       waiter.resolve(true);
@@ -194,7 +213,7 @@ async function perform_lookup(hostname, client_key) {
       lookup,
       new Promise((_resolve, reject) => {
         timer = setTimeout(
-          () => reject(local_lookup_failure(`DNS lookup for ${hostname} timed out`)),
+          () => reject(local_lookup_failure("DNS lookup timed out")),
           Math.max(0, deadline - performance.now()),
         );
         timer.unref();
@@ -223,6 +242,7 @@ export async function lookup_ip(hostname, client_key = null) {
   if (cached && now <= cached.expires) {
     dns_cache.delete(key); // re-insert: most recently used last
     dns_cache.set(key, cached);
+    count(cached.error ? "dns_cache_hit_failure" : "dns_cache_hit");
     if (cached.error) throw cached.error;
     return cached.addresses;
   }
@@ -232,11 +252,12 @@ export async function lookup_ip(hostname, client_key = null) {
   if (!inflight) {
     inflight = (async () => {
       try {
+        count("dns_lookup");
         const addresses = await perform_lookup(key, client_key);
-        logging.debug(`Domain resolved: ${key} -> ${addresses.join(", ")}`);
         store_dns(key, { expires: performance.now() + options.dns_ttl * 1000, addresses });
         return addresses;
       } catch (error) {
+        count(error.local_failure ? "dns_lookup_refused_local" : "dns_lookup_failure");
         const ttl = error.local_failure
           ? LOCAL_FAILURE_CACHE_MS
           : options.dns_failure_ttl * 1000;
@@ -264,6 +285,17 @@ export function evict_dns_cache(hostname) {
 function store_dns(key, entry) {
   sweep_dns_cache(performance.now());
   dns_cache.delete(key); // a refresh counts as use, like a hit
+  if (dns_cache.size >= options.dns_cache_size) {
+    // Expired entries go before live ones, however recently they
+    // were touched: the periodic sweep may not have run, and a
+    // flood of distinct names must not evict answers still in
+    // use while dead entries hold the space.
+    const now = performance.now();
+    for (const [cached_key, cached] of dns_cache) {
+      if (dns_cache.size < options.dns_cache_size) break;
+      if (now > cached.expires) dns_cache.delete(cached_key);
+    }
+  }
   while (dns_cache.size >= options.dns_cache_size) {
     dns_cache.delete(dns_cache.keys().next().value);
   }

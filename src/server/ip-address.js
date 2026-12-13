@@ -142,3 +142,76 @@ export function normalizeIpExact(address) {
   if (mapped) return mapped.join('.');
   return groups.map((g) => g.toString(16)).join(':');
 }
+
+/*
+ * CIDR ranges, for operator-configured allow-lists (destination
+ * addresses, trusted-proxy sources). A range is "address/prefix"
+ * in either family; an IPv4-mapped IPv6 address is its IPv4
+ * address, as everywhere else here, so ::ffff:10.0.0.0/120 and
+ * 10.0.0.0/8 name the same range. Host bits below the prefix are
+ * masked off, not an error: 10.0.0.1/8 is the range an operator
+ * means by it. parseCidr returns null for text that is not a
+ * range, so configuration validation can refuse it by name.
+ */
+export function parseCidr(text) {
+  if (typeof text !== 'string') return null;
+  const match = /^(.+)\/(\d{1,3})$/.exec(text.trim());
+  if (!match) return null;
+  const address = match[1].trim().replace(/^\[(.*)\]$/, '$1');
+  let prefix = Number(match[2]);
+  const v4 = parseIpv4Loose(address.replace(/%.*$/, ''));
+  if (v4) {
+    if (prefix > 32) return null;
+    return { family: 4, bytes: v4, prefix };
+  }
+  const groups = expandIpv6(address);
+  if (!groups) return null;
+  const mapped = ipv4MappedBytes(groups);
+  if (mapped) {
+    // The mapped prefix counts the 96 mapped bits first.
+    if (prefix < 96 || prefix > 128) return null;
+    prefix -= 96;
+    return { family: 4, bytes: mapped, prefix };
+  }
+  if (prefix > 128) return null;
+  const bytes = [];
+  for (const group of groups) bytes.push(group >> 8, group & 0xff);
+  return { family: 6, bytes, prefix };
+}
+
+/** True when `address` (any spelling) lies in a parsed CIDR range. */
+export function ipInCidr(address, cidr) {
+  if (typeof address !== 'string' || !cidr) return false;
+  const text = address.trim().replace(/^\[(.*)\]$/, '$1');
+  let bytes;
+  const v4 = parseIpv4Loose(text.replace(/%.*$/, ''));
+  if (v4) {
+    if (cidr.family !== 4) return false;
+    bytes = v4;
+  } else {
+    const groups = expandIpv6(text);
+    if (!groups) return false;
+    const mapped = ipv4MappedBytes(groups);
+    if (mapped) {
+      if (cidr.family !== 4) return false;
+      bytes = mapped;
+    } else {
+      if (cidr.family !== 6) return false;
+      bytes = [];
+      for (const group of groups) bytes.push(group >> 8, group & 0xff);
+    }
+  }
+  const fullBytes = Math.floor(cidr.prefix / 8);
+  for (let i = 0; i < fullBytes; i += 1) {
+    if (bytes[i] !== cidr.bytes[i]) return false;
+  }
+  const restBits = cidr.prefix % 8;
+  if (restBits === 0) return true;
+  const mask = (0xff << (8 - restBits)) & 0xff;
+  return (bytes[fullBytes] & mask) === (cidr.bytes[fullBytes] & mask);
+}
+
+/** True when `address` lies in any of the parsed CIDR ranges. */
+export function ipInAnyCidr(address, cidrs) {
+  return cidrs.some((cidr) => ipInCidr(address, cidr));
+}

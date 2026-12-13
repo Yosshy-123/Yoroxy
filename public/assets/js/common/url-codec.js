@@ -2,8 +2,14 @@
  * The codec for proxied URLs: the real URL inside a proxied path.
  *
  * encode: for an http(s) URL, its UTF-8 bytes XORed with a xorshift32
- * keystream seeded from the byte length, written as unpadded base64url
- * behind a '~' marker. Anything else is a fragment, which Scramjet runs
+ * keystream seeded from the byte length and a random nonce, written as
+ * unpadded base64url behind a '~.' marker and the nonce (five bytes,
+ * seven base64url characters). The nonce makes two encodings of one
+ * URL differ, so an observer cannot tell that two proxied URLs name
+ * the same address, nor match a candidate address against one by
+ * encoding the candidate. A '~' form without the '.' is the same
+ * codec without a nonce (the keystream seeded from the length alone);
+ * decode reads both. Anything else is a fragment, which Scramjet runs
  * through this codec on its own: the fragment arrives in its serialised
  * form (the percent-encoded form a URL's hash carries) and is kept in
  * that form, so the fragment in a proxied URL is the fragment the
@@ -89,9 +95,29 @@
           0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
       }
     }
-    /* The seed mixes in the length, so two URLs sharing a prefix do not
-     * share a keystream prefix or an encoded prefix. */
+    /* The nonce: five random bytes, written ahead of the payload. */
+    var nonce = [0, 0, 0, 0, 0];
+    try {
+      var random = new Uint8Array(5);
+      crypto.getRandomValues(random);
+      for (var r = 0; r < 5; r++) nonce[r] = random[r];
+    } catch (err) {
+      var seed = (Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0;
+      for (var q = 0; q < 5; q++) {
+        seed ^= seed << 13;
+        seed ^= seed >>> 17;
+        seed ^= seed << 5;
+        seed >>>= 0;
+        nonce[q] = (seed >>> 16) & 0xff;
+      }
+    }
+    /* The seed mixes in the length and the nonce, so two URLs sharing
+     * a prefix do not share a keystream prefix or an encoded prefix,
+     * and one URL encoded twice shares neither. */
     var state = (0x9e3779b9 ^ Math.imul(bytes.length, 0x85ebca6b)) >>> 0;
+    for (var s2 = 0; s2 < 5; s2++) {
+      state = Math.imul(state ^ nonce[s2], 0x01000193) >>> 0;
+    }
     if (!state) state = 0x9e3779b9;
     for (var j = 0; j < bytes.length; j++) {
       state ^= state << 13;
@@ -100,7 +126,15 @@
       state >>>= 0;
       bytes[j] ^= (state >>> 16) & 0xff;
     }
-    var out = '~';
+    var out = '~.';
+    for (var k2 = 0; k2 < nonce.length; k2 += 3) {
+      var na = nonce[k2];
+      var nb = k2 + 1 < nonce.length ? nonce[k2 + 1] : 0;
+      var nc = k2 + 2 < nonce.length ? nonce[k2 + 2] : 0;
+      out += alphabet[na >> 2] + alphabet[((na & 3) << 4) | (nb >> 4)];
+      if (k2 + 1 < nonce.length) out += alphabet[((nb & 15) << 2) | (nc >> 6)];
+      if (k2 + 2 < nonce.length) out += alphabet[nc & 63];
+    }
     for (var k = 0; k < bytes.length; k += 3) {
       var a = bytes[k];
       var b = k + 1 < bytes.length ? bytes[k + 1] : 0;
@@ -120,7 +154,38 @@
        * part of that form and stay as they are. */
       return str.slice(0, 3) === '%7E' ? '~' + str.slice(3) : str;
     }
-    str = str.slice(1);
+    var nonce = null;
+    if (str[1] === '.') {
+      /* '~.' plus the seven-character nonce, then the payload. */
+      nonce = [];
+      var nonceText = str.slice(2, 9);
+      if (nonceText.length !== 7) throw new URIError('Malformed proxied URL');
+      var nacc = 0;
+      var nbits = 0;
+      for (var n = 0; n < nonceText.length; n++) {
+        var ncode = nonceText.charCodeAt(n);
+        var nv = ncode >= 65 && ncode <= 90 ? ncode - 65
+          : ncode >= 97 && ncode <= 122 ? ncode - 71
+          : ncode >= 48 && ncode <= 57 ? ncode + 4
+          : ncode === 45 ? 62
+          : ncode === 95 ? 63
+          : -1;
+        if (nv < 0) throw new URIError('Malformed proxied URL');
+        nacc = (nacc << 6) | nv;
+        nbits += 6;
+        if (nbits >= 8) {
+          nbits -= 8;
+          nonce.push((nacc >> nbits) & 0xff);
+        }
+      }
+      if (nonce.length !== 5 ||
+          (nbits && (nacc & ((1 << nbits) - 1)) !== 0)) {
+        throw new URIError('Malformed proxied URL');
+      }
+      str = str.slice(9);
+    } else {
+      str = str.slice(1);
+    }
     if (str.length % 4 === 1) throw new URIError('Malformed proxied URL');
     var bytes = new Uint8Array((str.length * 6) >> 3);
     var used = 0;
@@ -149,6 +214,11 @@
       throw new URIError('Malformed proxied URL');
     }
     var state = (0x9e3779b9 ^ Math.imul(bytes.length, 0x85ebca6b)) >>> 0;
+    if (nonce) {
+      for (var s2 = 0; s2 < 5; s2++) {
+        state = Math.imul(state ^ nonce[s2], 0x01000193) >>> 0;
+      }
+    }
     if (!state) state = 0x9e3779b9;
     for (var j = 0; j < bytes.length; j++) {
       state ^= state << 13;

@@ -13,9 +13,12 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
   /*
-   * els: { back, forward, reload, home, settings, tabs, form, input, tabCount, main }
+   * els: { back, forward, reload, home, settings, tabs, form, input,
+   *        tabCount, main, site?, bookmark?, suggestions? }
    * handlers: { onBack, onForward, onReload, onStop, onHome, onSettings,
-   *             onTabsToggle, onSubmit(text, { newTab }), maxLength? }
+   *             onTabsToggle, onSubmit(text, { newTab }), maxLength?,
+   *             onSite?, onBookmark?, onHistory?,
+   *             onAddressInput?(text), onSuggestion?(item) }
    * onSubmit may return false to reject the text (for example when it is too
    * long); the typed text and the editing state are then kept, so it can be
    * fixed and resent. An empty submission is not sent at all: the bar goes
@@ -39,6 +42,91 @@
     els.home.addEventListener('click', function () { handlers.onHome(); });
     els.settings.addEventListener('click', function () { handlers.onSettings(); });
     els.tabs.addEventListener('click', function () { handlers.onTabsToggle(); });
+    if (els.site && handlers.onSite) {
+      els.site.addEventListener('click', function () { handlers.onSite(); });
+    }
+    if (els.bookmark && handlers.onBookmark) {
+      els.bookmark.addEventListener('click', function () { handlers.onBookmark(); });
+    }
+    /* Right-clicking (or long-pressing) Back / Forward opens the
+     * history list instead of stepping. */
+    [els.back, els.forward].forEach(function (btn) {
+      btn.addEventListener('contextmenu', function (ev) {
+        if (!handlers.onHistory) return;
+        ev.preventDefault();
+        handlers.onHistory();
+      });
+    });
+
+    /* --- address suggestions --- */
+    var suggestionItems = [];
+    var suggestionIndex = -1;
+
+    function hideSuggestions() {
+      suggestionItems = [];
+      suggestionIndex = -1;
+      if (els.suggestions) {
+        els.suggestions.hidden = true;
+        els.suggestions.textContent = '';
+      }
+      els.input.removeAttribute('aria-activedescendant');
+    }
+
+    function renderSuggestions(items) {
+      if (!els.suggestions) return;
+      suggestionItems = Array.isArray(items) ? items.slice(0, 8) : [];
+      suggestionIndex = -1;
+      els.suggestions.textContent = '';
+      if (!suggestionItems.length) {
+        els.suggestions.hidden = true;
+        return;
+      }
+      suggestionItems.forEach(function (item, i) {
+        var row = document.createElement('button');
+        row.type = 'button';
+        row.id = 'suggestion-' + i;
+        row.className = 'suggestion';
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', 'false');
+        var title = document.createElement('span');
+        title.className = 'suggestion-title';
+        title.textContent = item.title || item.url;
+        var url = document.createElement('span');
+        url.className = 'suggestion-url';
+        url.textContent = item.url;
+        var source = document.createElement('span');
+        source.className = 'suggestion-source';
+        source.textContent = item.source || '';
+        row.appendChild(title);
+        row.appendChild(url);
+        row.appendChild(source);
+        row.addEventListener('mousedown', function (ev) {
+          /* Keep the address bar's focus and draft handling: the
+           * choice is made on mousedown, before blur. */
+          ev.preventDefault();
+          chooseSuggestion(i);
+        });
+        els.suggestions.appendChild(row);
+      });
+      els.suggestions.hidden = false;
+    }
+
+    function highlightSuggestion(index) {
+      suggestionIndex = index;
+      if (!els.suggestions) return;
+      Array.prototype.forEach.call(els.suggestions.children, function (row, i) {
+        row.classList.toggle('is-active', i === index);
+        row.setAttribute('aria-selected', i === index ? 'true' : 'false');
+      });
+      if (index >= 0) els.input.setAttribute('aria-activedescendant', 'suggestion-' + index);
+      else els.input.removeAttribute('aria-activedescendant');
+    }
+
+    function chooseSuggestion(index) {
+      var item = suggestionItems[index];
+      hideSuggestions();
+      if (item && handlers.onSuggestion) handlers.onSuggestion(item);
+    }
 
     /* --- address bar --- */
     var downX = null;
@@ -91,9 +179,11 @@
     els.input.addEventListener('input', function () {
       editing = true;
       markValidity();
+      if (handlers.onAddressInput) handlers.onAddressInput(els.input.value);
     });
 
     function submit(newTab) {
+      hideSuggestions();
       if (!els.input.value.trim()) {
         revert();
         return;
@@ -116,6 +206,26 @@
        * composition: Enter must not navigate and Escape must not revert
        * while text is being composed. */
       if (ev.isComposing || ev.keyCode === 229) return;
+      if (suggestionItems.length &&
+          (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
+        ev.preventDefault();
+        var step = ev.key === 'ArrowDown' ? 1 : -1;
+        var next = suggestionIndex + step;
+        if (next < 0) next = suggestionItems.length - 1;
+        if (next >= suggestionItems.length) next = 0;
+        highlightSuggestion(next);
+        return;
+      }
+      if (suggestionItems.length && ev.key === 'Enter' && suggestionIndex >= 0) {
+        ev.preventDefault();
+        chooseSuggestion(suggestionIndex);
+        return;
+      }
+      if (ev.key === 'Escape' && suggestionItems.length) {
+        ev.preventDefault();
+        hideSuggestions();
+        return;
+      }
       if (ev.key === 'Escape') {
         ev.preventDefault();
         revert();
@@ -132,6 +242,7 @@
     });
 
     els.input.addEventListener('blur', function () {
+      hideSuggestions();
       els.input.removeAttribute('data-just-focused');
       downX = null;
       /* The draft stays: blur is not a decision to discard typed text.
@@ -175,6 +286,42 @@
       currentUrl = url || '';
       if (force) editing = false;
       if (!editing) setValue(currentUrl);
+      /* The site button names the connection: a lock for https, an
+       * open lock and a warning label for plain http, a globe for
+       * internal pages. A truncated address says so. */
+      var truncated = currentUrl.length >= maxLength && maxLength > 0 &&
+        currentUrl.charAt(currentUrl.length - 1) === '\u2026';
+      els.input.title = truncated
+        ? 'This address is too long to show in full'
+        : '';
+      if (els.site) {
+        var icon = 'globe';
+        var label = 'Site information';
+        if (/^https:\/\//i.test(currentUrl)) {
+          icon = 'lock';
+          label = 'Site information (secure connection)';
+        } else if (/^http:\/\//i.test(currentUrl)) {
+          icon = 'unlock';
+          label = 'Site information (not secure: this site uses http)';
+        }
+        /* The fragment stands readable in the proxied address,
+         * unlike the rest of it: the button carries a marker and
+         * the label says so while the address has one. */
+        var hasFragment = /^https?:\/\/[^#]*#.+/i.test(currentUrl);
+        if (hasFragment) {
+          label += '; the part of the address after # is readable ' +
+            'in the proxied address';
+        }
+        els.site.setAttribute('aria-label', label);
+        els.site.title = label;
+        els.site.classList.toggle('is-http', icon === 'unlock');
+        els.site.classList.toggle('has-fragment', hasFragment);
+        var slot = els.site.querySelector('[data-icon]');
+        if (slot && slot.getAttribute('data-icon') !== icon) {
+          slot.setAttribute('data-icon', icon);
+          slot.innerHTML = Y.icons.svg(icon);
+        }
+      }
     }
 
     function setNav(state) {
@@ -245,7 +392,9 @@
       setTabCount: setTabCount,
       focusAddress: focusAddress,
       draft: draft,
-      restoreDraft: restoreDraft
+      restoreDraft: restoreDraft,
+      renderSuggestions: renderSuggestions,
+      hideSuggestions: hideSuggestions
     };
   }
 

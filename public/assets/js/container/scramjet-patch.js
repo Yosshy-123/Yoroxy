@@ -11,8 +11,18 @@
  *     document go through the shell bridge (__yoroxyShell);
  *   - powerful-feature requests (camera, microphone, location, clipboard
  *     read, payment, notifications, devices, credentials, ...) ask the
- *     shell through the bridge on every call and only reach the native
- *     API when the shell allows that request;
+ *     shell through the bridge and only reach the native API when the
+ *     shell allows that request, apart from the low-risk requests the
+ *     permission section allows for the document session;
+ *   - a trusted click on a blob: / data: link with a download attribute
+ *     downloads natively, external schemes need a trusted click (an
+ *     unknown scheme also needs the shell's confirmation), and events
+ *     the shell names for the user (a clipboard write, fullscreen, a
+ *     download, a blocked opaque-origin navigation, a suppressed
+ *     dialog, a fragment standing in plain text in the proxied URL)
+ *     are reported to it through the bridge's notify method;
+ *   - alert / confirm / prompt name the real site in the message and
+ *     are suppressed while the document is hidden;
  *   - shell shortcuts pressed inside the page (Alt+T/W/L, Alt+1..9, the
  *     mouse back / forward buttons) are forwarded to the shell;
  *   - window.opener, when the bridge supplies an opener handle, is a
@@ -123,6 +133,60 @@
     }
     function callShell(method, args) {
       return callHost(shell[method], shell, args);
+    }
+
+    /* An event the shell names for the user, with the real site:
+     *   notify({ opener, kind, ... }) -> boolean
+     * kind is clipboard-write / fullscreen / fullscreen-exit /
+     * download / opaque-navigation-blocked / dialog-suppressed /
+     * plaintext-fragment. A download also carries its filename
+     * suggestion as detail, a suppressed dialog its type as
+     * detail; nothing else about the page crosses. The shell derives the tab and the
+     * real origin from the opener document, deduplicates repeats and
+     * decides how each kind is shown. Without the method the event
+     * is simply not reported. */
+    function notifyShell(kind, extra) {
+      if (!shell || typeof shell.notify !== 'function') return;
+      var req = { opener: o, kind: kind };
+      if (extra) {
+        for (var key in extra) {
+          if (Object.prototype.hasOwnProperty.call(extra, key)) {
+            req[key] = extra[key];
+          }
+        }
+      }
+      try { callShell('notify', [req]); } catch (err) { /* ignore */ }
+    }
+
+    /* A one-off action the shell confirms with the user:
+     *   confirmAction({ opener, kind, scheme }, respond) -> boolean
+     * kind is external-scheme, for a trusted click on a link whose
+     * scheme is not http(s) and not one of the known external
+     * schemes. respond(allowed) is called exactly once,
+     * asynchronously; no method, or any failure, is a refusal. */
+    function confirmShellAction(kind, extra) {
+      return new o.Promise(function (resolve) {
+        if (!shell || typeof shell.confirmAction !== 'function') {
+          resolve(false);
+          return;
+        }
+        var req = { opener: o, kind: kind };
+        if (extra) {
+          for (var key in extra) {
+            if (Object.prototype.hasOwnProperty.call(extra, key)) {
+              req[key] = extra[key];
+            }
+          }
+        }
+        try {
+          callShell('confirmAction', [
+            req,
+            function (allowed) { resolve(allowed === true); }
+          ]);
+        } catch (err) {
+          resolve(false);
+        }
+      });
     }
 
 
@@ -260,15 +324,16 @@
       return scheme === 'data:' || scheme === 'blob:' || scheme === 'about:';
     }
 
-    /* Schemes a link keeps its native behaviour for: they name no
-     * proxied page, and the browser (or the blocked plan above, for
-     * data: / blob: / about:) decides what they do. */
-    function isNonHttpScheme(raw) {
-      var scheme = schemeOf(raw);
-      return scheme === 'javascript:' || scheme === 'mailto:' ||
-        scheme === 'tel:' || scheme === 'sms:' ||
-        scheme === 'data:' || scheme === 'blob:' || scheme === 'about:';
-    }
+    /* External schemes a trusted click keeps its native behaviour
+     * for: they hand a well-known kind of address to another app,
+     * and the browser or that app shows what will happen. Any other
+     * non-http(s) scheme is unknown here and needs the shell's
+     * confirmation on top of the trusted click; a click the page
+     * itself dispatched never reaches an external scheme. */
+    var KNOWN_EXTERNAL_SCHEMES = Object.create(null);
+    ['mailto:', 'tel:', 'sms:'].forEach(function (scheme) {
+      KNOWN_EXTERNAL_SCHEMES[scheme] = true;
+    });
 
     /* Exactly about:blank, as the URL parser reads the value. */
     function isAboutBlank(raw) {
@@ -499,8 +564,13 @@
     }
 
     /* A link inside a closed shadow tree is not on the composed path
-     * seen from outside it, so it cannot be planned here and its click
-     * proceeds natively. Open shadow trees are on the path. */
+     * seen from outside it. Open shadow trees are on the path. A
+     * closed tree the page creates through attachShadow is recorded
+     * against its host below, so the element a click lands on inside
+     * it can still be found and planned; a closed tree the parser
+     * creates from declarative shadow DOM is never handed to script
+     * and cannot be recorded, so a link in one keeps its native
+     * behaviour. */
     function findLink(path) {
       for (var i = 0; i < path.length; i++) {
         var n = path[i];
@@ -511,6 +581,95 @@
         var mathml = n.namespaceURI === 'http://www.w3.org/1998/Math/MathML';
         if (((tag === 'a' || tag === 'area') && html || tag === 'a' && (svg || mathml)) &&
             linkHref(n) !== null) return n;
+      }
+      return null;
+    }
+
+    /* Closed shadow roots by host, recorded as the page creates
+     * them. The root itself is never returned to the page: it is
+     * only read here to find the element a click or a submission
+     * came from, which the composed path hides. */
+    var closedShadowRoots = new WeakMap();
+    (function recordClosedShadowRoots() {
+      var proto = o.Element && o.Element.prototype;
+      if (!proto || typeof proto.attachShadow !== 'function') return;
+      var nativeAttachShadow = proto.attachShadow;
+      var wrapper = function (init) {
+        /* The init dictionary is snapshotted in the form the native
+         * conversion reads, so the mode recorded is the mode the
+         * native call creates. */
+        var snapshot = plainDictionary(init,
+          ['mode', 'delegatesFocus', 'slotAssignment', 'clonable',
+           'serializable']);
+        var root = nativeAttachShadow.call(this, snapshot);
+        try {
+          if (snapshot && typeof snapshot === 'object' &&
+              String(snapshot.mode) === 'closed') {
+            closedShadowRoots.set(this, root);
+          }
+        } catch (err) { /* the root stands, unrecorded */ }
+        return root;
+      };
+      try {
+        Object.defineProperty(wrapper, 'name',
+          { value: nativeAttachShadow.name, configurable: true });
+        Object.defineProperty(wrapper, 'length',
+          { value: nativeAttachShadow.length, configurable: true });
+      } catch (err) { /* the shape is cosmetic */ }
+      try {
+        proto.attachShadow = wrapper;
+        if (proto.attachShadow !== wrapper) throw new o.Error('not installed');
+      } catch (err) {
+        try {
+          Object.defineProperty(proto, 'attachShadow', {
+            value: wrapper, writable: true, configurable: true
+          });
+        } catch (ignore) { /* closed trees stay unrecorded */ }
+      }
+    })();
+
+    /* The chain of elements inside a recorded closed tree that an
+     * event came from, deepest first, or null. A click with
+     * coordinates is located by point; one without (keyboard
+     * activation, a submission) by the tree's focused element. A
+     * nested closed tree is entered the same way. */
+    function closedChainFrom(root, ev, depth) {
+      if (!root || depth > 16) return null;
+      var candidate;
+      try {
+        if (ev && (ev.clientX || ev.clientY) &&
+            typeof root.elementFromPoint === 'function') {
+          candidate = root.elementFromPoint(ev.clientX, ev.clientY);
+        } else {
+          candidate = root.activeElement || null;
+        }
+      } catch (err) {
+        return null;
+      }
+      if (!candidate) return null;
+      var nested = null;
+      try { nested = closedShadowRoots.get(candidate); } catch (err) { /* ignore */ }
+      if (nested) {
+        var inner = closedChainFrom(nested, ev, depth + 1);
+        if (inner) return inner.concat([candidate]);
+      }
+      var chain = [];
+      var node = candidate;
+      while (node && node !== root) {
+        chain.push(node);
+        node = node.parentNode;
+      }
+      return chain.length ? chain : null;
+    }
+    function closedShadowChain(ev, path) {
+      for (var i = 0; i < path.length; i++) {
+        var n = path[i];
+        if (!n || n.nodeType !== 1) continue;
+        var root = null;
+        try { root = closedShadowRoots.get(n); } catch (err) { /* ignore */ }
+        if (!root) continue;
+        var chain = closedChainFrom(root, ev, 0);
+        if (chain) return chain;
       }
       return null;
     }
@@ -591,17 +750,53 @@
       /* Only the middle button is a link activation; right click and the
        * back / forward buttons must not produce a plan. */
       if (isAux && ev.button !== 1) return null;
-      var link = findLink(path || ev.composedPath());
+      var eventPath = path || ev.composedPath();
+      var link = findLink(eventPath);
+      if (!link) {
+        var closedChain = closedShadowChain(ev, eventPath);
+        if (closedChain) link = findLink(closedChain);
+      }
       if (!link) return null;
       var overridden = override && override.holder === link;
       var rawHref = overridden ? override.href : (linkHref(link) || '');
       var linkTarget = overridden ? override.target : elementTarget(link, 'target');
+      var scheme = schemeOf(rawHref);
       /* data: / blob: / about: documents are not proxied pages; letting
-       * the native click run would put an unpatched document in the tab. */
-      if (isBlockedScheme(rawHref)) {
-        return { holder: link, attr: 'target', mode: 'blocked', url: null, source: 'link' };
+       * the native click run would put an unpatched document in the
+       * tab. The one native case is a download: a trusted plain click
+       * on a data: / blob: link with a download attribute saves the
+       * resource instead of navigating to it. A click the page
+       * dispatched, a modifier or middle click, and a link without
+       * the attribute all stay blocked. */
+      if (scheme === 'data:' || scheme === 'blob:' || scheme === 'about:') {
+        if ((scheme === 'data:' || scheme === 'blob:') && ev.isTrusted &&
+            !isAux && ev.button === 0 && !ev.ctrlKey && !ev.metaKey &&
+            !ev.shiftKey && !ev.altKey &&
+            hasAttr.call(link, 'download')) return null;
+        return { holder: link, attr: 'target', mode: 'blocked', reason: 'scheme', url: null, source: 'link' };
       }
-      if (isNonHttpScheme(rawHref)) return null;
+      if (scheme === 'javascript:') return null;
+      if (scheme && scheme !== 'http:' && scheme !== 'https:') {
+        /* An external scheme: only a trusted click reaches it, a
+         * known scheme natively, an unknown one after the shell
+         * confirms it. The href handed on is the parsed form, as
+         * the URL parser reads the attribute. */
+        if (!ev.isTrusted) {
+          return { holder: link, attr: 'target', mode: 'blocked', reason: 'external', url: null, source: 'script' };
+        }
+        if (KNOWN_EXTERNAL_SCHEMES[scheme]) return null;
+        var externalHref = null;
+        try {
+          externalHref = new URL(String(rawHref), 'http://scheme.invalid/').href;
+        } catch (err) { /* unparseable: blocked below */ }
+        if (!externalHref || externalHref.length > 8192) {
+          return { holder: link, attr: 'target', mode: 'blocked', reason: 'external', url: null, source: 'link' };
+        }
+        return {
+          holder: link, attr: 'target', mode: 'external',
+          scheme: scheme, href: externalHref, url: null, source: 'link'
+        };
+      }
       /* Resolve the attribute against the real base: the href property
        * is not hooked inside shadow trees. An absolute http(s) attribute
        * is already the real URL. */
@@ -632,10 +827,12 @@
 
       var mode = modifierMode(ev, isAux);
       if (mode) {
+        var modifierPlanMode = !shell ? 'self' : (isOpaque() ? 'blocked' : mode);
         return {
           holder: link,
           attr: 'target',
-          mode: !shell ? 'self' : (isOpaque() ? 'blocked' : mode),
+          mode: modifierPlanMode,
+          reason: modifierPlanMode === 'blocked' ? 'opaque' : null,
           url: url,
           noopener: flags.noopener,
           noreferrer: flags.noreferrer,
@@ -644,16 +841,32 @@
       }
       var t = parseTarget(linkTarget);
       if (t.kind === 'self') return null;
+      var targetMode = resolveMode(t, flags.noopener);
       return {
         holder: link,
         attr: 'target',
-        mode: resolveMode(t, flags.noopener),
+        mode: targetMode,
+        reason: targetMode === 'blocked' ? 'opaque' : null,
         name: t.name,
         url: url,
         noopener: flags.noopener,
         noreferrer: flags.noreferrer,
         source: ev.isTrusted ? 'link' : 'script'
       };
+    }
+
+    /* Hands a confirmed external-scheme URL to the browser through a
+     * temporary link. The href is set natively, so no rewriting
+     * touches the scheme the shell confirmed. */
+    function triggerExternal(href) {
+      try {
+        var a = o.document.createElement('a');
+        if (nativeSetAttr) nativeSetAttr(a, 'href', href);
+        else setAttr.call(a, 'href', href);
+        (o.document.body || o.document.documentElement).appendChild(a);
+        a.click();
+        a.remove();
+      } catch (err) { /* the handler does not run */ }
     }
 
     /* The capture plan only neutralizes the href and target so the
@@ -699,7 +912,21 @@
         return;
       }
       ev.preventDefault();
-      if (fresh.mode === 'blocked') return;
+      if (fresh.mode === 'blocked') {
+        /* A link an opaque-origin document may not open fails
+         * visibly instead of silently: the shell names the site. */
+        if (fresh.reason === 'opaque') {
+          notifyShell('opaque-navigation-blocked');
+        }
+        return;
+      }
+      if (fresh.mode === 'external') {
+        confirmShellAction('external-scheme', { scheme: fresh.scheme })
+          .then(function (allowed) {
+            if (allowed) triggerExternal(fresh.href);
+          });
+        return;
+      }
       sendPings(fresh.holder);
       if (fresh.mode === 'fragment') {
         try { if (bootSetHash) bootSetHash(o, fresh.hash); } catch (err) { /* ignore */ }
@@ -714,12 +941,54 @@
       runPlan(fresh);
     }
 
+    /* A click that downloads natively: a download attribute on a
+     * data: / blob: link (trusted plain click only, as planLink
+     * decides) or on a same-origin http(s) link. The shell is told
+     * once the dispatch ends without the page cancelling the click,
+     * with the filename suggestion; the resource
+     * itself, and a data: / blob: URL naming it, never cross. A
+     * download a server forces with Content-Disposition on a plain
+     * navigation is not visible here. */
+    function noteDownloadClick(ev, path) {
+      if (ev.type !== 'click' || ev.button !== 0 || modifierMode(ev, false)) {
+        return;
+      }
+      var link = findLink(path);
+      if (!link) {
+        var chain = closedShadowChain(ev, path);
+        if (chain) link = findLink(chain);
+      }
+      if (!link || !hasAttr.call(link, 'download')) return;
+      var rawHref = linkHref(link) || '';
+      var scheme = schemeOf(rawHref);
+      var downloads = false;
+      if (scheme === 'data:' || scheme === 'blob:') {
+        downloads = ev.isTrusted;
+      } else if (scheme === 'http:' || scheme === 'https:' || !scheme) {
+        var url = toAbsolute(rawHref);
+        var cur = currentRealUrl();
+        downloads = !!url && !!cur && originOf(url) === cur.origin;
+      }
+      if (!downloads) return;
+      var filename = String(getAttr.call(link, 'download') || '').slice(0, 256);
+      nativeSetTimeout.call(o, function () {
+        if (!ev.defaultPrevented) {
+          notifyShell('download', { detail: filename });
+        }
+      }, 0);
+    }
+
     function onLinkCapture(ev) {
       if (ev.defaultPrevented) return;
       var plan;
       var path = ev.composedPath();
+      try { noteDownloadClick(ev, path); } catch (err) { /* ignore */ }
       try {
         var link = findLink(path);
+        if (!link) {
+          var chain = closedShadowChain(ev, path);
+          if (chain) link = findLink(chain);
+        }
         var override = link ? neutralOverride(link) : null;
         plan = planLink(ev, ev.type === 'auxclick', path, override);
         if (plan) {
@@ -845,16 +1114,33 @@
           source: trusted ? 'link' : 'script'
         };
       }
+      /* An external-scheme action reaches another app only from a
+       * submission the user made; a script submission to one is
+       * blocked. A trusted submission keeps its native behaviour,
+       * where the browser or the receiving app shows what happens. */
+      var actionScheme = rawAction ? schemeOf(rawAction) : null;
+      if (actionScheme && actionScheme !== 'http:' &&
+          actionScheme !== 'https:' && actionScheme !== 'javascript:' &&
+          !trusted) {
+        return {
+          form: form, submitter: submitter || null, holder: holder, attr: attr,
+          mode: 'blocked', name: null, method: method,
+          noopener: flags.noopener, noreferrer: flags.noreferrer,
+          source: 'script'
+        };
+      }
       if (t.kind === 'self' &&
           !(submissionAttrLiteral(form, submitter) && submissionUrl(form, submitter))) {
         return null;
       }
+      var formMode = t.kind === 'self' ? 'self' : resolveMode(t, flags.noopener);
       return {
         form: form,
         submitter: submitter || null,
         holder: holder,
         attr: attr,
-        mode: t.kind === 'self' ? 'self' : resolveMode(t, flags.noopener),
+        mode: formMode,
+        reason: formMode === 'blocked' ? 'opaque' : null,
         name: t.name,
         method: method,
         noopener: flags.noopener,
@@ -930,6 +1216,9 @@
     function handleFormPlan(plan, ev) {
       if (plan.mode === 'blocked') {
         if (ev) ev.preventDefault();
+        if (plan.reason === 'opaque') {
+          notifyShell('opaque-navigation-blocked');
+        }
         plan.restore();
         return 'handled';
       }
@@ -1101,14 +1390,18 @@
 
     /* The form and submitter as the event path sees them, so a form in
      * a shadow tree is found even though ev.target is retargeted to the
-     * host. A closed shadow tree hides its form from the path; such a
-     * submission cannot be planned and proceeds natively. */
+     * host. A form in a recorded closed shadow tree is found through
+     * the tree's focused element, as a link there is; a form in a
+     * declarative closed tree cannot be found and its submission
+     * proceeds natively. */
     function submitParts(ev) {
       var path = ev.composedPath();
       var form = null;
       var submitter = ev.submitter || null;
-      for (var i = 0; i < path.length; i++) {
-        var n = path[i];
+      var chain = closedShadowChain(ev, path);
+      var parts = chain ? chain.concat(path) : path;
+      for (var i = 0; i < parts.length; i++) {
+        var n = parts[i];
         if (!n || n.nodeType !== 1) continue;
         if (!submitter && (n.localName === 'button' || n.localName === 'input')) {
           var type = String(getAttr.call(n, 'type') || '').toLowerCase();
@@ -1933,12 +2226,22 @@
 
     /* ---- powerful-feature permission requests --------------------------- */
     /*
-     * Every request below asks the shell through the bridge, on every
-     * call: the shell owns the prompt, the joining of identical
-     * requests and any stored always-allow decision, and this patch
-     * caches no answer, so revoking a stored grant takes effect on the
-     * next call. The native API is called only after the shell allows
-     * that specific request; the browser's own prompt for the proxy
+     * Every request below asks the shell through the bridge: the
+     * shell owns the prompt, the joining of identical requests and
+     * any stored always-allow decision, and this patch caches no
+     * prompt answer outside the session classes below, so revoking
+     * a stored grant takes effect on the next call. Two classes of
+     * request are allowed for the document
+     * session instead, as confirmPermission spells out: a low-risk
+     * request that reads no data and whose native API shows no
+     * browser prompt of its own (screen wake lock, persistent
+     * storage itself, encrypted media without a required persistent
+     * identifier, speaker selection through the browser's picker)
+     * is allowed without a prompt, and a request whose answer
+     * cannot change inside one document (the device list, MIDI
+     * without sysex, gamepads) is asked once and the allowance held
+     * for the document. The native API is called only after the
+     * request is allowed; the browser's own prompt for the proxy
      * origin may still follow. A denial is shaped as the API's own
      * denial (NotAllowedError, a geolocation error with code 1, a
      * 'denied' permission state, a device picker's NotFoundError, ...).
@@ -1972,33 +2275,35 @@
      * decision at that granularity. The feature list alone decides
      * what is asked when no detail is understood.
      *
-     * Not intercepted: fullscreen, pointer lock, picture-in-picture,
-     * clipboard write, share, print and the file / contact pickers.
-     * Their browser UI is the confirmation and they need the page's
-     * transient activation, which an asynchronous shell prompt would
-     * spend. Read-only queries ask for nothing: permissions.query is
-     * answered 'prompt' for every gated feature (below), and
-     * enumerateDevices is left to the browser, whose labels appear
-     * only once a media permission exists for the proxy origin - the
-     * label exposure that follows from another site's grant is
-     * accepted, since gating the list would prompt on every device
-     * picker a page builds before asking for a device. Battery,
-     * gamepads and sensor readings are likewise left to the browser
-     * and the tab frame's allow delegation, as are the features with
-     * no request API here (accelerometer, gyroscope, magnetometer),
-     * which that delegation denies.
+     * Not prompted on: pointer lock, picture-in-picture, print and
+     * the file / contact pickers. Their browser UI is the
+     * confirmation and they need the page's transient activation,
+     * which an asynchronous shell prompt would spend. Share is the
+     * same: the browser's share sheet is the confirmation, so the
+     * wrapper below only fixes the shared URL to the real site's
+     * and lets the native call run inside the activation. A
+     * clipboard write and entering fullscreen likewise run
+     * natively and are reported to the shell, which names the real
+     * site for the user. permissions.query reflects the shell's
+     * stored decision (below) and asks for nothing itself. Battery
+     * and sensor readings are left to the browser and the tab
+     * frame's allow delegation, as are the features with no request
+     * API here (accelerometer, gyroscope, magnetometer), which
+     * that delegation denies.
      *
      * Worker scopes are outside this confirmation: a dedicated or
      * shared worker has no Notification constructor and none of the
      * device or credential request APIs, and a service worker's
      * showNotification runs in the service worker's own scope, which
-     * this patch does not reach. Push subscription and
-     * ServiceWorkerRegistration.showNotification from the page are
-     * gated below; a notification a service worker shows on its own
-     * is governed by the browser permission for the proxy origin.
-     * Worker construction itself is left unchanged, since rewriting
-     * the worker script URL to inject a prelude would change the
-     * worker's base URL and break relative importScripts.
+     * this patch does not reach. Push subscription, and
+     * ServiceWorkerRegistration.showNotification and
+     * getNotifications from the page, are gated below; a
+     * notification a service worker shows on its own, for example
+     * from a push event, is governed by the browser permission for
+     * the proxy origin, which names no site. Worker construction
+     * itself is left unchanged, since rewriting the worker script
+     * URL to inject a prelude would change the worker's base URL
+     * and break relative importScripts.
      */
 
     /* Host objects whose identity a native call needs: an options
@@ -2267,6 +2572,7 @@
      * detail that cleans to the same object. */
     function sameRequest(a, b) {
       if (!a || !b) return false;
+      if ((a.policy || null) !== (b.policy || null)) return false;
       var features = function (list) { return list.slice().sort().join(','); };
       if (features(a.features) !== features(b.features)) return false;
       var detailA = cleanDetail(a.detail);
@@ -2281,10 +2587,89 @@
       return canonical(detailA) === canonical(detailB);
     }
 
-    function confirmPermission(features, detail) {
+    /*
+     * How a request is confirmed, by feature and detail:
+     *
+     *   'auto'    allowed for the document session without a prompt.
+     *             The request reads no data off the device and its
+     *             native API shows no browser prompt, so a shell
+     *             prompt would be the only confirmation and would
+     *             guard nothing the user can lose: a screen wake
+     *             lock (battery, released with the document),
+     *             persistent storage itself (an eviction exemption,
+     *             no data read; a file system handle's access
+     *             carries a detail and is not this), encrypted
+     *             media (a key system, unless a configuration
+     *             requires a persistent identifier, which the
+     *             request derivation marks 'prompt'), and speaker
+     *             selection (the browser's picker, or routing to an
+     *             output the page already enumerated).
+     *   'session' asked once; an allowance is held for the document.
+     *             The answer exposes the same facts on every call
+     *             inside one document, so asking again guards
+     *             nothing: the media device list (kinds and, once a
+     *             media grant exists for the proxy origin, labels),
+     *             MIDI without sysex (device input), and gamepads
+     *             (input state and identity).
+     *   'prompt'  asked on every call. Everything that reads a
+     *             sensor, a location, the clipboard, a credential
+     *             or a device, spends money, identifies the user to
+     *             another party, or persists beyond the document.
+     *
+     * A caller that derives more than the feature and detail name
+     * (encrypted media above) passes its policy explicitly; it can
+     * only narrow an 'auto' to a prompt, never widen a prompt.
+     */
+    function permissionPolicy(features, detail, policy) {
+      if (features.length !== 1) return 'prompt';
+      var feature = features[0];
+      var derived = 'prompt';
+      if (feature === 'screen-wake-lock' ||
+          feature === 'speaker-selection' ||
+          feature === 'encrypted-media' ||
+          (feature === 'persistent-storage' && !detail)) {
+        derived = 'auto';
+      } else if (feature === 'device-enumeration' ||
+          feature === 'gamepad' ||
+          (feature === 'midi' && detail && detail.sysex === false)) {
+        derived = 'session';
+      }
+      if (policy === 'prompt') return 'prompt';
+      return derived;
+    }
+    /* Allowances held for this document, by feature set and detail.
+     * A denial is never held: the shell's block cooldown, not this
+     * patch, decides how soon a refused request may ask again. */
+    var sessionGrants = Object.create(null);
+    function sessionGrantKey(features, cleaned) {
+      return features.slice().sort().join(',') + '\n' +
+        (cleaned ? JSON.stringify(cleaned) : '');
+    }
+
+    /*
+     * Asks the shell about a feature request and resolves with the
+     * per-feature result { allowed: [...], denied: [...] } naming
+     * every feature asked for: a request for several features can
+     * be partly allowed, and a caller that can proceed with part
+     * of it (getUserMedia with one of camera / microphone) does.
+     * The bridge answers in the same shape; a plain boolean from
+     * it is read as all or nothing.
+     */
+    function confirmPermission(features, detail, policy) {
+      var result = function (allowed) {
+        var granted = features.filter(function (feature) {
+          return allowed.indexOf(feature) !== -1;
+        });
+        return {
+          allowed: granted,
+          denied: features.filter(function (feature) {
+            return granted.indexOf(feature) === -1;
+          })
+        };
+      };
       return new o.Promise(function (resolve) {
         if (!shell || isOpaque()) {
-          resolve(false);
+          resolve(result([]));
           return;
         }
         try {
@@ -2292,19 +2677,45 @@
           /* An invalid detail is denied here, not asked about in a
            * truncated form (see cleanDetail). */
           if (cleaned === undefined) {
-            resolve(false);
+            resolve(result([]));
+            return;
+          }
+          var how = permissionPolicy(features, cleaned, policy);
+          if (how === 'auto') {
+            resolve(result(features));
+            return;
+          }
+          var key = sessionGrantKey(features, cleaned);
+          if (how === 'session' && sessionGrants[key]) {
+            resolve(result(features));
             return;
           }
           var req = { opener: o, features: features.slice() };
           if (cleaned) req.detail = cleaned;
           callShell('requestPermission', [
             req,
-            function (allowed) { resolve(allowed === true); }
+            function (answer) {
+              var allowed = answer === true ? features
+                : (answer && Array.isArray(answer.allowed)
+                  ? answer.allowed : []);
+              var outcome = result(allowed);
+              if (!outcome.denied.length && how === 'session') {
+                sessionGrants[key] = true;
+              }
+              resolve(outcome);
+            }
           ]);
         } catch (err) {
-          resolve(false);
+          resolve(result([]));
         }
       });
+    }
+
+    /* confirmPermission for a caller that needs every feature:
+     * true only when none was denied. */
+    function confirmAll(features, detail, policy) {
+      return confirmPermission(features, detail, policy)
+        .then(function (outcome) { return !outcome.denied.length; });
     }
 
     function deniedError(name, message) {
@@ -2322,7 +2733,12 @@
     }
 
     /* A feature request as featuresFor returns it: a feature list, an
-     * object { features, detail }, or null for no confirmation. */
+     * object { features, detail, policy, partial }, or null for no
+     * confirmation. policy, when present, is confirmPermission's.
+     * partial(args, allowedFeatures), when present, narrows the
+     * snapshotted arguments to the allowed part of a partly
+     * allowed request (or returns null when no part can proceed);
+     * without it a partly allowed request is denied whole. */
     function normalizeRequest(result) {
       if (!result) return null;
       if (Array.isArray(result)) return { features: result, detail: null };
@@ -2340,7 +2756,7 @@
       } catch (err) {
         return o.Promise.reject(err);
       }
-      return confirmPermission(features, detail).then(function (allowed) {
+      return confirmAll(features, detail).then(function (allowed) {
         if (!allowed) return onDeny(snapshot);
         if (verify && !verify(snapshot)) return onDeny(snapshot);
         return nativeFn.apply(thisArg, snapshot);
@@ -2454,9 +2870,29 @@
               return denyFor(request, snapshot);
             });
           }
-          return confirmPermission(request.features, request.detail)
-            .then(function (allowed) {
-              if (!allowed) return denyFor(request, snapshot);
+          return confirmPermission(request.features, request.detail,
+            request.policy)
+            .then(function (outcome) {
+              if (!outcome.allowed.length) {
+                return denyFor(request, snapshot);
+              }
+              var confirmed = request;
+              if (outcome.denied.length) {
+                /* Partly allowed: only a request that can narrow
+                 * its arguments to the allowed part proceeds, and
+                 * only with that part. */
+                if (typeof request.partial !== 'function') {
+                  return denyFor(request, snapshot);
+                }
+                var narrowed = request.partial(snapshot, outcome.allowed);
+                if (!narrowed) return denyFor(request, snapshot);
+                snapshot = narrowed;
+                confirmed = {
+                  features: outcome.allowed,
+                  detail: request.detail,
+                  policy: request.policy
+                };
+              }
               /* Re-derive from the snapshot: the request that
                * reaches the native API must be the confirmed one,
                * features and detail alike. */
@@ -2466,7 +2902,7 @@
               } catch (err) {
                 return denyFor(request, snapshot);
               }
-              if (!sameRequest(again, request)) {
+              if (!sameRequest(again, confirmed)) {
                 return denyFor(request, snapshot);
               }
               return nativeFn.apply(that, snapshot);
@@ -2509,10 +2945,29 @@
       return features;
     }
 
+    /* The constraints narrowed to the allowed part of a partly
+     * allowed getUserMedia request: the refused kind is removed,
+     * so the native call captures only what was allowed. Null
+     * when neither kind was allowed. */
+    function partialMediaArgs(args, allowed) {
+      var constraints = args[0];
+      if (!constraints || typeof constraints !== 'object') return null;
+      var narrowed = {};
+      if (constraints.video && allowed.indexOf('camera') !== -1) {
+        narrowed.video = constraints.video;
+      }
+      if (constraints.audio && allowed.indexOf('microphone') !== -1) {
+        narrowed.audio = constraints.audio;
+      }
+      if (!narrowed.video && !narrowed.audio) return null;
+      return [narrowed];
+    }
+
     install(function () {
       wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
-        'getUserMedia', o.MediaDevices, mediaFeatures, null,
-        dictionaryArg(['video', 'audio']));
+        'getUserMedia', o.MediaDevices, function (args) {
+          return { features: mediaFeatures(args), partial: partialMediaArgs };
+        }, null, dictionaryArg(['video', 'audio']));
     });
     install(function () {
       wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
@@ -2536,8 +2991,76 @@
       wrapPromiseMethod(o.AudioContext && o.AudioContext.prototype,
         'setSinkId', o.AudioContext, fixedFeatures(['speaker-selection']));
     });
-    /* enumerateDevices is not gated: see the label-exposure decision
-     * in the section comment above. */
+    /* The device list is its own feature, not camera or microphone:
+     * an always-allow for the list must not cover capturing from a
+     * device. Labels appear once a media permission exists for the
+     * proxy origin, which another site's grant can have created, so
+     * the list is confirmed before it is handed over; a denial is
+     * an empty list. The allowance is held for the document
+     * (confirmPermission's session class), so a page rebuilding its
+     * device picker is asked once. */
+    install(function () {
+      wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
+        'enumerateDevices', o.MediaDevices,
+        fixedFeatures(['device-enumeration']), emptyDeviceList);
+    });
+    /* Gamepads: getGamepads is synchronous, so it cannot wait for
+     * the shell. While no gamepad is connected it answers natively
+     * and asks for nothing; once one is present, the first call
+     * starts the confirmation and answers with empty slots until
+     * the shell allows it, and the allowance is then held for the
+     * document. The connected / disconnected events are held back
+     * the same way, so a page is not told a gamepad exists before
+     * it may read it; a page that polls sees the gamepad once
+     * allowed. Reading the native list to decide whether to ask
+     * exposes nothing to the page: only empty slots cross until
+     * the allowance. */
+    install(function () {
+      var proto = o.Navigator && o.Navigator.prototype;
+      if (!proto || typeof proto.getGamepads !== 'function') return;
+      var nativeGetGamepads = proto.getGamepads;
+      var gamepadAllowed = false;
+      var gamepadAsking = false;
+      var gamepadDeniedUntil = 0;
+      function emptySlots(list) {
+        var out = [];
+        for (var i = 0; i < list.length; i++) out.push(null);
+        return out;
+      }
+      installWrapper(proto, 'getGamepads', function () {
+        if (!isInstance(this, o.Navigator)) {
+          throw new o.TypeError('Illegal invocation');
+        }
+        var list = nativeGetGamepads.call(this);
+        if (gamepadAllowed) return list;
+        var present = false;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i]) { present = true; break; }
+        }
+        if (!present) return list;
+        /* A page polls this in its animation loop: a denial is
+         * held here for a while instead of re-asking on every
+         * poll, on top of the shell's own block cooldown. */
+        if (!gamepadAsking && Date.now() >= gamepadDeniedUntil) {
+          gamepadAsking = true;
+          confirmAll(['gamepad']).then(function (allowed) {
+            gamepadAsking = false;
+            if (allowed) gamepadAllowed = true;
+            else gamepadDeniedUntil = Date.now() + 30000;
+          });
+        }
+        return emptySlots(list);
+      }, function () { return []; });
+      ['gamepadconnected', 'gamepaddisconnected'].forEach(function (type) {
+        o.addEventListener(type, function (ev) {
+          if (gamepadAllowed) return;
+          ev.stopPropagation();
+          if (typeof ev.stopImmediatePropagation === 'function') {
+            ev.stopImmediatePropagation();
+          }
+        }, true);
+      });
+    });
     /* Legacy callback form, where a browser still has it. The
      * constraints are snapshotted before the shell is asked, and the
      * snapshot is what the native call receives. */
@@ -2566,23 +3089,31 @@
             }
             return;
           }
-          confirmPermission(features).then(function (allowed) {
-            if (!allowed) {
+          confirmPermission(features).then(function (outcome) {
+            if (!outcome.allowed.length) {
+              if (typeof error === 'function') error(notAllowed(features.join(' and ')));
+              return;
+            }
+            var narrowed = outcome.denied.length
+              ? partialMediaArgs([snapshot], outcome.allowed)
+              : [snapshot];
+            if (!narrowed) {
               if (typeof error === 'function') error(notAllowed(features.join(' and ')));
               return;
             }
             var again;
             try {
-              again = mediaFeatures([snapshot]);
+              again = mediaFeatures(narrowed);
             } catch (err) {
               if (typeof error === 'function') error(notAllowed(features.join(' and ')));
               return;
             }
-            if (!sameRequest({ features: again }, { features: features })) {
+            if (!sameRequest({ features: again },
+              { features: outcome.allowed })) {
               if (typeof error === 'function') error(notAllowed(features.join(' and ')));
               return;
             }
-            nativeLegacy.call(that, snapshot, success, error);
+            nativeLegacy.call(that, narrowed[0], success, error);
           });
         }
         installWrapper(navProto, key,
@@ -2640,7 +3171,7 @@
                 if (typeof error === 'function') error(geoError(3, 'Timeout expired.'));
               }, snapshot.timeout);
             }
-            confirmPermission(['geolocation']).then(function (allowed) {
+            confirmAll(['geolocation']).then(function (allowed) {
               if (settled) return;
               settled = true;
               if (timer !== null) o.clearTimeout(timer);
@@ -2681,7 +3212,7 @@
             var id = ++watchSeq;
             var entry = { realId: null, cancelled: false };
             watches[id] = entry;
-            confirmPermission(['geolocation']).then(function (allowed) {
+            confirmAll(['geolocation']).then(function (allowed) {
               if (entry.cancelled) return;
               if (!allowed) {
                 delete watches[id];
@@ -2726,8 +3257,50 @@
       }
     });
 
-    /* Clipboard read only: write is left to the browser's focus and
-     * gesture rules, as ordinary page behaviour. */
+    /* Clipboard read is prompted on. Write runs natively under the
+     * browser's focus and gesture rules and is reported to the
+     * shell, which names the real site: a write the user did not
+     * expect is visible, without an asynchronous prompt spending
+     * the gesture the write needs. The legacy execCommand form is
+     * reported the same way. */
+    install(function () {
+      var proto = o.Clipboard && o.Clipboard.prototype;
+      if (!proto) return;
+      ['write', 'writeText'].forEach(function (key) {
+        if (typeof proto[key] !== 'function') return;
+        var nativeWrite = proto[key];
+        installWrapper(proto, key, function () {
+          if (!isInstance(this, o.Clipboard)) {
+            return o.Promise.reject(new o.TypeError('Illegal invocation'));
+          }
+          var result;
+          try {
+            result = nativeWrite.apply(this, arguments);
+          } catch (err) {
+            return o.Promise.reject(err);
+          }
+          return o.Promise.resolve(result).then(function (value) {
+            notifyShell('clipboard-write');
+            return value;
+          });
+        }, function () {
+          return o.Promise.reject(notAllowed('clipboard-write'));
+        });
+      });
+    });
+    install(function () {
+      var proto = o.Document && o.Document.prototype;
+      if (!proto || typeof proto.execCommand !== 'function') return;
+      var nativeExecCommand = proto.execCommand;
+      installWrapper(proto, 'execCommand', function (command) {
+        var result = nativeExecCommand.apply(this, arguments);
+        var name = String(command).toLowerCase();
+        if (result && (name === 'copy' || name === 'cut')) {
+          notifyShell('clipboard-write');
+        }
+        return result;
+      });
+    });
     install(function () {
       wrapPromiseMethod(o.Clipboard && o.Clipboard.prototype, 'read',
         o.Clipboard, fixedFeatures(['clipboard-read']));
@@ -2735,6 +3308,95 @@
     install(function () {
       wrapPromiseMethod(o.Clipboard && o.Clipboard.prototype, 'readText',
         o.Clipboard, fixedFeatures(['clipboard-read']));
+    });
+
+    /* Share: the browser's share sheet is the confirmation, and it
+     * needs the page's transient activation, so no shell prompt
+     * stands in front of it. What the wrapper fixes is the shared
+     * URL: resolved against the real site, so a relative URL or
+     * the page's own address shares the site's URL and never the
+     * proxied one. The data is snapshotted in the form the native
+     * conversion reads, files included by reference, and the
+     * native call runs synchronously inside the activation. The
+     * tab frame's allow delegation is what makes the API available
+     * at all (web-share); without it the native call refuses. */
+    install(function () {
+      var proto = o.Navigator && o.Navigator.prototype;
+      if (!proto) return;
+      function shareData(data) {
+        var snapshot = plainDictionary(data,
+          ['title', 'text', 'url', 'files']);
+        if (snapshot && typeof snapshot === 'object') {
+          ['title', 'text'].forEach(function (member) {
+            if (member in snapshot) {
+              snapshot[member] = stringPosition(snapshot[member]);
+            }
+          });
+          if ('url' in snapshot && snapshot.url !== undefined) {
+            var raw = String(snapshot.url);
+            var resolved = isOpaque() ? null : toAbsolute(raw);
+            /* toAbsolute resolves against the real base the document
+             * reports; a URL it cannot read as http(s) is handed on
+             * as written for the native conversion to judge. */
+            snapshot.url = resolved || raw;
+          }
+        }
+        return snapshot;
+      }
+      if (typeof proto.share === 'function') {
+        var nativeShare = proto.share;
+        installWrapper(proto, 'share', function (data) {
+          if (!isInstance(this, o.Navigator)) {
+            return o.Promise.reject(new o.TypeError('Illegal invocation'));
+          }
+          var snapshot;
+          try {
+            snapshot = shareData(data);
+          } catch (err) {
+            return o.Promise.reject(err);
+          }
+          try {
+            return o.Promise.resolve(nativeShare.call(this, snapshot));
+          } catch (err) {
+            return o.Promise.reject(err);
+          }
+        }, function () {
+          return o.Promise.reject(notAllowed('share'));
+        });
+      }
+      if (typeof proto.canShare === 'function') {
+        var nativeCanShare = proto.canShare;
+        installWrapper(proto, 'canShare', function (data) {
+          if (!isInstance(this, o.Navigator)) {
+            throw new o.TypeError('Illegal invocation');
+          }
+          return nativeCanShare.call(this, shareData(data));
+        }, function () { return false; });
+      }
+    });
+
+    /* Entering fullscreen is reported to the shell, which names
+     * the real site: the browser's own fullscreen notice names the
+     * proxy origin. The document whose fullscreen element is the
+     * page's own element reports it; an ancestor document, whose
+     * fullscreen element is the frame holding that page, does not
+     * report it a second time. */
+    install(function () {
+      var wasFullscreen = false;
+      var onFullscreenChange = function () {
+        var el = o.document.fullscreenElement ||
+          o.document.webkitFullscreenElement || null;
+        if (el && el.localName !== 'iframe') {
+          wasFullscreen = true;
+          notifyShell('fullscreen');
+        } else if (!el && wasFullscreen) {
+          wasFullscreen = false;
+          notifyShell('fullscreen-exit');
+        }
+      };
+      o.document.addEventListener('fullscreenchange', onFullscreenChange);
+      o.document.addEventListener('webkitfullscreenchange',
+        onFullscreenChange);
     });
 
     /* PaymentRequest.show is the request; canMakePayment and
@@ -2745,28 +3407,39 @@
     });
 
     /* Credential Management and WebAuthn: a publicKey option is a
-     * WebAuthn ceremony, anything else (password, federated, otp,
-     * digital) is credential access for this origin. A denied
-     * non-publicKey get resolves null, as a declined credential
-     * picker does; the rest reject NotAllowedError. The options are
-     * snapshotted, so a publicKey member added while the prompt is
-     * up cannot turn a credential-management confirmation into a
-     * WebAuthn ceremony. */
+     * WebAuthn ceremony, an identity option a federated sign-in
+     * (FedCM), an otp option a one-time code from a message
+     * (WebOTP), and anything else (password, federated, digital)
+     * credential access for this origin. Each is its own feature,
+     * so an always-allow for one never covers another. A denied
+     * password or federated get resolves null, as a declined
+     * credential picker does; the rest reject NotAllowedError, as
+     * their native ceremonies do when refused. The options are
+     * snapshotted, so a member added while the prompt is up cannot
+     * turn one confirmation into another ceremony. */
     var credentialFeatures = function (kind) {
       return function (args) {
         var options = args[0];
-        if (options && typeof options === 'object' && options.publicKey) {
-          return [kind === 'get'
-            ? 'publickey-credentials-get'
-            : 'publickey-credentials-create'];
+        if (options && typeof options === 'object') {
+          if (options.publicKey) {
+            return [kind === 'get'
+              ? 'publickey-credentials-get'
+              : 'publickey-credentials-create'];
+          }
+          if (kind === 'get' && options.identity) {
+            return ['identity-credentials-get'];
+          }
+          if (kind === 'get' && options.otp) {
+            return ['otp-credentials'];
+          }
         }
         return ['credential-management'];
       };
     };
     var credentialArgs = function (args) {
       args[0] = plainDictionary(args[0],
-        ['publicKey', 'password', 'federated', 'otp', 'digital',
-         'mediation', 'signal']);
+        ['publicKey', 'password', 'federated', 'otp', 'identity',
+         'digital', 'mediation', 'signal']);
       if (args[0] && typeof args[0] === 'object' && 'mediation' in args[0]) {
         args[0].mediation = stringPosition(args[0].mediation);
       }
@@ -2777,8 +3450,14 @@
         o.CredentialsContainer, credentialFeatures('get'),
         function (args) {
           var options = args[0];
-          if (options && typeof options === 'object' && options.publicKey) {
-            throw notAllowed('publickey-credentials-get');
+          if (options && typeof options === 'object') {
+            if (options.publicKey) {
+              throw notAllowed('publickey-credentials-get');
+            }
+            if (options.identity) {
+              throw notAllowed('identity-credentials-get');
+            }
+            if (options.otp) throw notAllowed('otp-credentials');
           }
           return null;
         }, credentialArgs);
@@ -2822,10 +3501,58 @@
           };
         }, null, dictionaryArg(['sysex']));
     });
+    /* Encrypted media is allowed for the session, unless a
+     * configuration requires a persistent identifier or a
+     * distinctive identifier: that form can name this device to
+     * the site across visits, so it is prompted on like any other
+     * identifying request. The configurations are snapshotted and
+     * the request re-derived from the snapshot, so the form that
+     * was allowed is the form the native call receives. */
     install(function () {
       wrapPromiseMethod(o.Navigator && o.Navigator.prototype,
-        'requestMediaKeySystemAccess', o.Navigator,
-        fixedFeatures(['encrypted-media']));
+        'requestMediaKeySystemAccess', o.Navigator, function (args) {
+          var configs = Array.isArray(args[1]) ? args[1] : [];
+          var identifying = configs.some(function (config) {
+            return !!config && typeof config === 'object' &&
+              (config.persistentState === 'required' ||
+               config.distinctiveIdentifier === 'required');
+          });
+          return {
+            features: ['encrypted-media'],
+            policy: identifying ? 'prompt' : null
+          };
+        }, null, function (args) {
+          args[0] = stringPosition(args[0]);
+          /* A sequence given as any iterable is fixed as an array,
+           * so the configurations derived from are the ones the
+           * native call receives. */
+          if (args[1] && typeof args[1] === 'object' &&
+              !Array.isArray(args[1]) &&
+              typeof o.Symbol === 'function' && o.Symbol.iterator &&
+              typeof args[1][o.Symbol.iterator] === 'function') {
+            args[1] = Array.from(args[1]);
+            if (args[1].length > 10000) {
+              throw new o.TypeError('The argument is too large to confirm.');
+            }
+          }
+          if (Array.isArray(args[1])) {
+            args[1] = args[1].map(function (config) {
+              var copy = plainDictionary(config,
+                ['persistentState', 'distinctiveIdentifier',
+                 'sessionTypes', 'initDataTypes',
+                 'audioCapabilities', 'videoCapabilities']);
+              if (copy && typeof copy === 'object') {
+                ['persistentState', 'distinctiveIdentifier'].forEach(
+                  function (member) {
+                    if (member in copy) {
+                      copy[member] = stringPosition(copy[member]);
+                    }
+                  });
+              }
+              return copy;
+            });
+          }
+        });
     });
 
     /* Device pickers: a shell denial is the picker being cancelled
@@ -2911,15 +3638,37 @@
         o.StorageManager, fixedFeatures(['persistent-storage']),
         function () { return false; });
     });
+    /* Notifications through a service worker registration are
+     * confirmed for the requesting site, as the constructor is:
+     * showing one, reading the ones already shown (their titles
+     * may be another site's, under the one proxy origin), and the
+     * push subscription that lets a service worker show more.
+     * A denial reads as no notifications and no subscription. */
     install(function () {
       wrapPromiseMethod(o.PushManager && o.PushManager.prototype, 'subscribe',
         o.PushManager, fixedFeatures(['notifications']));
+    });
+    install(function () {
+      wrapPromiseMethod(o.PushManager && o.PushManager.prototype,
+        'getSubscription', o.PushManager,
+        fixedFeatures(['notifications']), function () { return null; });
+    });
+    install(function () {
+      wrapPromiseMethod(o.PushManager && o.PushManager.prototype,
+        'permissionState', o.PushManager,
+        fixedFeatures(['notifications']), function () { return 'denied'; });
     });
     install(function () {
       wrapPromiseMethod(
         o.ServiceWorkerRegistration && o.ServiceWorkerRegistration.prototype,
         'showNotification', o.ServiceWorkerRegistration,
         fixedFeatures(['notifications']));
+    });
+    install(function () {
+      wrapPromiseMethod(
+        o.ServiceWorkerRegistration && o.ServiceWorkerRegistration.prototype,
+        'getNotifications', o.ServiceWorkerRegistration,
+        fixedFeatures(['notifications']), emptyDeviceList);
     });
     /* Immersive XR sessions only: an inline session asks for no
      * sensor and needs no confirmation. The required and optional
@@ -3111,7 +3860,7 @@
             var self = this;
             var state = { cancelled: false };
             pendingStarts.set(this, state);
-            confirmPermission(['microphone']).then(function (allowed) {
+            confirmAll(['microphone']).then(function (allowed) {
               if (pendingStarts.get(self) === state) pendingStarts.delete(self);
               if (state.cancelled) return;
               if (!allowed) {
@@ -3168,32 +3917,96 @@
     });
 
     /*
-     * permissions.query answers 'prompt' for every feature the shell
-     * confirms, whatever the browser holds for the proxy origin: a
-     * grant made for one site must not read as this site's grant, and
-     * a site that checks first is led to the request API, where the
-     * shell asks. The returned status keeps that state through
-     * change events - the event fires, the state stays 'prompt'.
-     * Features outside the confirmed set answer natively.
+     * permissions.query reflects the shell's decision for this site,
+     * never the browser's state for the proxy origin: a grant made
+     * for one site must not read as this site's grant. A feature
+     * allowed for the session without a prompt, and one whose
+     * allowance this document already holds, answers 'granted';
+     * otherwise the shell is asked through the bridge:
+     *   permissionState({ opener, features, detail }, respond)
+     * respond(state) is called exactly once, asynchronously, with
+     * 'granted' when a stored always-allow entry covers the
+     * request exactly, 'denied' while a block cooldown for it
+     * runs, and 'prompt' otherwise. A stored entry never answers
+     * 'granted' for an http origin: that origin is not
+     * authenticated, so a grant stored for it could be exercised
+     * by whoever answers for the host, and it is not reflected
+     * here. Without the method the answer
+     * is 'prompt', which leads a site that checks first to the
+     * request API, where the shell asks. The returned status
+     * carries that state, and a browser change event re-asks the
+     * shell before the change is forwarded, so the state a handler
+     * reads is the shell's current one. Features outside the
+     * confirmed set answer natively.
      */
     install(function () {
       var proto = o.Permissions && o.Permissions.prototype;
       if (!proto || typeof proto.query !== 'function') return;
       var nativeQuery = proto.query;
-      var GATED = Object.create(null);
       /* The feature names are the shell's one definition
        * (common/config.js PERMISSION_FEATURES), handed over in boot:
        * this function runs in the page realm and cannot read the
-       * shell's config. 'payment-handler' is the permissions.query
-       * name beside 'payment' and is gated with it. */
-      (boot.permissionFeatures || []).concat('payment-handler')
-        .forEach(function (name) { GATED[name] = true; });
-      var facades = new WeakMap(); // native status -> facade
-      function wrapStatus(nativeStatus, name) {
-        var existing = facades.get(nativeStatus);
-        if (existing) return existing;
+       * shell's config. The query names that differ from the
+       * feature they ask about are mapped to it. */
+      var FEATURE_OF_QUERY = Object.create(null);
+      (boot.permissionFeatures || []).forEach(function (name) {
+        FEATURE_OF_QUERY[name] = name;
+      });
+      FEATURE_OF_QUERY['payment-handler'] = 'payment';
+      FEATURE_OF_QUERY.push = 'notifications';
+      function shellPermissionState(feature, detail) {
+        return new o.Promise(function (resolve) {
+          if (!shell || isOpaque() ||
+              typeof shell.permissionState !== 'function') {
+            resolve('prompt');
+            return;
+          }
+          var req = { opener: o, features: [feature] };
+          if (detail) req.detail = detail;
+          try {
+            callShell('permissionState', [
+              req,
+              function (state) {
+                if (state === 'granted') {
+                  var cur = null;
+                  try { cur = currentRealUrl(); } catch (err) { /* ignore */ }
+                  resolve(cur && cur.protocol === 'https:'
+                    ? 'granted' : 'prompt');
+                  return;
+                }
+                resolve(state === 'denied' ? 'denied' : 'prompt');
+              }
+            ]);
+          } catch (err) {
+            resolve('prompt');
+          }
+        });
+      }
+      function permissionStateOf(feature, detail) {
+        var cleaned = cleanDetail(detail);
+        if (cleaned === undefined) return o.Promise.resolve('prompt');
+        var how = permissionPolicy([feature], cleaned, null);
+        if (how === 'auto') return o.Promise.resolve('granted');
+        if (how === 'session' &&
+            sessionGrants[sessionGrantKey([feature], cleaned)]) {
+          return o.Promise.resolve('granted');
+        }
+        return shellPermissionState(feature, cleaned);
+      }
+      /* One facade per query name and detail, as the native query
+       * answers with one status per descriptor. */
+      var facades = Object.create(null);
+      function wrapStatus(nativeStatus, name, feature, detail, state) {
+        var facadeKey = name + '\n' + sessionGrantKey([feature],
+          cleanDetail(detail));
+        var existing = facades[facadeKey];
+        if (existing) {
+          existing.__yoroxySetState(state);
+          return existing;
+        }
         var target = new o.EventTarget();
         var onchange = null;
+        var current = state;
         var facade = {};
         if (o.PermissionStatus && o.PermissionStatus.prototype) {
           try { Object.setPrototypeOf(facade, o.PermissionStatus.prototype); }
@@ -3201,7 +4014,10 @@
         }
         Object.defineProperties(facade, {
           name: { value: name, enumerable: true },
-          state: { value: 'prompt', enumerable: true },
+          state: {
+            get: function () { return current; },
+            enumerable: true
+          },
           onchange: {
             get: function () { return onchange; },
             set: function (value) {
@@ -3225,17 +4041,45 @@
             }
           }
         });
+        /* The bookkeeping the wrapper above reads back; not part of
+         * the status shape a page is handed. */
+        Object.defineProperties(facade, {
+          __yoroxySetState: {
+            value: function (next) { current = next; }
+          }
+        });
         try {
           nativeStatus.addEventListener('change', function () {
-            var ev = new o.Event('change');
-            try { target.dispatchEvent(ev); } catch (err) { /* ignore */ }
-            if (onchange) {
-              try { onchange.call(facade, ev); } catch (err) { /* ignore */ }
-            }
+            permissionStateOf(feature, detail).then(function (next) {
+              current = next;
+              var ev = new o.Event('change');
+              try { target.dispatchEvent(ev); } catch (err) { /* ignore */ }
+              if (onchange) {
+                try { onchange.call(facade, ev); } catch (err) { /* ignore */ }
+              }
+            });
           });
         } catch (err) { /* no change events to forward */ }
-        facades.set(nativeStatus, facade);
+        facades[facadeKey] = facade;
         return facade;
+      }
+      function queryDescriptor(descriptor) {
+        var snapshot = plainDictionary(descriptor,
+          ['name', 'sysex', 'userVisibleOnly']);
+        if (snapshot && typeof snapshot === 'object' &&
+            'name' in snapshot) {
+          snapshot.name = stringPosition(snapshot.name);
+        }
+        return snapshot;
+      }
+      function queryDetail(snapshot, feature) {
+        /* The one query descriptor member that names a narrower
+         * form of its feature, as the request itself carries it. */
+        if (feature === 'midi' && snapshot &&
+            typeof snapshot === 'object') {
+          return { sysex: !!snapshot.sysex };
+        }
+        return null;
       }
       installWrapper(proto, 'query', function (descriptor) {
         if (!isInstance(this, o.Permissions)) {
@@ -3243,47 +4087,60 @@
         }
         var snapshot;
         try {
-          snapshot = plainDictionary(descriptor, ['name']);
-          if (snapshot && typeof snapshot === 'object' && 'name' in snapshot) {
-            snapshot.name = stringPosition(snapshot.name);
-          }
+          snapshot = queryDescriptor(descriptor);
         } catch (err) {
           return o.Promise.reject(err);
         }
         var name = snapshot && typeof snapshot === 'object'
           ? snapshot.name : undefined;
+        var feature = typeof name === 'string'
+          ? FEATURE_OF_QUERY[name] : undefined;
         var self = this;
         var result;
         try {
           result = nativeQuery.call(self, snapshot);
         } catch (err) {
-          return o.Promise.reject(err);
+          if (!feature) return o.Promise.reject(err);
+          result = null;
         }
-        return o.Promise.resolve(result).then(function (status) {
-          return typeof name === 'string' && GATED[name]
-            ? wrapStatus(status, name)
-            : status;
+        if (!feature) return o.Promise.resolve(result);
+        var detail = queryDetail(snapshot, feature);
+        /* A gated name the browser does not know as a query name
+         * still answers with the shell's state, on a status of this
+         * patch's own; a name outside the confirmed set keeps the
+         * native answer, rejection included. */
+        return o.Promise.resolve(result).catch(function () {
+          return new o.EventTarget();
+        }).then(function (status) {
+          return permissionStateOf(feature, detail).then(function (state) {
+            return wrapStatus(status || new o.EventTarget(), name,
+              feature, detail, state);
+          });
         });
       }, function (descriptor) {
         /* The wrapper could not be installed and this stub stands in
-         * its place: gated features still answer 'prompt', anything
-         * else is denied the query rather than answered natively. */
+         * its place: gated features still answer with the shell's
+         * state, anything else is denied the query rather than
+         * answered natively. */
         if (!isInstance(this, o.Permissions)) {
           return o.Promise.reject(new o.TypeError('Illegal invocation'));
         }
         var snapshot;
         try {
-          snapshot = plainDictionary(descriptor, ['name']);
-          if (snapshot && typeof snapshot === 'object' && 'name' in snapshot) {
-            snapshot.name = stringPosition(snapshot.name);
-          }
+          snapshot = queryDescriptor(descriptor);
         } catch (err) {
           return o.Promise.reject(err);
         }
         var name = snapshot && typeof snapshot === 'object'
           ? snapshot.name : undefined;
-        if (typeof name === 'string' && GATED[name]) {
-          return o.Promise.resolve(wrapStatus(new o.EventTarget(), name));
+        var feature = typeof name === 'string'
+          ? FEATURE_OF_QUERY[name] : undefined;
+        if (feature) {
+          var detail = queryDetail(snapshot, feature);
+          return permissionStateOf(feature, detail).then(function (state) {
+            return wrapStatus(new o.EventTarget(), name, feature,
+              detail, state);
+          });
         }
         return o.Promise.reject(new o.TypeError(
           'The provided value is not a valid permission name.'));
@@ -3338,7 +4195,7 @@
               'The Apple Pay session has already begun.');
           }
           begun = true;
-          confirmPermission(['payment'], { applePay: true })
+          confirmAll(['payment'], { applePay: true })
             .then(function (allowed) {
               if (aborted) return;
               if (!allowed) {
@@ -3494,7 +4351,7 @@
               value: function () { return target.dispatchEvent.apply(target, arguments); }
             }
           });
-          confirmPermission(['notifications']).then(function (allowed) {
+          confirmAll(['notifications']).then(function (allowed) {
             if (closed) return;
             if (!allowed) {
               fire('error');
@@ -3536,7 +4393,7 @@
         });
         Notification.maxActions = NativeNotification.maxActions || 0;
         Notification.requestPermission = function (callback) {
-          return confirmPermission(['notifications']).then(function (allowed) {
+          return confirmAll(['notifications']).then(function (allowed) {
             if (!allowed) {
               if (typeof callback === 'function') {
                 nativeSetTimeout.call(o, function () { callback('denied'); }, 0);
@@ -3562,6 +4419,94 @@
           } catch (err) { /* neither writable nor configurable */ }
         }
       }
+    });
+
+    /* ---- dialogs --------------------------------------------------------- */
+    /*
+     * alert / confirm / prompt: the browser's dialog names the
+     * proxy origin, so the message itself is headed with the real
+     * site's host, in the form a browser heading takes. While the
+     * document is hidden - a background tab, a frame in one - the
+     * dialog is suppressed instead of blocking the shell from
+     * behind it: alert returns, confirm answers false and prompt
+     * answers null, and the shell is told, so it can name the site
+     * whose dialog was suppressed. Suppression is rate-limited: a
+     * page looping on a suppressed dialog would otherwise spin
+     * without ever yielding, so past a burst of them the call
+     * throws, which ends the loop. A dialog in a visible document
+     * is the native one, heading aside.
+     */
+    install(function () {
+      var suppressedAt = [];
+      function dialogSuppressed(type) {
+        if (!o.document.hidden &&
+            o.document.visibilityState !== 'hidden') return false;
+        var now = Date.now();
+        suppressedAt = suppressedAt.filter(function (at) {
+          return now - at < 10000;
+        });
+        suppressedAt.push(now);
+        notifyShell('dialog-suppressed', { detail: type });
+        if (suppressedAt.length > 20) {
+          throw new o.Error(
+            'Dialogs from a hidden document are suppressed.');
+        }
+        return true;
+      }
+      function headed(message) {
+        var text = message === undefined ? '' : String(message);
+        var cur = null;
+        try { cur = currentRealUrl(); } catch (err) { /* ignore */ }
+        if (!cur || isOpaque()) return text;
+        return cur.host + ' says:\n\n' + text;
+      }
+      if (typeof o.alert === 'function') {
+        var nativeAlert = o.alert;
+        installWrapper(o, 'alert', function (message) {
+          if (dialogSuppressed('alert')) return undefined;
+          return nativeAlert.call(o,
+            arguments.length ? headed(message) : headed(undefined));
+        }, function () { return undefined; });
+      }
+      if (typeof o.confirm === 'function') {
+        var nativeConfirm = o.confirm;
+        installWrapper(o, 'confirm', function (message) {
+          if (dialogSuppressed('confirm')) return false;
+          return nativeConfirm.call(o,
+            arguments.length ? headed(message) : headed(undefined));
+        }, function () { return false; });
+      }
+      if (typeof o.prompt === 'function') {
+        var nativePrompt = o.prompt;
+        installWrapper(o, 'prompt', function (message, value) {
+          if (dialogSuppressed('prompt')) return null;
+          return nativePrompt.call(o,
+            arguments.length ? headed(message) : headed(undefined),
+            value);
+        }, function () { return null; });
+      }
+    });
+
+    /* ---- fragment in the proxied URL ------------------------------------- */
+    /*
+     * The fragment of a proxied URL stands in plain text in it: the
+     * codec keeps a fragment in its serialised form, so whatever a
+     * site puts after the '#' - an anchor, a route, a token - is
+     * readable in the address bar, in history and in a copied URL.
+     * The shell is told when the tab's top document carries one,
+     * and when it changes, so it can warn about that; the fragment
+     * itself never crosses the bridge.
+     */
+    install(function () {
+      if (!isTabTop()) return;
+      var noteFragment = function () {
+        try {
+          var hash = new URL(getLocation(o).href).hash;
+          if (hash && hash !== '#') notifyShell('plaintext-fragment');
+        } catch (err) { /* ignore */ }
+      };
+      o.addEventListener('hashchange', noteFragment);
+      noteFragment();
     });
 
     /* ---- shell shortcuts ------------------------------------------------- */

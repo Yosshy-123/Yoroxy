@@ -80,11 +80,14 @@ describe('security: what is exposed', () => {
         // means adding its name here; anything not listed must not exist.
         const allowed = [
           'closeTabOf',
+          'confirmAction',
           'consumeNativeTraverse',
           'noteHistory',
           'noteTempWindowName',
+          'notify',
           'openTab',
           'openerHandle',
+          'permissionState',
           'prepareFormTarget',
           'replaceNext',
           'requestPermission',
@@ -191,7 +194,7 @@ describe('security: messages from internal pages (SEC-T11)', () => {
     { label: 'extra field', data: { type: 'yoroxy:submit', text: target, extra: 1 } },
     { label: 'text is not a string', data: { type: 'yoroxy:submit', text: 42 } },
     { label: 'missing text', data: { type: 'yoroxy:submit' } },
-    { label: 'text over the limit', data: { type: 'yoroxy:submit', text: target + '?' + 'a'.repeat(9000) } },
+    { label: 'text over the limit', data: { type: 'yoroxy:submit', text: target + '?' + 'a'.repeat(40000) } },
     { label: 'extra field on newTab', data: { type: 'yoroxy:newTab', window: 1 } },
   ];
 

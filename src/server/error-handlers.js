@@ -23,10 +23,11 @@ export function sendJsonError(req, res, status, error) {
   const body = JSON.stringify({ error });
   // The error replaces whatever response was being built; headers
   // already set for it (a page's CSP, a variant's encoding) must not
-  // ride along on the error body. Allow is the exception: it belongs
-  // to a 405 error itself and is set by its caller.
+  // ride along on the error body. Allow and Retry-After are the
+  // exceptions: they belong to the error itself (405 and 429) and
+  // are set by its caller.
   for (const name of res.getHeaderNames?.() ?? []) {
-    if (name !== 'allow') res.removeHeader(name);
+    if (name !== 'allow' && name !== 'retry-after') res.removeHeader(name);
   }
   applyAssetHeaders(res);
   res.setHeader('Cache-Control', 'no-store');

@@ -192,7 +192,7 @@ describe('new-window: links', () => {
     });
   });
 
-it('T-31b: renaming a named tab moves the name; the new name reuses it and the old name opens fresh', async () => {
+  it('T-31b: renaming a named tab moves the name; the new name reuses it and the old name opens fresh', async () => {
     covers('T-31b', ['FR-NEW-05']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-31b', page, async () => {
@@ -245,6 +245,28 @@ it('T-31b: renaming a named tab moves the name; the new name reuses it and the o
         assert.ok(fresh, 'a fresh foo tab opened');
         assert.notEqual(fresh.id, namedId);
         assert.equal(tabs.find((tab) => tab.id === namedId).name, 'baz', 'the renamed tab keeps its name');
+      });
+    });
+  });
+
+  it('T-31c: a link targeting a named in-page iframe navigates that iframe, not a shell tab', async () => {
+    covers('T-31c', ['FR-NEW-05', 'PROXY-LINK-SAME-TAB']);
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('T-31c', page, async () => {
+        const frame = await activeFrame(page);
+        const inner = () => frame.childFrames().find((child) => child.name() === 'inner');
+        assert.ok(inner(), 'the named in-page iframe is present');
+        assert.equal(await inner().textContent('h1'), 'Inner');
+
+        await frame.click('#toframe'); // target="inner": the iframe in this page
+        await inner().waitForSelector('h1:text-is("Page 2")', { timeout: 15000 });
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 400,
+          expected: 1,
+          message: 'a named in-page iframe target must not open a shell tab',
+        });
+        assert.equal(await frame.textContent('h1'), 'Target Home', 'the outer page did not navigate');
+        assert.equal(await inner().textContent('h1'), 'Page 2');
       });
     });
   });
@@ -348,7 +370,7 @@ it('T-31b: renaming a named tab moves the name; the new name reuses it and the o
     await withShellTest({ loadPath: '/' }, async (page, { context }) => {
       let realPageOpened = false;
       context.on('page', () => { realPageOpened = true; });
-      await withFailureArtifacts('NEW-T13', page, async () => {
+      await withFailureArtifacts('NEW-T18', page, async () => {
         const frame = await activeFrame(page);
         // The URL parser strips tabs and newlines anywhere in the
         // value and leading C0 controls and spaces, so each of these

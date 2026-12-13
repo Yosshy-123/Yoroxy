@@ -21,15 +21,41 @@
   var Schema = Y.settingsSchema;
   var Persistence = Y.settingsPersistence;
 
+  /* Why the stored settings could not be read as they stand, or
+   * null: 'corrupt' (not JSON, or not an object) or 'oversize'.
+   * Defaults are used in either case, and the stored value is left
+   * untouched until the next save; the shell and the Settings page
+   * tell the user instead of silently discarding their settings. */
+  var loadProblem = null;
+
   function load() {
     var text = Persistence.readRaw();
+    if (!text) {
+      loadProblem = null;
+      return Schema.defaults();
+    }
     /* Stored settings are small; anything far larger is not parsed at all. */
-    if (!text || text.length > C.MAX_SETTINGS_LENGTH) return Schema.defaults();
+    if (text.length > C.MAX_SETTINGS_LENGTH) {
+      loadProblem = 'oversize';
+      return Schema.defaults();
+    }
     try {
-      return Schema.sanitize(JSON.parse(text));
+      var parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        loadProblem = 'corrupt';
+        return Schema.defaults();
+      }
+      loadProblem = null;
+      return Schema.sanitize(parsed);
     } catch (err) {
+      loadProblem = 'corrupt';
       return Schema.defaults(); /* corrupted JSON: fall back to defaults */
     }
+  }
+
+  function loadError() {
+    load();
+    return loadProblem;
   }
 
   /* ---------------------------------------------------------- change events */
@@ -66,6 +92,8 @@
             return { id: e.id, name: e.name, template: e.template };
           })
         },
+        maxTabs: clean.maxTabs,
+        features: clean.features,
         permissions: clean.permissions
       });
       text = JSON.stringify(clean);
@@ -76,7 +104,9 @@
   }
 
   global.addEventListener('storage', function (ev) {
-    if (ev.key !== null && ev.key !== C.SETTINGS_KEY) return;
+    if (ev.key !== null && ev.key !== C.SETTINGS_KEY &&
+        ev.key !== 'yoroxy:bookmarks' && ev.key !== 'yoroxy:closed-tabs' &&
+        ev.key !== 'yoroxy:session') return;
     notifyListeners();
   });
 
@@ -98,7 +128,34 @@
     return true;
   }
 
+  function setMaxTabs(value) {
+    if (typeof value !== 'number' || !isFinite(value)) return false;
+    var s = load();
+    s.maxTabs = Math.max(C.MIN_MAX_TABS,
+      Math.min(C.MAX_TABS, Math.floor(value)));
+    save(s);
+    return true;
+  }
+
+  function getFeatures() {
+    return load().features;
+  }
+
+  /* Turning a feature off deletes what it stored: the lists below
+   * are only kept while their feature is on. */
+  function setFeature(feature, on) {
+    if (Schema.FEATURES.indexOf(feature) === -1) return false;
+    var s = load();
+    s.features[feature] = !!on;
+    save(s);
+    if (!on) Persistence.removeKey(LIST_KEYS[feature]);
+    return true;
+  }
+
   function reset() {
+    Schema.FEATURES.forEach(function (feature) {
+      Persistence.removeKey(LIST_KEYS[feature]);
+    });
     return save(Schema.defaults());
   }
 
@@ -110,6 +167,7 @@
       /* A copy: the caller must not be able to widen a stored grant
        * by mutating what it was handed. */
       if (g.detail) entry.detail = JSON.parse(JSON.stringify(g.detail));
+      if (g.expiresAt) entry.expiresAt = g.expiresAt;
       return entry;
     });
   }
@@ -122,10 +180,14 @@
    * when the stored grants are at their cap and the new ones do not
    * fit - the entry cap, or the stored-detail size caps - nothing is
    * written and false is returned, so the caller can treat the answer
-   * as allow-once. Invalid input likewise.
+   * as allow-once. Invalid input likewise, and so is an http origin
+   * and a feature allowed without a prompt, whose entry would never
+   * be consulted (schema.js).
    */
   function grantPermissions(origin, features, detail) {
-    if (!Schema.isPermissionOrigin(origin) || !Array.isArray(features) || !features.length) {
+    if (!Schema.isPermissionOrigin(origin) ||
+        origin.indexOf('https://') !== 0 ||
+        !Array.isArray(features) || !features.length) {
       return false;
     }
     var wanted = [];
@@ -136,6 +198,11 @@
     var canonical = Y.permissionDetail.normalize(
       detail === undefined ? null : detail, wanted);
     if (canonical === undefined) return false;
+    if (wanted.some(function (feature) {
+      return feature === 'screen-wake-lock' ||
+        feature === 'speaker-selection' ||
+        (feature === 'persistent-storage' && !canonical);
+    })) return false;
     var detailKey = Y.permissionDetail.key(canonical);
     var s = load();
     var missing = wanted.filter(function (feature) {
@@ -154,9 +221,11 @@
       if (detailJson > C.MAX_PERMISSION_DETAIL_JSON ||
           detailTotal + detailJson > C.MAX_PERMISSION_DETAIL_TOTAL_JSON) return false;
     }
+    var expiresAt = Date.now() + Schema.PERMISSION_TTL_MS;
     missing.forEach(function (feature) {
       var entry = { origin: origin, feature: feature };
       if (canonical) entry.detail = canonical;
+      entry.expiresAt = expiresAt;
       s.permissions.push(entry);
     });
     save(s);
@@ -189,10 +258,233 @@
     return true;
   }
 
+  /* Puts back grants exactly as they were (the undo of a removal in
+   * Settings), expiry included. Entries that are already stored, or
+   * that no longer fit, are skipped. */
+  function restorePermissions(grants) {
+    if (!Array.isArray(grants) || !grants.length) return false;
+    var s = load();
+    var added = false;
+    grants.forEach(function (grant) {
+      if (!grant || s.permissions.length >= Schema.MAX_PERMISSIONS) return;
+      var exists = s.permissions.some(function (g) {
+        return g.origin === grant.origin && g.feature === grant.feature &&
+          Y.permissionDetail.key(g.detail || null) ===
+            Y.permissionDetail.key(grant.detail || null);
+      });
+      if (exists) return;
+      var entry = { origin: grant.origin, feature: grant.feature };
+      if (grant.detail) entry.detail = grant.detail;
+      if (grant.expiresAt) entry.expiresAt = grant.expiresAt;
+      s.permissions.push(entry);
+      added = true;
+    });
+    if (added) save(s);
+    return added;
+  }
+
+  /* Removes every grant whose expiry has passed. Reading settings
+   * already ignores them; this is the tidy-up the Settings page
+   * offers so the stored list itself shrinks. */
+  function pruneExpiredPermissions() {
+    var text = Persistence.readRaw();
+    var before = 0;
+    try {
+      var parsed = text ? JSON.parse(text) : null;
+      before = parsed && Array.isArray(parsed.permissions)
+        ? parsed.permissions.length : 0;
+    } catch (err) { /* corrupt: load() below reports it */ }
+    var s = load();
+    if (s.permissions.length === before) return 0;
+    save(s);
+    return before - s.permissions.length;
+  }
+
+  /* ------------------------------------------------- opt-in lists */
+
+  /*
+   * Bookmarks, closed tabs and the saved session, each in its own
+   * storage value and only while its feature is on. An entry is
+   * { url, title, at } (the session: { tabs: [{ url, title }],
+   * activeIndex, at }). A URL with credentials is never stored, and
+   * neither is one past MAX_STORED_URL: storing either would keep a
+   * secret, or a list value too large to save reliably.
+   */
+  var LIST_KEYS = {
+    bookmarks: 'yoroxy:bookmarks',
+    closedTabs: 'yoroxy:closed-tabs',
+    sessionRestore: 'yoroxy:session'
+  };
+  var MAX_BOOKMARKS = 200;
+  var MAX_CLOSED_TABS = 25;
+  var MAX_LIST_TITLE = 200;
+
+  function storableUrl(url) {
+    if (typeof url !== 'string' || url.length > C.MAX_STORED_URL) return null;
+    try {
+      var u = new URL(url);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      if (u.username || u.password) return null;
+      return u.href;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function cleanTitle(title, url) {
+    var text = typeof title === 'string' ? title.trim() : '';
+    if (!text) {
+      try { text = new URL(url).hostname; } catch (err) { text = url; }
+    }
+    return text.slice(0, MAX_LIST_TITLE);
+  }
+
+  function readList(feature, cap) {
+    if (!load().features[feature]) return [];
+    var text = Persistence.readKey(LIST_KEYS[feature]);
+    if (!text || text.length > 1024 * 1024) return [];
+    try {
+      var parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) return [];
+      var out = [];
+      parsed.forEach(function (item) {
+        if (out.length >= cap || !item || typeof item !== 'object') return;
+        var url = storableUrl(item.url);
+        if (!url) return;
+        out.push({
+          url: url,
+          title: cleanTitle(item.title, url),
+          at: typeof item.at === 'number' && isFinite(item.at) ? item.at : 0
+        });
+      });
+      return out;
+    } catch (err) {
+      return [];
+    }
+  }
+
+  function writeList(feature, list) {
+    Persistence.writeKey(LIST_KEYS[feature], JSON.stringify(list));
+    notify();
+  }
+
+  function getBookmarks() { return readList('bookmarks', MAX_BOOKMARKS); }
+
+  function isBookmarked(url) {
+    var clean = storableUrl(url);
+    return !!clean && getBookmarks().some(function (b) { return b.url === clean; });
+  }
+
+  /* Adds a bookmark, or removes it when it is already there.
+   * Returns 'added', 'removed', or null when the URL may not be
+   * stored or the feature is off. */
+  function toggleBookmark(url, title) {
+    if (!load().features.bookmarks) return null;
+    var clean = storableUrl(url);
+    if (!clean) return null;
+    var list = getBookmarks();
+    var at = -1;
+    list.forEach(function (b, i) { if (b.url === clean) at = i; });
+    if (at !== -1) {
+      list.splice(at, 1);
+      writeList('bookmarks', list);
+      return 'removed';
+    }
+    if (list.length >= MAX_BOOKMARKS) return null;
+    list.unshift({ url: clean, title: cleanTitle(title, clean), at: Date.now() });
+    writeList('bookmarks', list);
+    return 'added';
+  }
+
+  function removeBookmark(url) {
+    var list = getBookmarks().filter(function (b) { return b.url !== url; });
+    writeList('bookmarks', list);
+  }
+
+  function clearBookmarks() {
+    Persistence.removeKey(LIST_KEYS.bookmarks);
+    notify();
+  }
+
+  function getClosedTabs() { return readList('closedTabs', MAX_CLOSED_TABS); }
+
+  function recordClosedTab(url, title) {
+    if (!load().features.closedTabs) return false;
+    var clean = storableUrl(url);
+    if (!clean) return false;
+    var list = getClosedTabs().filter(function (t) { return t.url !== clean; });
+    list.unshift({ url: clean, title: cleanTitle(title, clean), at: Date.now() });
+    writeList('closedTabs', list.slice(0, MAX_CLOSED_TABS));
+    return true;
+  }
+
+  function removeClosedTab(url) {
+    writeList('closedTabs',
+      getClosedTabs().filter(function (t) { return t.url !== url; }));
+  }
+
+  function clearClosedTabs() {
+    Persistence.removeKey(LIST_KEYS.closedTabs);
+    notify();
+  }
+
+  function getSession() {
+    if (!load().features.sessionRestore) return null;
+    var text = Persistence.readKey(LIST_KEYS.sessionRestore);
+    if (!text || text.length > 1024 * 1024) return null;
+    try {
+      var parsed = JSON.parse(text);
+      if (!parsed || !Array.isArray(parsed.tabs)) return null;
+      var tabs = [];
+      parsed.tabs.forEach(function (item) {
+        if (tabs.length >= C.MAX_TABS || !item) return;
+        var url = storableUrl(item.url);
+        if (url) tabs.push({ url: url, title: cleanTitle(item.title, url) });
+      });
+      if (!tabs.length) return null;
+      var activeIndex = typeof parsed.activeIndex === 'number'
+        ? Math.max(0, Math.min(tabs.length - 1, Math.floor(parsed.activeIndex)))
+        : 0;
+      return {
+        tabs: tabs,
+        activeIndex: activeIndex,
+        at: typeof parsed.at === 'number' && isFinite(parsed.at) ? parsed.at : 0
+      };
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function saveSession(tabs, activeIndex) {
+    if (!load().features.sessionRestore) return false;
+    var clean = [];
+    (tabs || []).forEach(function (item) {
+      if (clean.length >= C.MAX_TABS || !item) return;
+      var url = storableUrl(item.url);
+      if (url) clean.push({ url: url, title: cleanTitle(item.title, url) });
+    });
+    if (!clean.length) {
+      Persistence.removeKey(LIST_KEYS.sessionRestore);
+      return false;
+    }
+    Persistence.writeKey(LIST_KEYS.sessionRestore, JSON.stringify({
+      tabs: clean,
+      activeIndex: Math.max(0, Math.min(clean.length - 1, activeIndex || 0)),
+      at: Date.now()
+    }));
+    return true;
+  }
+
+  function clearSession() {
+    Persistence.removeKey(LIST_KEYS.sessionRestore);
+    notify();
+  }
+
   var engines = Y.settingsEngines.create({ load: load, save: save });
 
   Y.settings = {
     load: load,
+    loadError: loadError,
     isPersistent: Persistence.isPersistent,
     storageInfo: Persistence.storageInfo,
     displayOrigin: Schema.displayOrigin,
@@ -203,13 +495,31 @@
     addEngine: engines.addEngine,
     updateEngine: engines.updateEngine,
     deleteEngine: engines.deleteEngine,
+    restoreEngine: engines.restoreEngine,
     setDefaultEngine: engines.setDefaultEngine,
     setTabLayout: setTabLayout,
+    setMaxTabs: setMaxTabs,
+    getFeatures: getFeatures,
+    setFeature: setFeature,
+    getBookmarks: getBookmarks,
+    isBookmarked: isBookmarked,
+    toggleBookmark: toggleBookmark,
+    removeBookmark: removeBookmark,
+    clearBookmarks: clearBookmarks,
+    getClosedTabs: getClosedTabs,
+    recordClosedTab: recordClosedTab,
+    removeClosedTab: removeClosedTab,
+    clearClosedTabs: clearClosedTabs,
+    getSession: getSession,
+    saveSession: saveSession,
+    clearSession: clearSession,
     reset: reset,
     getPermissions: getPermissions,
     grantPermissions: grantPermissions,
     revokePermission: revokePermission,
     clearPermissions: clearPermissions,
+    restorePermissions: restorePermissions,
+    pruneExpiredPermissions: pruneExpiredPermissions,
     onChange: onChange
   };
 })(window);

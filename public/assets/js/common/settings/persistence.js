@@ -1,8 +1,10 @@
 /*
  * Yoroxy settings persistence: reads and writes the raw settings JSON.
  *
- * Storage: localStorage[C.SETTINGS_KEY]. The "yoroxy:" prefix keeps it apart
- * from the proxy's own per-site storage namespaces.
+ * Storage: localStorage[C.SETTINGS_KEY] for the settings, and the
+ * other "yoroxy:" keys readKey / writeKey / removeKey are given (the
+ * bookmark, closed-tab and session lists). The prefix keeps them
+ * apart from the proxy's own per-site storage namespaces.
  *
  * Reading and writing are probed separately: storage that can be read but
  * not written (a full quota, say) still supplies the saved settings, and
@@ -132,9 +134,64 @@
     memoryHolder().writes++;
   }
 
+  /* The same storage for the other lists the store keeps, under
+   * their own keys. The memory fallback holds them beside the
+   * settings value, in the holder's values map. */
+  function memoryValues() {
+    var memory = memoryHolder();
+    if (!memory.values || typeof memory.values !== 'object') memory.values = {};
+    return memory.values;
+  }
+
+  function readKey(key) {
+    var values = memoryValues();
+    if (!canWrite && Object.prototype.hasOwnProperty.call(values, key)) {
+      return values[key];
+    }
+    if (ls && canRead) {
+      try {
+        var stored = ls.getItem(key);
+        if (stored !== null) return stored;
+        return Object.prototype.hasOwnProperty.call(values, key)
+          ? values[key] : null;
+      } catch (err) {
+        canRead = false;
+        noteProbe();
+      }
+    }
+    return Object.prototype.hasOwnProperty.call(values, key)
+      ? values[key] : null;
+  }
+
+  /* True when the value reached localStorage. */
+  function writeKey(key, text) {
+    if (ls && canWrite) {
+      try {
+        ls.setItem(key, text);
+        if (!canRead) memoryValues()[key] = text;
+        return true;
+      } catch (err) {
+        canWrite = false;
+        noteProbe();
+      }
+    }
+    memoryValues()[key] = text;
+    return false;
+  }
+
+  function removeKey(key) {
+    delete memoryValues()[key];
+    if (ls && canWrite) {
+      try { ls.removeItem(key); } catch (err) { /* already gone */ }
+    }
+  }
+
   Y.settingsPersistence = {
     readRaw: readRaw,
     writeRaw: writeRaw,
+    readKey: readKey,
+    writeKey: writeKey,
+    removeKey: removeKey,
     isPersistent: function () { return canWrite; },
     /* Where settings live right now, for the Settings page to show:
      * persistent storage, or the in-memory fallback and its version. */

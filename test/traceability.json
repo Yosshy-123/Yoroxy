@@ -7,7 +7,7 @@
     },
     {
       "id": "FR-TAB-07",
-      "description": "Tab limit of 30"
+      "description": "Tab limit of 50 by default, configurable in Settings from 5 to 100"
     },
     {
       "id": "FR-TAB-09",
@@ -512,6 +512,10 @@
     {
       "id": "PROXY-URL-OBFUSCATION",
       "description": "Proxied URLs contain no readable part of the real URL (host, path, query keywords), including under a plain base64 decode"
+    },
+    {
+      "id": "FR-SAVED-PAGES",
+      "description": "Opt-in bookmarks, closed tabs, and session restore store nothing while off; tab close offers Undo"
     }
   ]
 }

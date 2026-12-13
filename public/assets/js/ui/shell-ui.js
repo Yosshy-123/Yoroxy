@@ -75,7 +75,9 @@
       'ui:update': updateTab,
       'ui:toast': showToast,
       'ui:focusAddress': function () { closeDrawer(); toolbar.focusAddress(); },
-      'ui:closeDrawer': closeDrawer,
+      'ui:suggestions': function (m) {
+        toolbar.renderSuggestions(m.items || []);
+      },
       'ui:shortcut': runShortcut,
       'ui:permissionRequest': requestPermission,
       'ui:permissionCancel': function (m) { if (permissionPrompt) permissionPrompt.cancel(m.id); }
@@ -91,8 +93,12 @@
   /* ------------------------------------------------- permission prompt */
 
   var permissionPrompt = Y.ui.createPermissionDialog ? Y.ui.createPermissionDialog({
-    onDecision: function (id, decision) {
-      send('ui:permissionDecision', { id: id, decision: decision });
+    onDecision: function (id, decision, features) {
+      /* A partial answer names the allowed features, and a
+       * dismissed prompt answers 'dismiss' (no block cooldown). */
+      var msg = { id: id, decision: decision };
+      if (features) msg.features = features;
+      send('ui:permissionDecision', msg);
     }
   }) : null;
 
@@ -106,6 +112,118 @@
     closeDrawer();
     Y.ui.hideContextMenu();
     permissionPrompt.request(m);
+  }
+
+  /* ------------------------------------------------------ site panel */
+
+  /*
+   * Site information for the active tab: its origin, whether the
+   * connection is plain http, and the actions that belong to the
+   * site (copy the address, bookmark, share link, site settings
+   * and data). The panel is part of the layout, like the toasts:
+   * the page slot shrinks while it is shown. Saved permissions and
+   * site-data deletion live in Settings (yoroxy://site), which can
+   * read the stored grants; this document cannot.
+   */
+  function sitePanelData() {
+    var tab = activeTab();
+    if (!tab || !tab.address) return null;
+    try {
+      var u = new URL(tab.address);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      return { tab: tab, url: u };
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function hideSitePanel() {
+    var panel = $('site-panel');
+    if (panel) {
+      panel.hidden = true;
+      panel.textContent = '';
+    }
+    var btn = $('site-btn');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function panelButton(label, action) {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'site-panel-btn';
+    btn.textContent = label;
+    btn.addEventListener('click', action);
+    return btn;
+  }
+
+  function toggleSitePanel() {
+    var panel = $('site-panel');
+    if (!panel.hidden) {
+      hideSitePanel();
+      return;
+    }
+    var data = sitePanelData();
+    panel.textContent = '';
+    var heading = document.createElement('p');
+    heading.className = 'site-panel-origin';
+    if (!data) {
+      heading.textContent = 'This is an internal page. It has no site.';
+      panel.appendChild(heading);
+    } else {
+      var origin = Y.originDisplay
+        ? Y.originDisplay.displayOrigin(data.url.origin)
+        : data.url.origin;
+      heading.textContent = origin;
+      panel.appendChild(heading);
+      var note = document.createElement('p');
+      note.className = 'site-panel-note';
+      note.textContent = data.url.protocol === 'http:'
+        ? 'Not secure: this site uses http://, so what you send and ' +
+          'receive is not encrypted on its way through the proxy.'
+        : 'Secure connection (https://) to this site.';
+      if (data.url.protocol === 'http:') note.classList.add('is-warning');
+      panel.appendChild(note);
+      if (data.url.hash && data.url.hash !== '#') {
+        var fragmentNote = document.createElement('p');
+        fragmentNote.className = 'site-panel-note is-warning';
+        fragmentNote.textContent = 'The part of this address after # ' +
+          'is readable in the proxied address, in history, and in a ' +
+          'copied link. A secret placed there is not hidden.';
+        panel.appendChild(fragmentNote);
+      }
+      var actions = document.createElement('div');
+      actions.className = 'site-panel-actions';
+      var truncated = data.tab.address.charAt(data.tab.address.length - 1) === '\u2026';
+      if (truncated) {
+        var truncNote = document.createElement('p');
+        truncNote.className = 'site-panel-note';
+        truncNote.textContent = 'This address is too long to show in ' +
+          'full here. Copy address copies the whole address.';
+        panel.appendChild(truncNote);
+      }
+      actions.appendChild(panelButton('Copy address', function () {
+        /* The container holds the whole address; this document may
+         * only hold a truncated form of it. */
+        send('ui:submit', { text: 'yoroxy://copy?tab=' + data.tab.id, newTab: false });
+        hideSitePanel();
+      }));
+      actions.appendChild(panelButton('Bookmark', function () {
+        send('ui:submit', { text: 'yoroxy://bookmark?tab=' + data.tab.id, newTab: false });
+        hideSitePanel();
+      }));
+      actions.appendChild(panelButton('Share link', function () {
+        send('ui:submit', { text: 'yoroxy://share?tab=' + data.tab.id, newTab: false });
+        hideSitePanel();
+      }));
+      actions.appendChild(panelButton('Site settings and data', function () {
+        send('ui:submit', { text: 'yoroxy://site?tab=' + data.tab.id, newTab: false });
+        hideSitePanel();
+      }));
+      panel.appendChild(actions);
+    }
+    panel.hidden = false;
+    $('site-btn').setAttribute('aria-expanded', 'true');
+    scheduleReport();
   }
 
   /* ----------------------------------------------------------- wiring */
@@ -130,7 +248,10 @@
     tabCount: $('tab-count'),
     form: $('address-form'),
     input: $('address'),
-    main: $('main')
+    main: $('main'),
+    site: $('site-btn'),
+    bookmark: $('bookmark-btn'),
+    suggestions: $('suggestions')
   }, {
     onBack: function () { send('ui:back'); },
     onForward: function () { send('ui:forward'); },
@@ -139,6 +260,25 @@
     onHome: function () { send('ui:home'); },
     onSettings: function () { closeDrawer(); send('ui:settings'); },
     onTabsToggle: function () { toggleDrawer(); },
+    onSite: function () { toggleSitePanel(); },
+    onBookmark: function () {
+      if (activeId) send('ui:submit', { text: 'yoroxy://bookmark?tab=' + activeId, newTab: false });
+    },
+    onHistory: function () {
+      send('ui:submit', { text: 'yoroxy://settings#history', newTab: true });
+    },
+    onAddressInput: function (text) {
+      /* Suggestions come from the container (bookmarks, closed
+       * tabs, open tabs' history). */
+      if (!text.trim()) {
+        toolbar.hideSuggestions();
+        return;
+      }
+      send('ui:addressInput', { text: text.slice(0, 512) });
+    },
+    onSuggestion: function (item) {
+      if (item && item.url) send('ui:submit', { text: item.url, newTab: false });
+    },
     maxLength: C.MAX_BRIDGE_URL,
     onSubmit: function (text, opts) {
       /* The limit, and the message that carries the text, apply to the
@@ -183,7 +323,13 @@
   function runShortcut(m) {
     var menu = $('ctxmenu');
     var prompt = $('permission-backdrop');
-    if ((menu && !menu.hidden) || (prompt && !prompt.hidden)) return;
+    if (menu && !menu.hidden) return;
+    /* A permission prompt does not lock the tab bar: switching or
+     * opening tabs while it is shown is allowed, and the prompt
+     * stays attributed to the tab that asked. */
+    if (prompt && !prompt.hidden &&
+        m.action !== 'activateAt' && m.action !== 'newTab' &&
+        m.action !== 'closeActive') return;
     if (m.action === 'activateAt') shortcutActions.activateAt(m.index);
     else if (shortcutActions[m.action]) shortcutActions[m.action]();
   }
@@ -362,7 +508,10 @@
   }
 
   function setTabs(m, activated) {
-    if (activated) swapDraft(m.activeId);
+    if (activated) {
+      swapDraft(m.activeId);
+      hideSitePanel();
+    }
     tabsView = m.tabs.map(resolveFavicon);
     pruneFaviconCache();
     pruneDrafts();
@@ -450,6 +599,24 @@
     Y.ui.showContextMenu(x, y, [
       { label: 'Reload', action: act('reload') },
       { label: 'Duplicate', action: act('duplicate') },
+      {
+        label: 'Bookmark tab',
+        action: function () {
+          send('ui:submit', { text: 'yoroxy://bookmark?tab=' + id, newTab: false });
+        }
+      },
+      {
+        label: 'Copy share link',
+        action: function () {
+          send('ui:submit', { text: 'yoroxy://share?tab=' + id, newTab: false });
+        }
+      },
+      {
+        label: 'History',
+        action: function () {
+          send('ui:submit', { text: 'yoroxy://settings#history', newTab: true });
+        }
+      },
       {
         label: vertical ? 'Move tab up' : 'Move tab left',
         disabled: index === 0,

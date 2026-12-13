@@ -159,7 +159,137 @@
    * repeat the specific one below. The limit event fires synchronously. */
   var suppressLimitToast = false;
 
+  /* Shell actions the interface asks for by submitting an internal
+   * address: yoroxy://bookmark, yoroxy://share and yoroxy://site,
+   * each optionally naming a tab (?tab=tab-N; the submitting tab
+   * otherwise). They act on that tab and navigate nothing, except
+   * share/site, which open a Settings tab showing the link / the
+   * site's settings. Typing the same address does the same thing. */
+  function actionTab(text, tab) {
+    var match = /[?&]tab=(tab-\d{1,9})(?:&|$)/.exec(text);
+    return match ? tabs.find(match[1]) : tab;
+  }
+
+  function webUrlOf(tab) {
+    if (!tab || tab.closed || tab.kind !== 'web' || !tab.url) return null;
+    try {
+      var u = new URL(tab.url);
+      return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function openSettingsAt(hash) {
+    var existing = tabs.findInternal('settings');
+    if (existing) {
+      tabs.activate(existing.id);
+      tabs.navigate(existing, { kind: 'internal', name: 'settings', hash: hash });
+    } else {
+      tabs.createTab({
+        target: { kind: 'internal', name: 'settings', hash: hash },
+        active: true, origin: 'user'
+      });
+    }
+  }
+
+  function shellAction(text, tab) {
+    var match = /^yoroxy:\/\/(bookmark|share|site|copy)(\?[^\s]*)?$/i.exec(text.trim());
+    if (!match) return false;
+    var target = actionTab(text, tab);
+    var url = webUrlOf(target);
+    if (!url) {
+      toast({ message: 'That action needs a web page tab.' });
+      return true;
+    }
+    var action = match[1].toLowerCase();
+    if (action === 'bookmark') {
+      if (!Y.settings.load().features.bookmarks) {
+        toast({
+          message: 'Bookmarks are off. Turn them on in Settings to save pages.',
+          actionLabel: 'Open Settings',
+          timeout: 10000,
+          onAction: function () { openSettingsAt('#features'); }
+        });
+        return true;
+      }
+      var result = Y.settings.toggleBookmark(url, target.title);
+      if (result === 'added') toast({ message: 'Bookmarked: ' + (target.title || Y.url.hostOf(url)) });
+      else if (result === 'removed') toast({ message: 'Bookmark removed.' });
+      else {
+        toast({
+          message: Y.url.hasCredentials(url)
+            ? 'This address contains credentials, so it was not bookmarked.'
+            : 'This page could not be bookmarked (the address is too long, or the bookmark limit is reached).'
+        });
+      }
+      return true;
+    }
+    if (action === 'copy') {
+      /* The whole address, however long: the interface only ever
+       * holds a capped form, so the copy happens here. A password
+       * is left out, as everywhere the address is shown. */
+      var full = Y.url.stripPassword(url);
+      if (global.navigator && global.navigator.clipboard &&
+          global.navigator.clipboard.writeText) {
+        global.navigator.clipboard.writeText(full).then(function () {
+          toast({ message: 'Address copied.' });
+        }, function () {
+          toast({
+            message: 'The address could not be copied. It is shown ' +
+              'in the address bar.'
+          });
+        });
+      } else {
+        toast({
+          message: 'Copying is not available here. The address is ' +
+            'shown in the address bar.'
+        });
+      }
+      return true;
+    }
+    if (action === 'share') {
+      var clean = Y.url.stripCredentials(url);
+      if (!clean) {
+        toast({ message: 'This page cannot be shared as a link.' });
+        return true;
+      }
+      if (Y.url.hasCredentials(url)) {
+        toast({ message: 'The share link leaves out the credentials in this address.' });
+      }
+      var link = Y.url.appOrigin() + '/#goto=' +
+        encodeURIComponent(Y.urlCodec.encode(clean));
+      if (link.length > 20000) {
+        toast({ message: 'This address is too long to share as a link.' });
+        return true;
+      }
+      openSettingsAt('#share=' + encodeURIComponent(link));
+      return true;
+    }
+    /* site */
+    var origin = new URL(url).origin;
+    openSettingsAt('#site=' + encodeURIComponent(origin));
+    return true;
+  }
+
   function submitText(text, tab, newTab) {
+    if (shellAction(text, tab)) return;
+    /* A truncated address (marked with an ellipsis, tab-view.js) is
+     * not the whole address: submitting it unchanged must not open
+     * the truncated form as if it were the page. */
+    var trimmedText = text.trim();
+    if (trimmedText.length === C.MAX_BRIDGE_URL &&
+        trimmedText.charAt(trimmedText.length - 1) === '\u2026' &&
+        Y.url.stripPassword(tab.url || '')
+          .indexOf(trimmedText.slice(0, -1)) === 0) {
+      toast({
+        message: 'This address is too long to show in full. Reloading the tab keeps the whole address.',
+        actionLabel: 'Reload',
+        timeout: 10000,
+        onAction: function () { if (!tab.closed) tabs.reload(tab); }
+      });
+      return;
+    }
     var desc = Y.url.resolve(text, Y.settings.load());
     if (desc.kind === 'none') return;
     if (newTab) {
@@ -174,7 +304,7 @@
         /* At the tab limit the typed address must not just vanish: it stays
          * in the address bar, and the toast can open it in this tab. */
         toast({
-          message: 'Tab limit reached (' + C.MAX_TABS + '). The address was not opened.',
+          message: 'Tab limit reached (' + tabs.tabLimit() + '). The address was not opened.',
           actionLabel: 'Open here',
           timeout: 10000,
           onAction: function () {
@@ -214,14 +344,96 @@
     if (active) fn(active);
   }
 
+  /* Closing tabs the user asked to close: a snapshot is kept in
+   * memory for the undo toast (url, title, history, position), and
+   * a web tab is recorded in the closed-tabs list when that
+   * feature is on. Tabs a page closes itself are not recorded
+   * here. Restoring reopens the address with its history; a tab
+   * whose current address is stored truncated is restored to its
+   * history position without loading the truncated form. */
+  function snapshotTab(tab) {
+    return {
+      url: tab.url,
+      title: tab.title,
+      kind: tab.kind,
+      internalName: tab.internalName,
+      index: tabs.indexOf(tab.id),
+      wasActive: tabs.getActive() === tab,
+      history: tab.history.snapshot(),
+      truncated: tab.history.truncatedAt(-1)
+    };
+  }
+
+  function restoreTabs(snapshots) {
+    var restored = 0;
+    snapshots.forEach(function (snap) {
+      var desc;
+      if (snap.kind === 'internal' && snap.internalName) {
+        desc = { kind: 'internal', name: snap.internalName };
+      } else if (snap.kind === 'web' && snap.url && !snap.truncated) {
+        desc = Y.tabTraversal.describeUrl(snap.url);
+      } else if (snap.kind === 'blank') {
+        desc = { kind: 'blank' };
+      } else {
+        return;
+      }
+      var tab = tabs.createTab({
+        target: desc,
+        active: snap.wasActive,
+        origin: 'user',
+        index: Math.min(snap.index, tabs.getTabs().length),
+        history: snap.history,
+        title: snap.title
+      });
+      if (tab) restored++;
+    });
+    if (!restored) {
+      toast({ message: 'The tab could not be restored (the tab limit is reached).' });
+    }
+    return restored;
+  }
+
+  function closeWithUndo(list, message) {
+    var closing = list.filter(function (tab) { return tab && !tab.closed; });
+    if (!closing.length) return;
+    var snapshots = closing.map(snapshotTab);
+    closing.forEach(function (tab) {
+      var url = webUrlOf(tab);
+      if (url) Y.settings.recordClosedTab(url, tab.title);
+    });
+    closing.slice().forEach(function (tab) {
+      if (tabs.find(tab.id)) tabs.close(tab.id, { focus: false });
+    });
+    if (snapshots.some(function (snap) { return snap.wasActive; })) {
+      var active = tabs.getActive();
+      if (active) focusContent(active);
+    }
+    var undoable = snapshots.filter(function (snap) { return !snap.truncated; });
+    if (undoable.length) {
+      toast({
+        message: message,
+        actionLabel: 'Undo',
+        timeout: 10000,
+        onAction: function () { restoreTabs(undoable); }
+      });
+    }
+  }
+
   function contextAction(id, action) {
     var tab = tabs.find(id);
     if (!tab) return;
     if (action === 'reload') tabs.reload(tab);
     else if (action === 'duplicate') tabs.duplicate(id);
-    else if (action === 'close') tabs.close(id);
-    else if (action === 'closeOthers') tabs.closeOthers(id);
-    else if (action === 'closeAfter') tabs.closeAfter(id);
+    else if (action === 'close') closeWithUndo([tab], 'Tab closed.');
+    else if (action === 'closeOthers') {
+      closeWithUndo(
+        tabs.getTabs().filter(function (t) { return t.id !== id; }),
+        'Other tabs closed.');
+      if (tabs.find(id)) tabs.activate(id);
+    } else if (action === 'closeAfter') {
+      closeWithUndo(tabs.getTabs().slice(tabs.indexOf(id) + 1),
+        'Tabs closed.');
+    }
   }
 
   /* ---- where the interface is: place the tab pages, stack the interface ---- */
@@ -341,6 +553,10 @@
    * calls:
    *
    *   requestPermission({ tab, origin, features, detail, document })
+   *     -> Promise<{ allowed: [...], denied: [...] }>
+   *   permissionState({ tab, origin, features, detail })
+   *     -> 'granted' | 'denied' | 'prompt'
+   *   confirmAction({ tab, origin, kind, scheme })
    *     -> Promise<boolean>
    *
    * `tab` is the tab record, `origin` the real origin
@@ -352,14 +568,23 @@
    * Y.permissionDetail), or null; it is part of the request's identity
    * everywhere below - the joining of identical requests, the block
    * cooldown and the stored grant - so a decision for one form of a
-   * feature never answers for another. The promise never rejects: every
-   * failure - malformed request, tab gone, dialog unanswered - is a
-   * denial.
+   * feature never answers for another. The promise never rejects and
+   * answers per feature: the features a stored grant already covers
+   * and the ones the user allows are `allowed`, the rest `denied`, so
+   * a request for several features can be partly allowed (the prompt
+   * carries a checkbox per feature) and the page can proceed with
+   * the allowed part. Every failure - malformed request, tab gone,
+   * dialog unanswered - denies the part it touches.
    *
    * The user decides in the interface, over the channel:
-   *   container -> interface  ui:permissionRequest { id, origin, features, detail }
-   *   interface -> container  ui:permissionDecision { id, decision }
-   *                           decision: 'allow' | 'always' | 'block'
+   *   container -> interface  ui:permissionRequest
+   *                           { id, origin, topOrigin, features, detail }
+   *   interface -> container  ui:permissionDecision
+   *                           { id, decision, features? }
+   *                           decision: 'allow' | 'always' | 'block' |
+   *                           'dismiss' (no answer, no cooldown);
+   *                           features names the allowed subset of an
+   *                           allowing answer
    *   container -> interface  ui:permissionCancel  { id }
    *                           (the request was withdrawn: tab closed or
    *                           navigated, or the dialog timed out)
@@ -382,8 +607,9 @@
    * PERMISSION_BLOCK_COOLDOWN_MS the same origin asking for any of the
    * blocked features in the same form is denied without a dialog, in
    * memory only, so a site cannot wear the user down by asking again
-   * at once. A dialog that times out or is withdrawn is not a block
-   * and starts none.
+   * at once. The features left unchecked in an allowing answer are
+   * refused the same way. Dismissing the dialog, a dialog that times
+   * out, and a withdrawn dialog are not blocks and start none.
    *
    * "Always allow" is stored by the settings store
    * (common/settings/store.js, in this bundle) as
@@ -396,13 +622,23 @@
    * so revoking a grant in Settings takes effect on the next request
    * and a damaged value simply prompts again. At the cap a new "always"
    * answer is not stored, behaves as allow-once, and the user is told
-   * it was not saved. Proxied pages cannot
+   * it was not saved. An http origin's "always" answer is never
+   * stored either - the origin is not authenticated, so a grant for
+   * it could be exercised by whoever answers for the host - and
+   * behaves as allow-once, with the same notice; a stored entry for
+   * an http origin is dropped when settings are read and never
+   * covers a request. Proxied pages cannot
    * read or write the grants: their storage is the proxy's per-site
    * namespace, not this origin's localStorage.
    */
   var PERMISSION_FEATURES = C.PERMISSION_FEATURES;
   var MAX_PERMISSION_QUEUE = 8;
   var PERMISSION_DIALOG_TIMEOUT_MS = 120000;
+  /* A request from a background tab waits at most this long for its
+   * tab to come forward; after that it is denied without a dialog
+   * (and without a cooldown), rather than surfacing long after the
+   * page asked. */
+  var PERMISSION_BACKGROUND_TIMEOUT_MS = 60000;
   var PERMISSION_BLOCK_COOLDOWN_MS = 5 * 60 * 1000;
   var MAX_PERMISSION_COOLDOWNS = 512;
   var permissionSeq = 0;
@@ -498,6 +734,42 @@
     }
   }
 
+  /* A per-feature answer: `allowed` is the subset of `requested`
+   * that may proceed; everything else asked for is denied. */
+  function permissionResult(requested, allowed) {
+    var granted = (requested || []).filter(function (feature) {
+      return allowed.indexOf(feature) !== -1;
+    });
+    return {
+      allowed: granted,
+      denied: (requested || []).filter(function (feature) {
+        return granted.indexOf(feature) === -1;
+      })
+    };
+  }
+
+  /* Answers every waiter of an entry with the per-feature result
+   * for the features that waiter asked for: joined requests may
+   * have asked for different sets (one part already covered by a
+   * stored grant), and each is answered for its own set. */
+  function answerWaiters(entry, allowed) {
+    entry.waiters.forEach(function (waiter) {
+      waiter.resolve(permissionResult(waiter.requested, allowed));
+    });
+  }
+
+  /* The features of `features` a stored entry covers for `origin`
+   * in exactly the form `detail` names. An http origin is never
+   * covered: its grants are not stored (see above), and one that
+   * is somehow present does not apply. */
+  function coveredFeatures(entries, origin, features, detail) {
+    if (origin.indexOf('https://') !== 0) return [];
+    var uncovered = uncoveredFeatures(entries, origin, features, detail);
+    return features.filter(function (feature) {
+      return uncovered.indexOf(feature) === -1;
+    });
+  }
+
   /* The real origin of a document inside a tab, decoded from its
    * proxied location, or null when it is not a proxied web page. As
    * in bridge-proxy.js requestingOrigin, the origin is decoded from
@@ -549,24 +821,52 @@
   /* `userDecided` marks an answer the user actually gave, as opposed
    * to a withdrawal or timeout settled as a denial: only a user's
    * "block" starts the cooldown. */
-  function settlePermission(entry, decision, userDecided) {
+  /*
+   * `grantedFeatures` is the subset of entry.features the user
+   * allowed (all of them for a plain Allow / Always allow). The
+   * features left out were explicitly refused in the same answer,
+   * so they take the block cooldown; a dismissed prompt (Escape, a
+   * click outside it) is decision 'dismiss' and starts no cooldown
+   * at all - only an explicit Block, or an unchecked feature in an
+   * allowing answer, does. The waiting page is answered per
+   * feature: what a stored grant covered plus what the user
+   * allowed may proceed, and the refused part is denied (and, for
+   * 'always', the allowed part is stored).
+   */
+  function settlePermission(entry, decision, userDecided, grantedFeatures) {
     if (permissionActive !== entry) return;
     permissionActive = null;
     clearTimeout(entry.timer);
     var current = permissionTabCurrent(entry);
-    var granted = (decision === 'allow' || decision === 'always') && current;
-    if (decision === 'block' && userDecided) {
-      noteBlockCooldown(entry.origin, entry.features, entry.detail);
+    var allowed = (decision === 'allow' || decision === 'always')
+      ? entry.features.filter(function (feature) {
+        return !grantedFeatures || grantedFeatures.indexOf(feature) !== -1;
+      })
+      : [];
+    var refused = entry.features.filter(function (feature) {
+      return allowed.indexOf(feature) === -1;
+    });
+    if (userDecided && decision !== 'dismiss' && refused.length) {
+      noteBlockCooldown(entry.origin, refused, entry.detail);
     }
-    if (granted && decision === 'always' &&
-        !saveAlwaysAllow(entry.origin, entry.features, entry.detail)) {
-      toast({
-        message: 'Always allow could not be saved, so this site will ask again next time.',
-        timeout: 10000,
-        dedupeKey: 'permission-save'
-      });
+    if (current && decision === 'always' && allowed.length) {
+      var saved = entry.origin.indexOf('https://') === 0 &&
+        saveAlwaysAllow(entry.origin, allowed, entry.detail);
+      if (!saved) {
+        toast({
+          message: entry.origin.indexOf('https://') === 0
+            ? 'Always allow could not be saved, so this site will ask again next time.'
+            : 'Always allow is not saved for http sites, so this site will ask again next time.',
+          timeout: 10000,
+          dedupeKey: 'permission-save'
+        });
+      }
     }
-    entry.waiters.forEach(function (resolve) { resolve(granted); });
+    answerWaiters(entry, current
+      ? entry.requested.filter(function (feature) {
+        return refused.indexOf(feature) === -1;
+      })
+      : []);
     pumpPermissionQueue();
   }
 
@@ -574,7 +874,7 @@
     if (permissionActive !== entry) return;
     try {
       sendToUi({ type: 'ui:permissionCancel', id: entry.id });
-    } catch (err) { /* interface gone or protocol without the message */ }
+    } catch (err) { /* interface gone */ }
     settlePermission(entry, 'block');
   }
 
@@ -583,7 +883,8 @@
   function invalidateStalePermissions() {
     permissionQueue = permissionQueue.filter(function (entry) {
       if (permissionTabCurrent(entry)) return true;
-      entry.waiters.forEach(function (resolve) { resolve(false); });
+      clearTimeout(entry.backgroundTimer);
+      answerWaiters(entry, []);
       return false;
     });
     if (permissionActive && !permissionTabCurrent(permissionActive)) {
@@ -598,20 +899,37 @@
       /* Held until its tab is the active one (see the note above);
        * later requests for the active tab are not held behind it. */
       if (entry.tab !== tabs.getActive()) continue;
+      if (entry.deadline && performance.now() > entry.deadline) {
+        permissionQueue.splice(i, 1);
+        i--;
+        clearTimeout(entry.backgroundTimer);
+        answerWaiters(entry,
+          coveredFeatures(alwaysAllowEntries(), entry.origin,
+            entry.requested, entry.detail));
+        continue;
+      }
       permissionQueue.splice(i, 1);
       i--;
-      if (!permissionTabCurrent(entry) ||
-          inBlockCooldown(entry.origin, entry.features, entry.detail)) {
-        entry.waiters.forEach(function (resolve) { resolve(false); });
+      clearTimeout(entry.backgroundTimer);
+      if (!permissionTabCurrent(entry)) {
+        answerWaiters(entry, []);
         continue;
       }
       /* Always-allow is re-read as the dialog would show: an entry saved
        * or revoked while this request queued decides it here. */
       var entries = alwaysAllowEntries();
-      entry.features = uncoveredFeatures(
-        entries, entry.origin, entry.features, entry.detail);
+      entry.features = entry.requested.filter(function (feature) {
+        return coveredFeatures(entries, entry.origin,
+          entry.requested, entry.detail).indexOf(feature) === -1;
+      });
       if (!entry.features.length) {
-        entry.waiters.forEach(function (resolve) { resolve(true); });
+        answerWaiters(entry, entry.requested);
+        continue;
+      }
+      if (inBlockCooldown(entry.origin, entry.features, entry.detail)) {
+        answerWaiters(entry,
+          coveredFeatures(entries, entry.origin,
+            entry.requested, entry.detail));
         continue;
       }
       permissionActive = entry;
@@ -619,16 +937,19 @@
         cancelPermission(entry);
       }, PERMISSION_DIALOG_TIMEOUT_MS);
       try {
+        /* The prompt names the embedded origin and the top page's
+         * origin when they differ. */
         sendToUi({
           type: 'ui:permissionRequest',
           id: entry.id,
           origin: entry.origin,
+          topOrigin: entry.topOrigin,
           features: entry.features.slice(),
           detail: entry.detail
         });
       } catch (err) {
-        /* No interface to ask (or no such message in its protocol):
-         * deny rather than leave the page waiting. */
+        /* No interface to ask: deny rather than leave the page
+         * waiting. */
         settlePermission(entry, 'block');
       }
       return;
@@ -638,8 +959,17 @@
   function onPermissionDecision(m) {
     if (!permissionActive || m.id !== permissionActive.id) return;
     if (m.decision !== 'allow' && m.decision !== 'always' &&
-        m.decision !== 'block') return;
-    settlePermission(permissionActive, m.decision, true);
+        m.decision !== 'block' && m.decision !== 'dismiss') return;
+    /* A partial answer names the features allowed; anything else in
+     * the list is ignored, and a list naming none of the requested
+     * features is a refusal of all of them. */
+    var grantedFeatures = null;
+    if (Array.isArray(m.features)) {
+      grantedFeatures = permissionActive.features.filter(function (feature) {
+        return m.features.indexOf(feature) !== -1;
+      });
+    }
+    settlePermission(permissionActive, m.decision, true, grantedFeatures);
   }
 
   function requestPermission(req) {
@@ -657,17 +987,20 @@
           tab.closed || tab.kind !== 'web' ||
           !validPermissionOrigin(req.origin) || !features ||
           detail === undefined) {
-        resolve(false);
+        resolve(permissionResult(features || [], []));
         return;
       }
       var entries = alwaysAllowEntries();
-      var ask = uncoveredFeatures(entries, req.origin, features, detail);
+      var covered = coveredFeatures(entries, req.origin, features, detail);
+      var ask = features.filter(function (feature) {
+        return covered.indexOf(feature) === -1;
+      });
       if (!ask.length) {
-        resolve(true);
+        resolve(permissionResult(features, features));
         return;
       }
       if (inBlockCooldown(req.origin, ask, detail)) {
-        resolve(false);
+        resolve(permissionResult(features, covered));
         return;
       }
       var topDocument = null;
@@ -683,7 +1016,7 @@
         topDocument: topDocument, document: document
       };
       if (!topDocument || !document || !permissionTabCurrent(probe)) {
-        resolve(false);
+        resolve(permissionResult(features, []));
         return;
       }
       var key = tab.id + '\n' + req.origin + '\n' + ask.join(',') + '\n' +
@@ -695,27 +1028,150 @@
         ? permissionActive
         : permissionQueue.filter(sameRequest)[0];
       if (existing) {
-        existing.waiters.push(resolve);
+        existing.waiters.push({ resolve: resolve, requested: features });
+        /* The entry answers for the union of what its waiters
+         * asked for, so a grant revoked while it queues is
+         * re-asked about for every waiter. */
+        features.forEach(function (feature) {
+          if (existing.requested.indexOf(feature) === -1) {
+            existing.requested.push(feature);
+          }
+        });
         return;
       }
       if (permissionQueue.length + (permissionActive ? 1 : 0) >=
           MAX_PERMISSION_QUEUE) {
-        resolve(false);
+        resolve(permissionResult(features, covered));
         return;
       }
-      permissionQueue.push({
+      var entry = {
         id: 'perm-' + (++permissionSeq),
         key: key,
         tab: tab,
         topDocument: topDocument,
         document: document,
         origin: req.origin,
+        /* The top page's origin, for the prompt: a request from an
+         * embedded frame is attributed to both. */
+        topOrigin: documentOrigin(topDocument),
+        requested: features.slice(),
         features: ask,
         detail: detail,
-        waiters: [resolve],
-        timer: null
-      });
+        waiters: [{ resolve: resolve, requested: features }],
+        timer: null,
+        deadline: performance.now() + PERMISSION_BACKGROUND_TIMEOUT_MS,
+        backgroundTimer: null
+      };
+      entry.backgroundTimer = setTimeout(function () {
+        var at = permissionQueue.indexOf(entry);
+        if (at === -1) return; /* shown, settled or withdrawn already */
+        permissionQueue.splice(at, 1);
+        answerWaiters(entry,
+          coveredFeatures(alwaysAllowEntries(), entry.origin,
+            entry.requested, entry.detail));
+      }, PERMISSION_BACKGROUND_TIMEOUT_MS);
+      permissionQueue.push(entry);
       pumpPermissionQueue();
+    });
+  }
+
+  /*
+   * The state a permissions.query answer reflects for this origin:
+   * 'granted' when a stored always-allow entry covers every
+   * feature asked for in exactly the form `detail` names (never
+   * for an http origin, whose grants are not stored), 'denied'
+   * while a block cooldown for any of them runs, and 'prompt'
+   * otherwise. Nothing is asked or stored here.
+   */
+  function permissionState(req) {
+    var features = req && normalizePermissionFeatures(req.features);
+    var detail = features
+      ? Y.permissionDetail.normalize(
+        req.detail === undefined ? null : req.detail, features)
+      : undefined;
+    if (!features || detail === undefined ||
+        !validPermissionOrigin(req.origin)) return 'prompt';
+    var covered = coveredFeatures(
+      alwaysAllowEntries(), req.origin, features, detail);
+    if (covered.length === features.length) return 'granted';
+    var ask = features.filter(function (feature) {
+      return covered.indexOf(feature) === -1;
+    });
+    if (inBlockCooldown(req.origin, ask, detail)) return 'denied';
+    return 'prompt';
+  }
+
+  /*
+   * A one-off action the user confirms in the shell: a trusted
+   * click on a link whose scheme is not http(s) and not one of the
+   * known external schemes (mailto:, tel:, sms:), which would hand
+   * the address to another app. The confirmation is a toast naming
+   * the site and the scheme, with an Open action; nothing is
+   * stored, so the next such click asks again. An Open pressed
+   * within CONFIRM_GUARD_MS of the toast appearing is dropped and
+   * the toast shown again, so a click already on its way to
+   * whatever the toast replaced cannot confirm an action the user
+   * has not seen. Dismissing the toast, or letting it expire,
+   * refuses. Only the scheme crosses the bridge; the address
+   * itself stays in the page, which hands it to the browser once
+   * confirmed - the click on the toast is a user activation in
+   * this window, and transient activation reaches the tab's frame
+   * with it.
+   */
+  var CONFIRM_GUARD_MS = 750;
+  var CONFIRM_TIMEOUT_MS = 30000;
+  var MAX_CONFIRMS = 4;
+  var confirmsPending = 0;
+
+  function confirmAction(req) {
+    return new Promise(function (resolve) {
+      var tab = req && req.tab;
+      var scheme = req && typeof req.scheme === 'string'
+        ? req.scheme.toLowerCase() : '';
+      if (!tab || tabs.find(tab.id) !== tab || tab.closed ||
+          tab.kind !== 'web' || !validPermissionOrigin(req.origin) ||
+          (req && req.kind) !== 'external-scheme' ||
+          !/^[a-z][a-z0-9+.-]{0,63}:$/.test(scheme) ||
+          scheme === 'http:' || scheme === 'https:' ||
+          scheme === 'mailto:' || scheme === 'tel:' ||
+          scheme === 'sms:' || scheme === 'javascript:' ||
+          scheme === 'data:' || scheme === 'blob:' ||
+          scheme === 'about:' || scheme === 'file:' ||
+          confirmsPending >= MAX_CONFIRMS) {
+        resolve(false);
+        return;
+      }
+      confirmsPending++;
+      var settled = false;
+      var shownAt = 0;
+      var deadline = performance.now() + CONFIRM_TIMEOUT_MS;
+      var host = Y.url.hostOf(req.origin) || req.origin;
+      function settle(allowed) {
+        if (settled) return;
+        settled = true;
+        confirmsPending--;
+        resolve(allowed === true && !tab.closed &&
+          tabs.find(tab.id) === tab);
+      }
+      function show() {
+        shownAt = performance.now();
+        toast({
+          message: host + ' wants to open a ' + scheme +
+            ' link in another app.',
+          actionLabel: 'Open',
+          timeout: Math.max(1000, deadline - performance.now()),
+          onAction: function () {
+            if (performance.now() - shownAt < CONFIRM_GUARD_MS) {
+              if (performance.now() < deadline) show();
+              else settle(false);
+              return;
+            }
+            settle(true);
+          },
+          onDismiss: function () { settle(false); }
+        });
+      }
+      show();
     });
   }
 
@@ -747,7 +1203,10 @@
     },
     'ui:new': newTab,
     'ui:activate': function (m) { if (tabs.find(m.id)) tabs.activate(m.id); },
-    'ui:close': function (m) { if (tabs.find(m.id)) tabs.close(m.id); },
+    'ui:close': function (m) {
+      var tab = tabs.find(m.id);
+      if (tab) closeWithUndo([tab], 'Tab closed.');
+    },
     'ui:move': function (m) { if (tabs.find(m.id)) tabs.move(m.id, Math.min(m.index, tabs.getTabs().length - 1)); },
     'ui:context': function (m) { contextAction(m.id, m.action); },
     'ui:back': function () { withActive(tabs.back); },
@@ -757,6 +1216,9 @@
     'ui:home': function () { withActive(function (t) { tabs.navigate(t, { kind: 'internal', name: 'newtab' }); }); },
     'ui:settings': openSettings,
     'ui:submit': function (m) { withActive(function (t) { submitText(m.text, t, m.newTab); }); },
+    'ui:addressInput': function (m) {
+      sendToUi({ type: 'ui:suggestions', items: suggestionsFor(m.text) });
+    },
     'ui:toastAction': function (m) { toasts.onAction(m.id); },
     /* A toast is gone (closed, expired, acted on): drop its action. */
     'ui:toastDismiss': function (m) { toasts.onDismiss(m.id); },
@@ -894,12 +1356,33 @@
 
   /* ------------------------------------------------------------ tab events */
 
+  /* The saved session (only while session restore is on): the web
+   * tabs' addresses and which one is active, written as tabs change
+   * so a shell that goes away leaves the last state behind. URLs
+   * with credentials are left out by the store. */
+  var sessionSaveTimer = null;
+  function saveSessionSoon() {
+    if (!Y.settings.load().features.sessionRestore) return;
+    if (sessionSaveTimer !== null) return;
+    sessionSaveTimer = setTimeout(function () {
+      sessionSaveTimer = null;
+      var list = tabs.getTabs();
+      var webTabs = list.filter(function (tab) { return webUrlOf(tab); });
+      var active = tabs.getActive();
+      Y.settings.saveSession(
+        webTabs.map(function (tab) { return { url: tab.url, title: tab.title }; }),
+        Math.max(0, webTabs.indexOf(active)));
+    }, 2000);
+  }
+
   tabs.on('tabs', function () {
     invalidateStalePermissions();
     sendTabs('ui:tabs');
+    saveSessionSoon();
   });
   tabs.on('active', function () {
     sendTabs('ui:active');
+    saveSessionSoon();
     /* A permission request held for the tab just brought forward can
      * show now. */
     pumpPermissionQueue();
@@ -907,13 +1390,116 @@
   tabs.on('update', function (tab) {
     if (tab.closed) return;
     invalidateStalePermissions();
+    if (tab.loadTimeoutNotice) {
+      tab.loadTimeoutNotice = false;
+      toast({
+        message: 'This page is taking too long to load. It may still ' +
+          'finish, or you can try again.',
+        actionLabel: 'Retry',
+        timeout: 15000,
+        dedupeKey: 'load-timeout\n' + tab.id,
+        onAction: function () { if (!tab.closed) tabs.reload(tab); }
+      });
+    }
     sendToUi({ type: 'ui:update', tab: viewOf(tab), activeId: activeId() });
+    saveSessionSoon();
   });
   tabs.on('limit', function () {
     if (suppressLimitToast) return;
-    toast({ message: 'Tab limit reached (' + C.MAX_TABS + '). Close a tab to open a new one.' });
+    toast({
+      message: 'Tab limit reached (' + tabs.tabLimit() +
+        '). Close a tab to open a new one, or raise the limit in Settings.'
+    });
+  });
+  tabs.on('notice', function (notice) {
+    var tab = notice.tab;
+    var host = Y.url.hostOf(tab.url) || 'This site';
+    toast({
+      message: notice.kind === 'fullscreen'
+        ? host + ' is now fullscreen. Press Esc to exit.'
+        : host + ' left fullscreen.',
+      timeout: 6000,
+      dedupeKey: 'notice\n' + tab.id + '\n' + notice.kind + '\n'
+    });
+  });
+  tabs.on('truncated', function () {
+    toast({
+      message: 'That address is too long to reopen from history. ' +
+        'The tab stays where it is.',
+      timeout: 10000,
+      dedupeKey: 'history-truncated'
+    });
   });
   tabs.on('focusAddress', focusAddress);
+
+  /* ------------------------------------------- suggestions and history */
+
+  /*
+   * Address suggestions for the New Tab page, from what is already
+   * on this device: bookmarks and closed tabs (while those features
+   * are on) and the open tabs' history entries. Nothing is sent to
+   * a search engine or any other service. Matching is a substring
+   * test on the title and the address; credential-bearing addresses
+   * are never suggested.
+   */
+  function suggestionsFor(text) {
+    var query = String(text || '').trim().toLowerCase();
+    if (!query) return [];
+    var seen = Object.create(null);
+    var out = [];
+    function offer(url, title, source) {
+      if (out.length >= 8 || !url || url.length > 2048) return;
+      var clean = Y.url.stripCredentials(url);
+      if (!clean || seen[clean]) return;
+      var haystack = (title + '\n' + clean).toLowerCase();
+      if (haystack.indexOf(query) === -1) return;
+      seen[clean] = true;
+      out.push({
+        url: clean,
+        title: String(title || Y.url.hostOf(clean)).slice(0, 200),
+        source: source
+      });
+    }
+    Y.settings.getBookmarks().forEach(function (b) {
+      offer(b.url, b.title, 'Bookmark');
+    });
+    tabs.getTabs().forEach(function (tab) {
+      tab.history.snapshot().urls.forEach(function (url) {
+        offer(url, tab.title, 'Open tab');
+      });
+    });
+    Y.settings.getClosedTabs().forEach(function (t) {
+      offer(t.url, t.title, 'Closed tab');
+    });
+    return out;
+  }
+
+  /* The open tabs and their history entries, for the history list
+   * in Settings. Addresses are shown without passwords and capped;
+   * an entry past the cap is marked truncated and cannot be jumped
+   * to from the list (the tab's own Back / Forward still can, when
+   * the frame's history holds it). */
+  function historyListData() {
+    return tabs.getTabs().map(function (tab) {
+      var snapshot = tab.history.snapshot();
+      var entries = snapshot.urls.map(function (url, i) {
+        var shown = Y.url.stripPassword(url);
+        return {
+          url: shown.slice(0, 2048),
+          truncated: shown.length > 2048 || !!snapshot.hashes[i],
+          current: i === snapshot.index,
+          delta: i - snapshot.index
+        };
+      });
+      return {
+        id: tab.id,
+        title: String(tab.title || '').slice(0, 200),
+        url: Y.url.stripPassword(tab.url || '').slice(0, 2048),
+        active: tabs.getActive() === tab,
+        entries: entries.slice(-50)
+      };
+    });
+  }
 
   /* --------------------------------------------------------------- bridge */
 
@@ -922,6 +1508,7 @@
   tryStep('proxy bridge', function () {
     shellBridge = Y.createBridgeProxy({
       tabs: tabs, toast: toast, requestPermission: requestPermission,
+      permissionState: permissionState, confirmAction: confirmAction,
       /* A shortcut pressed inside the active tab's page goes to the
        * interface, which performs it as it performs the same shortcut
        * pressed with focus in the interface itself. While the
@@ -947,7 +1534,16 @@
       tabs: tabs,
       submitText: function (text, tab) { submitText(text, tab, false); },
       newTab: newTab,
-      settingsChanged: sendLayout
+      settingsChanged: sendLayout,
+      suggestions: suggestionsFor,
+      historyList: historyListData,
+      openHistory: function (tabId, delta) {
+        var tab = tabs.find(tabId);
+        if (!tab) return;
+        tabs.activate(tab.id);
+        if (delta) tabs.go(tab, delta);
+        focusContent(tab);
+      }
     });
   });
 
@@ -1037,12 +1633,19 @@
       }
     } catch (err) { /* no handover address */ }
     if (goto) stripGotoParam();
-    /* Only an http(s) address within the bridge cap is handed over;
-     * anything else - another scheme, an over-long or unparseable
-     * value - starts on a New Tab page instead of navigating. */
+    /* A share link carries the address in the URL codec's form
+     * (common/url-codec.js), so the site name and path are not
+     * readable in the link; a plain http(s) address is also taken.
+     * Only an http(s) address within the address cap is handed
+     * over; anything else - another scheme, an over-long or
+     * unparseable value - starts on a New Tab page instead of
+     * navigating. */
     try {
-      if (goto && goto.length <= C.MAX_BRIDGE_URL && /^https?:\/\//i.test(goto)) {
-        return { kind: 'web', url: new URL(goto).href, via: 'url' };
+      var decoded = goto;
+      if (goto && goto.charAt(0) === '~') decoded = Y.urlCodec.decode(goto);
+      if (decoded && decoded.length <= C.MAX_BRIDGE_URL &&
+          /^https?:\/\//i.test(decoded)) {
+        return { kind: 'web', url: new URL(decoded).href, via: 'url' };
       }
     } catch (err) { /* unparseable: New Tab below */ }
     return { kind: 'internal', name: 'newtab' };
@@ -1061,9 +1664,96 @@
      * interface announcement or geometry report that never came. */
     maybePrewarmController(true);
   }, GEOMETRY_FALLBACK_MS);
+  /* A stored settings value that could not be read: defaults are in
+   * use and the stored value is untouched until the next save.
+   * Say so once, with the way to inspect it. */
+  var settingsProblem = null;
+  try { settingsProblem = Y.settings.loadError(); } catch (err) { /* defaults */ }
+  if (settingsProblem) {
+    toast({
+      message: 'Your saved settings could not be read, so defaults ' +
+        'are in use. Saving a setting will replace the unreadable value.',
+      actionLabel: 'Open Settings',
+      timeout: 15000,
+      dedupeKey: 'settings-broken',
+      onAction: function () { openSettingsAt('#about'); }
+    });
+  }
+
+  /* The transport connection can be dropped while the shell sits
+   * idle (a network change, an idle timeout at the server): the
+   * pages already open keep showing, but their requests go nowhere.
+   * Going offline, and coming back to a shell that was hidden for a
+   * long stretch, both offer a reconnect, which rebuilds the
+   * controller and reloads the active tab onto it. */
+  function offerReconnect(message) {
+    if (!tabs.getTabs().some(function (tab) { return tab.kind === 'web'; })) return;
+    toast({
+      message: message,
+      actionLabel: 'Reconnect',
+      timeout: 20000,
+      dedupeKey: 'reconnect',
+      onAction: function () {
+        scramjet.reconnect().then(function () {
+          var active = tabs.getActive();
+          if (active && !active.closed && active.kind === 'web') {
+            tabs.reload(active);
+          }
+          toast({ message: 'Reconnected.' });
+        }, function () {
+          toast({
+            message: 'Reconnecting failed. Check your connection and ' +
+              'reload the tab to try again.',
+            timeout: 10000
+          });
+        });
+      }
+    });
+  }
+  global.addEventListener('offline', function () {
+    offerReconnect('You appear to be offline. Pages already open ' +
+      'may stop loading until the connection is back.');
+  });
+  global.addEventListener('online', function () {
+    offerReconnect('Your connection is back. Reconnect to resume ' +
+      'loading pages.');
+  });
+  var hiddenSince = null;
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      hiddenSince = performance.now();
+    } else if (hiddenSince !== null &&
+        performance.now() - hiddenSince > 10 * 60 * 1000) {
+      hiddenSince = null;
+      offerReconnect('The connection may have been closed while ' +
+        'this tab was in the background.');
+    } else {
+      hiddenSince = null;
+    }
+  });
+
   new Promise(function (resolve) { firstGeometry = resolve; }).then(function () {
     clearTimeout(geometryTimer);
     var target = initialTarget();
+    if (target.kind === 'internal' && target.name === 'newtab') {
+      /* No address was handed over: restore the saved session when
+       * that feature is on and a session was saved. */
+      var session = null;
+      try { session = Y.settings.getSession(); } catch (err) { /* no session */ }
+      if (session && session.tabs.length) {
+        var limit = tabs.tabLimit();
+        var restored = session.tabs.slice(0, limit);
+        restored.forEach(function (item, i) {
+          tabs.createTab({
+            target: { kind: 'web', url: item.url, via: 'url' },
+            active: i === Math.min(session.activeIndex, restored.length - 1),
+            origin: 'user',
+            title: item.title
+          });
+        });
+        if (tabs.getTabs().length) return;
+      }
+    }
     tabs.createTab({ target: target, active: true, origin: 'user' });
     if (target.kind === 'internal') focusAddress();
   });

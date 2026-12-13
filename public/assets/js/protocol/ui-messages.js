@@ -88,7 +88,7 @@
    * A detail beside them must be the canonical detail for the one
    * feature it names, exactly as the container sends it. */
   var PERMISSION_REQUEST = entry(
-    { id: PERMISSION_ID, origin: ORIGIN, features: V.list(PERMISSION_FEATURE, MAX_PERMISSION_FEATURES), detail: DETAIL },
+    { id: PERMISSION_ID, origin: ORIGIN, topOrigin: V.nullable(ORIGIN), features: V.list(PERMISSION_FEATURE, MAX_PERMISSION_FEATURES), detail: DETAIL },
     function (msg) {
       if (msg.features.length < 1) return false;
       var seen = Object.create(null);
@@ -197,9 +197,32 @@
     'ui:submit': { text: V.str(C.MAX_BRIDGE_URL), newTab: V.bool },
     'ui:toastAction': { id: TOAST_ID },
     'ui:toastDismiss': { id: TOAST_ID },
+    /* The address-bar text as the user types it, for suggestions.
+     * Only the first 512 characters cross: matching needs no more,
+     * and the typed text is the user's. */
+    'ui:addressInput': { text: V.str(512) },
     /* The answer to a 'ui:permissionRequest': allow this once, allow and
-     * remember for this origin, or block. */
-    'ui:permissionDecision': { id: PERMISSION_ID, decision: V.oneOf(['allow', 'always', 'block']) }
+     * remember for this origin, block, or dismiss (Escape or a click
+     * outside the prompt: no answer, and no block cooldown). An
+     * allowing answer to a request for several features names the
+     * checked subset in `features`; the features left out are
+     * refused. */
+    'ui:permissionDecision': entry(
+      {
+        id: PERMISSION_ID,
+        decision: V.oneOf(['allow', 'always', 'block', 'dismiss']),
+        features: V.optional(V.list(PERMISSION_FEATURE, MAX_PERMISSION_FEATURES))
+      },
+      function (msg) {
+        if (!msg.features) return true;
+        var seen = Object.create(null);
+        for (var i = 0; i < msg.features.length; i++) {
+          if (seen[msg.features[i]]) return false;
+          seen[msg.features[i]] = true;
+        }
+        return true;
+      }
+    )
   };
 
   var FROM_CONTAINER = {
@@ -209,7 +232,18 @@
     'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']) },
     'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT },
     'ui:focusAddress': NONE,
-    'ui:closeDrawer': NONE,
+    /* Address suggestions for the text of 'ui:addressInput', from
+     * what is already on this device (bookmarks, closed tabs, open
+     * tabs' history): at most eight, each naming where it came
+     * from. The address and title caps are the ones the container
+     * offers suggestions within (container.js suggestionsFor). */
+    'ui:suggestions': {
+      items: V.list(V.obj({
+        url: V.str(2048),
+        title: V.str(200),
+        source: V.oneOf(['Bookmark', 'Open tab', 'Closed tab'])
+      }), 8)
+    },
     /*
      * A shell shortcut pressed while focus was inside a tab's page,
      * forwarded by the container so it does exactly what the same

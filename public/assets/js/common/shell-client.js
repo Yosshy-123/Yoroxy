@@ -6,6 +6,15 @@
  *   Y.shellClient.submit(text)       "navigate this tab to what was typed"
  *   Y.shellClient.newTab()           "open a new tab"
  *   Y.shellClient.settingsChanged()  "settings were saved, re-read them"
+ *   Y.shellClient.suggestions(text)  Promise of address suggestions
+ *                                    from bookmarks, closed tabs and
+ *                                    open tabs' history (never sent
+ *                                    anywhere else)
+ *   Y.shellClient.historyList()      Promise of the open tabs and
+ *                                    their history entries
+ *   Y.shellClient.openHistory(tabId, delta)
+ *                                    bring a tab forward and step it
+ *                                    through its history
  *   Y.shellClient.inShell()          true when hosted by the shell
  *
  * Each call returns true only when the message can actually reach the shell:
@@ -31,14 +40,17 @@
    * here; the two must stay equal, because the shell drops longer texts.
    */
   function maxSubmitLength() {
-    return (Y.config && Y.config.MAX_BRIDGE_URL) || 8192;
+    return (Y.config && Y.config.MAX_BRIDGE_URL) || 32768;
   }
 
   /* Which internal pages may send each message (null: any internal page). */
   var SENDER = {
     'yoroxy:submit': ['/internal/newtab.html', '/internal/error.html'],
     'yoroxy:newTab': '/internal/error.html',
-    'yoroxy:settingsChanged': null
+    'yoroxy:settingsChanged': null,
+    'yoroxy:suggestions': ['/internal/newtab.html', '/internal/settings.html'],
+    'yoroxy:historyList': '/internal/settings.html',
+    'yoroxy:openHistory': '/internal/settings.html'
   };
 
   function parentIsShell() {
@@ -100,6 +112,46 @@
     }
   }
 
+  /* Requests the shell answers: the reply is a 'yoroxy:response'
+   * message from the parent naming the request id. A request that
+   * cannot reach the shell, or is not answered in time, resolves
+   * null - the caller shows nothing rather than waiting. */
+  var requestSeq = 0;
+  var pendingRequests = Object.create(null);
+  global.addEventListener('message', function (ev) {
+    if (ev.origin !== global.location.origin) return;
+    if (!global.parent || ev.source !== global.parent) return;
+    var msg = ev.data;
+    if (!msg || msg.type !== 'yoroxy:response' ||
+        typeof msg.id !== 'string') return;
+    var pending = pendingRequests[msg.id];
+    if (!pending) return;
+    delete pendingRequests[msg.id];
+    clearTimeout(pending.timer);
+    pending.resolve(msg.data === undefined ? null : msg.data);
+  });
+
+  function request(type, fields) {
+    return new Promise(function (resolve) {
+      var id = 'req-' + (++requestSeq);
+      var message = fields || {};
+      message.type = type;
+      message.id = id;
+      pendingRequests[id] = {
+        resolve: resolve,
+        timer: setTimeout(function () {
+          delete pendingRequests[id];
+          resolve(null);
+        }, 2000)
+      };
+      if (!post(message)) {
+        clearTimeout(pendingRequests[id].timer);
+        delete pendingRequests[id];
+        resolve(null);
+      }
+    });
+  }
+
   Y.shellClient = {
     inShell: inShell,
     /* Exposed so a caller can tell "too long" apart from "no shell". */
@@ -112,6 +164,13 @@
       return post({ type: 'yoroxy:submit', text: text });
     },
     newTab: function () { return post({ type: 'yoroxy:newTab' }); },
-    settingsChanged: function () { return post({ type: 'yoroxy:settingsChanged' }); }
+    settingsChanged: function () { return post({ type: 'yoroxy:settingsChanged' }); },
+    suggestions: function (text) {
+      return request('yoroxy:suggestions', { text: String(text).slice(0, 512) });
+    },
+    historyList: function () { return request('yoroxy:historyList', {}); },
+    openHistory: function (tabId, delta) {
+      return post({ type: 'yoroxy:openHistory', tabId: String(tabId), delta: delta });
+    }
   };
 })(window);

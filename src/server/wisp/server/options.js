@@ -56,17 +56,26 @@ export const options = {
   // the connection is terminated
   control_buffer_limit_bytes: 64 * 1024,
 
-  // DNS answer cache: answers live longer than failures, so a transient
-  // resolver error does not blackhole a name for the full TTL
+  // DNS answer cache, shared by every client: the answer is the
+  // resolver's, and the destination policy is applied to it per
+  // connection afterwards, so sharing leaks no permission. Answers
+  // live longer than failures, so a transient resolver error does
+  // not blackhole a name for the full TTL. The resolver gives no
+  // TTL of its own through dns.lookup, so these are the cache's:
+  // long enough to absorb page-load bursts across clients, short
+  // enough that a moved host is re-resolved within minutes (and a
+  // failed connect evicts the entry at once, net.js).
   dns_ttl: 120, // seconds, successful answers
   dns_failure_ttl: 10, // seconds, failed lookups
   dns_cache_size: 4096,
   // queueing for a resolver slot and the lookup itself have separate
   // deadlines: a name that waited in the queue still gets a full
-  // lookup, and a lookup that hangs does not also burn queue time
-  dns_queue_timeout_ms: 2_000,
+  // lookup, and a lookup that hangs does not also burn queue time.
+  // The queue holds a shared-NAT burst of page loads; the waiters
+  // are granted across clients fairly (net.js).
+  dns_queue_timeout_ms: 3_000,
   dns_lookup_timeout_ms: 5_000,
-  dns_max_waiters: 256,
+  dns_max_waiters: 512,
 
   // client send window, in packets (CONTINUE flow control)
   send_buffer_size: 128,

@@ -6,10 +6,12 @@
  *            it asked for when the prompt was shown; mutating the
  *            constraints object while the prompt is up cannot add a
  *            feature the user never saw.
- *   PERM-T2  setSinkId is gated like selectAudioOutput, and a Block
- *            puts it in the block cooldown like any other feature.
- *   PERM-T3  navigator.permissions.query answers 'prompt' for gated
- *            features, never the browser's proxy-origin state.
+ *   PERM-T2  setSinkId runs without a prompt (speaker selection is
+ *            allowed without asking); selectAudioOutput still asks.
+ *   PERM-T3  navigator.permissions.query answers the shell's
+ *            standing decision, never the browser's proxy-origin
+ *            state; on an http site Always allow is not stored, so
+ *            the answer stays 'prompt'.
  *   PERM-T4  after Block, re-asking for the same feature is refused
  *            without a prompt for a cooldown; other features still ask.
  *   PERM-T5  Allow / Always allow clicked the moment the prompt appears
@@ -21,6 +23,18 @@
  *            native call.
  *   PERM-T7  a detail past its caps is denied outright, never shown
  *            or stored in a truncated form.
+ *   PERM-T8  a partial answer: unchecking one feature of a
+ *            getUserMedia call captures only the allowed kind, and
+ *            the unchecked feature takes the block cooldown.
+ *   PERM-T9  Escape dismisses the prompt: the request is refused
+ *            with no cooldown, so asking again prompts again.
+ *   PERM-T10 enumerateDevices, one-time codes, and federated
+ *            sign-in ask by name; gamepads ask only when one is
+ *            connected.
+ *   PERM-T11 an unknown-scheme link asks before it leaves for
+ *            another app, with the same click guard as the prompt.
+ *   PERM-T12 a blob download is announced, and web-share is
+ *            delegated to the tab frame.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -109,45 +123,27 @@ describe('security: site permissions', () => {
     });
   });
 
-  it('PERM-T2: setSinkId asks before it runs', async () => {
+  it('PERM-T2: setSinkId runs without a prompt', async () => {
     covers('PERM-T2', ['SECURITY-SITE-PERMISSIONS']);
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('PERM-T2', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
         const frame = await activeFrame(page);
-        const askSink = () => frame.evaluate(() => {
-          window.__perm = 'pending';
-          window.__audio = window.__audio || document.createElement('audio');
-          window.__audio.setSinkId('no-such-device').then(
-            () => { window.__perm = 'granted'; },
-            (err) => { window.__perm = err && err.name; },
+        // Speaker selection is allowed without asking: the call
+        // reaches the native implementation at once, which refuses
+        // the nonexistent device on its own terms.
+        const outcome = await frame.evaluate(() => {
+          window.__audio = document.createElement('audio');
+          return window.__audio.setSinkId('no-such-device').then(
+            () => 'granted',
+            (err) => err && err.name,
           );
         });
-
-        // Allowed, the call reaches the native implementation, which
-        // refuses the nonexistent device on its own terms.
-        await askSink();
-        const title = await waitForPrompt(page);
-        assert.ok(/audio output|speaker/i.test(title), `prompt names the output device: ${title}`);
-        await decideChecked(page, 'allow');
-        const allowedOutcome = await waitPerm(frame);
         assert.ok(
-          allowedOutcome === 'NotFoundError' || allowedOutcome === 'SecurityError',
-          `allowed setSinkId reaches the native call, got: ${allowedOutcome}`,
+          outcome === 'NotFoundError' || outcome === 'SecurityError',
+          `setSinkId reaches the native call without a prompt, got: ${outcome}`,
         );
-        assert.equal(await frame.evaluate(() => window.__audio.sinkId), '', 'sinkId is unchanged');
-
-        await askSink();
-        await waitForPrompt(page);
-        await decideChecked(page, 'block');
-        assert.equal(await waitPerm(frame), 'NotAllowedError', 'blocked setSinkId is refused');
-        assert.equal(await frame.evaluate(() => window.__audio.sinkId), '', 'sinkId is unchanged');
-
-        // The Block starts the cooldown: asking again at once is
-        // refused without a prompt.
-        await askSink();
-        assert.equal(await waitPerm(frame), 'NotAllowedError', 'the cooldown refuses without asking');
-        assert.equal(await promptVisible(page), false, 'no prompt during the cooldown');
+        assert.equal(await promptVisible(page), false, 'no prompt for speaker selection');
         assert.equal(await frame.evaluate(() => window.__audio.sinkId), '', 'sinkId is unchanged');
       });
     });
@@ -180,9 +176,9 @@ describe('security: site permissions', () => {
         assert.equal(await query('camera'), 'prompt');
         assert.equal(await query('no-such-permission'), 'error:TypeError', 'unknown names keep the native error');
 
-        // Even after Always allow for this site, the answer stays
-        // 'prompt': the shell, not the browser state, decides at
-        // request time.
+        // The fixture site is http, where Always allow is not
+        // stored: the request is allowed once and the standing
+        // answer stays 'prompt', so the site asks again next time.
         await frame.evaluate(() => {
           window.__perm = 'pending';
           navigator.geolocation.getCurrentPosition(
@@ -193,7 +189,25 @@ describe('security: site permissions', () => {
         await waitForPrompt(page);
         await decideChecked(page, 'always');
         assert.equal(await waitPerm(frame), 'granted');
-        assert.equal(await query('geolocation'), 'prompt', 'still prompt after Always allow');
+        assert.equal(await query('geolocation'), 'prompt', 'http Always allow is not stored');
+        const toasts = await page.textContent('#toasts');
+        assert.match(toasts, /not saved for http sites/, 'the user is told it was not saved');
+
+        // A Block is a standing decision the query reports.
+        await frame.evaluate(() => {
+          window.__perm = 'pending';
+          navigator.mediaDevices.getUserMedia({ video: true }).then(
+            (stream) => {
+              window.__perm = 'granted';
+              stream.getTracks().forEach((track) => track.stop());
+            },
+            (err) => { window.__perm = err && err.name; },
+          );
+        });
+        await waitForPrompt(page);
+        await decideChecked(page, 'block');
+        assert.equal(await waitPerm(frame), 'NotAllowedError');
+        assert.equal(await query('camera'), 'denied', 'the block cooldown reads as denied');
       });
     });
   });
@@ -418,4 +432,193 @@ describe('security: site permissions', () => {
       });
     });
   });
+  it('PERM-T8: unchecking one feature captures only the allowed kind', async () => {
+    covers('PERM-T8', ['SECURITY-SITE-PERMISSIONS']);
+    await withShellTest({
+      injected: true,
+      browserArgs: FAKE_MEDIA,
+      contextOptions: { permissions: ['camera', 'microphone'] },
+    }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('PERM-T8', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const frame = await activeFrame(page);
+        await askMedia(frame, '{ video: true, audio: true }');
+        const title = await waitForPrompt(page);
+        assert.ok(title.includes('camera') && title.includes('microphone'), title);
+        await page.ui.uncheck('.permission-features input[data-feature="microphone"]');
+        await decideChecked(page, 'allow');
+        assert.equal(await waitPerm(frame), 'granted:video', 'only the allowed kind is captured');
+
+        // The unchecked feature took the block cooldown.
+        await askMedia(frame, '{ audio: true }');
+        assert.equal(await waitPerm(frame), 'NotAllowedError');
+        assert.equal(await promptVisible(page), false, 'no prompt for the refused part');
+      });
+    });
+  });
+
+  it('PERM-T9: Escape dismisses without a cooldown', async () => {
+    covers('PERM-T9', ['SECURITY-SITE-PERMISSIONS']);
+    await withShellTest({
+      injected: true,
+      browserArgs: FAKE_MEDIA,
+      contextOptions: { permissions: ['camera'] },
+    }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('PERM-T9', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const frame = await activeFrame(page);
+        await askMedia(frame, '{ video: true }');
+        await waitForPrompt(page);
+        await page.keyboard.press('Escape');
+        assert.equal(await waitPerm(frame), 'NotAllowedError', 'dismissing refuses the request');
+        assert.equal(await promptVisible(page), false);
+
+        // No cooldown: asking again prompts again.
+        await askMedia(frame, '{ video: true }');
+        const title = await waitForPrompt(page);
+        assert.ok(title.includes('camera'), `the prompt returns after a dismiss: ${title}`);
+        await decideChecked(page, 'block');
+        assert.equal(await waitPerm(frame), 'NotAllowedError');
+      });
+    });
+  });
+
+  it('PERM-T10: device list, one-time codes, and federated sign-in ask by name', async () => {
+    covers('PERM-T10', ['SECURITY-SITE-PERMISSIONS']);
+    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('PERM-T10', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const frame = await activeFrame(page);
+
+        // enumerateDevices: blocked, the list is empty.
+        await frame.evaluate(() => {
+          window.__perm = 'pending';
+          navigator.mediaDevices.enumerateDevices().then(
+            (devices) => { window.__perm = 'devices:' + devices.length; },
+            (err) => { window.__perm = err && err.name; },
+          );
+        });
+        let title = await waitForPrompt(page);
+        assert.ok(title.includes('list your media devices'), title);
+        await decideChecked(page, 'block');
+        assert.equal(await waitPerm(frame), 'devices:0', 'a blocked device list is empty');
+
+        // One-time codes, where the browser has the API at all.
+        const hasOtp = await frame.evaluate(() => typeof window.OTPCredential !== 'undefined');
+        if (hasOtp) {
+          await frame.evaluate(() => {
+            window.__perm = 'pending';
+            navigator.credentials.get({ otp: { transport: ['sms'] } }).then(
+              () => { window.__perm = 'granted'; },
+              (err) => { window.__perm = err && err.name; },
+            );
+          });
+          title = await waitForPrompt(page);
+          assert.ok(title.includes('one-time code'), title);
+          await decideChecked(page, 'block');
+          assert.equal(await waitPerm(frame), 'NotAllowedError');
+        }
+
+        // Federated sign-in, where the browser has the API at all.
+        const hasFedcm = await frame.evaluate(() => typeof window.IdentityCredential !== 'undefined');
+        if (hasFedcm) {
+          await frame.evaluate(() => {
+            window.__perm = 'pending';
+            navigator.credentials.get({
+              identity: {
+                providers: [{ configURL: 'https://idp.example/config.json', clientId: 'test' }],
+              },
+            }).then(
+              () => { window.__perm = 'granted'; },
+              (err) => { window.__perm = err && err.name; },
+            );
+          });
+          title = await waitForPrompt(page);
+          assert.ok(title.includes('federated identity'), title);
+          await decideChecked(page, 'block');
+          assert.equal(await waitPerm(frame), 'NotAllowedError');
+        }
+
+        // No gamepad is connected here, so reading them asks nothing.
+        const pads = await frame.evaluate(
+          () => Array.from(navigator.getGamepads()).filter(Boolean).length,
+        );
+        assert.equal(pads, 0);
+        assert.equal(await promptVisible(page), false, 'no prompt without a gamepad');
+      });
+    });
+  });
+
+  it('PERM-T11: an unknown-scheme link asks before leaving for another app', async () => {
+    covers('PERM-T11', ['SECURITY-SITE-PERMISSIONS']);
+    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('PERM-T11', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const frame = await activeFrame(page);
+        await frame.evaluate(() => {
+          const a = document.createElement('a');
+          a.id = 'ext-link';
+          a.href = 'unknownapp123://open';
+          a.textContent = 'open in app';
+          document.body.appendChild(a);
+        });
+        const clickLink = () => frame.evaluate(() => document.getElementById('ext-link').click());
+
+        // A scripted click never reaches the confirmation.
+        await clickLink();
+        await page.waitForTimeout(500);
+        assert.equal(await page.locator('#toasts .toast').count(), 0, 'no confirmation for a scripted click');
+
+        // A real click asks, naming the site and the scheme.
+        await frame.click('#ext-link');
+        await page.waitForSelector('#toasts .toast');
+        let toast = await page.textContent('#toasts');
+        assert.match(toast, /wants to open a unknownapp123: link in another app/);
+
+        // Answering inside the click guard does not confirm; the
+        // question is shown again.
+        await page.click('.toast-action');
+        await page.waitForTimeout(300);
+        toast = await page.textContent('#toasts');
+        assert.match(toast, /wants to open a unknownapp123: link/, 'the question returns');
+        assert.equal(await frame.evaluate(() => location.href.includes('unknownapp123')), false);
+
+        // Dismissing settles it: nothing opens, no tab appears.
+        await page.click('#toasts .toast .toast-close');
+        await page.ui.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0);
+        const tabs = await page.evaluate(() => window.Yoroxy.shell.tabs.getTabs().length);
+        assert.equal(tabs, 1, 'no tab was opened');
+      });
+    });
+  });
+
+  it('PERM-T12: a blob download is announced and web-share is delegated', async () => {
+    covers('PERM-T12', ['SECURITY-SITE-PERMISSIONS']);
+    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('PERM-T12', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const frame = await activeFrame(page);
+        await frame.evaluate(() => {
+          const blob = new Blob(['hello'], { type: 'text/plain' });
+          const a = document.createElement('a');
+          a.id = 'dl-link';
+          a.href = URL.createObjectURL(blob);
+          a.download = 'greeting.txt';
+          a.textContent = 'download';
+          document.body.appendChild(a);
+        });
+        await frame.click('#dl-link');
+        await page.waitForSelector('#toasts .toast');
+        assert.match(await page.textContent('#toasts'), /Download started: greeting\.txt/);
+
+        const allow = await page.evaluate(() => {
+          const iframe = document.querySelector('iframe[data-tab-id]');
+          return iframe ? iframe.getAttribute('allow') : '';
+        });
+        assert.match(allow, /web-share 'self'/, 'web-share is delegated to the tab');
+        assert.match(allow, /gamepad 'self'/, 'gamepad is delegated to the tab');
+      });
+    });
+  });
+
 });

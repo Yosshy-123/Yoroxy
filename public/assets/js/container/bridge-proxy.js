@@ -25,19 +25,55 @@
  *   requestPermission({ opener, features, detail }, respond)
  *                                 -> boolean   a powerful-feature request
  *                                              from the opener document;
- *                                              respond(allowed) is called
- *                                              exactly once, asynchronously.
- *                                              The real origin is derived
- *                                              here from the requesting
- *                                              document, never taken from
- *                                              the caller, and that document
- *                                              itself is handed to the shell
- *                                              with the request. `detail`
- *                                              is the granularity inside the
- *                                              one feature (config.js
- *                                              Y.permissionDetail); a detail
- *                                              outside that shape denies
- *                                              the request.
+ *                                              respond(result) is called
+ *                                              exactly once, asynchronously,
+ *                                              with the per-feature result
+ *                                              { allowed: [...],
+ *                                                denied: [...] } naming
+ *                                              every feature asked for, so
+ *                                              a partly allowed request
+ *                                              can proceed with its
+ *                                              allowed part. The real
+ *                                              origin is derived here from
+ *                                              the requesting document,
+ *                                              never taken from the
+ *                                              caller, and that document
+ *                                              itself is handed to the
+ *                                              shell with the request.
+ *                                              `detail` is the granularity
+ *                                              inside the one feature
+ *                                              (config.js
+ *                                              Y.permissionDetail); a
+ *                                              detail outside that shape
+ *                                              denies the request.
+ *   permissionState({ opener, features, detail }, respond)
+ *                                 -> boolean   the shell's standing
+ *                                              decision for the opener
+ *                                              document's origin:
+ *                                              respond(state) exactly
+ *                                              once, asynchronously, with
+ *                                              'granted' when a stored
+ *                                              always-allow entry covers
+ *                                              the request exactly,
+ *                                              'denied' while a block
+ *                                              cooldown for it runs, and
+ *                                              'prompt' otherwise. Nothing
+ *                                              is asked or stored.
+ *   confirmAction({ opener, kind, scheme }, respond)
+ *                                 -> boolean   a one-off action the
+ *                                              user confirms in the
+ *                                              shell: kind is
+ *                                              'external-scheme', for a
+ *                                              trusted click on a link
+ *                                              whose scheme is not
+ *                                              http(s) and not a known
+ *                                              external scheme (mailto:,
+ *                                              tel:, sms:). Only the
+ *                                              scheme crosses; the
+ *                                              address stays in the page.
+ *                                              respond(allowed) exactly
+ *                                              once, asynchronously;
+ *                                              nothing is stored.
  *   shortcut({ opener, action, index })
  *                                 -> boolean   a shell shortcut pressed
  *                                              in the opener document (any
@@ -49,6 +85,18 @@
  *                                              activateAt and null for the
  *                                              rest. True when the shell
  *                                              took it.
+ *   notify({ opener, kind, detail }) -> boolean
+ *                                 a page event the shell announces:
+ *                                 kind is 'clipboard-write',
+ *                                 'fullscreen', 'fullscreen-exit',
+ *                                 'download',
+ *                                 'opaque-navigation-blocked',
+ *                                 'dialog-suppressed' or
+ *                                 'plaintext-fragment'; detail is an
+ *                                 optional short string (a download's
+ *                                 file name, a suppressed dialog's
+ *                                 type). The shell names the site from
+ *                                 the opener document itself.
  *   openerHandle(win)             -> { postMessage, closed } | null
  *                                              for the tab whose top
  *                                              document `win` is, a handle
@@ -96,13 +144,21 @@
 
   /*
    * deps: { tabs, activation?, toast?(options), requestPermission?,
-   *         shortcut? }
+   *         permissionState?, confirmAction?, shortcut? }
    *   activation: () => true | false | null  (replaceable for tests)
    *   requestPermission: ({ tab, origin, features, detail, document })
-   *     -> Promise<boolean>
+   *     -> Promise<{ allowed: [...], denied: [...] }>
    *     the shell's prompt; it owns the dialog queue, the joining of
    *     identical requests and any stored always-allow decision, and
    *     is asked on every request. Without it every request is denied.
+   *   permissionState: ({ tab, origin, features, detail })
+   *     -> 'granted' | 'denied' | 'prompt'
+   *     the shell's standing decision, read fresh. Without it the
+   *     answer is 'prompt'.
+   *   confirmAction: ({ tab, origin, kind, scheme })
+   *     -> Promise<boolean>
+   *     the shell's one-off confirmation. Without it every action
+   *     is refused.
    *   shortcut: (action, index) -> boolean
    *     the shell performing a shortcut pressed inside the active
    *     tab's page, as the interface performs the same shortcut.
@@ -114,6 +170,12 @@
     var toast = deps.toast || function () {};
     var shellRequestPermission = typeof deps.requestPermission === 'function'
       ? deps.requestPermission
+      : null;
+    var shellPermissionState = typeof deps.permissionState === 'function'
+      ? deps.permissionState
+      : null;
+    var shellConfirmAction = typeof deps.confirmAction === 'function'
+      ? deps.confirmAction
       : null;
     var shellShortcut = typeof deps.shortcut === 'function' ? deps.shortcut : null;
     var guard = Y.createPostMessageGuard({ tabs: tabs });
@@ -441,13 +503,25 @@
     function requestPermission(req, respond) {
       if (typeof respond !== 'function') return false;
       var settled = false;
-      function answer(allowed) {
+      /* The answer names every feature asked for, allowed or
+       * denied, whatever shape the shell's answer took. */
+      function answer(features, allowed) {
         if (settled) return;
         settled = true;
-        try { respond(allowed === true); } catch (err) { /* the page's callback */ }
+        var granted = (features || []).filter(function (feature) {
+          return allowed.indexOf(feature) !== -1;
+        });
+        try {
+          respond({
+            allowed: granted,
+            denied: (features || []).filter(function (feature) {
+              return granted.indexOf(feature) === -1;
+            })
+          });
+        } catch (err) { /* the page's callback */ }
       }
-      function deny() {
-        setTimeout(function () { answer(false); }, 0);
+      function deny(features) {
+        setTimeout(function () { answer(features, []); }, 0);
         return false;
       }
       req = req || {};
@@ -464,24 +538,157 @@
           req.detail === undefined ? null : req.detail, features)
         : undefined;
       if (!tab || tab.closed || !features || detail === undefined ||
-          !shellRequestPermission) return deny();
+          !shellRequestPermission) return deny(features);
       var origin = requestingOrigin(opener);
       var doc = null;
       try { doc = opener.document; } catch (err) { /* unreadable: denied below */ }
-      if (!origin || !doc) return deny();
+      if (!origin || !doc) return deny(features);
       if (permissionInFlight >= MAX_PERMISSION_IN_FLIGHT ||
-          (permissionPerTab[tab.id] || 0) >= MAX_PERMISSION_PER_TAB) return deny();
+          (permissionPerTab[tab.id] || 0) >= MAX_PERMISSION_PER_TAB) {
+        return deny(features);
+      }
 
       permissionInFlight++;
       permissionPerTab[tab.id] = (permissionPerTab[tab.id] || 0) + 1;
-      var timer = setTimeout(function () { finish(false); }, PERMISSION_TIMEOUT_MS);
+      var timer = setTimeout(function () { finish([]); }, PERMISSION_TIMEOUT_MS);
       function finish(allowed) {
         if (settled) return;
         clearTimeout(timer);
         permissionInFlight--;
         if (permissionPerTab[tab.id] > 1) permissionPerTab[tab.id]--;
         else delete permissionPerTab[tab.id];
-        /* The requesting document must still be the one that asked. */
+        /* The requesting document must still be the one that asked;
+         * an allowance for a document that has gone is no allowance. */
+        var current = allowed.length > 0 && !tab.closed &&
+          (!tabs.find || tabs.find(tab.id) === tab);
+        if (current) {
+          try { current = opener.document === doc; } catch (err) { current = false; }
+        }
+        if (current) current = requestingOrigin(opener) === origin;
+        answer(features, current ? allowed : []);
+      }
+      var decision;
+      try {
+        decision = shellRequestPermission({ tab: tab, origin: origin, features: features, detail: detail, document: doc });
+      } catch (err) {
+        finish([]);
+        return false;
+      }
+      Promise.resolve(decision).then(
+        function (result) {
+          /* The shell answers per feature; a plain boolean is read
+           * as all or nothing. Anything else denies. */
+          if (result === true) finish(features);
+          else if (result && Array.isArray(result.allowed)) {
+            finish(features.filter(function (feature) {
+              return result.allowed.indexOf(feature) !== -1;
+            }));
+          } else finish([]);
+        },
+        function () { finish([]); }
+      );
+      return true;
+    }
+
+    /*
+     * The shell's standing decision for a feature request from a
+     * proxied document, for permissions.query: the origin is
+     * derived from the document asking, as in requestPermission,
+     * and the answer is 'granted' only when a stored always-allow
+     * entry covers the request exactly, 'denied' while a block
+     * cooldown runs, and 'prompt' otherwise - including every
+     * failure, which leads a site that checks first to the request
+     * API, where the shell asks.
+     */
+    function permissionState(req, respond) {
+      if (typeof respond !== 'function') return false;
+      var settled = false;
+      function answer(state) {
+        if (settled) return;
+        settled = true;
+        try {
+          respond(state === 'granted' || state === 'denied'
+            ? state : 'prompt');
+        } catch (err) { /* the page's callback */ }
+      }
+      req = req || {};
+      var opener = req.opener || null;
+      var tab = opener ? tabs.tabForWindow(opener) : null;
+      var features = normalizeFeatures(req.features);
+      var detail = features
+        ? Y.permissionDetail.normalize(
+          req.detail === undefined ? null : req.detail, features)
+        : undefined;
+      var origin = opener ? requestingOrigin(opener) : null;
+      if (!tab || tab.closed || !features || detail === undefined ||
+          !origin || !shellPermissionState) {
+        setTimeout(function () { answer('prompt'); }, 0);
+        return false;
+      }
+      var state;
+      try {
+        state = shellPermissionState({
+          tab: tab, origin: origin, features: features, detail: detail
+        });
+      } catch (err) {
+        state = 'prompt';
+      }
+      setTimeout(function () { answer(state); }, 0);
+      return true;
+    }
+
+    var CONFIRM_SCHEMES_REFUSED = Object.create(null);
+    ['http:', 'https:', 'mailto:', 'tel:', 'sms:', 'javascript:',
+      'data:', 'blob:', 'about:', 'file:']
+      .forEach(function (scheme) { CONFIRM_SCHEMES_REFUSED[scheme] = 1; });
+    var MAX_CONFIRMS_IN_FLIGHT = 8;
+    var confirmsInFlight = 0;
+
+    /*
+     * A one-off action the shell confirms with the user: a trusted
+     * click on a link whose scheme is unknown, which would hand
+     * the address to another app. The click happens in the active
+     * tab, so a request naming another tab is refused; the origin
+     * is derived from the document asking, and only the scheme -
+     * validated to the shape a URL parser produces, and never a
+     * known or blocked scheme - crosses. The address itself stays
+     * in the page, which hands it to the browser once confirmed.
+     * Nothing is stored: the next such click asks again.
+     */
+    function confirmAction(req, respond) {
+      if (typeof respond !== 'function') return false;
+      var settled = false;
+      function answer(allowed) {
+        if (settled) return;
+        settled = true;
+        try { respond(allowed === true); } catch (err) { /* the page's callback */ }
+      }
+      function refuse() {
+        setTimeout(function () { answer(false); }, 0);
+        return false;
+      }
+      req = req || {};
+      var opener = req.opener || null;
+      var tab = opener ? tabs.tabForWindow(opener) : null;
+      var scheme = typeof req.scheme === 'string'
+        ? req.scheme.toLowerCase() : '';
+      var origin = opener ? requestingOrigin(opener) : null;
+      var doc = null;
+      try { doc = opener && opener.document; } catch (err) { /* refused below */ }
+      if (!tab || tab.closed || !isActiveTab(tab) || !origin || !doc ||
+          req.kind !== 'external-scheme' ||
+          !/^[a-z][a-z0-9+.-]{0,63}:$/.test(scheme) ||
+          CONFIRM_SCHEMES_REFUSED[scheme] || !shellConfirmAction ||
+          confirmsInFlight >= MAX_CONFIRMS_IN_FLIGHT) {
+        return refuse();
+      }
+      confirmsInFlight++;
+      var timer = setTimeout(function () { finish(false); }, PERMISSION_TIMEOUT_MS);
+      function finish(allowed) {
+        if (settled) return;
+        clearTimeout(timer);
+        confirmsInFlight--;
+        /* The document that asked must still be there to act. */
         var current = allowed === true && !tab.closed &&
           (!tabs.find || tabs.find(tab.id) === tab);
         if (current) {
@@ -492,7 +699,9 @@
       }
       var decision;
       try {
-        decision = shellRequestPermission({ tab: tab, origin: origin, features: features, detail: detail, document: doc });
+        decision = shellConfirmAction({
+          tab: tab, origin: origin, kind: 'external-scheme', scheme: scheme
+        });
       } catch (err) {
         finish(false);
         return false;
@@ -593,7 +802,80 @@
       return handle;
     }
 
-    return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, requestPermission: requestPermission, shortcut: shortcut, openerHandle: openerHandle });
+    var NOTICE_KINDS = Object.create(null);
+    ['clipboard-write', 'fullscreen', 'fullscreen-exit', 'download',
+      'opaque-navigation-blocked', 'dialog-suppressed',
+      'plaintext-fragment']
+      .forEach(function (kind) { NOTICE_KINDS[kind] = 1; });
+    var NOTICE_RATE_LIMIT = 3;
+    var NOTICE_RATE_WINDOW_MS = 10000;
+
+    /* A page event the user should hear about, announced by the
+     * shell so the notice cannot be drawn by the page or attributed
+     * to another site: the origin is derived from the opener
+     * document, the detail is capped plain text, and a tab may raise
+     * only a few notices in a window so a page cannot flood the
+     * toast bar. */
+    function notify(req) {
+      req = req || {};
+      if (typeof req.kind !== 'string' || !NOTICE_KINDS[req.kind]) return false;
+      var tab = req.opener ? tabs.tabForWindow(req.opener) : null;
+      if (!tab || tab.closed) return false;
+      var origin = requestingOrigin(req.opener);
+      if (!origin) return false;
+      /* The fragment warning is once per tab and site: a page
+       * whose fragment changes as it routes would otherwise toast
+       * on every step. Only the tab's top document reports it. */
+      if (req.kind === 'plaintext-fragment') {
+        if (topTabOf(req.opener) !== tab) return false;
+        if (tab.fragmentNoticeOrigin === origin) return false;
+        tab.fragmentNoticeOrigin = origin;
+      }
+      var now = performance.now();
+      tab.noticeTimes = (tab.noticeTimes || []).filter(function (at) {
+        return now - at < NOTICE_RATE_WINDOW_MS;
+      });
+      if (tab.noticeTimes.length >= NOTICE_RATE_LIMIT) return false;
+      tab.noticeTimes.push(now);
+      var host = Y.url.hostOf(origin) || origin;
+      var detail = '';
+      if (typeof req.detail === 'string') {
+        detail = req.detail.split('').filter(function (ch) {
+          var code = ch.charCodeAt(0);
+          return code >= 0x20 && code !== 0x7f;
+        }).join('').slice(0, 120);
+      }
+      var message;
+      if (req.kind === 'clipboard-write') {
+        message = host + ' copied to your clipboard.';
+      } else if (req.kind === 'fullscreen') {
+        message = host + ' is now fullscreen. Press Esc to exit.';
+      } else if (req.kind === 'fullscreen-exit') {
+        message = host + ' left fullscreen.';
+      } else if (req.kind === 'opaque-navigation-blocked') {
+        message = host + ' tried to open a tab or navigate the top ' +
+          'level from an embedded frame, which was blocked.';
+      } else if (req.kind === 'dialog-suppressed') {
+        var dialogType = ['alert', 'confirm', 'prompt'].indexOf(detail) !== -1
+          ? detail : 'dialog';
+        message = host + ' tried to show a ' + dialogType +
+          ' dialog from a background tab, which was suppressed.';
+      } else if (req.kind === 'plaintext-fragment') {
+        message = 'The part of this address after # is readable in ' +
+          'the proxied address (from ' + host + ').';
+      } else {
+        message = 'Download started' + (detail ? ': ' + detail : '') +
+          ' (from ' + host + ').';
+      }
+      toast({
+        message: message,
+        timeout: 6000,
+        dedupeKey: 'notice\n' + tab.id + '\n' + req.kind + '\n' + detail
+      });
+      return true;
+    }
+
+    return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, requestPermission: requestPermission, permissionState: permissionState, confirmAction: confirmAction, shortcut: shortcut, notify: notify, openerHandle: openerHandle });
   }
 
   Y.createBridgeProxy = createBridgeProxy;

@@ -41,6 +41,10 @@
       detail: scheme ? 'The "' + scheme + ':" scheme isn\'t supported.'
         : 'That kind of address isn\'t supported.'
     },
+    'invalid-address': {
+      heading: "That address can't be opened",
+      detail: 'The port in that address is out of range. It was not sent to a search engine.'
+    },
     'credentials': {
       heading: "This address can't be opened",
       detail: 'It looks like it contains a username and password, but the host part is not a valid address. It was not sent to a search engine.'

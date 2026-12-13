@@ -34,8 +34,8 @@ afterEach((t) => {
 });
 
 /**
- * covers('T-40', ['FR-TAB-12']) - call once per `it`, near the top of its
- * body. Recorded only if the test passes.
+ * covers('T-40', ['FR-TAB-12']) - call near the top of an `it` body, once
+ * per test ID that `it` covers. Recorded only if the test passes.
  */
 export function covers(testId, frIds = []) {
   pending.push({ testId, frIds, ts: Date.now() });

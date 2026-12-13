@@ -5,7 +5,7 @@
  *   A validator is function (value) -> { ok: true, value } | { ok: false }.
  *
  *   Y.validators.V.*                  building blocks: str, bool, int, num,
- *                                     oneOf, nullable, obj, list
+ *                                     oneOf, nullable, optional, obj, list
  *   Y.validators.validate(table, data)
  *                                     -> clean copy of the message, or null.
  *                                     table: { 'type': shape | entry }
@@ -54,6 +54,13 @@
     nullable: function (inner) {
       return function (v) { return v === null ? ok(null) : inner(v); };
     },
+    /* A field that may be absent; present, it must match `inner`.
+     * Only meaningful as a field of a shape (checkShape below). */
+    optional: function (inner) {
+      var validator = function (v) { return inner(v); };
+      validator.optional = true;
+      return validator;
+    },
     /* object with exactly these keys (all required); the optional check
      * sees the clean object and may reject it on cross-field rules */
     obj: function (shape, check) {
@@ -79,10 +86,12 @@
   };
 
   /*
-   * data's own keys are exactly shape's keys, each value valid. `ignore` is a
-   * key allowed in addition (the message's "type"). The received object's own
-   * keys are compared directly: copying them into another object first would
-   * let a key such as "__proto__" disappear on the way and pass unnoticed.
+   * data's own keys are shape's keys - every required one present, no
+   * others, an optional field (V.optional) present or not - each value
+   * valid. `ignore` is a key allowed in addition (the message's
+   * "type"). The received object's own keys are compared directly:
+   * copying them into another object first would let a key such as
+   * "__proto__" disappear on the way and pass unnoticed.
    */
   var shapeKeys = new WeakMap();
 
@@ -93,11 +102,16 @@
       wanted = Object.keys(shape);
       shapeKeys.set(shape, wanted);
     }
-    if (keys.length !== wanted.length) return NO;
+    for (var j = 0; j < keys.length; j++) {
+      if (wanted.indexOf(keys[j]) === -1) return NO;
+    }
     var out = {};
     for (var i = 0; i < wanted.length; i++) {
       var k = wanted[i];
-      if (!hasOwn(data, k)) return NO;
+      if (!hasOwn(data, k)) {
+        if (shape[k].optional) continue;
+        return NO;
+      }
       var r = shape[k](data[k]);
       if (!r.ok) return NO;
       out[k] = r.value;

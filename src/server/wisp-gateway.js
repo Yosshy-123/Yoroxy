@@ -3,19 +3,31 @@
  * hands them over. Only this file knows the admission rules for Wisp
  * traffic.
  *
- *   - the upgrade must come from a page of this same site
- *     (request-guard.js);
+ *   - the upgrade must come from a page of this same site, or of
+ *     an origin the operator explicitly allowed (request-guard.js);
  *   - the client must be within its rate limits (rate-limit.js):
- *     connections are charged once each and capped per client
- *     (MAX_CONNECTIONS_PER_CLIENT), and CONNECT packets are charged
- *     per client across its connections, since each one costs DNS
- *     and socket work.
+ *     connections are charged once each and capped per client,
+ *     CONNECT packets are charged per client across its
+ *     connections, since each one costs DNS and socket work, and
+ *     proxied bytes are charged per client against a byte rate.
  *
- * Who may reach this machine's own addresses through the proxy is decided
- * here, per connection: the person on this machine (isLocalUser), or
- * everyone when allowLocalTargets is set (local mode and tests). Everyone
- * else is held back by the SSRF guard in wisp/server/filter.js, which
- * refuses loopback, private and other non-public destination addresses.
+ * A client key is an egress address: behind shared NAT it is a
+ * whole school or office, so per-client caps are sized for many
+ * people and the aggregate caps are what bound the process. As an
+ * aggregate cap fills, admission tightens for clients already
+ * holding a large share, so a latecomer with nothing still gets
+ * in while one client cannot take the whole remainder.
+ *
+ * Who may reach which destination classes through the proxy is
+ * decided here, per connection, as separate classes (loopback,
+ * private, link-local, carrier-grade NAT, this host's own
+ * addresses; wisp/server/filter.js): everyone when
+ * allowLocalTargets is set (local mode and tests), the classes
+ * the operator opened for everyone, and loopback plus this host's
+ * own addresses for the person on this machine (isLocalUser) -
+ * being on this machine is not by itself a reason to reach the
+ * LAN around it. Cloud metadata addresses are refused for
+ * everyone regardless.
  *
  * Only /wisp/ upgrades are Wisp traffic. A plain HTTP request to /wisp/,
  * and an upgrade to any other path, are not handled here: the caller
@@ -27,8 +39,17 @@
  * not serve pages or static files and does not read process.env.
  */
 import http from 'node:http';
-import { clientKey, isLocalUser, isSameSiteRequest } from './request-guard.js';
-import { createRateLimiter } from './rate-limit.js';
+import {
+  clientKey,
+  forwardedChainStatus,
+  isAllowedOrigin,
+  isLocalUser,
+  isSameSiteRequest,
+} from './request-guard.js';
+import { createByteRateLimiter, createRateLimiter } from './rate-limit.js';
+import { resolveLimits } from './limits.js';
+import { warnLimited } from './log-limit.js';
+import { count } from './metrics.js';
 import { routeRequest } from './wisp/server/http.js';
 import { securityHeaderLines } from './security-headers.js';
 import { options as wispOptions } from './wisp/server/options.js';
@@ -41,18 +62,21 @@ import { WISP_PATH } from './wisp-path.js';
 wispLogging.set_level(wispLogging.WARN);
 
 /*
- * Simultaneous Wisp connections allowed per client key. One shell holds
- * one connection; a handful covers several shells and reconnects while
- * still bounding what one client can hold open.
+ * The per-client cap that applies at a given aggregate fill. Up
+ * to half full, every client may hold its whole cap (sized for
+ * shared NAT, limits.js); past that the cap steps down, so the
+ * remaining connections spread across clients instead of going
+ * to whoever already holds the most. Clients above the stepped
+ * cap keep what they hold and simply cannot add until the
+ * aggregate drains or they close some.
  */
-const MAX_CONNECTIONS_PER_CLIENT = 8;
-
-/*
- * Simultaneous Wisp connections across all clients. Each one can hold
- * hundreds of streams, so the total is bounded well below what the
- * process could otherwise be made to hold.
- */
-const MAX_CONNECTIONS_TOTAL = 512;
+function effectiveCap(cap, total, totalCap) {
+  const fill = totalCap > 0 ? total / totalCap : 1;
+  if (fill < 0.5) return cap;
+  if (fill < 0.75) return Math.max(1, Math.ceil(cap / 2));
+  if (fill < 0.9) return Math.max(1, Math.ceil(cap / 4));
+  return Math.max(1, Math.ceil(cap / 8));
+}
 
 // The path must be exactly /wisp/; a query string is allowed and
 // ignored (the vendored server applies the same rule to the pathname).
@@ -84,11 +108,12 @@ function isWebSocketUpgrade(req) {
 }
 
 /**
- * @param {{ limiter: object|null, trustedProxy?: number,
- *           allowLocalTargets?: boolean }} deps
+ * @param {object} deps
  *   `limiter` is null when rate limiting is off (local mode, tests).
  *   `allowLocalTargets` lets every connection reach loopback / private
- *   destinations; off, only the person on this machine may.
+ *   destinations; off, the destination classes are decided per
+ *   connection as described at the top of this file. The rest are
+ *   the operator configuration of config.js, as plain values.
  * @returns {{
  *   handleUpgrade(req, socket, head): boolean,
  *   close(): void,
@@ -101,17 +126,50 @@ function isWebSocketUpgrade(req) {
  * hundred in a burst, so the bucket holds 600 and refills 100 per
  * second: far above browsing, far below a script churning CONNECTs
  * (each one costs DNS and socket work) as fast as it can send them.
- * Charged in the connection, which also counts a refused CONNECT
- * as an invalid packet. Off when the connection limiter is off
- * (local mode, tests).
+ * A refused CONNECT earns a throttled close and nothing else; it
+ * is not a protocol violation. Off when the connection limiter is
+ * off (local mode, tests).
  */
 const CONNECT_RATE_LIMIT = Object.freeze({ capacity: 600, refillPerSecond: 100 });
 
-export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets = false }) {
+export function createWispGateway({
+  limiter,
+  trustedProxy = 0,
+  trustedProxySources = null,
+  allowLocalTargets = false,
+  limits = resolveLimits(),
+  allowedOrigins = null,
+  destinationCidrs = null,
+  destinationAccess = null,
+  destinationPorts = null,
+  clientBytesPerSecond = 0,
+}) {
   const connections = new Map(); // client key -> Set<socket>
   let total = 0;
   let closed = false;
   const connectLimiter = limiter ? createRateLimiter(CONNECT_RATE_LIMIT) : null;
+  // The per-client byte rate, shared across the client's
+  // connections and both directions. Off with the other rate
+  // limits (local mode, tests) and when configured to 0.
+  const byteRateLimiter = limiter && clientBytesPerSecond > 0
+    ? createByteRateLimiter({ bytesPerSecond: clientBytesPerSecond })
+    : null;
+  /*
+   * The aggregate stream, connecting and queued-byte budgets live
+   * in the vendored options object the connection code reads
+   * (wisp/server/options.js), which is process-wide - as are the
+   * DNS cache and the connection counters here in effect, since
+   * one process serves one deployment. The configured limits are
+   * written into it so a small deployment's aggregate budgets
+   * match its connection caps.
+   */
+  wispOptions.stream_limit_per_client = limits.streamLimitPerClient;
+  wispOptions.stream_limit_per_host_per_client = limits.streamLimitPerHostPerClient;
+  wispOptions.stream_limit_global = limits.streamLimitGlobal;
+  wispOptions.connecting_limit_per_client = limits.connectingLimitPerClient;
+  wispOptions.connecting_limit_global = limits.connectingLimitGlobal;
+  wispOptions.client_byte_budget = limits.clientByteBudget;
+  wispOptions.global_byte_budget = limits.globalByteBudget;
   /*
    * Aggregate budgets, shared by every connection this gateway
    * admits: per-connection limits alone let a client with the
@@ -171,7 +229,9 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       tryAcquire(hostname) {
         if (totalStreams >= wispOptions.stream_limit_global) return false;
         const mine = streamsByClient.get(key) || 0;
-        if (mine >= wispOptions.stream_limit_per_client) return false;
+        if (mine >= effectiveCap(
+          wispOptions.stream_limit_per_client, totalStreams, wispOptions.stream_limit_global,
+        )) return false;
         let hosts = streamsByClientHost.get(key);
         const perHost = hosts?.get(hostname) || 0;
         if (perHost >= wispOptions.stream_limit_per_host_per_client) return false;
@@ -207,7 +267,11 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       tryAcquireConnecting() {
         if (totalConnecting >= wispOptions.connecting_limit_global) return false;
         const mine = connectingByClient.get(key) || 0;
-        if (mine >= wispOptions.connecting_limit_per_client) return false;
+        if (mine >= effectiveCap(
+          wispOptions.connecting_limit_per_client,
+          totalConnecting,
+          wispOptions.connecting_limit_global,
+        )) return false;
         totalConnecting += 1;
         connectingByClient.set(key, mine + 1);
         return true;
@@ -220,6 +284,12 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       },
       takeConnect() {
         return connectLimiter === null || connectLimiter.take(key);
+      },
+      // Milliseconds this stream should pause before moving
+      // `bytes` more, under the client's byte rate; 0 when the
+      // rate is off or the client is within it.
+      waitBytes(bytes) {
+        return byteRateLimiter === null ? 0 : byteRateLimiter.waitMs(key, bytes);
       },
       adjustBytes(delta) {
         adjustQueuedBytes(key, delta);
@@ -274,6 +344,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
   function handleUpgrade(req, socket, head) {
     if (!isWispPath(req)) return false;
     const reject = (status, headers = {}) => {
+      count(`wisp_upgrade_rejected_${status}`);
       const extra = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('');
       const security = securityHeaderLines().join('\r\n');
       socket.end(
@@ -286,17 +357,35 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       reject(503);
       return true;
     }
-    if (!isSameSiteRequest(req, trustedProxy)) {
+    // Operator diagnostic: the forwarding headers and the
+    // configured hop count disagree, so client identity is not
+    // what the deployment intends (everyone sharing one bucket,
+    // or forwarded headers being ignored). Rate-limited, and
+    // nothing about the client is logged.
+    const chainStatus = forwardedChainStatus(req, trustedProxy, trustedProxySources);
+    if (chainStatus !== 'ok') {
+      count(`forwarded_chain_${chainStatus.replaceAll('-', '_')}`);
+      warnLimited(
+        `forwarded-chain-${chainStatus}`,
+        `Forwarded headers do not match TRUSTED_PROXY=${trustedProxy} (${chainStatus}); ` +
+          'client identity falls back to the connection address. ' +
+          'Check the reverse proxy appends X-Forwarded-For/Host/Proto and TRUSTED_PROXY counts its hops.',
+      );
+    }
+    if (!isSameSiteRequest(req, trustedProxy, trustedProxySources) &&
+        !isAllowedOrigin(req, allowedOrigins)) {
       reject(403);
       return true;
     }
-    if (total >= MAX_CONNECTIONS_TOTAL) {
+    if (total >= limits.maxWispConnectionsTotal) {
       reject(503);
       return true;
     }
-    const key = clientKey(req, trustedProxy);
+    const key = clientKey(req, trustedProxy, trustedProxySources);
     const open = connections.get(key);
-    if (open && open.size >= MAX_CONNECTIONS_PER_CLIENT) {
+    if (open && open.size >= effectiveCap(
+      limits.maxWispConnectionsPerClient, total, limits.maxWispConnectionsTotal,
+    )) {
       reject(429);
       return true;
     }
@@ -308,14 +397,46 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       reject(429, { 'Retry-After': String(limiter.retryAfterSeconds(key)) });
       return true;
     }
-    const allowLocal = allowLocalTargets || isLocalUser(req, trustedProxy);
+    count('wisp_upgrade_accepted');
     track(key, socket);
     routeRequest(req, socket, head, {
-      allowLocalTargets: allowLocal,
+      allowLocalTargets,
+      destinationPolicy: destinationPolicyFor(req),
+      destinationCidrs,
+      destinationPorts,
       streamBudget: streamBudgetFor(key),
       clientKey: key,
     });
     return true;
+  }
+
+  /*
+   * Which destination classes this connection may reach. Local
+   * mode and tests open every class. Otherwise the operator's
+   * per-class settings apply to everyone, and the person on this
+   * machine additionally reaches loopback and this host's own
+   * addresses - the addresses they could reach directly anyway.
+   * Private and link-local addresses around the machine are not
+   * opened by being on it: a public instance that happens to run
+   * on a home or office machine must not become a way into that
+   * LAN for whoever is sitting at it through a browser page, and
+   * local mode is the explicit way to ask for that.
+   */
+  function destinationPolicyFor(req) {
+    if (allowLocalTargets) {
+      return { loopback: true, private: true, linkLocal: true, carrierGradeNat: true, ownAddress: true };
+    }
+    const access = destinationAccess ?? {};
+    const localUser = isLocalUser(req, trustedProxy);
+    return {
+      loopback: Boolean(access.loopback) || localUser,
+      private: Boolean(access.private),
+      linkLocal: Boolean(access.linkLocal),
+      // Carrier-grade NAT space is the ISP's internal network;
+      // it follows the private setting.
+      carrierGradeNat: Boolean(access.private),
+      ownAddress: Boolean(access.loopback) || localUser,
+    };
   }
 
   /** Closes every live Wisp connection and releases the limiter's timer. */
@@ -338,6 +459,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
     clientBudgetPaused.clear();
     budgetListeners.clear();
     if (connectLimiter) connectLimiter.dispose();
+    if (byteRateLimiter) byteRateLimiter.dispose();
     if (limiter) limiter.dispose();
   }
 

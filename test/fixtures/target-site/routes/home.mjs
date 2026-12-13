@@ -10,15 +10,11 @@ const HOME_BODY = `
   <a id="dl" href="/file.txt" download>download</a><br>
   <a id="mailto" href="mailto:a@b.c" target="_blank">mailto</a><br>
   <a id="top" href="/p2" target="_top">top</a><br>
-  <a id="onclick" href="/p2" target="_blank" onclick="window.open(this.href); return false">onclick</a><br>
   <a id="prevented-blank" href="/p2" target="_blank" onclick="return false" onauxclick="return false">prevented blank</a><br>
   <a id="prevented-self" href="/p2" onclick="event.preventDefault()">prevented self</a><br>
-  <a id="ext" href="/p2" target="_blank" rel="noopener noreferrer">noopener</a><br>
   <button id="open" onclick="window.open('/p2','_blank','width=400,height=300')">open</button>
   <button id="open-ret" onclick="var w=window.open('/p2'); window.__ret = (w===null?'null':(typeof w)); window.__w = w;">open-ret</button>
   <button id="open-blank" onclick="var w=window.open(''); window.__ret=(w===null?'null':(typeof w)); window.__w=w;">open-blank</button>
-  <button id="open-named" onclick="window.open('/p3','bar')">open-named</button>
-  <button id="timer" onclick="setTimeout(()=>{window.open('/p2')}, 50)">timer</button>
   <button id="spawn" onclick="for(let i=0;i<50;i++)window.open('/p2')">spawn</button>
   <button id="dyn" onclick="var a=document.createElement('a');a.href='/p2';a.target='_blank';a.textContent='dyn';a.id='dynlink';document.body.appendChild(a)">make dyn</button>
   <button id="dyn-inner" onclick="document.getElementById('box').innerHTML='<a id=&quot;innerlink&quot; href=&quot;/p2&quot; target=&quot;_blank&quot;>inner</a>'">make inner</button>

@@ -8,7 +8,8 @@
  *     IPv4-mapped and NAT64-embedded forms, ...) is refused with the Wisp
  *     HostBlocked close reason, before any connection is attempted.
  *   - UDP streams are refused; the relay carries TCP only.
- *   - Destination ports 25 and 587 (mail submission) are refused.
+ *   - Destination ports in the blocked set (mail, directory,
+ *     database, and remote-administration services) are refused.
  *   - One connection may hold at most 256 streams in total and 32 streams
  *     to one host; the stream past the limit is refused with
  *     ConnThrottled.
@@ -109,11 +110,11 @@ describe('server: Wisp destination guard', () => {
     }
   });
 
-  it('SEC-T6i: destination ports 25 and 587 are refused', async () => {
+  it('SEC-T6i: blocked destination ports are refused', async () => {
     covers('SEC-T6i', ['SECURITY-WISP-GUARD']);
     const app = await start();
     try {
-      for (const port of [25, 587]) {
+      for (const port of [22, 25, 53, 445, 587, 3306, 3389, 6379]) {
         // Loopback destination from a loopback client: only the port rule
         // can refuse this, and it must refuse before connecting (nothing
         // listens on these ports here).
@@ -289,15 +290,9 @@ describe('server: Wisp teardown traffic and CONNECT rate', () => {
       const packets = new PacketCollector(ws);
       try {
         // Send in batches and wait for each batch's refusals before
-        // sending more. Flooding all at once would race the server's
-        // invalid-packet limit: throttled CONNECTs count toward it, so
-        // the connection is dropped partway through the flood and the
-        // throttled CLOSE packets may never arrive. A batch stays well
-        // under that limit, so the first throttled refusal is observed
-        // before the connection is at risk. The batch is also what the
-        // refill races: the bucket refills while batches are in flight,
-        // so a larger batch spends the burst before refill can replace
-        // it on a slow runner.
+        // sending more: the bucket refills while batches are in
+        // flight, so a larger batch spends the burst before refill
+        // can replace it on a slow runner.
         const batch = 40;
         const total = 2000;
         let sent = 0;
@@ -321,6 +316,19 @@ describe('server: Wisp teardown traffic and CONNECT rate', () => {
         ).length;
         assert.ok(blockedBefore >= 500, `the burst is generous before throttling (saw ${blockedBefore} refusals first)`);
         assert.ok(throttled.streamId <= total, 'throttling starts within the burst of CONNECTs');
+        // A throttled CONNECT is a server limit refusal, not an
+        // invalid packet: far more of them than the invalid-packet
+        // disconnect limit leave the connection open.
+        const before = packets.packets.filter((p) => p.type === WISP.CLOSE).length;
+        for (let i = 0; i < 80; i++) {
+          sent += 1;
+          ws.send(connectPacket(sent, '127.0.0.1', 25));
+        }
+        await packets.waitFor(
+          () => packets.packets.filter((p) => p.type === WISP.CLOSE).length >= before + 80,
+          30000
+        );
+        assert.equal(packets.closed, false, 'throttled CONNECTs do not drop the connection');
       } finally {
         await closeWs(ws);
       }

@@ -19,8 +19,8 @@
  * A missing baseline, a size change, or a larger difference
  * fails the check and writes the actual screenshot (plus a diff image,
  * when one can be computed) under test/reports/visual-diffs/ for
- * inspection. A baseline no spec names any more fails too: a renamed
- * or removed screenshot must not leave its old baseline behind to rot.
+ * inspection. A baseline no spec names fails too, so a screenshot and
+ * its baseline are removed together.
  *
  * Baselines are only written when YOROXY_UPDATE_BASELINES=1 is set in the
  * environment: that run saves each screenshot as its baseline and passes.
@@ -129,9 +129,8 @@ const updateHint =
  * spec uses are read from the spec sources that import this module -
  * string literals (including the name column of a cases table) and
  * template literals, whose interpolations match any suffix/prefix the
- * loop produces (`newtab-horizontal-${scheme}`). Reading the sources is
- * what makes a rename visible here: the old name stops appearing, so
- * its baseline is reported instead of silently staying committed.
+ * loop produces (`newtab-horizontal-${scheme}`). A baseline whose name
+ * appears in none of them is reported as an orphan.
  */
 let orphanCheckDone = false;
 

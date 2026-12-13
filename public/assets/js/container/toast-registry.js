@@ -3,7 +3,11 @@
  * back as a message naming the toast.
  *
  *   var toasts = Y.toastRegistry.create(send);   send(message) -> delivers a 'ui:toast'
- *   toasts.toast({ message, actionLabel?, onAction?, timeout?, dedupeKey? })
+ *   toasts.toast({ message, actionLabel?, onAction?, onDismiss?,
+ *                  timeout?, dedupeKey? })
+ *                  onDismiss runs when the toast goes away without
+ *                  its action being taken (closed, expired, pushed
+ *                  out, or the interface replaced)
  *   toasts.onAction(id)    runs the action once and forgets it
  *   toasts.onDismiss(id)   forgets the action (the toast is gone: closed, expired)
  *   toasts.clear()         forgets every action (the interface was replaced)
@@ -33,6 +37,7 @@
   function create(send) {
     var seq = 0;
     var actions = Object.create(null); // "toast-N" -> function
+    var dismissals = Object.create(null); // "toast-N" -> function
     var order = [];
     var recent = Object.create(null); // dedupe key -> when it was shown
     var recentOrder = [];
@@ -56,10 +61,20 @@
       }
       var id = 'toast-' + (++seq);
       if (key !== null) keyById[id] = key;
-      if (typeof opts.onAction === 'function') {
-        actions[id] = opts.onAction;
+      if (typeof opts.onAction === 'function' ||
+          typeof opts.onDismiss === 'function') {
+        if (typeof opts.onAction === 'function') actions[id] = opts.onAction;
+        if (typeof opts.onDismiss === 'function') {
+          dismissals[id] = opts.onDismiss;
+        }
         order.push(id);
-        while (order.length > MAX_ACTIONS) delete actions[order.shift()];
+        while (order.length > MAX_ACTIONS) {
+          var evicted = order.shift();
+          delete actions[evicted];
+          var onEvict = dismissals[evicted];
+          delete dismissals[evicted];
+          if (onEvict) onEvict();
+        }
       }
       var timeout = typeof opts.timeout === 'number' && isFinite(opts.timeout)
         ? Math.max(0, Math.min(C.MAX_TOAST_TIMEOUT_MS, Math.floor(opts.timeout))) : 0;
@@ -78,6 +93,7 @@
      * see any more. */
     function forget(id) {
       delete actions[id];
+      delete dismissals[id];
       var i = order.indexOf(id);
       if (i !== -1) order.splice(i, 1);
       var key = keyById[id];
@@ -96,15 +112,20 @@
     }
 
     function onDismiss(id) {
+      var dismissal = dismissals[id];
       forget(id);
+      if (dismissal) dismissal();
     }
 
     function clear() {
+      var pending = dismissals;
       actions = Object.create(null);
+      dismissals = Object.create(null);
       order = [];
       keyById = Object.create(null);
       recent = Object.create(null);
       recentOrder = [];
+      Object.keys(pending).forEach(function (id) { pending[id](); });
     }
 
     return { toast: toast, onAction: onAction, onDismiss: onDismiss, clear: clear };

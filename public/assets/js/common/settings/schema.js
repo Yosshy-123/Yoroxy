@@ -33,9 +33,29 @@
    * module.
    * An origin is stored exactly as a URL serialises it (scheme, host and
    * port, nothing else), so a grant can only ever match that one origin.
+   * Only an https origin is stored: an http origin is not
+   * authenticated, so a grant for it could be exercised by whoever
+   * answers for the host, and an "Always allow" for one behaves as
+   * allow-once. A stored entry for an http origin is dropped when
+   * settings are read.
+   *
+   * Some features are allowed without a prompt and a stored entry
+   * for them would never be consulted, so none is kept: a screen
+   * wake lock and speaker selection outright, and persistent
+   * storage in its plain form (a file system handle's access,
+   * which carries a detail, is prompted on and can be stored).
+   * Protected media is prompted on only in its identifying form
+   * and its entry is kept for that form. The patch's policy table
+   * (container/scramjet-patch.js permissionPolicy) is the other
+   * half of this rule.
    */
   var PERMISSION_FEATURES = C.PERMISSION_FEATURES;
   var MAX_PERMISSIONS = 200;
+  /* How long an "Always allow" grant stands before the site asks
+   * again. A grant entry may carry expiresAt (epoch milliseconds);
+   * an expired entry is dropped when settings are read, and an entry
+   * with no expiresAt stands until removed. */
+  var PERMISSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
   var MAX_PERMISSION_ORIGIN = C.MAX_PERMISSION_ORIGIN;
   /* The longest feature name, for the known-fields reserve below. */
   var MAX_PERMISSION_FEATURE_LENGTH = PERMISSION_FEATURES.reduce(
@@ -152,9 +172,17 @@
     return taken;
   }
 
+  /* Opt-in features, each off until the user turns it on in
+   * Settings: bookmarks, restoring closed tabs, and restoring the
+   * previous session's tabs. Nothing is stored for a feature that
+   * is off, and turning one off deletes what it stored. */
+  var FEATURES = ['bookmarks', 'closedTabs', 'sessionRestore'];
+
   function defaults() {
     return {
       tabLayout: 'horizontal',
+      maxTabs: C.DEFAULT_MAX_TABS,
+      features: { bookmarks: false, closedTabs: false, sessionRestore: false },
       search: { defaultEngineId: DEFAULT_ENGINE_ID, customEngines: [] },
       permissions: []
     };
@@ -186,8 +214,9 @@
    * The reserve is the known fields' worst case, derived from the caps: at
    * most MAX_CUSTOM_ENGINES engines, each with 44 structural characters
    * (braces, keys, the fixed-length id) plus its name and template as JSON,
-   * and at most MAX_PERMISSIONS permission entries, each with 32 structural
-   * characters plus its origin and feature, and the entries' details
+   * and at most MAX_PERMISSIONS permission entries, each with 64 structural
+   * characters (keys, punctuation and an expiresAt number) plus its
+   * origin and feature, and the entries' details
    * together at most MAX_PERMISSION_DETAIL_TOTAL_JSON characters. A name or template character
    * costs at most two JSON characters (a quote or backslash escapes;
    * control characters and unpaired surrogates, which would escape to six,
@@ -200,10 +229,10 @@
   var UNKNOWN_NODE_BUDGET = 500;
   var KNOWN_FIELDS_RESERVE = 1024 + C.MAX_CUSTOM_ENGINES *
       (44 + 2 * (C.MAX_ENGINE_NAME + 1) + 2 * (C.MAX_ENGINE_TEMPLATE + 1)) +
-    MAX_PERMISSIONS * (32 + (MAX_PERMISSION_ORIGIN + 2) +
+    MAX_PERMISSIONS * (64 + (MAX_PERMISSION_ORIGIN + 2) +
       (MAX_PERMISSION_FEATURE_LENGTH + 2)) +
     /* The stored details together, capped in sanitize below; the
-     * per-entry key and punctuation are inside the 32 above. */
+     * per-entry key and punctuation are inside the 64 above. */
     C.MAX_PERMISSION_DETAIL_TOTAL_JSON;
   var UNKNOWN_CHAR_BUDGET = Math.max(0, C.MAX_SETTINGS_LENGTH - KNOWN_FIELDS_RESERVE);
 
@@ -278,7 +307,19 @@
     var budget = newUnknownBudget();
 
     if (LAYOUTS.indexOf(raw.tabLayout) !== -1) out.tabLayout = raw.tabLayout;
-    keepUnknown(raw, out, ['tabLayout', 'search', 'permissions'], budget);
+    if (typeof raw.maxTabs === 'number' && isFinite(raw.maxTabs)) {
+      out.maxTabs = Math.max(C.MIN_MAX_TABS,
+        Math.min(C.MAX_TABS, Math.floor(raw.maxTabs)));
+    }
+    if (raw.features && typeof raw.features === 'object' &&
+        !Array.isArray(raw.features)) {
+      FEATURES.forEach(function (feature) {
+        out.features[feature] = raw.features[feature] === true;
+      });
+      keepUnknown(raw.features, out.features, FEATURES, budget);
+    }
+    keepUnknown(raw, out,
+      ['tabLayout', 'maxTabs', 'features', 'search', 'permissions'], budget);
 
     /* Permission entries keep exactly their fields: anything else on an
      * entry is dropped, never carried along. An entry whose detail is
@@ -294,9 +335,13 @@
       var grant = grants[g];
       if (!grant || typeof grant !== 'object' || Array.isArray(grant)) continue;
       if (!isPermissionOrigin(grant.origin) || !isPermissionFeature(grant.feature)) continue;
+      if (grant.origin.indexOf('https://') !== 0) continue;
       var detail = Y.permissionDetail.normalize(
         grant.detail === undefined ? null : grant.detail, [grant.feature]);
       if (detail === undefined) continue;
+      if (grant.feature === 'screen-wake-lock' ||
+          grant.feature === 'speaker-selection' ||
+          (grant.feature === 'persistent-storage' && !detail)) continue;
       var detailJson = detail ? JSON.stringify(detail).length : 0;
       if (detailJson > C.MAX_PERMISSION_DETAIL_JSON ||
           detailTotal + detailJson > C.MAX_PERMISSION_DETAIL_TOTAL_JSON) continue;
@@ -307,6 +352,16 @@
       detailTotal += detailJson;
       var entry = { origin: grant.origin, feature: grant.feature };
       if (detail) entry.detail = detail;
+      if (typeof grant.expiresAt === 'number' && isFinite(grant.expiresAt)) {
+        /* An expired grant is gone, not revived by being read; a
+         * far-future value is not one this code wrote and is dropped
+         * with the entry's expiry, leaving the grant standing until
+         * removed rather than silently extending it. */
+        if (grant.expiresAt <= Date.now()) continue;
+        if (grant.expiresAt <= Date.now() + 10 * 365 * 24 * 60 * 60 * 1000) {
+          entry.expiresAt = Math.floor(grant.expiresAt);
+        }
+      }
       out.permissions.push(entry);
     }
 
@@ -343,6 +398,8 @@
     LAYOUTS: LAYOUTS,
     PERMISSION_FEATURES: PERMISSION_FEATURES,
     MAX_PERMISSIONS: MAX_PERMISSIONS,
+    PERMISSION_TTL_MS: PERMISSION_TTL_MS,
+    FEATURES: FEATURES,
     displayOrigin: displayOrigin,
     isPermissionOrigin: isPermissionOrigin,
     isPermissionFeature: isPermissionFeature,

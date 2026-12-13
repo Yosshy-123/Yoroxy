@@ -64,7 +64,8 @@ import zlib from 'node:zlib';
 import { notFound, sendJsonError } from './error-handlers.js';
 import { applyAssetHeaders, applyPageHeaders } from './security-headers.js';
 import { SERVED_DIRS, VERSION_HASH_LENGTH } from './static-dirs.js';
-import { hasDuplicateHost, isMissingHost, isSecureRequest, requestOrigin } from './request-guard.js';
+import { clientKey, hasDuplicateHost, isMissingHost, isSecureRequest, requestOrigin } from './request-guard.js';
+import { count } from './metrics.js';
 // Below this, compression costs more in headers and CPU than it saves.
 const COMPRESS_MIN_BYTES = 1024;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
@@ -383,7 +384,7 @@ function parseTarget(url) {
  * @param {{ publicDir: string, pages: { pages: Map, routes: Map } }} deps
  *   `pages` is the result of buildShellPages().
  */
-export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
+export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trustedProxySources = null, staticLimiter = null }) {
   const routes = new Map();
 
   /*
@@ -484,6 +485,18 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
     : ['Host'];
 
   function handleRequest(req, res) {
+    // The per-client request rate (create-server.js) is charged
+    // before routing, so malformed and unknown-path requests cost
+    // the same as real ones and cannot be used to bypass it.
+    if (staticLimiter) {
+      const key = clientKey(req, trustedProxy, trustedProxySources);
+      if (!staticLimiter.take(key)) {
+        count('http_rate_refused');
+        res.setHeader('Retry-After', String(staticLimiter.retryAfterSeconds(key)));
+        sendJsonError(req, res, 429, 'too many requests');
+        return;
+      }
+    }
     // A duplicate or missing Host header is refused before routing:
     // which host the request was for is ambiguous or unstated (see
     // request-guard.js).
@@ -513,7 +526,7 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
       return;
     }
     const entry = pageRel !== undefined
-      ? pageEntry(pageRel, requestOrigin(req, trustedProxy))
+      ? pageEntry(pageRel, requestOrigin(req, trustedProxy, trustedProxySources))
       : routes.get(pathname);
     if (!entry) {
       notFound(req, res);
@@ -522,7 +535,7 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
     // HSTS rides only on a page the client reached over HTTPS,
     // directly or through a trusted proxy reporting the scheme it
     // terminated (request-guard.js counts the hops).
-    sendEntry(req, res, entry, version, isSecureRequest(req, trustedProxy), pageVaryHeaders).catch(() => {
+    sendEntry(req, res, entry, version, isSecureRequest(req, trustedProxy, trustedProxySources), pageVaryHeaders).catch(() => {
       sendJsonError(req, res, 500, 'internal error');
     });
   }

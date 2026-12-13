@@ -34,6 +34,7 @@ import {
   close_reasons,
 } from "../packet.js";
 import { options } from "./options.js";
+import { count } from "../../metrics.js";
 
 export class HandshakeError extends Error {}
 
@@ -41,9 +42,23 @@ const HANDSHAKE_TIMEOUT_MS = 10_000;
 const PING_INTERVAL_MS = 30_000;
 // A client gets two ping intervals to answer before it is terminated.
 const PONG_DEADLINE_MS = PING_INTERVAL_MS * 2;
-// Invalid packets: warn about the first few, drop the connection at the cap.
+// Invalid packets: warn about the first few in the window, drop
+// the connection at the cap. The window slides: a long-lived
+// connection that produced a few malformed packets hours apart is
+// not accumulating toward a drop, only a burst of them is.
 const INVALID_WARN_LIMIT = 5;
 const INVALID_CLOSE_LIMIT = 50;
+const INVALID_WINDOW_MS = 60_000;
+// How long an idle connection gets to answer the graceful close
+// before it is terminated anyway.
+const IDLE_CLOSE_GRACE_MS = 5_000;
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+  });
+}
 // Bytes a client may queue toward one destination before the stream is
 // throttled. The CONTINUE window (send_buffer_size packets) is the normal
 // flow control; this only stops a client ignoring it.
@@ -102,6 +117,20 @@ export class ServerStream {
       const data = await this.socket.recv();
       if (data == null) break;
       this.touch();
+      // The client's byte rate (gateway): pause this stream, not
+      // the connection, while the client is over its rate. The
+      // upstream socket's queue fills meanwhile and its own pause
+      // stops the reading, so the wait does not buffer without
+      // bound. Activity is touched again after the wait: the
+      // stream was moving bytes, just slowly.
+      const wait = this.conn.stream_budget?.waitBytes(data.byteLength) ?? 0;
+      if (wait > 0) {
+        count("byte_rate_pause");
+        await sleep(wait);
+        if (this.closed) break;
+        this.touch();
+      }
+      count("bytes_to_client", data.byteLength);
       const packet = new WispPacket({
         type: DataPayload.type,
         stream_id: this.stream_id,
@@ -117,6 +146,17 @@ export class ServerStream {
       const data = await this.send_buffer.get();
       if (data == null) break;
       this.touch();
+      // As tcp_to_ws, in the other direction: the send queue and
+      // the CONTINUE window hold the client back while this
+      // stream waits out the client's byte rate.
+      const wait = this.conn.stream_budget?.waitBytes(data.byteLength) ?? 0;
+      if (wait > 0) {
+        count("byte_rate_pause");
+        await sleep(wait);
+        if (this.closed) break;
+        this.touch();
+      }
+      count("bytes_from_client", data.byteLength);
       await this.socket.send(data);
       this.packets_sent += 1;
       if (this.packets_sent % (options.send_buffer_size / 2) !== 0) continue;
@@ -160,7 +200,15 @@ export class ServerStream {
 }
 
 export class ServerConnection {
-  constructor(ws, { wisp_version, allowLocalTargets = false, streamBudget = null, clientKey = null } = {}) {
+  constructor(ws, {
+    wisp_version,
+    allowLocalTargets = false,
+    destinationPolicy = null,
+    destinationCidrs = null,
+    destinationPorts = null,
+    streamBudget = null,
+    clientKey = null,
+  } = {}) {
     this.ws = new AsyncWebSocket(ws);
     // Whether this connection may reach this machine's own addresses
     // is decided per connection by the gateway (the person on this
@@ -169,10 +217,17 @@ export class ServerConnection {
     // defaults to false: the SSRF guard is on unless the gateway
     // says otherwise for this one connection.
     this.allowLocalTargets = allowLocalTargets;
+    // The finer-grained form of the same decision, when the
+    // gateway made one: which destination classes this connection
+    // may reach, the operator's destination CIDR allow-list, and
+    // the destination port policy. filter.js reads these.
+    this.destinationPolicy = destinationPolicy;
+    this.destinationCidrs = destinationCidrs;
+    this.destinationPorts = destinationPorts;
     this.wisp_version = wisp_version || options.wisp_version;
     this.streams = new Map(); // stream_id -> ServerStream
     this.conn_id = get_conn_id();
-    this.invalid_packets = 0;
+    this.invalid_packet_times = []; // monotonic timestamps inside the window
     this.ping_task = null;
     this.last_pong = performance.now();
     // Last stream activity (create / data / close), for the idle
@@ -275,8 +330,19 @@ export class ServerConnection {
       }
       // Idle deadlines, judged on stream activity only.
       if (this.streams.size === 0 && now - this.last_activity > options.idle_timeout_ms) {
+        // A graceful close with a reason, not a termination: the
+        // client can tell an idle drop from a network failure and
+        // reconnect when it next has traffic, instead of treating
+        // every stream as broken. A peer that does not answer the
+        // close is terminated after the grace period; the ping
+        // task stops either way, so this fires once.
         logging.warn_limited("idle-connection", `(${this.conn_id}) idle connection closed`);
-        this.ws.terminate();
+        count("wisp_idle_close");
+        clearInterval(this.ping_task);
+        this.ping_task = null;
+        this.ws.close(1001, "idle timeout");
+        const grace = setTimeout(() => this.ws.terminate(), IDLE_CLOSE_GRACE_MS);
+        grace.unref();
         return;
       }
       for (const stream of [...this.streams.values()]) {
@@ -326,15 +392,24 @@ export class ServerConnection {
     }
   }
 
-  // Counts a malformed or out-of-place packet. Returns false when the
-  // connection has used up its allowance and is being dropped.
+  // Counts a malformed or out-of-place packet inside the sliding
+  // window. Returns false when the connection has used up its
+  // allowance and is being dropped. Only protocol violations are
+  // counted here; a refusal by the server's own rate or budget
+  // limits is answered with a throttled close and counts for
+  // nothing, however often it happens.
   note_invalid(message) {
-    this.invalid_packets += 1;
-    if (this.invalid_packets <= INVALID_WARN_LIMIT) {
+    const now = performance.now();
+    const times = this.invalid_packet_times;
+    while (times.length > 0 && now - times[0] > INVALID_WINDOW_MS) times.shift();
+    times.push(now);
+    count("invalid_packet");
+    if (times.length <= INVALID_WARN_LIMIT) {
       logging.warn_limited("invalid-packet", `(${this.conn_id}) ${message}`);
     }
-    if (this.invalid_packets >= INVALID_CLOSE_LIMIT) {
+    if (times.length >= INVALID_CLOSE_LIMIT) {
       logging.warn_limited("invalid-packet", `(${this.conn_id}) too many invalid packets, closing`);
+      count("wisp_invalid_close");
       this.ws.terminate();
       return false;
     }
@@ -345,18 +420,22 @@ export class ServerConnection {
     const normalized = normalize_hostname(hostname);
     const limit_reason = filter.check_stream_limits(this, normalized);
     if (limit_reason) {
+      count("stream_refused_limit");
       this.send_close_packet(stream_id, limit_reason);
       return;
     }
     if (this.stream_budget && !this.stream_budget.tryAcquire(normalized)) {
+      count("stream_refused_budget");
       this.send_close_packet(stream_id, close_reasons.ConnThrottled);
       return;
     }
     if (this.stream_budget && !this.stream_budget.tryAcquireConnecting()) {
+      count("stream_refused_connecting_budget");
       this.stream_budget.release(normalized);
       this.send_close_packet(stream_id, close_reasons.ConnThrottled);
       return;
     }
+    count("stream_opened");
     const socket = new NodeTCPSocket(port);
     const stream = new ServerStream(this, stream_id, normalized, socket);
     stream.budget_acquired = Boolean(this.stream_budget);
@@ -371,6 +450,7 @@ export class ServerConnection {
         if (allowed.length === 0) {
           // No destination in the log: it is the visitor's browsing
           // history, and warnings are kept.
+          count("stream_refused_destination");
           logging.warn_limited("stream-refused", `(${this.conn_id}) refusing to create a stream (destination blocked)`);
           await stream.close(close_reasons.HostBlocked);
           return;
@@ -416,7 +496,7 @@ export class ServerConnection {
     }
     this.streams.delete(stream.stream_id);
     if (reason) {
-      logging.info(`(${this.conn_id}) closing stream to ${stream.hostname} for reason ${reason}`);
+      logging.info(`(${this.conn_id}) closing stream for reason ${reason}`);
     }
     stream.close_buffers();
     if (reason && send_packet) await this.send_close_packet(stream.stream_id, reason);
@@ -436,24 +516,26 @@ export class ServerConnection {
         return;
       }
       if (this.stream_budget && !this.stream_budget.takeConnect()) {
-        // Refused CONNECTs count as invalid packets as well as
-        // earning a throttled close: a client that keeps flooding
-        // past the rate limit loses the connection, not just the
-        // streams. The close goes out first: at the invalid limit
-        // note_invalid drops the connection, and a close queued
-        // after that would never be sent.
+        // Over the CONNECT rate: a throttled close, and nothing
+        // else. Behind shared NAT one client key is many people,
+        // and a burst past the rate is a limit working, not a
+        // protocol violation - it must not accumulate toward
+        // dropping the connection (note_invalid).
+        count("connect_rate_refused");
         this.send_close_packet(packet.stream_id, close_reasons.ConnThrottled);
-        this.note_invalid("CONNECT rate limit exceeded");
         return;
       }
       const { stream_type, port, hostname } = packet.payload;
-      // Validate before the hostname is logged or resolved.
-      const refusal = filter.check_stream_request(stream_type, hostname.trim(), port);
+      // Validate before the hostname is resolved. The destination
+      // is never logged: it is the visitor's browsing history.
+      const refusal = filter.check_stream_request(
+        stream_type, hostname.trim(), port, this.destinationPorts,
+      );
       if (refusal) {
+        count("stream_refused_request");
         this.send_close_packet(packet.stream_id, refusal);
         return;
       }
-      logging.info(`(${this.conn_id}) opening new TCP stream to ${normalize_hostname(hostname)}:${port}`);
       this.create_stream(packet.stream_id, stream_type, hostname, port);
     } else if (packet.type === DataPayload.type) {
       // DATA for a stream that is gone is ordinary teardown traffic:

@@ -104,7 +104,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (p === '/' && req.method === 'GET') return handleHome(res);
-  if (p === '/p2') return send(res, 200, page('Page 2', '<h1>Page 2</h1><a id="closeme" href="#" onclick="window.close();return false">close</a><a id="back" href="/">home</a>'));
+  if (p === '/p2') return send(res, 200, page('Page 2', '<h1>Page 2</h1><a href="#" onclick="window.close();return false">close</a><a id="back" href="/">home</a>'));
   if (p === '/p3') return send(res, 200, page('Page 3', '<h1>Page 3</h1>'));
   if (p === '/inner') return send(res, 200, page('Inner', '<h1>Inner</h1>'));
   if (p === '/search') return send(res, 200, page('Search ' + url.searchParams.get('q'), '<h1>Search</h1><p id="q">' + (url.searchParams.get('q') || '') + '</p>'));
@@ -128,7 +128,7 @@ const server = http.createServer((req, res) => {
   }
   if (p === '/js-redirect') return send(res, 200, page('JS redirect', '<p>redirecting</p><script>location.replace(\'/p3\')</script>'));
   if (p === '/meta-refresh') return send(res, 200, page('Meta refresh', '<p>redirecting</p>', '<meta http-equiv="refresh" content="0;url=/p3">'));
-  if (p === '/back-button') return send(res, 200, page('Back button', '<button id="back" onclick="history.back()">back</button><button id="fwd" onclick="history.forward()">fwd</button><button id="go2" onclick="history.go(-2)">go-2</button>'));
+  if (p === '/back-button') return send(res, 200, page('Back button', '<button id="back" onclick="history.back()">back</button><button id="go2" onclick="history.go(-2)">go-2</button>'));
   if (p === '/open-handle') {
     return send(res, 200, page('Open handle', '<button id="b1" onclick="var w=window.open(\'\');w.location.href=\'/p3\'">1</button><button id="b2" onclick="var w=window.open(\'/p2\');w.location=\'/p3\'">2</button><button id="b3" onclick="var w=window.open(\'/p2\');document.title=\'href \'+w.location.href">3</button>'));
   }
