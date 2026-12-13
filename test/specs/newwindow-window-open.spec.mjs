@@ -245,14 +245,14 @@ describe('new-window: window.open', () => {
     });
   });
 
-  it('T-74: the bridge rejects a URL over the 8192-char limit', async () => {
+  it('T-74: the bridge rejects a URL over the 32768-char limit', async () => {
     covers('T-74', ['BRIDGE-VALIDURL']);
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-74', page, async () => {
         const frame = await activeFrame(page);
         const before = (await tabsInfo(page)).length;
         await frame.evaluate((fixtureBase) => {
-          const longUrl = fixtureBase + '/p2?pad=' + 'x'.repeat(9000);
+          const longUrl = fixtureBase + '/p2?pad=' + 'x'.repeat(33000);
           window.top.__yoroxyShell.openTab({ url: longUrl, active: true, opener: window, source: 'script', userActivated: true });
         }, fixtureBase);
         // Asserting an absence (no tab created) has no positive condition

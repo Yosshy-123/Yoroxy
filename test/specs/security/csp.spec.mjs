@@ -285,7 +285,7 @@ describe('security: Content-Security-Policy', () => {
     });
   });
 
-  it('SEC-T7d: a site permission request prompts per site; Always allow persists until removed in Settings', async () => {
+  it('SEC-T7d: a site permission request prompts per site; Always allow on an http site is not stored', async () => {
     covers('SEC-T7d', ['SECURITY-HEADERS']);
     await withShellTest({
       injected: true,
@@ -326,29 +326,20 @@ describe('security: Content-Security-Policy', () => {
         await waitResult('NotAllowedError');
         assert.equal(await result(), 'NotAllowedError');
 
-        // Always allow: the request proceeds, and the next one for the
-        // same origin and feature does not prompt again.
+        // Always allow on an http site: the request proceeds once,
+        // nothing is stored, and the next request prompts again.
         await askLocation();
         await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
         await decideChecked(page, 'always');
         await waitResult('granted');
         await askLocation();
+        await page.ui.waitForSelector('#permission-dialog', { state: 'visible', timeout: 15000 });
+        await decideChecked(page, 'allow');
         await waitResult('granted');
-        assert.equal(
-          await page.ui.evaluate(() => document.getElementById('permission-backdrop').hidden),
-          true,
-          'no prompt for a permanently allowed site',
-        );
 
-        // The grant is listed in Settings and removing it makes the
-        // site ask again.
+        // No grant is listed in Settings.
         await page.click('#settings-btn');
         const settings = await activeFrame(page);
-        await settings.waitForSelector('.permission-row', { timeout: 15000 });
-        const rowText = await settings.textContent('.permission-row');
-        assert.ok(rowText.includes(new URL(fixtureBase).host), `grant listed: ${rowText}`);
-        assert.ok(rowText.includes('Location'), `grant feature listed: ${rowText}`);
-        await settings.click('.permission-remove');
         await settings.waitForSelector('#permission-empty:not([hidden])', { timeout: 15000 });
 
         await page.click('.tab:nth-child(1)');

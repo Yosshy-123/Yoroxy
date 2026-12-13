@@ -136,7 +136,7 @@ describe('security: interface isolation', () => {
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('SEC-T10e', page, async () => {
         const before = await containerState(page);
-        const big = 'a'.repeat(9000);
+        const big = 'a'.repeat(33000);
         const bad = [
           'ui:new', // a string, not an object
           ['ui:new'],

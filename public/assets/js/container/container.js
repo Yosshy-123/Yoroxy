@@ -152,6 +152,12 @@
 
   function focusContent(tab) {
     if (!tab) return;
+    /* A New Tab page takes no keyboard shortcuts itself; focus
+     * belongs in the address bar, as on an ordinary tab switch. */
+    if (tab.internalName === 'newtab' || tab.pendingInternal === 'newtab') {
+      focusAddress();
+      return;
+    }
     try { tab.iframe.focus(); } catch (err) { /* ignore */ }
   }
 
