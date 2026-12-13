@@ -1,7 +1,7 @@
-# Base64 text generated from binary files (visual baselines, bundled
-# test fonts, vendored wasm); it is not hand-written source and must
-# not count as such in language stats.
-*.b64 linguist-generated
+# Binary files must not have their line endings rewritten on checkout.
+*.png binary
+*.woff2 binary
+*.wasm binary
 
 # The vendored files are verified byte-for-byte against
 # vendor/scramjet/checksums.json (npm run verify:vendor), so checkout

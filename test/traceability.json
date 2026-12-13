@@ -463,7 +463,7 @@
     },
     {
       "id": "SERVER-WASM-DELIVERY",
-      "description": "scramjet.wasm and libcurl.wasm delivery (type, magic, checksum, compression, .b64 not served)"
+      "description": "scramjet.wasm and libcurl.wasm delivery (type, magic, checksum, compression, corrupt/missing handling)"
     },
     {
       "id": "SHELL-FRAME-POOL",

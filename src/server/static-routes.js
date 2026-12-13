@@ -18,14 +18,12 @@
  *     start-up. Nothing else under public/ is reachable, whatever its
  *     extension - the asset sources under assets/js/ and assets/css/
  *     included: an allow-list of directories rather than a deny-list
- *     of file types. Dotfiles are skipped and the base64 wasm source
- *     is never served;
+ *     of file types. Dotfiles are skipped;
  *   - /sw.js serves the service worker script (public/scramjet/sw.js) at
  *     the root, because the worker must control the root scope;
  *   - the wasm modules (/scramjet/scramjet.wasm and
- *     /scramjet/libcurl.wasm) are decoded from their base64 sources at
- *     start-up (the repository holds text files only); a corrupt source
- *     fails the start-up instead of a later request.
+ *     /scramjet/libcurl.wasm) are validated at start-up; a corrupt
+ *     module fails the start-up instead of a later request.
  *
  * Bodies large enough to benefit are compressed (gzip and brotli,
  * node:zlib) and served by Accept-Encoding, with a strong ETag per
@@ -310,25 +308,20 @@ function listFiles(dir, base = dir) {
 }
 
 /*
- * A wasm module stored base64-encoded under public/scramjet/, decoded
- * and validated at start-up. Returns null when there is no base64
- * source (a fixture tree); a source that exists but does not decode to
- * a wasm module throws.
+ * A wasm module under public/scramjet/, validated at start-up.
+ * Returns null when there is no module (a fixture tree); a module
+ * that exists but is not a wasm binary throws.
  */
 function loadWasm(publicDir, name) {
-  const source = path.join(publicDir, 'scramjet', `${name}.wasm.b64`);
-  let text;
+  const source = path.join(publicDir, 'scramjet', `${name}.wasm`);
+  let body;
   try {
-    text = fs.readFileSync(source, 'utf8');
+    body = fs.readFileSync(source);
   } catch {
     return null;
   }
-  if (!/^[A-Za-z0-9+/=\s]+$/.test(text)) {
-    throw new Error(`scramjet/${name}.wasm.b64 is not valid base64`);
-  }
-  const body = Buffer.from(text, 'base64');
   if (body.length < 4 || body[0] !== 0x00 || body[1] !== 0x61 || body[2] !== 0x73 || body[3] !== 0x6d) {
-    throw new Error(`scramjet/${name}.wasm.b64 does not decode to a WebAssembly module`);
+    throw new Error(`scramjet/${name}.wasm is not a WebAssembly module`);
   }
   return body;
 }
@@ -424,7 +417,7 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0 }) {
   let swBody = null;
   for (const [dir, urlPrefix] of SERVED_DIRS) {
     for (const rel of listFiles(path.join(publicDir, dir))) {
-      if (rel.endsWith('.b64')) continue; // sources, not served files
+      if (dir === 'scramjet' && (rel === 'scramjet.wasm' || rel === 'libcurl.wasm')) continue; // registered above, validated
       const body = fs.readFileSync(path.join(publicDir, dir, rel));
       if (dir === 'scramjet' && rel === 'sw.js') swBody = body;
       const ext = path.extname(rel).toLowerCase();

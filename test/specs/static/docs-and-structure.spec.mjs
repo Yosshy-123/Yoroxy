@@ -179,11 +179,10 @@ describe('structure', () => {
       fs.copyFileSync(path.join(root, 'src/server/static-dirs.js'), path.join(dir, 'src/server/static-dirs.js'));
       fs.cpSync(path.join(root, 'public/assets/js'), path.join(dir, 'public/assets/js'), { recursive: true });
       fs.cpSync(path.join(root, 'public/assets/css'), path.join(dir, 'public/assets/css'), { recursive: true });
-      // The vendored scripts the pages reference (the build checks
-      // they exist); the base64 wasm sources are not build inputs.
+      // The vendored files the pages reference (the build checks
+      // they exist).
       fs.cpSync(path.join(root, 'public/scramjet'), path.join(dir, 'public/scramjet'), {
         recursive: true,
-        filter: (src) => !src.endsWith('.b64'),
       });
       for (const page of PAGES) {
         const dest = path.join(dir, 'public', page.html);

@@ -77,7 +77,7 @@ The shell has two layers, plus a hidden host document:
 - **UI** (`public/shell-ui.html`): tab bar, address bar, dialogs. It runs in a `sandbox="allow-scripts"` iframe with an opaque origin and talks to the container only through validated `postMessage`.
 - **controller-host** (`public/internal/controller-host.html`): a hidden document holding the Scramjet controller and the libcurl transport. The controller lives in a real document so it can talk to the service worker even when the shell runs inside `about:blank`.
 - **Patch plugin** (`public/assets/js/container/scramjet-patch.js`): enters proxied pages and routes `window.open`, link and form targets, history operations, and the like into the shell's tabs. It also intercepts powerful-feature requests and asks the shell before the page's API runs.
-- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and, for external scripts, SRI. Static files are loaded into memory at startup; the wasm modules are decoded from their base64 sources at startup. Compressible bodies of at least 1 KB are also served gzip- or brotli-compressed per `Accept-Encoding`: each variant is built on the first request that selects it, cached for the life of the server, and dropped in favour of the plain body when it is not smaller. The large vendored bodies a first navigation needs have their brotli variant built shortly after the server starts listening.
+- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and, for external scripts, SRI. Static files are loaded into memory at startup; the wasm modules are validated at startup. Compressible bodies of at least 1 KB are also served gzip- or brotli-compressed per `Accept-Encoding`: each variant is built on the first request that selects it, cached for the life of the server, and dropped in favour of the plain body when it is not smaller. The large vendored bodies a first navigation needs have their brotli variant built shortly after the server starts listening.
 
 Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>`. They work only inside the shell that created them: they cannot be shared, bookmarked, or reopened after the shell closes (reloading a tab inside the shell works). The encoded part is the real URL's UTF-8 bytes XORed with a keystream and written as unpadded base64url behind a `~` marker (`public/assets/js/common/url-codec.js`), so no readable part of the real URL — host, path, or query — appears in the proxied URL, and a plain base64 decode of it yields no readable text either. The keystream is seeded from the URL's byte length, so URLs of the same byte length share one. The fragment stays percent-encoded and readable (a leading `~` is escaped), because the browser needs it for anchor scrolling and `location.hash`; fragments are not sent to the server. This is obfuscation against keyword scanning of request URLs, not encryption: the codec ships in the client, so anyone who reads it can decode, a filter that knows a URL it is looking for can encode that URL itself and match the result, and the encoded length reveals approximately the real URL's byte length. Cookies and storage are virtualized per site by Scramjet.
 
@@ -116,10 +116,10 @@ test/              Unit / E2E / visual / a11y tests
   run-coverage.mjs Server/unit coverage run (report only)
   specs/           Spec files (server/, security/, static/, unit/ subdirectories)
   support/         Test harness, browser/shell helpers, traceability, visual checks
-  visual/          Visual spec and baselines/ (base64 screenshots)
+  visual/          Visual spec and baselines/ (PNG screenshots)
   a11y/            Accessibility scan spec
   fixtures/        Target site the proxy tests navigate to
-  fonts/           Bundled test fonts (base64 woff2) pinned for screenshots
+  fonts/           Bundled test fonts (woff2) pinned for screenshots
   traceability.json  Requirement IDs the specs declare coverage of
 vendor/scramjet/   Provenance and checksums of the vendored files
 .github/workflows/ CI workflow (ci.yml)
@@ -165,13 +165,9 @@ npx playwright install firefox
 YOROXY_TEST_BROWSER=firefox node test/run-all.mjs launcher newwindow-standalone-fallback newwindow-handle-modes tab-history-e2e discord-cta settings-appearance settings-search-engines settings-storage-fallback i18n-english-ui urlbar-resolution security/csp security/permissions
 ```
 
-The visual spec is not part of the Firefox subset. Visual tests compare screenshots against committed baselines (`test/visual/baselines/*.png.b64`, base64 text like the bundled fonts) with the fonts pinned to the bundled subsets under `test/fonts/`, so they do not depend on the host's installed fonts. A baseline decodes to an ordinary PNG for viewing:
+The visual spec is not part of the Firefox subset. Visual tests compare screenshots against committed baselines (`test/visual/baselines/*.png`) with the fonts pinned to the bundled subsets under `test/fonts/`, so they do not depend on the host's installed fonts.
 
-```sh
-base64 -d test/visual/baselines/newtab-horizontal-light.png.b64 > /tmp/newtab-horizontal-light.png
-```
-
-Recapture a baseline only for an intentional layout change: `YOROXY_UPDATE_BASELINES=1 node test/run-all.mjs layout.visual`, then decode and review the new images before committing. A baseline no spec names any more fails the visual run; delete it with the screenshot that used it.
+Recapture a baseline only for an intentional layout change: `YOROXY_UPDATE_BASELINES=1 node test/run-all.mjs layout.visual`, then review the new images before committing. A baseline no spec names any more fails the visual run; delete it with the screenshot that used it.
 
 New specs declare the requirement IDs they cover, and `test/traceability.json` records the requirement set; a full run reports any requirement with no passing test.
 
