@@ -199,7 +199,6 @@
       var memory = memoryHolder();
       return {
         persistent: canWrite,
-        readable: canRead,
         memoryVersion: memory.version,
         memoryWrites: memory.writes
       };

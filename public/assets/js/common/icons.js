@@ -32,8 +32,6 @@
     lock: stroke('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
     unlock: stroke('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/>'),
     star: stroke('<path d="M12 4l2.5 5.3 5.8.7-4.3 4 1.2 5.7L12 16.9 6.8 19.7 8 14 3.7 10l5.8-.7z"/>'),
-    share: stroke('<path d="M12 15V4"/><path d="M8 7l4-4 4 4"/><path d="M5 12v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7"/>'),
-    history: stroke('<path d="M4 12a8 8 0 1 1 2.3 5.6"/><path d="M4 18v-5h5"/><path d="M12 8v4l3 2"/>'),
     tabs: stroke('<rect x="4" y="5" width="16" height="14" rx="3"/><path d="M4 10h16"/>'),
     menu: stroke('<circle cx="12" cy="5" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="19" r="1" fill="currentColor"/>'),
     spinner: stroke('<path d="M12 3a9 9 0 1 0 9 9"/>'),
