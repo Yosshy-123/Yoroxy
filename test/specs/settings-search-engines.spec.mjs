@@ -277,7 +277,7 @@ describe('settings: search engines', () => {
     });
   });
 
-  it('Reset to defaults clears custom engines and restores horizontal layout', async () => {
+  it('RESET-DEFAULTS: reset to defaults clears custom engines and restores horizontal layout', async () => {
     covers('RESET-DEFAULTS', ['FR-SET-30']);
     await withShellTest({ settingsOverrides: {
       tabLayout: 'vertical',

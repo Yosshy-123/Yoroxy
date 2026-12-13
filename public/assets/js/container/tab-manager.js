@@ -592,7 +592,7 @@
       try { tab.iframe.focus(); } catch (err) { /* ignore */ }
     }
 
-    /* focusOpts.focus === false: the caller moves focus itself (closeOthers). */
+    /* focusOpts.focus === false: the caller moves focus itself. */
     function close(id, focusOpts) {
       var tab = find(id);
       if (!tab) return;
@@ -662,24 +662,6 @@
         faviconSource: src.faviconSource,
         title: src.title
       });
-    }
-
-    function closeOthers(id) {
-      /* Without this check an unknown id would close every tab. */
-      if (!find(id)) return;
-      var wasActiveId = activeId;
-      tabs.slice().forEach(function (t) { if (t.id !== id) close(t.id, { focus: false }); });
-      var tab = find(id);
-      if (tab) {
-        activate(id);
-        if (wasActiveId !== id) focusTab(tab);
-      }
-    }
-
-    function closeAfter(id) {
-      var i = indexOf(id);
-      if (i === -1) return;
-      tabs.slice(i + 1).forEach(function (t) { close(t.id); });
     }
 
     function reload(tab) {
@@ -782,8 +764,6 @@
       close: close,
       move: move,
       duplicate: duplicate,
-      closeOthers: closeOthers,
-      closeAfter: closeAfter,
       reload: reload,
       stop: stop,
       back: function (tab) { traverse(tab, -1); },
