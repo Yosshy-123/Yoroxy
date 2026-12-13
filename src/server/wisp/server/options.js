@@ -16,9 +16,13 @@ export const options = {
   stream_limit_per_client: 512,
   stream_limit_per_host_per_client: 64,
   stream_limit_global: 4096,
-  // streams still connecting (DNS plus TCP attempts), per client and
-  // overall: each holds sockets and resolver work, so the connecting
-  // phase is bounded separately from established streams
+  // the connecting budget, per client and overall. One unit covers a
+  // stream's connecting phase (DNS plus its first TCP attempt);
+  // every further simultaneous attempt to another address of the
+  // same stream spends another unit while it runs. Counting
+  // attempts, not only streams, is what bounds the sockets: a name
+  // with many addresses cannot fan one stream out into that many
+  // sockets beyond this budget, however the attempts stagger.
   connecting_limit_per_client: 128,
   connecting_limit_global: 512,
 
@@ -35,6 +39,11 @@ export const options = {
   connection_byte_budget: 16 * 1024 * 1024,
   client_byte_budget: 64 * 1024 * 1024,
   global_byte_budget: 256 * 1024 * 1024,
+  // a byte-budget pause clears at this fraction of the budget it
+  // crossed, at every level (connection, client, overall): resuming
+  // the moment one byte drains and pausing again on the next chunk
+  // is a busy loop of pause/resume per chunk
+  budget_resume_fraction: 0.75,
   // bytes of inbound frames waiting to be routed on one connection.
   // Routing is fast, so a queue this deep means the client is
   // flooding frames faster than they can be consumed

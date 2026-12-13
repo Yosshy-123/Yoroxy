@@ -13,7 +13,7 @@
  * alone (see tab-history.js), never from the loading state.
  *
  * Displayed URLs are capped at MAX_BRIDGE_URL characters, and the hrefs kept
- * for change detection are capped the same way: a longer href is kept as a
+ * for change detection are keyed the same way: a longer href is kept as a
  * cheap key (its length and a hash of sampled slices, see hrefKey), so a
  * page with an enormous URL cannot pin it on the tab several times over,
  * and polling it never hashes or compares the whole string.
@@ -71,19 +71,28 @@
   }
 
   /*
-   * The URL a frame location is shown and recorded as, capped. Internal
-   * pages keep their search and fragment for every page name, so the
-   * address shown, the history entry and a duplicate all agree.
+   * The URL a frame location is recorded as, in full: the identity
+   * every same-URL judgement is made on. Internal pages keep their
+   * search and fragment for every page name, so the address shown,
+   * the history entry and a duplicate all agree.
    */
-  function displayUrl(href) {
+  function identityUrl(href) {
     var loc = Y.url.fromLocation(href);
     if (loc.kind === 'internal') {
       try {
         var parsed = new URL(href);
-        return truncate('yoroxy://' + loc.name + parsed.search + parsed.hash, C.MAX_BRIDGE_URL);
+        return 'yoroxy://' + loc.name + parsed.search + parsed.hash;
       } catch (err) { /* keep the mapped URL */ }
     }
-    return truncate(loc.url, C.MAX_BRIDGE_URL);
+    return loc.url;
+  }
+
+  /* The same URL as shown, capped at MAX_BRIDGE_URL. Display only:
+   * identity judgements use identityUrl and the history's stored
+   * form, never this capped form, which two different URLs can
+   * share and one long URL never equals. */
+  function displayUrl(href) {
+    return truncate(identityUrl(href), C.MAX_BRIDGE_URL);
   }
 
   /* Recomputes the displayed fields from the iframe. Returns true if
@@ -272,15 +281,14 @@
       win = tab.iframe.contentWindow;
       href = win.location.href;
     } catch (err) { return; }
-    var loc = Y.url.fromLocation(href);
-    var url = loc.kind === 'internal' ? displayUrl(href) : loc.url;
-    var shown = truncate(url, C.MAX_BRIDGE_URL);
+    var url = identityUrl(href);
+    var urlKey = Y.tabHistory.storedKey(url);
     /* A fragment step the shell recorded itself is also reported by the
      * navigation event or seen by the poll; recording it again would add a
      * duplicate entry. A pushState report ('note') is a distinct entry even
      * for the same URL, so it is never suppressed this way. */
     if ((source === 'event' || source === 'poll') && tab.fragmentRecorded &&
-        shown === tab.fragmentRecorded.url &&
+        urlKey === tab.fragmentRecorded.url &&
         performance.now() - tab.fragmentRecorded.at < FRAGMENT_RECORDED_MS) {
       tab.fragmentRecorded = null;
       return;
@@ -292,11 +300,11 @@
      * outcome. The step's timer is made stale with its generation. A report
      * of the step's own URL settles it below. */
     if (source !== 'load' && tab.history.pendingIndex() !== -1 &&
-        shown !== tab.history.pendingUrl()) {
+        !tab.history.matchesPending(url)) {
       /* A poll still seeing the committed entry's URL is the step not
        * having landed yet, not a navigation: the step's own fallback
        * decides when the native move did not take. */
-      if (source === 'poll' && shown === tab.history.currentUrl()) return;
+      if (source === 'poll' && tab.history.matchesCurrent(url)) return;
       tab.history.cancelTraversal();
       tab.traversalToken = (tab.traversalToken || 0) + 1;
     }
@@ -306,7 +314,7 @@
      * report that makes a same-URL entry. Recording the poll as well would
      * duplicate the entry. */
     if (source === 'poll' && tab.history.pendingIndex() === -1 &&
-        shown === tab.history.currentUrl()) return;
+        tab.history.matchesCurrent(url)) return;
     var sameDocument = source === 'event' || source === 'poll' || source === 'note';
     tab.history.observe(url, {
       type: source === 'load' && type === undefined ? loadType(win) : type,
@@ -370,6 +378,7 @@
   Y.tabSyncPoller = {
     refresh: refresh,
     displayUrl: displayUrl,
+    identityUrl: identityUrl,
     hrefKey: hrefKey,
     recordNavigation: recordNavigation,
     noteHistory: noteHistory,

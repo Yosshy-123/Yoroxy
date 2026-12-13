@@ -21,12 +21,19 @@ import { covers } from '../support/traceability.mjs';
 import { tabsInfo, withShellTest } from '../support/shell.mjs';
 import AxeBuilder from '@axe-core/playwright';
 
-// Per-scan cap on moderate-impact axe violations (counted by rule, as
-// axe reports them). Critical/serious stay at zero. The cap is the
-// measured count: the shell scans report one moderate rule (region)
-// and the New Tab page one (page-has-heading-one), so any further
-// moderate rule fails the scan instead of accumulating unnoticed.
-const MAX_MODERATE_VIOLATIONS = 1;
+// The moderate-impact axe rules each scan may report, by scan label.
+// Critical/serious stay at zero. These are the measured rules: the
+// shell scans report region and the New Tab page page-has-heading-one;
+// the Settings and Error pages report none. A moderate rule outside
+// its scan's set fails the scan instead of accumulating unnoticed, and
+// a rule that stops being reported can be dropped from its set.
+const ALLOWED_MODERATE_RULES = {
+  'shell chrome (horizontal)': ['region'],
+  'shell chrome (vertical)': ['region'],
+  'newtab page': ['page-has-heading-one'],
+  'settings page': [],
+  'error page': [],
+};
 
 function seriousViolations(results) {
   return results.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious');
@@ -43,15 +50,18 @@ function describeViolations(violations) {
 function assertAxeResults(results, label) {
   const bad = seriousViolations(results);
   assert.equal(bad.length, 0, `${label} has serious a11y violations:\n${describeViolations(bad)}`);
-  const moderate = moderateViolations(results);
-  assert.ok(
-    moderate.length <= MAX_MODERATE_VIOLATIONS,
-    `${label} has ${moderate.length} moderate a11y violations (cap ${MAX_MODERATE_VIOLATIONS}):\n${describeViolations(moderate)}`
+  const allowed = ALLOWED_MODERATE_RULES[label];
+  assert.ok(allowed, `no allowed moderate rules recorded for scan "${label}"`);
+  const unexpected = moderateViolations(results).filter((v) => !allowed.includes(v.id));
+  assert.equal(
+    unexpected.length,
+    0,
+    `${label} has moderate a11y violations outside the allowed rules [${allowed.join(', ')}]:\n${describeViolations(unexpected)}`
   );
 }
 
 describe('accessibility scan', () => {
-  it('A-01: shell chrome has no critical/serious axe violations and a capped number of moderate ones, horizontal and vertical', async () => {
+  it('A-01: shell chrome has no critical/serious axe violations and only the allowed moderate ones, horizontal and vertical', async () => {
     covers('A-01', ['A11Y-SCAN']);
     for (const layout of ['horizontal', 'vertical']) {
       await withShellTest({ contextOptions: { viewport: { width: 1200, height: 800 } }, settingsOverrides: { tabLayout: layout } }, async (page) => {
@@ -64,7 +74,7 @@ describe('accessibility scan', () => {
     }
   });
 
-  it('A-01b: each internal page (New Tab, Settings, Error) has no critical/serious axe violations and a capped number of moderate ones', async () => {
+  it('A-01b: each internal page (New Tab, Settings, Error) has no critical/serious axe violations and only the allowed moderate ones', async () => {
     covers('A-01b', ['A11Y-SCAN']);
     const { appBase } = await ensureServers();
     const browser = await launchBrowser();

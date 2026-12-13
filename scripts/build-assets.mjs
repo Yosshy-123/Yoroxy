@@ -97,6 +97,7 @@ export const PAGES = [
     js: [
       'assets/js/common/config.js',
       'assets/js/common/text.js',
+      'assets/js/common/origin-display.js',
       'assets/js/common/settings/schema.js',
       'assets/js/common/settings/persistence.js',
       'assets/js/common/settings/engines.js',
@@ -133,6 +134,7 @@ export const PAGES = [
     js: [
       'assets/js/common/config.js',
       'assets/js/common/icons.js',
+      'assets/js/common/origin-display.js',
       'assets/js/protocol/validators.js',
       'assets/js/protocol/ui-messages.js',
       'assets/js/protocol/ui-channel.js',
@@ -172,6 +174,7 @@ export const PAGES = [
       'assets/js/common/config.js',
       'assets/js/common/icons.js',
       'assets/js/common/shell-client.js',
+      'assets/js/common/origin-display.js',
       'assets/js/common/settings/schema.js',
       'assets/js/common/settings/persistence.js',
       'assets/js/common/settings/engines.js',
@@ -201,6 +204,7 @@ export const PAGES = [
       'assets/js/common/config.js',
       'assets/js/common/icons.js',
       'assets/js/common/shell-client.js',
+      'assets/js/common/origin-display.js',
       'assets/js/common/settings/schema.js',
       'assets/js/common/settings/persistence.js',
       'assets/js/common/settings/engines.js',
@@ -367,6 +371,45 @@ export function hashOf(body) {
  * HTML), its raw text and its offsets in the original page, and
  * raw-text elements carry their content.
  */
+/*
+ * Character references in an attribute value, decoded as the HTML
+ * parser decodes them before any URL or keyword check reads the
+ * value: numeric references (decimal and hex, semicolon or not) and
+ * the named references that spell ASCII punctuation, whitespace and
+ * controls - the ones a load vector can be spelled with
+ * (https&#58;//..., &Tab;https://..., a meta refresh named
+ * ref&#114;esh). A named reference without its semicolon is not
+ * decoded in an attribute when an alphanumeric or '=' follows, as
+ * in HTML; an unknown name is left as written.
+ */
+const NAMED_ENTITIES = {
+  amp: '&', AMP: '&', lt: '<', LT: '<', gt: '>', GT: '>',
+  quot: '"', QUOT: '"', apos: "'", colon: ':', sol: '/', bsol: '\\',
+  Tab: '\t', NewLine: '\n', excl: '!', num: '#', dollar: '$',
+  percnt: '%', lpar: '(', rpar: ')', ast: '*', plus: '+',
+  comma: ',', hyphen: '-', period: '.', semi: ';', equals: '=',
+  quest: '?', commat: '@', lsqb: '[', rsqb: ']', Hat: '^',
+  lowbar: '_', grave: '`', lcub: '{', verbar: '|', rcub: '}',
+  tilde: '~', nbsp: '\u00a0',
+};
+function decodeEntities(value) {
+  return value.replace(
+    /&(?:#([0-9]+);?|#[xX]([0-9a-fA-F]+);?|([A-Za-z][A-Za-z0-9]+);|([A-Za-z][A-Za-z0-9]+)(?![A-Za-z0-9=]))/g,
+    (match, decimal, hex, named, bareNamed) => {
+      if (decimal !== undefined || hex !== undefined) {
+        const code = decimal !== undefined
+          ? parseInt(decimal, 10) : parseInt(hex, 16);
+        if (!code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+          return '\ufffd';
+        }
+        return String.fromCodePoint(code);
+      }
+      const name = named ?? bareNamed;
+      return Object.hasOwn(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name] : match;
+    },
+  );
+}
+
 function parseLiveTags(html) {
   const tags = [];
   const RAW_TEXT = new Set(['script', 'style', 'textarea', 'title']);
@@ -412,7 +455,9 @@ function parseLiveTags(html) {
           j = k;
         }
       }
-      if (attrName && !attrs.has(attrName)) attrs.set(attrName, value);
+      if (attrName && !attrs.has(attrName)) {
+        attrs.set(attrName, value === null ? null : decodeEntities(value));
+      }
       if (j === nameStart) j += 1; // a stray character: never stall
     }
     return { name, attrs, selfClosing, index: start, end: j, raw: html.slice(start, j) };
@@ -652,18 +697,29 @@ function assertAllSourcesUsed() {
  *
  * The page's other load vectors are refused outright, not left to
  * the CSP: a <base href> (it would retarget every relative URL), a
- * meta refresh, a form action, an external subresource (img, iframe,
- * embed, object, media and their sources; data: and same-origin
- * references are the page's own), and a reference out of a <style>
- * element, judged by the same rule as a stylesheet's. The CSP is
- * the second line for anything a future element adds; these are
- * the vectors that exist, checked where the page is authored.
+ * meta refresh, a form action or a submitter's formaction, an
+ * external subresource (img, iframe, embed, object, media and
+ * their sources, a video poster, an SVG image or use reference;
+ * data: and same-origin references are the page's own), and a
+ * reference out of a <style> element, judged by the same rule as a
+ * stylesheet's. The CSP is the second line for anything a future
+ * element adds; these are the vectors that exist, checked where
+ * the page is authored.
  */
-function assertKnownTags(html, page, expected) {
+export function assertKnownTags(html, page, expected) {
   const tags = parseLiveTags(html);
-  const isExternal = (value) =>
-    typeof value === 'string' && /^\s*(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(value) &&
-    !/^\s*(?:data|blob):/i.test(value);
+  /* Judged as the URL parser reads the value: tabs and newlines are
+   * stripped anywhere in it, leading C0 controls and spaces too,
+   * and a backslash stands where a slash would in a special-scheme
+   * or protocol-relative reference. Attribute values arrive here
+   * with character references already decoded (parseLiveTags). */
+  const isExternal = (value) => {
+    if (typeof value !== 'string') return false;
+    let read = value.replace(/[\t\n\r]/g, '').replace(/\\/g, '/');
+    while (read && read.charCodeAt(0) <= 0x20) read = read.slice(1);
+    return /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(read) &&
+      !/^(?:data|blob):/i.test(read);
+  };
   for (const tag of tags) {
     if (tag.name === 'base' && tag.attrs.has('href')) {
       throw new Error(`${page.html}: <base href> is not allowed in a shell page`);
@@ -677,15 +733,24 @@ function assertKnownTags(html, page, expected) {
     if (tag.name === 'form' && tag.attrs.has('action')) {
       throw new Error(`${page.html}: <form action> is not allowed in a shell page`);
     }
+    if (tag.attrs.has('formaction')) {
+      throw new Error(`${page.html}: formaction is not allowed in a shell page`);
+    }
     if (tag.name === 'style' && cssReference(tag.content ?? '')) {
       throw new Error(`${page.html}: <style> references a file outside the page`);
     }
     const subresource =
-      (['img', 'iframe', 'embed', 'video', 'audio', 'source', 'track', 'input'].includes(tag.name) &&
+      (['img', 'image', 'iframe', 'embed', 'video', 'audio', 'source', 'track', 'input'].includes(tag.name) &&
         tag.attrs.get('src')) ||
       (tag.name === 'object' && tag.attrs.get('data')) ||
-      (tag.name === 'img' && tag.attrs.get('srcset'));
-    if (subresource && (isExternal(subresource) || /(?:^|,)\s*(?:https?:)?\/\//i.test(subresource))) {
+      (tag.name === 'video' && tag.attrs.get('poster')) ||
+      ((tag.name === 'image' || tag.name === 'use') &&
+        (tag.attrs.get('href') ?? tag.attrs.get('xlink:href')));
+    if (subresource && isExternal(subresource)) {
+      throw new Error(`${page.html}: external subresource in <${tag.name}> is not allowed`);
+    }
+    const srcset = tag.name === 'img' ? tag.attrs.get('srcset') : null;
+    if (srcset && srcset.split(',').some((candidate) => isExternal(candidate.trim()))) {
       throw new Error(`${page.html}: external subresource in <${tag.name}> is not allowed`);
     }
   }

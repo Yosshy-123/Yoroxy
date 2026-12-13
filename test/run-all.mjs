@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /*
  * Orchestrates the whole suite:
  *   1. Runs every *.spec.mjs under specs/, visual/, a11y/ via node:test's
@@ -9,8 +8,13 @@
  *   2. Prints human-readable ('spec') output, and writes a JUnit XML
  *      report to reports/junit.xml for CI.
  *   3. Runs the traceability cross-check and prints/writes its report.
- *   4. Exits non-zero if any test failed OR any requirement in
- *      traceability.json ended up with zero coverage.
+ *   4. Exits non-zero if any test failed, was skipped, or was marked
+ *      todo (a skipped suite counts too: its tests never run), OR any
+ *      requirement in traceability.json ended up with zero coverage.
+ *      Report files name spec files by their path relative to the
+ *      repository root. The failures/ and visual-diffs/ artifact
+ *      directories are emptied at the start, so what is in them after
+ *      a run belongs to that run.
  *
  * Parallelism: YOROXY_TEST_JOBS caps how many spec files run at once
  * (default: min(2, available parallelism) — each worker drives a
@@ -107,40 +111,55 @@ for (const f of files) console.log(`  - ${path.relative(here, f)}${isSerial(f) &
 console.log('');
 
 fs.mkdirSync(path.join(here, 'reports'), { recursive: true });
+for (const dir of ['failures', 'visual-diffs']) {
+  fs.rmSync(path.join(here, 'reports', dir), { recursive: true, force: true });
+}
 resetCoverageLog();
+
+/** Spec file path as reports name it: relative to the repository root. */
+const repoRoot = path.dirname(here);
+const relativeFile = (file) =>
+  file ? path.relative(repoRoot, file).split(path.sep).join('/') : file;
 
 /*
  * No shared servers are started here: each worker process starts its own
  * app + fixture pair via ensureServers() (free ports, stopped when the
- * file finishes). The environment markers for a shared pair must not leak
- * in from the caller's environment, or workers would reuse a pair that
- * this process never started.
+ * file finishes).
  */
-delete process.env.YOROXY_SERVERS_ALREADY_RUNNING;
-delete process.env.YOROXY_APP_BASE;
-delete process.env.YOROXY_FIXTURE_BASE;
 
 // Our own tally, independent of whichever reporter consumes the stream,
 // so we always know the pass/fail exit status even if a reporter's own
 // API shape changes between Node versions, and so we can emit a plain
 // JUnit XML file for CI without depending on node:test's own JUnit
 // reporter transform (which would require consuming the stream twice).
-const summary = { pass: 0, fail: 0, failures: [], cases: [] };
+const summary = { pass: 0, fail: 0, skipped: 0, todo: 0, failures: [], cases: [] };
 
 async function runBatch(batchFiles, concurrency) {
   if (batchFiles.length === 0) return;
   const stream = run({ files: batchFiles, concurrency, timeout: 120_000 });
   stream.on('test:pass', (evt) => {
+    // A skipped or todo test (or suite, whose tests then never run)
+    // arrives as a pass carrying evt.skip / evt.todo; it is a failure
+    // here, so coverage cannot silently shrink.
+    if (evt.skip || evt.todo) {
+      const kind = evt.skip ? 'skipped' : 'todo';
+      summary[kind]++;
+      summary.fail++;
+      const error = `${kind} ${evt.details?.type === 'suite' ? 'suite' : 'test'}: skipped and todo tests fail the run`;
+      summary.failures.push({ name: evt.name, file: relativeFile(evt.file), error });
+      summary.cases.push({ name: evt.name, file: relativeFile(evt.file), ok: false, error, durationMs: evt.details?.duration_ms ?? 0 });
+      return;
+    }
     if (evt.details?.type !== 'test') return; // ignore describe()/suite-level pass events
     summary.pass++;
-    summary.cases.push({ name: evt.name, file: evt.file, ok: true, durationMs: evt.details?.duration_ms ?? 0 });
+    summary.cases.push({ name: evt.name, file: relativeFile(evt.file), ok: true, durationMs: evt.details?.duration_ms ?? 0 });
   });
   stream.on('test:fail', (evt) => {
     if (evt.details?.type !== 'test') return; // ignore describe()/suite-level fail events
     summary.fail++;
     const error = evt.details?.error?.message || String(evt.details?.error || 'unknown error');
-    summary.failures.push({ name: evt.name, file: evt.file, error });
-    summary.cases.push({ name: evt.name, file: evt.file, ok: false, error, durationMs: evt.details?.duration_ms ?? 0 });
+    summary.failures.push({ name: evt.name, file: relativeFile(evt.file), error });
+    summary.cases.push({ name: evt.name, file: relativeFile(evt.file), ok: false, error, durationMs: evt.details?.duration_ms ?? 0 });
   });
   for await (const chunk of stream.compose(new SpecReporter())) {
     process.stdout.write(chunk);
@@ -155,7 +174,7 @@ fs.writeFileSync(path.join(here, 'reports', 'junit.xml'), toJUnitXml(summary));
 const testsFailed = summary.fail > 0;
 
 console.log('');
-console.log(`${summary.pass} passed, ${summary.fail} failed.`);
+console.log(`${summary.pass} passed, ${summary.fail} failed (${summary.skipped} skipped, ${summary.todo} todo).`);
 if (summary.fail > 0) {
   console.log('Failed tests:');
   for (const f of summary.failures) console.log(`  - [${f.file}] ${f.name}: ${f.error}`);

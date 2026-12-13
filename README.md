@@ -56,6 +56,8 @@ A public deployment needs:
 - **HTTPS termination in front** (a reverse proxy), because the service worker requires a secure context and plain-HTTP delivery would let a network attacker replace the shell. The proxy must forward the `/wisp/` WebSocket upgrade and preserve `Host` and `Origin`.
 - **`TRUSTED_PROXY` set to the number of reverse proxies in front**, when there are any. Every one of them must append its own entry to `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto`. If the forwarded chain is shorter than the hop count, none of it is believed. Setting `TRUSTED_PROXY` without proxies in front lets clients spoof their source address; leaving it unset behind a proxy makes every visitor share one rate-limit bucket. `Forwarded` and `X-Forwarded-Port` are never read.
 
+Resource sizing: the caps in [SECURITY.md](SECURITY.md) add up to roughly 6,100 sockets — up to 1,024 HTTP connections, 512 Wisp connections, 4,096 upstream streams, and a 512-unit connecting budget that counts every simultaneous connection attempt beyond a stream's first — plus the listener, resolver, and file descriptors. Give the process a file-descriptor limit of at least 8,192 (`ulimit -n` / `LimitNOFILE`); under a lower limit the caps are unreachable and connections fail with `EMFILE` first. Counted queued bytes pause producers at 256 MiB overall, but that is a pause threshold, not a hard memory cap: chunks already in hand, copies in flight, socket buffers, and the preloaded static bodies sit on top of it, so provision at least 1 GiB of RAM for an instance expected to reach the caps.
+
 The process shuts down gracefully on SIGINT/SIGTERM (forced after 5 seconds; a second signal exits immediately) and exits on unexpected errors, so run it under a supervisor that restarts it. With `PORT=0` the chosen port is printed in the startup log.
 
 ## Configuration
@@ -77,7 +79,7 @@ The shell has two layers, plus a hidden host document:
 - **UI** (`public/shell-ui.html`): tab bar, address bar, dialogs. It runs in a `sandbox="allow-scripts"` iframe with an opaque origin and talks to the container only through validated `postMessage`.
 - **controller-host** (`public/internal/controller-host.html`): a hidden document holding the Scramjet controller and the libcurl transport. The controller lives in a real document so it can talk to the service worker even when the shell runs inside `about:blank`.
 - **Patch plugin** (`public/assets/js/container/scramjet-patch.js`): enters proxied pages and routes `window.open`, link and form targets, history operations, and the like into the shell's tabs. It also intercepts powerful-feature requests and asks the shell before the page's API runs.
-- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and, for external scripts, SRI. Static files are loaded into memory at startup; the wasm modules are decoded from their base64 sources at startup. Compressible bodies of at least 1 KB are also served gzip- or brotli-compressed per `Accept-Encoding`: each variant is built on the first request that selects it, cached for the life of the server, and dropped in favour of the plain body when it is not smaller. The large vendored bodies a first navigation needs have their brotli variant built shortly after the server starts listening.
+- **Server** (`src/server/`): serves the shell pages and static files and relays the `/wisp/` WebSocket. Pages carry CSP and, for external scripts, SRI. Static files are loaded into memory at startup; the wasm modules are validated at startup. Compressible bodies of at least 1 KB are also served gzip- or brotli-compressed per `Accept-Encoding`: each variant is built on the first request that selects it, cached for the life of the server, and dropped in favour of the plain body when it is not smaller. The large vendored bodies a first navigation needs have both compressed variants built shortly after the server starts listening (brotli is offered only in secure contexts, so a plain-HTTP first navigation selects gzip).
 
 Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>`. They work only inside the shell that created them: they cannot be shared, bookmarked, or reopened after the shell closes (reloading a tab inside the shell works). The encoded part is the real URL's UTF-8 bytes XORed with a keystream and written as unpadded base64url behind a `~` marker (`public/assets/js/common/url-codec.js`), so no readable part of the real URL — host, path, or query — appears in the proxied URL, and a plain base64 decode of it yields no readable text either. The keystream is seeded from the URL's byte length, so URLs of the same byte length share one. The fragment stays percent-encoded and readable (a leading `~` is escaped), because the browser needs it for anchor scrolling and `location.hash`; fragments are not sent to the server. This is obfuscation against keyword scanning of request URLs, not encryption: the codec ships in the client, so anyone who reads it can decode, a filter that knows a URL it is looking for can encode that URL itself and match the result, and the encoded length reveals approximately the real URL's byte length. Cookies and storage are virtualized per site by Scramjet.
 
@@ -92,7 +94,16 @@ Proxied page URLs take the form `/sj/<controllerId>/<frameId>/<encoded real URL>
 
 ```text
 index.js           Server entry point (`npm start`)
+package.json       Scripts, engines, and dependencies (package-lock.json pins them)
+eslint.config.js   Lint configuration (`npm run lint`)
+SECURITY.md        Security model and operator warnings
+LICENSE            AGPL-3.0 license text
+.gitignore         Ignored paths (node_modules/, OS/editor files)
+.gitattributes     Line-ending and binary-file rules
 public/            Shell pages and static files
+  index.html       Launcher page
+  container.html   Shell container page
+  shell-ui.html    Shell user-interface page
   assets/js/       Scripts for the shell, UI, and internal pages (sources)
   assets/css/      Stylesheets (sources)
   assets/dist/     Per-page minified bundles built from the sources
@@ -103,15 +114,19 @@ src/server/        HTTP server and Wisp gateway
   wisp/            Vendored Wisp server (see vendor/scramjet/UPSTREAM.md)
 scripts/           Asset bundling, start:local, vendored-file checksum verification
 test/              Unit / E2E / visual / a11y tests
+  run-all.mjs      Test orchestrator (`npm test`)
+  run-coverage.mjs Server/unit coverage run (report only)
   specs/           Spec files (server/, security/, static/, unit/ subdirectories)
   support/         Test harness, browser/shell helpers, traceability, visual checks
-  visual/          Visual spec and baselines/ (base64 screenshots)
+  visual/          Visual spec and baselines/ (PNG screenshots)
   a11y/            Accessibility scan spec
   fixtures/        Target site the proxy tests navigate to
-  fonts/           Bundled test fonts (base64 woff2) pinned for screenshots
+  fonts/           Bundled test fonts (woff2) pinned for screenshots
   traceability.json  Requirement IDs the specs declare coverage of
+  firefox-subset.txt Spec files in the Firefox subset (one path substring per line)
 vendor/scramjet/   Provenance and checksums of the vendored files
 .github/workflows/ CI workflow (ci.yml)
+.github/dependabot.yml Dependency update pull requests (npm and GitHub Actions)
 ```
 
 ## Development
@@ -144,23 +159,21 @@ A single spec file runs standalone, with its own servers: `node --test test/spec
 | `YOROXY_TEST_BROWSER` | `chromium` | Browser engine for the E2E specs: `chromium` or `firefox` |
 | `YOROXY_UPDATE_BASELINES` | Unset | `1` recaptures the visual baselines instead of comparing against them |
 | `YOROXY_TEST_APP_PORT` / `YOROXY_TEST_FIXTURE_PORT` | Unset (free ports) | Pin the app / fixture server ports |
+| `YOROXY_COVERAGE_FILE` | `test/reports/coverage.ndjson` | Where specs record the requirement IDs they covered; set by the traceability tests to a scratch file |
+| `YOROXY_TRACEABILITY_STATIC_ONLY` | Unset | `1` limits the traceability report to its static checks; `test/run-all.mjs` sets it for filtered runs, which cannot cover every requirement |
 
-CI (`.github/workflows/ci.yml`) runs on pushes to `main` and on pull requests, in three job definitions: lint, `verify:vendor`, and unit tests on the oldest supported Node line and the newest LTS line, with report-only coverage on the oldest line; the full suite on Chromium, visual tests included; and a Firefox subset — the launcher-injected shell, the internal pages, and the CSP and site-permission specs, the routes whose behaviour differs by engine. No step is retried, so a flaky failure stays visible until its cause is fixed. The coverage report is uploaded whenever it is produced; test reports and failure artifacts are uploaded when a browser job fails or is cancelled, and failed tests are listed in the run summary when a summary was produced. Playwright's browser binaries are cached between runs, keyed by OS, browser, and `package-lock.json`.
+CI (`.github/workflows/ci.yml`) runs on pushes to `main`, on pull requests, and weekly on a schedule, in four job definitions: lint, `verify:vendor`, and unit tests on the oldest supported Node line and the newest LTS line, with report-only coverage on the oldest line; the full suite on Chromium, visual tests included; a Firefox subset — the launcher-injected shell, the internal pages, and the CSP, site-permission, and shell-isolation security specs, the routes whose behaviour differs by engine; and `npm audit`, failing on moderate-or-higher advisories in any dependency. The weekly run executes every job, so a new advisory or a browser/Node change is noticed even in a week with no commits. No step is retried, so a flaky failure stays visible until its cause is fixed. The coverage report is uploaded whenever it is produced; test reports and failure artifacts are uploaded when a browser job fails or is cancelled, and failed tests are listed in the run summary when a summary was produced. Playwright's browser binaries are cached between runs, keyed by OS, browser, and `package-lock.json`. The workflow's actions are pinned by commit SHA, and Dependabot (`.github/dependabot.yml`) proposes npm and GitHub Actions updates as weekly pull requests, so every bump runs the full suite before it lands.
 
-To run the Firefox subset locally, install the browser once and select the engine; the arguments are spec-file path substrings, the same list CI passes:
+To run the Firefox subset locally, install the browser once and select the engine. The subset is the spec-file path substrings listed in `test/firefox-subset.txt`, the same list CI passes:
 
 ```sh
 npx playwright install firefox
-YOROXY_TEST_BROWSER=firefox node test/run-all.mjs launcher newwindow-standalone-fallback newwindow-handle-modes tab-history-e2e discord-cta settings-appearance settings-search-engines settings-storage-fallback i18n-english-ui urlbar-resolution security/csp security/permissions
+YOROXY_TEST_BROWSER=firefox node test/run-all.mjs $(cat test/firefox-subset.txt)
 ```
 
-The visual spec is not part of the Firefox subset. Visual tests compare screenshots against committed baselines (`test/visual/baselines/*.png.b64`, base64 text like the bundled fonts) with the fonts pinned to the bundled subsets under `test/fonts/`, so they do not depend on the host's installed fonts. A baseline decodes to an ordinary PNG for viewing:
+The visual spec is not part of the Firefox subset. Visual tests compare screenshots against committed baselines (`test/visual/baselines/*.png`) with the fonts pinned to the bundled subsets under `test/fonts/`, so they do not depend on the host's installed fonts.
 
-```sh
-base64 -d test/visual/baselines/newtab-horizontal-light.png.b64 > /tmp/newtab-horizontal-light.png
-```
-
-Recapture a baseline only for an intentional layout change: `YOROXY_UPDATE_BASELINES=1 node test/run-all.mjs layout.visual`, then decode and review the new images before committing. A baseline no spec names any more fails the visual run; delete it with the screenshot that used it.
+Recapture a baseline only for an intentional layout change: `YOROXY_UPDATE_BASELINES=1 node test/run-all.mjs layout.visual`, then review the new images before committing. A baseline no spec names any more fails the visual run; delete it with the screenshot that used it.
 
 New specs declare the requirement IDs they cover, and `test/traceability.json` records the requirement set; a full run reports any requirement with no passing test.
 

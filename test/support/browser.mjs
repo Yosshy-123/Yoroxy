@@ -113,4 +113,3 @@ export function browserEngineName() {
   return engine().name;
 }
 
-export { chromium, firefox };

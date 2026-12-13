@@ -1,12 +1,23 @@
-# Base64 text generated from binary files (visual baselines, bundled
-# test fonts, vendored wasm); it is not hand-written source and must
-# not count as such in language stats.
-*.b64 linguist-generated
+# Text files are stored with LF endings and checked out with LF endings
+# on every platform, so a checkout never differs from the recorded bytes
+# by line endings alone. The rules below this one take precedence for
+# the files they name (the last matching rule for an attribute wins).
+* text=auto eol=lf
+
+# Binary files must not have their line endings rewritten on checkout.
+*.png binary -eol
+*.woff2 binary -eol
+*.wasm binary -eol
 
 # The vendored files are verified byte-for-byte against
 # vendor/scramjet/checksums.json (npm run verify:vendor), so checkout
 # must not rewrite their line endings: the published bundles are taken
 # exactly as recorded, and the hand-patched Wisp sources are always
 # checked out with LF endings.
-public/scramjet/** -text
+public/scramjet/** -text -eol
 src/server/wisp/** text eol=lf
+
+# The generated bundles are referenced by content hash and compared
+# byte for byte against a rebuild, so checkout must not rewrite their
+# line endings either.
+public/assets/dist/** -text -eol

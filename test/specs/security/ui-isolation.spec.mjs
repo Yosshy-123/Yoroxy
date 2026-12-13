@@ -273,4 +273,41 @@ describe('security: interface isolation', () => {
       });
     });
   });
+
+  it('SEC-T10: a second or wrong-token ui:ready is a replacement, and the interface is restored', async () => {
+    covers('SEC-T10h', ['SECURITY-UI-ISOLATION']);
+    await withShellTest({}, async (page) => {
+      await withFailureArtifacts('SEC-T10h', page, async () => {
+        const before = await containerState(page);
+        assert.equal(before.ids.length, 1);
+
+        // The genuine interface announces itself once, naming the
+        // token in its URL. A further announcement - here with a
+        // token that names no document the container loaded - can
+        // only be a document that replaced it (or is racing the load
+        // event that would give the replacement away): the container
+        // gates the channel and loads the interface again instead of
+        // sending tab state to the announcer.
+        await page.ui.evaluate(() => {
+          window.parent.postMessage(
+            { type: 'ui:ready', token: '00000000000000000000000000000000' },
+            new URL(location.href).origin,
+          );
+          window.parent.postMessage({ type: 'ui:new' }, new URL(location.href).origin);
+        });
+
+        await assertStable(() => containerState(page), {
+          windowMs: 900,
+          expected: before,
+          message: 'the announcement and the message after it had no effect',
+        });
+
+        // The restored interface announces itself with its own token
+        // and is usable again.
+        await waitForInterface(page);
+        await page.click('#new-tab-btn');
+        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getTabs().length === 2, null, { timeout: 15000, polling: 100 });
+      });
+    });
+  });
 });

@@ -164,4 +164,6 @@ const server = http.createServer((req, res) => {
   send(res, 404, page('Not found', 'nf'));
 });
 
-server.listen(PORT, () => console.log(`target-site fixture listening on ${PORT}`));
+// Loopback only: the fixture serves deliberately hostile pages and
+// must not be reachable from the network during a test run.
+server.listen(PORT, '127.0.0.1', () => console.log(`target-site fixture listening on ${PORT}`));

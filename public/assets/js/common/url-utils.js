@@ -132,9 +132,9 @@
 
     /* 2-3. yoroxy:// */
     if (/^yoroxy:\/\//i.test(text) && !/\s/.test(text)) {
-      var name = '';
-      var search = '';
-      var hash = '';
+      var name;
+      var search;
+      var hash;
       try {
         var iu = new URL(text);
         name = iu.hostname.toLowerCase();

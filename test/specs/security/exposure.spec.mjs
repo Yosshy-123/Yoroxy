@@ -123,7 +123,7 @@ describe('security: what is exposed', () => {
             if (value === null || (typeof value !== 'object' && typeof value !== 'function') || seen.has(value) || depth > 4) return;
             seen.add(value);
             if (isHostObject(value)) found.push(path);
-            let names = [];
+            let names;
             try { names = Object.getOwnPropertyNames(value); } catch (e) { return; }
             for (const name of names) {
               let child;

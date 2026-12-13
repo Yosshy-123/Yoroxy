@@ -46,7 +46,7 @@ import { isUnderStaticRoot } from '../static-dirs.js';
  * opener's policy would otherwise apply index.html's policy on top of the
  * shell's own and refuse the shell's scripts.
  */
-export const INJECTED_PAGES = Object.freeze({ 'index.html': ['container.html'] });
+const INJECTED_PAGES = Object.freeze({ 'index.html': ['container.html'] });
 
 /* Pages loaded into <iframe sandbox="allow-scripts"> (no allow-same-origin). */
 const SANDBOXED_UI_PAGES = Object.freeze(['shell-ui.html']);

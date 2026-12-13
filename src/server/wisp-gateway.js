@@ -45,14 +45,14 @@ wispLogging.set_level(wispLogging.WARN);
  * one connection; a handful covers several shells and reconnects while
  * still bounding what one client can hold open.
  */
-export const MAX_CONNECTIONS_PER_CLIENT = 8;
+const MAX_CONNECTIONS_PER_CLIENT = 8;
 
 /*
  * Simultaneous Wisp connections across all clients. Each one can hold
  * hundreds of streams, so the total is bounded well below what the
  * process could otherwise be made to hold.
  */
-export const MAX_CONNECTIONS_TOTAL = 512;
+const MAX_CONNECTIONS_TOTAL = 512;
 
 // The path must be exactly /wisp/; a query string is allowed and
 // ignored (the vendored server applies the same rule to the pathname).
@@ -107,11 +107,6 @@ function isWebSocketUpgrade(req) {
  */
 const CONNECT_RATE_LIMIT = Object.freeze({ capacity: 600, refillPerSecond: 100 });
 
-// A byte-budget pause clears at this fraction of the limit, not at
-// the limit itself: resuming the moment one byte drains and pausing
-// again on the next chunk is a busy loop of pause/resume per chunk.
-const BUDGET_RESUME_FRACTION = 0.75;
-
 export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets = false }) {
   const connections = new Map(); // client key -> Set<socket>
   let total = 0;
@@ -154,7 +149,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       globalBudgetPaused = true;
     } else if (
       globalBudgetPaused &&
-      totalQueuedBytes <= wispOptions.global_byte_budget * BUDGET_RESUME_FRACTION
+      totalQueuedBytes <= wispOptions.global_byte_budget * wispOptions.budget_resume_fraction
     ) {
       globalBudgetPaused = false;
       notifyBudgetCleared(null);
@@ -163,7 +158,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
       clientBudgetPaused.set(key, true);
     } else if (
       clientBudgetPaused.get(key) &&
-      mine <= wispOptions.client_byte_budget * BUDGET_RESUME_FRACTION
+      mine <= wispOptions.client_byte_budget * wispOptions.budget_resume_fraction
     ) {
       clientBudgetPaused.delete(key);
       notifyBudgetCleared(key);
@@ -202,10 +197,13 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
           if (hosts.size === 0) streamsByClientHost.delete(key);
         }
       },
-      // The connecting phase (DNS plus staggered TCP attempts) holds
-      // sockets and resolver work per stream; bounded separately so
-      // a CONNECT flood cannot fan out attempts without limit while
-      // established streams stay under their own caps.
+      // The connecting budget: one unit per stream in its
+      // connecting phase (DNS plus its first TCP attempt), and one
+      // more per further simultaneous attempt (net.js spends them
+      // through this same pair). Bounded separately from
+      // established streams, so a CONNECT flood - or a name with
+      // many addresses - cannot fan out sockets without limit
+      // while established streams stay under their own caps.
       tryAcquireConnecting() {
         if (totalConnecting >= wispOptions.connecting_limit_global) return false;
         const mine = connectingByClient.get(key) || 0;
@@ -315,6 +313,7 @@ export function createWispGateway({ limiter, trustedProxy = 0, allowLocalTargets
     routeRequest(req, socket, head, {
       allowLocalTargets: allowLocal,
       streamBudget: streamBudgetFor(key),
+      clientKey: key,
     });
     return true;
   }

@@ -61,7 +61,7 @@ describe('new-window: window.open', () => {
   });
 
   it('T-32: window.close() closes a script/link-created tab, but is ignored on a user-opened tab', async () => {
-    covers('T-32', []);
+    covers('T-32', ['PROXY-WINDOW-CLOSE']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-32', page, async () => {
         const frame = await activeFrame(page);

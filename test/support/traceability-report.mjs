@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /*
  * Cross-checks the traceability matrix (test/traceability.json), which
  * lists only requirement IDs and descriptions. The tests covering each

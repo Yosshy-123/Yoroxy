@@ -13,7 +13,7 @@ const BURST = 10;
 const REFILL_MS = 6_000; // one line per 6 s per key after the burst
 const MAX_KEYS = 256;
 
-export function createLogLimiter({ now = () => performance.now() } = {}) {
+function createLogLimiter({ now = () => performance.now() } = {}) {
   const buckets = new Map(); // key -> { tokens, updated, suppressed }
 
   // Returns the number of suppressed lines to report alongside this one,

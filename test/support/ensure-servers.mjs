@@ -7,13 +7,8 @@
  * pairs are what let files run in parallel without sharing server
  * state (rate limits, caches, connection budgets).
  *
- * The YOROXY_SERVERS_ALREADY_RUNNING environment markers remain as an
- * explicit opt-in for pointing a run at a pair started elsewhere; the
- * orchestrator does not set them.
- *
- * Either way, spec files only ever call `await ensureServers()` and get
- * back { appBase, fixtureBase } without needing to know which mode is
- * active.
+ * Spec files only ever call `await ensureServers()` and get back
+ * { appBase, fixtureBase }.
  */
 import { after } from 'node:test';
 import { startServers } from './harness.mjs';
@@ -33,14 +28,6 @@ after(async () => {
 
 export function ensureServers() {
   if (cached) return cached;
-
-  if (process.env.YOROXY_SERVERS_ALREADY_RUNNING === '1') {
-    cached = Promise.resolve({
-      appBase: process.env.YOROXY_APP_BASE,
-      fixtureBase: process.env.YOROXY_FIXTURE_BASE,
-    });
-    return cached;
-  }
 
   cached = startServers().then(
     ({ appBase, fixtureBase, stop }) => {

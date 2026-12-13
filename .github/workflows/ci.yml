@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly, so a new dependency advisory or a browser/Node change is
+  # noticed even in a week with no commits. The scheduled run executes
+  # every job below, the audit included.
+  schedule:
+    - cron: '17 3 * * 1'
 
 permissions:
   contents: read
@@ -32,10 +37,10 @@ jobs:
       matrix:
         node: [22, 26]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -54,7 +59,7 @@ jobs:
       # report to read, not failure evidence, and the coverage step
       # above cannot fail the job, so a failure-only upload would
       # never carry it.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && hashFiles('test/reports/lcov.info') != '' }}
         with:
           name: coverage-lcov
@@ -67,10 +72,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -80,7 +85,7 @@ jobs:
       # system libraries are installed; they are not part of the cache.
       - name: Cache Playwright browsers
         id: playwright-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-chromium-${{ hashFiles('package-lock.json') }}
@@ -127,7 +132,7 @@ jobs:
               { echo '## Failed tests'; echo; echo "$lines"; } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ failure() || cancelled() }}
         with:
           name: e2e-reports
@@ -141,21 +146,21 @@ jobs:
           retention-days: 14
 
   firefox:
-    name: Firefox subset (injected shell, internal pages, permissions)
+    name: Firefox subset (injected shell, internal pages, permissions, shell isolation)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - name: Cache Playwright browsers
         id: playwright-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-firefox-${{ hashFiles('package-lock.json') }}
@@ -175,8 +180,11 @@ jobs:
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: npx playwright install-deps firefox
       # The routes whose behaviour differs by engine: the launcher-injected
-      # shell, the internal pages (new tab / error / settings), and the
-      # site-permission prompt. The full suite runs on Chromium above.
+      # shell, the internal pages (new tab / error / settings), the
+      # site-permission prompt, and the shell-isolation security specs.
+      # The full suite runs on Chromium above. The spec list is
+      # test/firefox-subset.txt, the same list README.md gives for a
+      # local run, so the two cannot drift apart.
       # YOROXY_TEST_JOBS is set explicitly for the same reason as in the
       # Chromium job, so the two jobs' parallelism does not drift apart
       # when the local default changes.
@@ -184,20 +192,9 @@ jobs:
         env:
           YOROXY_TEST_BROWSER: firefox
           YOROXY_TEST_JOBS: '4'
-        run: >-
-          node test/run-all.mjs
-          launcher
-          newwindow-standalone-fallback
-          newwindow-handle-modes
-          tab-history-e2e
-          discord-cta
-          settings-appearance
-          settings-search-engines
-          settings-storage-fallback
-          i18n-english-ui
-          urlbar-resolution
-          security/csp
-          security/permissions
+        # Word splitting of the list file is the point: one spec-file
+        # path substring per line becomes one argument.
+        run: node test/run-all.mjs $(cat test/firefox-subset.txt)
       # The failed tests at the top of the run page, so the cause does
       # not have to be dug out of the full test log. summary.json is
       # written by test/run-all.mjs; when the run died before writing
@@ -212,13 +209,31 @@ jobs:
               { echo '## Failed tests'; echo; echo "$lines"; } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ failure() || cancelled() }}
         with:
           name: firefox-reports
           path: |
             test/reports/junit.xml
             test/reports/summary.json
+            test/reports/traceability-report.json
             test/reports/failures/
           if-no-files-found: ignore
           retention-days: 14
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Moderate-or-higher advisories in any dependency, development
+      # ones included (the audit script in package.json).
+      - run: npm run audit

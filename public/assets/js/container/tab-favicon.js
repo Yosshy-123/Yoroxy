@@ -417,7 +417,7 @@
      * the fetch was made stale meanwhile, the token guard in the handlers
      * drops the outcome. */
     var timeoutTimer = null;
-    var timedOut = new Promise(function (resolve, reject) {
+    var timedOut = new Promise(function (_resolve, reject) {
       timeoutTimer = setTimeout(function () {
         expired = true;
         if (controller) {

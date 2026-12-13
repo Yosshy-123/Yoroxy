@@ -62,6 +62,10 @@
       "description": "Alt+Enter opens a new tab"
     },
     {
+      "id": "FR-URL-UNKNOWN-INTERNAL",
+      "description": "An unknown yoroxy:// internal page shows a not-found error"
+    },
+    {
       "id": "URL-RULE-6",
       "description": "Unsupported schemes (data/file/blob/vbscript/view-source/chrome)"
     },
@@ -155,7 +159,7 @@
     },
     {
       "id": "SECURITY-REACH-PATHS",
-      "description": "Reach paths from proxied pages to the shell (only 2 residual paths out of 13)"
+      "description": "Reach paths from proxied pages to the shell (only 1 residual path out of 13)"
     },
     {
       "id": "SECURITY-CSP",
@@ -410,6 +414,14 @@
       "description": "Fragment navigation and Back; target=_blank with a fragment"
     },
     {
+      "id": "PROXY-LINK-SAME-TAB",
+      "description": "A plain link with no target navigates the same tab"
+    },
+    {
+      "id": "PROXY-LINK-NATIVE",
+      "description": "Download and mailto links are left to native handling; no tab is opened"
+    },
+    {
       "id": "PROXY-LINK-INPUT",
       "description": "Right-click/SVG links/rel=noopener"
     },
@@ -424,6 +436,10 @@
     {
       "id": "PROXY-WINDOW-OPEN-TARGETS",
       "description": "Resolution of window.open targets such as _parent"
+    },
+    {
+      "id": "PROXY-WINDOW-CLOSE",
+      "description": "window.close() closes a script/link-created tab and is ignored on a user-opened tab"
     },
     {
       "id": "SECURITY-CSP-PAGES",
@@ -442,8 +458,12 @@
       "description": "start:local itself (loopback bind, local destinations reachable, SIGTERM shutdown) and the LOCAL environment variable having no effect"
     },
     {
+      "id": "SERVER-SHUTDOWN",
+      "description": "The public entry point stops cleanly on SIGINT"
+    },
+    {
       "id": "SERVER-WASM-DELIVERY",
-      "description": "scramjet.wasm and libcurl.wasm delivery (type, magic, checksum, compression, .b64 not served)"
+      "description": "scramjet.wasm and libcurl.wasm delivery (type, magic, checksum, compression, corrupt/missing handling)"
     },
     {
       "id": "SHELL-FRAME-POOL",

@@ -175,7 +175,11 @@
   var NONE = {};
 
   var FROM_UI = {
-    'ui:ready': NONE,
+    /* The token the container put in this document's URL query
+     * when it loaded the interface: it names the document the
+     * container loaded, so a document that replaced it cannot
+     * announce itself as the interface. */
+    'ui:ready': { token: V.str(64) },
     'ui:geometry': { content: RECT, modal: V.bool },
     'ui:new': NONE,
     'ui:activate': { id: ID },

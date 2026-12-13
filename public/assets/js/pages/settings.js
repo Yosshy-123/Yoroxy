@@ -193,8 +193,7 @@
     clear.className = 'btn btn-danger';
     clear.textContent = 'Remove all';
     clear.addEventListener('click', function () {
-      S.clearPermissions();
-      section.focus();
+      requestClearPermissions();
     });
     actions.appendChild(clear);
     section.appendChild(actions);
@@ -306,20 +305,49 @@
     }
   }
 
-  /* --------------------------------------------------------------- reset */
+  /* ------------------------------------------------- confirmations */
 
+  /* One confirmation dialog serves both destructive actions on this
+   * page - resetting every setting and removing every saved site
+   * permission - with its text and confirming button naming the
+   * action being confirmed. Cancel (or Escape) changes nothing. */
   var dialog = $('reset-dialog');
+  var dialogText = $('reset-text');
+  var dialogConfirm = dialog.querySelector('button[value="reset"]');
+  var RESET_TEXT = dialogText.textContent;
 
-  $('reset-btn').addEventListener('click', function () {
+  function openConfirm(kind) {
     if (dialog.open) return;
     /* returnValue survives closing: clear it, or dismissing the dialog
-     * (Escape) after an earlier reset would read as another reset. */
+     * (Escape) after an earlier confirmation would read as another. */
     dialog.returnValue = '';
+    if (kind === 'remove-all') {
+      dialogText.textContent =
+        'Remove all saved site permissions? Sites will ask again next time.';
+      dialogConfirm.textContent = 'Remove all';
+      dialogConfirm.value = 'remove-all';
+    } else {
+      dialogText.textContent = RESET_TEXT;
+      dialogConfirm.textContent = 'Reset';
+      dialogConfirm.value = 'reset';
+    }
     dialog.showModal();
+  }
+
+  function requestClearPermissions() {
+    openConfirm('remove-all');
+  }
+
+  $('reset-btn').addEventListener('click', function () {
+    openConfirm('reset');
   });
 
   dialog.addEventListener('close', function () {
     if (dialog.returnValue === 'reset') doReset();
+    else if (dialog.returnValue === 'remove-all') {
+      S.clearPermissions();
+      permissionsView.section.focus();
+    }
   });
 
   function doReset() {

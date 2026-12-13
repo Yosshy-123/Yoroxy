@@ -1,17 +1,17 @@
 /*
- * The WebAssembly modules (Scramjet's and libcurl's) are stored
- * base64-encoded (public/scramjet/*.wasm.b64, so the repository holds
- * text files only) and served decoded at /scramjet/<name>.wasm. These
- * tests pin the delivery of both: status, content type, the wasm magic
- * bytes, the checksum of the decoded module against the vendored
- * record, compressed delivery, and that the .b64 files themselves are
- * not served.
+ * The WebAssembly modules (Scramjet's and libcurl's) are stored under
+ * public/scramjet/ and served at /scramjet/<name>.wasm. These tests
+ * pin the delivery of both: status, content type, the wasm magic
+ * bytes, the checksum of the module against the vendored record,
+ * compressed delivery, and the start-up behaviour for a corrupt or
+ * missing module.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -23,15 +23,15 @@ const checksums = JSON.parse(fs.readFileSync(path.join(root, 'vendor/scramjet/ch
 
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
-/** The module as recorded: the .b64 file decoded. */
+/** The module as recorded in the vendored checksum record. */
 function recordedWasm(name) {
-  const b64 = fs.readFileSync(path.join(root, `public/scramjet/${name}.wasm.b64`));
+  const body = fs.readFileSync(path.join(root, `public/scramjet/${name}.wasm`));
   assert.equal(
-    sha256(b64),
-    checksums.files[`public/scramjet/${name}.wasm.b64`],
-    `the stored ${name}.wasm.b64 matches vendor/scramjet/checksums.json`
+    sha256(body),
+    checksums.files[`public/scramjet/${name}.wasm`],
+    `the stored ${name}.wasm matches vendor/scramjet/checksums.json`
   );
-  return Buffer.from(b64.toString('utf8'), 'base64');
+  return body;
 }
 
 async function listen() {
@@ -103,20 +103,32 @@ describe('server: wasm delivery', () => {
     }
   });
 
-  it('WASM-T3: the base64 storage file itself is not served', async () => {
+  it('WASM-T3: a corrupt module fails start-up; a missing module is a 404', async () => {
     covers('WASM-T3', ['SERVER-WASM-DELIVERY']);
-    const app = await listen();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-wasm-'));
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head><title>t</title></head><body></body></html>');
+    fs.mkdirSync(path.join(dir, 'scramjet'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'scramjet/scramjet.wasm'), 'not a wasm module');
+    assert.throws(
+      () => createServer({ publicDir: dir, testOnly: { disableRateLimit: true } }),
+      /scramjet\/scramjet\.wasm is not a WebAssembly module/
+    );
+    // The magic bytes alone do not pass: a truncated module with a
+    // valid header fails validation at start-up too.
+    fs.writeFileSync(
+      path.join(dir, 'scramjet/scramjet.wasm'),
+      Buffer.concat([Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), Buffer.from('truncated')])
+    );
+    assert.throws(
+      () => createServer({ publicDir: dir, testOnly: { disableRateLimit: true } }),
+      /scramjet\/scramjet\.wasm is not a WebAssembly module/
+    );
+    fs.rmSync(path.join(dir, 'scramjet/scramjet.wasm'));
+    const app = createServer({ publicDir: dir, testOnly: { disableRateLimit: true } });
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
     try {
-      for (const p of [
-        '/scramjet/scramjet.wasm.b64',
-        '/scramjet/scramjet.wasm.b64/',
-        '/scramjet/%73cramjet.wasm.b64',
-        '/scramjet/libcurl.wasm.b64',
-        '/scramjet/libcurl.wasm.b64/',
-      ]) {
-        const res = await rawGet(app.port, p);
-        assert.equal(res.status, 404, `${p} must not be served`);
-      }
+      const res = await rawGet(app.server.address().port, '/scramjet/scramjet.wasm');
+      assert.equal(res.status, 404);
     } finally {
       await app.close();
     }

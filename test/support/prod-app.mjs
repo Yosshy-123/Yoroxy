@@ -8,6 +8,6 @@ import { createServer } from '../../src/server/create-server.js';
 
 export async function startProdApp() {
   const app = createServer({ testOnly: { allowLocalTargets: true, disableRateLimit: true } });
-  await new Promise((resolve) => app.server.listen(0, 'localhost', resolve));
-  return { base: `http://localhost:${app.server.address().port}`, close: app.close };
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  return { base: `http://127.0.0.1:${app.server.address().port}`, close: app.close };
 }

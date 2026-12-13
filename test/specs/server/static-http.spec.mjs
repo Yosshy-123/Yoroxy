@@ -608,3 +608,172 @@ describe('server: gateway shutdown', () => {
     );
   });
 });
+
+describe('server: response metadata and shutdown', () => {
+  it('HTTP-T14: a 304 carries cache and security headers, no representation metadata', async () => {
+    covers('HTTP-T14', ['SERVER-STATIC-HTTP']);
+    const app = await start();
+    try {
+      const first = await get(app.port, ASSET, { 'Accept-Encoding': 'gzip' });
+      const revalidated = await get(app.port, ASSET, {
+        'Accept-Encoding': 'gzip',
+        'If-None-Match': first.headers.etag,
+      });
+      assert.equal(revalidated.status, 304);
+      assert.equal(revalidated.headers.etag, first.headers.etag);
+      assert.equal(revalidated.headers['cache-control'], first.headers['cache-control']);
+      assert.equal(revalidated.headers.vary, first.headers.vary);
+      assert.equal(revalidated.headers['x-content-type-options'], 'nosniff');
+      assert.equal(revalidated.headers['content-type'], undefined, 'no body, no Content-Type');
+      assert.equal(revalidated.headers['content-encoding'], undefined, 'no body, no Content-Encoding');
+      assert.equal(revalidated.headers['content-length'], undefined);
+
+      // A page 304 keeps its security headers (CSP included) and
+      // still drops the representation metadata.
+      const page = await get(app.port, '/container.html', { 'Accept-Encoding': 'br' });
+      const pageRevalidated = await get(app.port, '/container.html', {
+        'Accept-Encoding': 'br',
+        'If-None-Match': page.headers.etag,
+      });
+      assert.equal(pageRevalidated.status, 304);
+      assert.equal(
+        pageRevalidated.headers['content-security-policy'],
+        page.headers['content-security-policy']
+      );
+      assert.equal(pageRevalidated.headers['content-type'], undefined);
+      assert.equal(pageRevalidated.headers['content-encoding'], undefined);
+
+      // Service-Worker-Allowed describes the script response, not a
+      // 304; a cache updating its stored response keeps the stored
+      // value.
+      const sw = await get(app.port, '/sw.js');
+      const swRevalidated = await get(app.port, '/sw.js', {
+        'If-None-Match': sw.headers.etag,
+      });
+      assert.equal(swRevalidated.status, 304);
+      assert.equal(swRevalidated.headers['service-worker-allowed'], undefined);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTTP-T15: when the preferred coding does not shrink the body, the other coding is tried', async () => {
+    covers('HTTP-T15', ['SERVER-STATIC-HTTP']);
+    // A body gzip cannot shrink but brotli can: mostly random bytes
+    // with a repeated chunk, searched deterministically so the
+    // precondition is checked, not assumed.
+    let body = null;
+    for (let seed0 = 1; seed0 < 400 && !body; seed0 += 1) {
+      let seed = seed0 * 7919 + 32;
+      const rnd = () => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed / 0x7fffffff;
+      };
+      const chunk = Buffer.from(Array.from({ length: 32 }, () => Math.floor(rnd() * 256)));
+      const parts = [];
+      for (let i = 0; i < 64; i += 1) {
+        parts.push(rnd() < 0.1
+          ? chunk
+          : Buffer.from(Array.from({ length: 32 }, () => Math.floor(rnd() * 256))));
+      }
+      const candidate = Buffer.concat(parts);
+      const gzipSize = zlib.gzipSync(candidate, { level: 6 }).length;
+      const brSize = zlib.brotliCompressSync(candidate, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+      }).length;
+      if (gzipSize >= candidate.length && brSize < candidate.length) body = candidate;
+    }
+    assert.ok(body, 'found a body only brotli shrinks');
+    const app = await start(makeSite({ 'assets/dist/mixed.js': body }));
+    try {
+      // gzip is preferred and identity refused: the answer is the
+      // brotli variant, not a 406 and not identity.
+      const res = await get(app.port, '/assets/dist/mixed.js', {
+        'Accept-Encoding': 'gzip;q=1, br;q=0.5, identity;q=0',
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers['content-encoding'], 'br');
+      assert.deepEqual(zlib.brotliDecompressSync(res.body), body);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTTP-T16: OPTIONS * is a 405 with Allow, never a CORS grant', async () => {
+    covers('HTTP-T16', ['SERVER-STATIC-HTTP']);
+    const app = await start();
+    const raw = (request) => new Promise((resolve, reject) => {
+      const socket = net.connect(app.port, '127.0.0.1', () => socket.end(request));
+      const chunks = [];
+      socket.on('data', (c) => chunks.push(c));
+      socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      socket.on('error', reject);
+    });
+    try {
+      const res = await raw('OPTIONS * HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n');
+      assert.match(res, /^HTTP\/1\.1 405 /);
+      assert.match(res, /\r\nAllow: GET, HEAD\r\n/i);
+      assert.doesNotMatch(res, /access-control-allow-origin/i);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTTP-T17: a missing or empty Host is a 400 on page and upgrade alike', async () => {
+    covers('HTTP-T17', ['SERVER-STATIC-HTTP']);
+    const app = await start();
+    const raw = (request) => new Promise((resolve, reject) => {
+      const socket = net.connect(app.port, '127.0.0.1', () => socket.end(request));
+      const chunks = [];
+      socket.on('data', (c) => chunks.push(c));
+      socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      socket.on('error', reject);
+    });
+    try {
+      const noHost = await raw('GET /container.html HTTP/1.1\r\nConnection: close\r\n\r\n');
+      assert.match(noHost, /^HTTP\/1\.1 400 /, 'HTTP/1.1 without Host');
+      const emptyHost = await raw('GET /container.html HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n');
+      assert.match(emptyHost, /^HTTP\/1\.1 400 /, 'empty Host');
+      const upgrade = await raw(
+        'GET /wisp/ HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+      );
+      assert.match(upgrade, /^HTTP\/1\.1 400 /, 'upgrade without Host is not accepted');
+      const http10 = await raw('GET /container.html HTTP/1.0\r\n\r\n');
+      assert.match(http10, /^HTTP\/1\.1 200 /, 'HTTP/1.0 without Host is served');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GW-T2: close() does not wait out the keep-alive timeout for a request that finishes during shutdown', async () => {
+    covers('GW-T2', ['SERVER-GATEWAY-SHUTDOWN']);
+    const app = await start();
+    const socket = net.connect(app.port, '127.0.0.1');
+    socket.on('error', () => {});
+    let received = '';
+    socket.on('data', (chunk) => { received += chunk.toString('latin1'); });
+    try {
+      await new Promise((resolve) => socket.once('connect', resolve));
+      // A request in flight when close() begins: headers incomplete,
+      // so the connection is not idle yet.
+      socket.write('GET /container.html HTTP/1.1\r\nHost: a.example\r\n');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const closing = app.close();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      // The request completes during shutdown and the connection
+      // becomes an idle keep-alive one; close() must drop it on its
+      // sweep, not after the 65-second keep-alive timeout.
+      socket.write('\r\n');
+      const outcome = await Promise.race([
+        closing.then(() => 'closed'),
+        new Promise((resolve) => setTimeout(() => resolve('timed out'), 5000)),
+      ]);
+      assert.equal(outcome, 'closed');
+      assert.match(received, /^HTTP\/1\.1 200 /, 'the in-flight request was answered');
+    } finally {
+      socket.destroy();
+      await app.close();
+    }
+  });
+});

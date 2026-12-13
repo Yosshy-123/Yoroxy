@@ -81,7 +81,7 @@ describe('new-window: links', () => {
   });
 
   it('T-25: a plain link with no target navigates the same tab', async () => {
-    covers('T-25', []);
+    covers('T-25', ['PROXY-LINK-SAME-TAB']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-25', page, async () => {
         const frame = await activeFrame(page);
@@ -93,7 +93,7 @@ describe('new-window: links', () => {
   });
 
   it('T-26: an in-page hash link scrolls without reloading or opening a tab', async () => {
-    covers('T-26', []);
+    covers('T-26', ['PROXY-FRAGMENT-NAV']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-26', page, async () => {
         const frame = await activeFrame(page);
@@ -112,7 +112,7 @@ describe('new-window: links', () => {
   });
 
   it('T-27: download and mailto links are left to native handling (no tab opened)', async () => {
-    covers('T-27', []);
+    covers('T-27', ['PROXY-LINK-NATIVE']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-27', page, async () => {
         const frame = await activeFrame(page);
@@ -339,6 +339,74 @@ it('T-31b: renaming a named tab moves the name; the new name reuses it and the o
         const evilLink = await frame.$('#evil');
         assert.equal(await evilLink.evaluate((e) => e.children.length), 0);
         assert.match(await evilLink.getAttribute('title'), /<img src=x onerror=alert\(1\)>/);
+      });
+    });
+  });
+
+  it('NEW-T18: data:/blob:/about: spelled with tabs, newlines or leading C0 controls stay blocked', async () => {
+    covers('NEW-T18', ['FR-NEW-02']);
+    await withShellTest({ loadPath: '/' }, async (page, { context }) => {
+      let realPageOpened = false;
+      context.on('page', () => { realPageOpened = true; });
+      await withFailureArtifacts('NEW-T13', page, async () => {
+        const frame = await activeFrame(page);
+        // The URL parser strips tabs and newlines anywhere in the
+        // value and leading C0 controls and spaces, so each of these
+        // names the scheme it is spelled around.
+        await frame.evaluate(() => {
+          const hrefs = [
+            '\u0001data:text/html,<title>evil</title>',
+            'da\tta:text/html,<title>evil</title>',
+            '\n blob:https://example.com/00000000-0000-0000-0000-000000000000',
+            '\u0002about:blank',
+          ];
+          hrefs.forEach((href, i) => {
+            const a = document.createElement('a');
+            a.id = 'obfuscated-' + i;
+            a.setAttribute('href', href);
+            a.target = '_blank';
+            a.textContent = 'obfuscated ' + i;
+            document.body.appendChild(a);
+          });
+          ['\u0001about:blank', 'ab\nout:blank'].forEach((action, i) => {
+            const form = document.createElement('form');
+            form.setAttribute('action', action);
+            form.target = '_blank';
+            const button = document.createElement('button');
+            button.id = 'obfuscated-form-' + i;
+            button.type = 'submit';
+            button.textContent = 'submit ' + i;
+            form.appendChild(button);
+            document.body.appendChild(form);
+          });
+          const opener = document.createElement('button');
+          opener.id = 'obfuscated-open';
+          opener.textContent = 'open';
+          opener.addEventListener('click', () => {
+            window.__openData = window.open('\u0001data:text/html,<title>evil</title>');
+            window.__openBlank = window.open('\u0001about:blank');
+          });
+          document.body.appendChild(opener);
+        });
+        for (let i = 0; i < 4; i++) await frame.click('#obfuscated-' + i);
+        for (let i = 0; i < 2; i++) await frame.click('#obfuscated-form-' + i);
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 600,
+          expected: 1,
+          message: 'an obfuscated data:/blob:/about: link or form must not open a tab',
+        });
+        assert.equal(await frame.textContent('h1'), 'Target Home', 'the opener did not navigate');
+        assert.equal(realPageOpened, false, 'no real browser tab/window should ever open');
+
+        // window.open reads the same spellings the same way: the
+        // data: URL is refused, about:blank opens a blank shell tab.
+        await frame.click('#obfuscated-open');
+        await waitForTabCount(page, 2);
+        assert.equal(await frame.evaluate(() => window.__openData), null);
+        assert.equal(await frame.evaluate(() => typeof window.__openBlank), 'object');
+        const tabs = await tabsInfo(page);
+        assert.ok(tabs.some((t) => t.kind === 'blank' || t.url === 'about:blank'));
+        assert.equal(realPageOpened, false, 'no real browser tab/window should ever open');
       });
     });
   });

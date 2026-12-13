@@ -62,9 +62,9 @@
    */
   function load(tab, absUrl) {
     var frame = tab.iframe;
-    var win = null;
+    var win;
     try { win = frame.contentWindow; } catch (err) { /* ignore */ }
-    var fresh = true;
+    var fresh;
     try { fresh = !win || win.location.href === 'about:blank'; } catch (err) { fresh = false; }
     if (!fresh && win) {
       var fragment = fragmentStep(win.location.href, absUrl);

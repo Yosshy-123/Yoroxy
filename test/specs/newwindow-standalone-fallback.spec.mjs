@@ -140,9 +140,11 @@ describe('new-window: standalone fallback and internal races', () => {
     await withShellTest({
       beforeShell: async (context) => {
           await context.addInitScript(() => {
-            if (navigator.serviceWorker) {
-              navigator.serviceWorker.register = () => Promise.reject(new Error('forced failure for T-77'));
-            }
+            try {
+              if (navigator.serviceWorker) {
+                navigator.serviceWorker.register = () => Promise.reject(new Error('forced failure for T-77'));
+              }
+            } catch { /* sandboxed frames have no serviceWorker */ }
           });
       },
     }, async (page, { fixtureBase }) => {

@@ -553,7 +553,14 @@
 
   root.style.setProperty('--vtab-w', C.VERTICAL_TAB_WIDTH + 'px');
   Y.icons.hydrate(document);
-  send('ui:ready');
+  /* Announce this document with the token the container put in its
+   * URL query when it loaded the interface (container.js). */
+  var readyToken = '';
+  try {
+    var query = global.location.search.replace(/^\?/, '');
+    if (/^[0-9a-f]{32}$/.test(query)) readyToken = query;
+  } catch (err) { /* no token: the container will not accept this */ }
+  send('ui:ready', { token: readyToken });
   /* The interface is up: the boot fallback (shown by CSS alone when this
    * bundle never runs) is not needed. */
   var bootFallback = $('boot-fallback');

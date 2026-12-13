@@ -41,7 +41,7 @@ describe('address bar resolution', () => {
   });
 
   it('T-05: yoroxy://foo (unknown internal page) shows a not-found error', async () => {
-    covers('T-05', []);
+    covers('T-05', ['FR-URL-UNKNOWN-INTERNAL']);
     await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-05', page, async () => {
         await typeAddress(page, 'yoroxy://foo');

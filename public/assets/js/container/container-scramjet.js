@@ -85,7 +85,7 @@
     var timer = null;
     return Promise.race([
       promise,
-      new Promise(function (resolve, reject) {
+      new Promise(function (_resolve, reject) {
         timer = setTimeout(function () { reject(new Error(message)); }, ms);
       })
     ]).then(function (value) {
@@ -152,7 +152,7 @@
         state.resolve = resolve;
         state.reject = reject;
       });
-      state.discarded = new Promise(function (resolve, reject) {
+      state.discarded = new Promise(function (_resolve, reject) {
         state.discard = reject;
       });
       /* Waiters race on `discarded` only while they wait; a drop nobody is
@@ -223,7 +223,7 @@
     function registerSW() {
       if (registering) return registering;
       var attempt;
-      var hostWin = null;
+      var hostWin;
       try {
         hostWin = hostState && hostState.frame.contentWindow;
         if (hostWin && !hostWin.__yoroxyControllerHost) hostWin = null;
@@ -389,7 +389,7 @@
       var known = cachedPrefix(tab);
       var state = hostState;
       if (!state) return null;
-      var api = null;
+      var api;
       try {
         api = state.frame.contentWindow &&
           state.frame.contentWindow.__yoroxyControllerHost;

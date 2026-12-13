@@ -18,7 +18,7 @@ import path from 'node:path';
 import { afterEach } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-export const coverageFile =
+const coverageFile =
   process.env.YOROXY_COVERAGE_FILE ||
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../reports/coverage.ndjson');
 

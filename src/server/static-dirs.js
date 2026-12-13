@@ -12,7 +12,7 @@
 import crypto from 'node:crypto';
 
 /* Roots under public/ that hold static files, never pages. */
-export const STATIC_ROOTS = Object.freeze(['assets', 'scramjet']);
+const STATIC_ROOTS = Object.freeze(['assets', 'scramjet']);
 
 /* Directories actually served, as [directory under public/, URL prefix]. */
 export const SERVED_DIRS = Object.freeze([

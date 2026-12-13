@@ -2,7 +2,7 @@
  * Pixel-level screenshot regression checks, built on pixelmatch.
  *
  * Fonts are pinned before every screenshot: the bundled DejaVu subsets
- * under test/fonts/ (base64 woff2; the repository holds text only) are
+ * under test/fonts/ (woff2 subsets) are
  * injected as @font-face into every frame and the shell's --font-ui /
  * --font-mono variables are pointed at them, so glyph shapes and metrics
  * do not depend on the host's installed fonts. That is what keeps the
@@ -15,10 +15,8 @@
  * invariants a 1%-of-pixels check is too coarse to see.
  *
  * Every screenshot must match a committed baseline under
- * test/visual/baselines/<name>.png.b64 within `maxDiffRatio` of pixels.
- * Baselines are stored as base64 text (like the test fonts), so the
- * repository holds text only and a baseline update is an ordinary text
- * change. A missing baseline, a size change, or a larger difference
+ * test/visual/baselines/<name>.png within `maxDiffRatio` of pixels.
+ * A missing baseline, a size change, or a larger difference
  * fails the check and writes the actual screenshot (plus a diff image,
  * when one can be computed) under test/reports/visual-diffs/ for
  * inspection. A baseline no spec names any more fails too: a renamed
@@ -45,13 +43,13 @@ const fontsDir = path.join(testDir, 'fonts');
 
 function fontFaceCss() {
   const face = (family, file, weight) => {
-    const b64 = fs.readFileSync(path.join(fontsDir, file), 'utf8').replace(/\s+/g, '');
+    const b64 = fs.readFileSync(path.join(fontsDir, file)).toString('base64');
     return `@font-face { font-family: '${family}'; font-weight: ${weight}; src: url(data:font/woff2;base64,${b64}) format('woff2'); }`;
   };
   return [
-    face('YoroxyTestSans', 'dejavu-sans.woff2.b64', 400),
-    face('YoroxyTestSans', 'dejavu-sans-bold.woff2.b64', 700),
-    face('YoroxyTestMono', 'dejavu-sans-mono.woff2.b64', 400),
+    face('YoroxyTestSans', 'dejavu-sans.woff2', 400),
+    face('YoroxyTestSans', 'dejavu-sans-bold.woff2', 700),
+    face('YoroxyTestMono', 'dejavu-sans-mono.woff2', 400),
     `:root { --font-ui: 'YoroxyTestSans', sans-serif; --font-mono: 'YoroxyTestMono', monospace; }`,
     `body, input, button, select, textarea { font-family: var(--font-ui); }`,
   ].join('\n');
@@ -87,7 +85,7 @@ function isShellFrame(page, frame) {
  * including a font that injects but does not load; failure in any other
  * frame is skipped, as those frames carry no shell text.
  */
-export async function pinFonts(page) {
+async function pinFonts(page) {
   cachedFontCss ??= fontFaceCss();
   for (const frame of page.frames()) {
     const required = isShellFrame(page, frame);
@@ -127,7 +125,7 @@ const updateHint =
   'If this is intentional, re-run with YOROXY_UPDATE_BASELINES=1 to recapture the baseline, then review and commit the new image.';
 
 /*
- * Orphan baselines: a .png.b64 whose name no spec mentions. The names a
+ * Orphan baselines: a .png whose name no spec mentions. The names a
  * spec uses are read from the spec sources that import this module -
  * string literals (including the name column of a cases table) and
  * template literals, whose interpolations match any suffix/prefix the
@@ -190,7 +188,7 @@ function literalsIn(source) {
   return out;
 }
 
-export function assertNoOrphanBaselines() {
+function assertNoOrphanBaselines() {
   if (!fs.existsSync(baselineDir)) return;
   const sources = specFilesUsingVisual(testDir);
   const literals = new Set();
@@ -210,12 +208,12 @@ export function assertNoOrphanBaselines() {
   }
   const orphans = fs
     .readdirSync(baselineDir)
-    .filter((file) => file.endsWith('.png.b64'))
-    .map((file) => file.slice(0, -'.png.b64'.length))
+    .filter((file) => file.endsWith('.png'))
+    .map((file) => file.slice(0, -'.png'.length))
     .filter((name) => !literals.has(name) && !patterns.some((pattern) => pattern.test(name)));
   if (orphans.length > 0) {
     throw new Error(
-      `Orphan visual baseline(s) no spec names: ${orphans.map((name) => `test/visual/baselines/${name}.png.b64`).join(', ')}. ` +
+      `Orphan visual baseline(s) no spec names: ${orphans.map((name) => `test/visual/baselines/${name}.png`).join(', ')}. ` +
         'Delete the file(s), or restore the screenshot that used the name.'
     );
   }
@@ -236,20 +234,19 @@ function writeActual(safeName, buffer) {
  * baseline instead of compared. Throws on a missing baseline or a size
  * change outside that mode.
  */
-export async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}) {
+async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}) {
   if (!orphanCheckDone) {
     assertNoOrphanBaselines();
     orphanCheckDone = true;
   }
   const safeName = slug(name);
-  const baselinePath = path.join(baselineDir, `${safeName}.png.b64`);
+  const baselinePath = path.join(baselineDir, `${safeName}.png`);
   await pinFonts(page);
   const buffer = await page.screenshot();
 
   if (updatingBaselines()) {
     fs.mkdirSync(baselineDir, { recursive: true });
-    const encoded = buffer.toString('base64').replace(/(.{76})/g, '$1\n');
-    fs.writeFileSync(baselinePath, encoded.endsWith('\n') ? encoded : `${encoded}\n`);
+    fs.writeFileSync(baselinePath, buffer);
     return { updated: true, diffRatio: 0 };
   }
 
@@ -261,8 +258,7 @@ export async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}
   }
 
   const actual = PNG.sync.read(buffer);
-  const baselinePng = Buffer.from(fs.readFileSync(baselinePath, 'utf8').replace(/\s+/g, ''), 'base64');
-  const expected = PNG.sync.read(baselinePng);
+  const expected = PNG.sync.read(fs.readFileSync(baselinePath));
 
   if (actual.width !== expected.width || actual.height !== expected.height) {
     const actualPath = writeActual(safeName, buffer);

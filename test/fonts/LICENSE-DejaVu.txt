@@ -1,4 +1,4 @@
-The .woff2.b64 files in this directory are base64-encoded subsets of
+The .woff2 files in this directory are subsets of
 DejaVu Sans, DejaVu Sans Bold, and DejaVu Sans Mono (Latin, Latin-1,
 general punctuation, and arrows), used only to pin the font in visual
 regression tests. They are not served by the application.

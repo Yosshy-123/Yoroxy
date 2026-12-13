@@ -7,9 +7,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { covers } from '../support/traceability.mjs';
+import { covers } from '../../support/traceability.mjs';
 
-const source = fs.readFileSync(new URL('../../public/assets/js/container/tab-history.js', import.meta.url), 'utf8');
+const source = fs.readFileSync(new URL('../../../public/assets/js/container/tab-history.js', import.meta.url), 'utf8');
 
 function newHistory(snapshot) {
   const win = {};
@@ -233,5 +233,25 @@ describe('tab history', () => {
     ['a', 'b'].forEach((u) => h.observe(u));
     assert.equal(url(h.beginTraversal(1)), null);
     assert.equal(url(h.beginTraversal(-2)), null);
+  });
+
+  it('T-06u19: identity judgements use the full URL, past any display cap', () => {
+    covers('T-06u19', ['FR-URL-05']);
+    const h = newHistory();
+    const long = 'https://a.test/' + 'x'.repeat(9000) + '?a=1';
+    const other = 'https://a.test/' + 'x'.repeat(9000) + '?a=2';
+    h.observe(long);
+    h.observe('https://b.test/');
+    assert.equal(h.matchesCurrent('https://b.test/'), true);
+    assert.equal(h.matchesCurrent(long), false);
+    const step = h.beginTraversal(-1);
+    assert.equal(step.url, long, 'the entry keeps the URL past the display cap');
+    assert.equal(h.matchesPending(long), true, 'the step target is itself, however long');
+    assert.equal(h.matchesPending(other), false,
+      'a URL differing only past the display cap is a different URL');
+    assert.equal(h.matchesPending(long.slice(0, 8192)), false,
+      'the capped display form is not the URL');
+    assert.equal(h.matchesAt(step.index, long), true);
+    assert.equal(h.matchesAt(step.index, other), false);
   });
 });
