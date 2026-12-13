@@ -1,16 +1,25 @@
 /*
  * The shell's keyboard shortcuts. They work while focus is in the browser
  * interface (not inside a tab's page). Ctrl+T/W/N are reserved by browsers, so
- * Alt-based keys are used:
+ * Alt-based keys are used, mirroring the browser chords they stand in for:
  *
  *   Alt+T         new tab            Alt+W   close the active tab
- *   Alt+L         focus the address bar
+ *   Alt+Shift+T   reopen the last closed tab
+ *   Alt+L / Alt+D focus the address bar
  *   Alt+1..8      tab by position    Alt+9   the last tab
- *   Escape        close the tab drawer
+ *   Alt+PageDown / Alt+PageUp        next / previous tab
+ *   Alt+Left / Alt+Right             history back / forward
+ *   Alt+R or F5   reload             Alt+Home  home page
+ *   Alt+B         bookmarks          Alt+H   history
+ *   Escape        close the tab drawer, else stop loading
  *   mouse back / forward buttons     history back / forward
  *
  *   Y.installShortcuts({ newTab(), closeActive(), focusAddress(),
- *                        closeDrawer(), activateAt(n), back(), forward() })
+ *                        closeDrawer() -> boolean, stopLoading(),
+ *                        activateAt(n), back(), forward(), reload(),
+ *                        home(), bookmarkPage(), openHistory(),
+ *                        openBookmarks(), reopenClosed(), nextTab(),
+ *                        prevTab() })
  *
  * activateAt(n): n is 1..8 for that position, 9 for the last tab. The
  * same actions arrive from the container as 'ui:shortcut' messages when
@@ -56,25 +65,47 @@
       if (overlayOpen()) return;
       if (ev.key === 'Escape') {
         /* While the address bar is being edited, Escape belongs to it
-         * (revert); it must not also close the drawer. */
+         * (revert); it must not also close the drawer or stop the
+         * page. Otherwise the drawer closes first, and only with no
+         * drawer open does Escape stop the loading page, as in a
+         * browser. */
         var target = ev.target;
         var editing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
           target.isContentEditable);
-        if (!editing) deps.closeDrawer();
+        if (!editing && !deps.closeDrawer()) deps.stopLoading();
         return;
       }
-      if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
-      if (promptOpen() && ev.code !== 'KeyT' && ev.code !== 'KeyW' &&
-          !/^Digit[1-9]$/.test(ev.code)) return;
-      if (ev.code === 'KeyT') {
+      /* F5 reloads the tab, not this interface document. */
+      if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+        if (promptOpen()) return;
         ev.preventDefault();
-        deps.newTab();
-      } else if (ev.code === 'KeyW') {
+        deps.reload();
+        return;
+      }
+      if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      /* Shift belongs to exactly one chord (Alt+Shift+T); every other
+       * shifted Alt chord is left to the browser / operating system. */
+      if (ev.shiftKey && ev.code !== 'KeyT') return;
+      /* A permission prompt does not lock the tab bar: opening,
+       * closing and switching tabs run while it is shown. */
+      if (promptOpen() && !(ev.code === 'KeyT' && !ev.shiftKey) &&
+          ev.code !== 'KeyW' && ev.code !== 'PageDown' &&
+          ev.code !== 'PageUp' && !/^Digit[1-9]$/.test(ev.code)) return;
+      var action = null;
+      if (ev.code === 'KeyT') action = ev.shiftKey ? 'reopenClosed' : 'newTab';
+      else if (ev.code === 'KeyW') action = 'closeActive';
+      else if (ev.code === 'KeyL' || ev.code === 'KeyD') action = 'focusAddress';
+      else if (ev.code === 'KeyR') action = 'reload';
+      else if (ev.code === 'KeyB') action = 'openBookmarks';
+      else if (ev.code === 'KeyH') action = 'openHistory';
+      else if (ev.code === 'ArrowLeft') action = 'back';
+      else if (ev.code === 'ArrowRight') action = 'forward';
+      else if (ev.code === 'Home') action = 'home';
+      else if (ev.code === 'PageDown') action = 'nextTab';
+      else if (ev.code === 'PageUp') action = 'prevTab';
+      if (action) {
         ev.preventDefault();
-        deps.closeActive();
-      } else if (ev.code === 'KeyL') {
-        ev.preventDefault();
-        deps.focusAddress();
+        deps[action]();
       } else if (/^Digit[1-9]$/.test(ev.code)) {
         ev.preventDefault();
         deps.activateAt(Number(ev.code.slice(5)));

@@ -5,14 +5,22 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Settings</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/settings.css?v=bb12560d2dda" />
+  <link rel="stylesheet" href="/assets/dist/settings.css?v=b0840bfa0883" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
   <div class="page">
     <header class="page-header">
       <h1>Settings</h1>
+      <div class="settings-search">
+        <label class="visually-hidden" for="settings-search">Search settings</label>
+        <input id="settings-search" type="search" placeholder="Search settings"
+          autocomplete="off" autocapitalize="off" spellcheck="false" />
+      </div>
     </header>
+    <p id="settings-no-results" class="banner" role="status" hidden>
+      No settings match that search.
+    </p>
 
     <div id="storage-warning" class="banner" role="alert" hidden>
       Settings can't be saved in this browser session. Changes will be lost when you close this tab.
@@ -171,6 +179,32 @@
         <p id="share-status" class="notice" role="status" aria-live="polite" hidden></p>
       </section>
 
+      <!-- Keyboard shortcuts -->
+      <section id="shortcuts" class="section" tabindex="-1" aria-labelledby="shortcuts-title">
+        <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+        <p class="row-desc">Ctrl+T and its relatives belong to the
+          browser, so the shell uses Alt-based keys. They work while
+          focus is in the interface, in a proxied page, and on the
+          internal pages. A page that claims a key with an accesskey
+          keeps it.</p>
+        <dl class="shortcut-list">
+          <div><dt><kbd>Alt+T</kbd></dt><dd>New tab</dd></div>
+          <div><dt><kbd>Alt+W</kbd></dt><dd>Close tab</dd></div>
+          <div><dt><kbd>Alt+Shift+T</kbd></dt><dd>Reopen closed tab</dd></div>
+          <div><dt><kbd>Alt+L</kbd> / <kbd>Alt+D</kbd></dt><dd>Focus the address bar</dd></div>
+          <div><dt><kbd>Alt+1</kbd>–<kbd>Alt+8</kbd>, <kbd>Alt+9</kbd></dt><dd>Tab by position; Alt+9 is the last tab</dd></div>
+          <div><dt><kbd>Alt+PageDown</kbd> / <kbd>Alt+PageUp</kbd></dt><dd>Next / previous tab</dd></div>
+          <div><dt><kbd>Alt+Left</kbd> / <kbd>Alt+Right</kbd></dt><dd>Back / forward</dd></div>
+          <div><dt><kbd>Alt+R</kbd> / <kbd>F5</kbd></dt><dd>Reload</dd></div>
+          <div><dt><kbd>Alt+Home</kbd></dt><dd>Home page</dd></div>
+          <div><dt><kbd>Alt+B</kbd></dt><dd>Bookmarks</dd></div>
+          <div><dt><kbd>Alt+H</kbd></dt><dd>History</dd></div>
+          <div><dt><kbd>Alt+Enter</kbd></dt><dd>Open the typed address in a new tab</dd></div>
+          <div><dt><kbd>Ctrl+Enter</kbd></dt><dd>Complete a word to www.word.com (Shift: .net, Ctrl+Shift: .org)</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Close the tab drawer, discard the address draft, or stop loading</dd></div>
+        </dl>
+      </section>
+
       <!-- About -->
       <section id="about" class="section" tabindex="-1" aria-labelledby="about-title">
         <h2 id="about-title">About</h2>
@@ -208,6 +242,6 @@
     </form>
   </dialog>
 
-  <script src="/assets/dist/settings.js?v=b73fabc61644"></script>
+  <script src="/assets/dist/settings.js?v=eb818a3dff25"></script>
 </body>
 </html>

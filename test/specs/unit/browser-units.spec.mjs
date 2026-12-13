@@ -119,6 +119,7 @@ describe('browser units', () => {
     assert.deepEqual(view({}), {
       id: 'tab-1', url: 'https://example.com/', title: 'T', favicon: null, faviconId: null,
       loading: true, canGoBack: false, canGoForward: false, address: 'https://example.com/',
+      bookmarked: false,
     });
     assert.equal(view({ title: 'x'.repeat(C.MAX_TAB_TITLE + 100) }).title.length, C.MAX_TAB_TITLE);
     assert.equal(view({ title: 'x'.repeat(C.MAX_TAB_TITLE) }).title.length, C.MAX_TAB_TITLE);

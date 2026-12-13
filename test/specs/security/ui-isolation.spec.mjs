@@ -241,7 +241,7 @@ describe('security: interface isolation', () => {
           const Y = window.Yoroxy;
           const U = { validate: Y.validators.validate, FROM_UI: Y.uiMessages.FROM_UI, FROM_CONTAINER: Y.uiMessages.FROM_CONTAINER };
           const ok = (table, m) => U.validate(table, m) !== null;
-          const tab = { id: 'tab-1', url: 'https://a/', title: 't', favicon: null, faviconId: null, loading: false, canGoBack: false, canGoForward: true, address: 'https://a/' };
+          const tab = { id: 'tab-1', url: 'https://a/', title: 't', favicon: null, faviconId: null, loading: false, canGoBack: false, canGoForward: true, address: 'https://a/', bookmarked: false };
           const iconTab = { ...tab, id: 'tab-2', favicon: 'data:image/png;base64,AAAA', faviconId: '4-abc' };
           const original = { type: 'ui:submit', text: 'x', newTab: false };
           const copy = U.validate(U.FROM_UI, original);

@@ -15,6 +15,13 @@
  *   Y.shellClient.openHistory(tabId, delta)
  *                                    bring a tab forward and step it
  *                                    through its history
+ *   Y.shellClient.back()             step this tab back (Error page)
+ *
+ * The shell's keyboard shortcuts and the mouse back / forward
+ * buttons are forwarded to the shell while focus is in an internal
+ * page, exactly as the patch forwards them from a proxied page, so
+ * they work on every tab. Nothing is installed on a standalone page,
+ * where the browser's own shortcuts apply.
  *   Y.shellClient.inShell()          true when hosted by the shell
  *
  * Each call returns true only when the message can actually reach the shell:
@@ -50,7 +57,9 @@
     'yoroxy:settingsChanged': null,
     'yoroxy:suggestions': ['/internal/newtab.html', '/internal/settings.html'],
     'yoroxy:historyList': '/internal/settings.html',
-    'yoroxy:openHistory': '/internal/settings.html'
+    'yoroxy:openHistory': '/internal/settings.html',
+    'yoroxy:shortcut': null,
+    'yoroxy:back': '/internal/error.html'
   };
 
   function parentIsShell() {
@@ -171,6 +180,63 @@
     historyList: function () { return request('yoroxy:historyList', {}); },
     openHistory: function (tabId, delta) {
       return post({ type: 'yoroxy:openHistory', tabId: String(tabId), delta: delta });
-    }
+    },
+    back: function () { return post({ type: 'yoroxy:back' }); }
   };
+
+  /* The chords of ui/shortcuts.js, forwarded from inside an internal
+   * page. The shell decides whether the shortcut runs (a permission
+   * prompt or the context menu may own the interface); this page
+   * only stops the browser's own handling of the chord - the mouse
+   * buttons would otherwise traverse this frame's history behind the
+   * shell's back, and F5 would reload this document alone. */
+  if (inShell()) {
+    var forwardShortcut = function (action, index) {
+      return post({
+        type: 'yoroxy:shortcut', action: action,
+        index: index == null ? null : index
+      });
+    };
+    global.addEventListener('keydown', function (ev) {
+      if (!ev.isTrusted || ev.repeat || ev.isComposing || ev.keyCode === 229) return;
+      var action = null;
+      var index = null;
+      if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+        action = 'reload';
+      } else {
+        if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
+        if (ev.shiftKey && ev.code !== 'KeyT') return;
+        if (ev.code === 'KeyT') action = ev.shiftKey ? 'reopenClosed' : 'newTab';
+        else if (ev.code === 'KeyW') action = 'closeActive';
+        else if (ev.code === 'KeyL' || ev.code === 'KeyD') action = 'focusAddress';
+        else if (ev.code === 'KeyR') action = 'reload';
+        else if (ev.code === 'KeyB') action = 'openBookmarks';
+        else if (ev.code === 'KeyH') action = 'openHistory';
+        else if (ev.code === 'ArrowLeft') action = 'back';
+        else if (ev.code === 'ArrowRight') action = 'forward';
+        else if (ev.code === 'Home') action = 'home';
+        else if (ev.code === 'PageDown') action = 'nextTab';
+        else if (ev.code === 'PageUp') action = 'prevTab';
+        else if (/^Digit[1-9]$/.test(ev.code || '')) {
+          action = 'activateAt';
+          index = Number(ev.code.slice(5));
+        }
+      }
+      if (!action) return;
+      if (forwardShortcut(action, index)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    }, true);
+    global.addEventListener('mousedown', function (ev) {
+      if (ev.isTrusted && (ev.button === 3 || ev.button === 4)) ev.preventDefault();
+    }, true);
+    global.addEventListener('auxclick', function (ev) {
+      if (!ev.isTrusted || (ev.button !== 3 && ev.button !== 4)) return;
+      ev.preventDefault();
+      if (forwardShortcut(ev.button === 3 ? 'back' : 'forward', null)) {
+        ev.stopPropagation();
+      }
+    }, true);
+  }
 })(window);

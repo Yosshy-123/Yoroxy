@@ -13,6 +13,12 @@
  * close button is pointer-only; see buildTab), as well as Alt+W for the
  * active tab and the context menu's "Close tab".
  *
+ * The empty strip behaves as a browser's does: double-click or
+ * middle-click opens a new tab, right-click offers the strip menu,
+ * the wheel scrolls an overflowing horizontal strip, and dropping
+ * text or a link opens it (on a tab, in that tab; on the empty
+ * strip, in a new one).
+ *
  *   Y.ui.createTabBar(listEl, handlers)
  *     -> { render, updateTab, setLayout, setMenuOpen, hitElement }
  */
@@ -24,7 +30,8 @@
 
   /*
    * handlers: { onActivate(id), onClose(id), onMove(id, index),
-   *             onContext(id, x, y) }
+   *             onContext(id, x, y), onNewTab(), onEmptyContext(x, y),
+   *             onDropText(text, tabIdOrNull) }
    */
   function createTabBar(listEl, handlers) {
     /* Null-prototype maps: tab ids are arbitrary strings, and a plain {}
@@ -391,7 +398,13 @@
     }
 
     listEl.addEventListener('dragover', function (ev) {
-      if (!dragId) return;
+      if (!dragId) {
+        if (hasDroppedText(ev) && handlers.onDropText) {
+          ev.preventDefault();
+          ev.dataTransfer.dropEffect = 'copy';
+        }
+        return;
+      }
       var el = dragTarget(ev);
       if (!el) {
         clearDropMarks();
@@ -411,8 +424,69 @@
       rectCache = Object.create(null);
     }, true);
 
+    /* --- the empty strip and dropped text --- */
+
+    function droppedText(ev) {
+      if (!ev.dataTransfer) return '';
+      var text = ev.dataTransfer.getData('text/uri-list') ||
+        ev.dataTransfer.getData('text/plain');
+      return String(text || '').split(/\r?\n/).filter(function (line) {
+        return line && line.charAt(0) !== '#';
+      })[0] || '';
+    }
+
+    function hasDroppedText(ev) {
+      var types = ev.dataTransfer ? ev.dataTransfer.types : null;
+      return !!types && (types.indexOf('text/uri-list') !== -1 ||
+        types.indexOf('text/plain') !== -1);
+    }
+
+    listEl.addEventListener('dblclick', function (ev) {
+      if (ev.target === listEl && handlers.onNewTab) handlers.onNewTab();
+    });
+    listEl.addEventListener('auxclick', function (ev) {
+      if (ev.button === 1 && ev.target === listEl && handlers.onNewTab) {
+        ev.preventDefault();
+        handlers.onNewTab();
+      }
+    });
+    listEl.addEventListener('mousedown', function (ev) {
+      if (ev.button === 1 && ev.target === listEl) ev.preventDefault();
+    });
+    listEl.addEventListener('contextmenu', function (ev) {
+      if (ev.target === listEl && handlers.onEmptyContext) {
+        ev.preventDefault();
+        handlers.onEmptyContext(ev.clientX, ev.clientY);
+      }
+    });
+    /* A wheel over an overflowing horizontal strip scrolls the strip,
+     * not the page behind it; a vertical strip scrolls natively. */
+    listEl.addEventListener('wheel', function (ev) {
+      if (layout !== 'horizontal') return;
+      if (listEl.scrollWidth <= listEl.clientWidth) return;
+      var delta = Math.abs(ev.deltaX) > Math.abs(ev.deltaY)
+        ? ev.deltaX : ev.deltaY;
+      if (!delta) return;
+      ev.preventDefault();
+      /* Wheel deltas arrive in pixels, lines or pages depending on
+       * the browser and device; lines and pages are scaled to the
+       * pixels scrollLeft counts. */
+      if (ev.deltaMode === 1) delta *= 16;
+      else if (ev.deltaMode === 2) delta *= listEl.clientWidth;
+      listEl.scrollLeft += delta;
+    }, { passive: false });
+
     listEl.addEventListener('drop', function (ev) {
-      if (!dragId) return;
+      if (!dragId) {
+        var text = droppedText(ev);
+        if (text.trim() && handlers.onDropText) {
+          ev.preventDefault();
+          var target = ev.target.closest ? ev.target.closest('.tab') : null;
+          handlers.onDropText(text.trim(),
+            target ? target.getAttribute('data-id') : null);
+        }
+        return;
+      }
       var el = dragTarget(ev);
       var moved = dragId;
       var to = -1;

@@ -714,7 +714,9 @@
     }
 
     var SHORTCUT_ACTIONS = Object.create(null);
-    ['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back', 'forward']
+    ['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
+      'forward', 'reload', 'home', 'openHistory',
+      'openBookmarks', 'reopenClosed', 'nextTab', 'prevTab']
       .forEach(function (action) { SHORTCUT_ACTIONS[action] = 1; });
 
     /*

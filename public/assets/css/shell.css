@@ -413,8 +413,18 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   cursor: default;
 }
 
+/* The tab-list button is always present: it opens the drawer where
+ * the vertical strip is one, and the list of all tabs elsewhere. */
 .tabs-btn {
-  display: none;
+  display: inline-grid;
+}
+
+#bookmark-btn.is-bookmarked {
+  color: var(--color-accent);
+}
+
+#bookmark-btn.is-bookmarked svg {
+  fill: currentColor;
 }
 
 .badge {
@@ -679,15 +689,45 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 }
 
 .ctxmenu button {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   width: 100%;
+  max-width: min(420px, calc(100vw - 20px));
   padding: 8px 10px;
   border: 0;
   border-radius: 8px;
   background: transparent;
+  color: inherit;
   text-align: left;
   font-size: 13px;
   cursor: pointer;
+}
+
+.ctx-check {
+  flex: 0 0 14px;
+  text-align: center;
+}
+
+.ctx-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-hint {
+  flex: 0 0 auto;
+  margin-left: 18px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.ctx-separator {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--color-border);
 }
 
 .ctxmenu button:hover:not(:disabled) {
@@ -719,6 +759,12 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   .toolbar {
     padding: 0 4px;
     gap: 0;
+  }
+
+  /* The main menu carries Settings; the gear gives the address bar
+   * its room back on a narrow window. */
+  #settings-btn {
+    display: none;
   }
 
   .address-form {
@@ -780,7 +826,8 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 
 /* Very narrow: the address bar keeps the room; Home gives way first. */
 @media (max-width: 420px) {
-  #home-btn {
+  #home-btn,
+  #bookmark-btn {
     display: none;
   }
 

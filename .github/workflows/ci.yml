@@ -179,9 +179,10 @@ jobs:
       - name: Install Firefox system libraries
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: npx playwright install-deps firefox
-      # The routes whose behaviour differs by engine, as 16 spec files:
+      # The routes whose behaviour differs by engine, as 17 spec files:
       # the launcher and its standalone fallback, window.open handle
-      # modes, tab history, the Discord call to action, settings
+      # modes, tab history, browser-chrome behaviour, the Discord
+      # call to action, settings
       # (appearance, search engines, storage fallback), the English UI,
       # address-bar resolution, and the six security specs (CSP, site
       # permissions, reach paths, exposure, UI isolation, top

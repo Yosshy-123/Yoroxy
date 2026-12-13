@@ -6,7 +6,10 @@
  * limits again on the way out.
  *
  *   Y.tabView.viewOf(tab) -> { id, url, title, favicon, faviconId, loading,
- *                              canGoBack, canGoForward, address }
+ *                              canGoBack, canGoForward, address, bookmarked }
+ *
+ * bookmarked is filled in by the container, which holds the
+ * bookmark list; this file only states the shape (false).
  *
  * A password in the tab's URL is never part of the view (url-utils.js
  * stripPassword): the interface shows and lets the user copy the address,
@@ -88,7 +91,8 @@
       loading: !!tab.loading,
       canGoBack: !!tab.canGoBack,
       canGoForward: !!tab.canGoForward,
-      address: tab.kind === 'internal' && tab.internalName === 'newtab' ? '' : url
+      address: tab.kind === 'internal' && tab.internalName === 'newtab' ? '' : url,
+      bookmarked: false
     };
   }
 

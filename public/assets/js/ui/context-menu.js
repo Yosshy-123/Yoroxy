@@ -4,10 +4,17 @@
  * open it owns the keyboard: focus stays inside it (Tab cycles through the
  * items) and shell shortcuts do not run.
  *
- *   Y.ui.showContextMenu(x, y, [{ label, action, disabled? }], opts?)
+ *   Y.ui.showContextMenu(x, y, items, opts?)
+ *   items: [{ label, action, disabled?, hint?, checked? } |
+ *           { separator: true }]
+ *          hint is the shortcut shown at the item's right edge;
+ *          checked marks the current choice (menuitemcheckbox).
  *   opts: { onClose(), returnFocus: element to refocus when the menu closes
  *           without the pointer choosing a new focus target }
  *   Y.ui.hideContextMenu()   close it if it is open, restoring focus
+ *
+ * Typing the start of an item's label moves to it, as in a native
+ * menu; the typed prefix is forgotten after a short pause.
  */
 (function (global) {
   'use strict';
@@ -66,11 +73,40 @@
     menuAnchor = { x: x, y: y };
     var buttons = [];
     items.forEach(function (item) {
+      if (item.separator) {
+        var sep = document.createElement('div');
+        sep.className = 'ctx-separator';
+        sep.setAttribute('role', 'separator');
+        menuEl.appendChild(sep);
+        return;
+      }
       var b = document.createElement('button');
       b.type = 'button';
-      b.setAttribute('role', 'menuitem');
-      b.textContent = item.label;
+      b.setAttribute('role', item.checked === undefined
+        ? 'menuitem' : 'menuitemcheckbox');
+      if (item.checked !== undefined) {
+        b.setAttribute('aria-checked', item.checked ? 'true' : 'false');
+      }
       b.disabled = !!item.disabled;
+      /* The label is untrusted text (a tab title, an address): it is
+       * only ever written with textContent. */
+      var mark = document.createElement('span');
+      mark.className = 'ctx-check';
+      mark.setAttribute('aria-hidden', 'true');
+      mark.textContent = item.checked ? '\u2713' : '';
+      var label = document.createElement('span');
+      label.className = 'ctx-label';
+      label.textContent = item.label;
+      b.appendChild(mark);
+      b.appendChild(label);
+      if (item.hint) {
+        var hint = document.createElement('span');
+        hint.className = 'ctx-hint';
+        hint.setAttribute('aria-hidden', 'true');
+        hint.textContent = item.hint;
+        b.appendChild(hint);
+      }
+      b.title = item.label;
       b.addEventListener('click', function () {
         hideContextMenu(true);
         item.action();
@@ -82,6 +118,8 @@
     place();
 
     var enabled = buttons.filter(function (b) { return !b.disabled; });
+    var typeBuffer = '';
+    var typeAt = 0;
     /* With no enabled item the menu itself takes focus, so Escape still
      * closes it and focus is not left on the page behind it. */
     (enabled[0] || menuEl).focus();
@@ -116,6 +154,31 @@
         return;
       }
       if (!enabled.length) return;
+      /* Type-ahead: printable keys build a prefix and move to the
+       * next item whose label starts with it (wrapping), so a long
+       * list - every open tab, say - is reachable by name. A pause
+       * starts a new prefix; repeating one letter cycles through
+       * the items starting with it. */
+      if (ev.key.length === 1 && ev.key !== ' ') {
+        ev.preventDefault();
+        var now = performance.now();
+        if (now - typeAt > 800) typeBuffer = '';
+        typeAt = now;
+        var repeated = typeBuffer.length > 0 &&
+          typeBuffer.split('').every(function (c) { return c === ev.key.toLowerCase(); });
+        typeBuffer = repeated ? ev.key.toLowerCase()
+          : typeBuffer + ev.key.toLowerCase();
+        var from = enabled.indexOf(document.activeElement);
+        for (var offset = 1; offset <= enabled.length; offset++) {
+          var candidate = enabled[(from + offset + enabled.length) % enabled.length];
+          var text = candidate.querySelector('.ctx-label');
+          if (text && text.textContent.toLowerCase().indexOf(typeBuffer) === 0) {
+            candidate.focus();
+            break;
+          }
+        }
+        return;
+      }
       var i = enabled.indexOf(document.activeElement);
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
         ev.preventDefault();

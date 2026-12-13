@@ -131,7 +131,8 @@
     loading: V.bool,
     canGoBack: V.bool,
     canGoForward: V.bool,
-    address: V.str(C.MAX_BRIDGE_URL)
+    address: V.str(C.MAX_BRIDGE_URL),
+    bookmarked: V.bool
   }, function (tab) {
     /* An icon sent without its id could not be cached or shown. */
     return tab.favicon === null || tab.faviconId !== null;
@@ -194,6 +195,21 @@
     'ui:stop': NONE,
     'ui:home': NONE,
     'ui:settings': NONE,
+    /* Open Settings at one of its sections (the main menu and the
+     * history / bookmarks shortcuts); the section is named exactly,
+     * never a free-form hash. */
+    'ui:settingsAt': {
+      hash: V.oneOf(['', '#history', '#bookmarks', '#features', '#shortcuts'])
+    },
+    'ui:reopenClosed': NONE,
+    /* The Back / Forward history list: the interface asks, the
+     * container answers with 'ui:historyEntries', and a chosen entry
+     * comes back as a step from the current entry. */
+    'ui:historyMenu': { direction: V.oneOf(['back', 'forward']) },
+    'ui:historyGo': entry(
+      { delta: V.int(-200, 200) },
+      function (msg) { return msg.delta !== 0; }
+    ),
     'ui:submit': { text: V.str(C.MAX_BRIDGE_URL), newTab: V.bool },
     'ui:toastAction': { id: TOAST_ID },
     'ui:toastDismiss': { id: TOAST_ID },
@@ -232,6 +248,18 @@
     'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']) },
     'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT },
     'ui:focusAddress': NONE,
+    /* Entries around the current one for the Back / Forward list,
+     * nearest first; the current entry is marked and its step is 0.
+     * Labels are addresses without passwords, capped by the
+     * container; they are untrusted text like a tab title. */
+    'ui:historyEntries': {
+      direction: V.oneOf(['back', 'forward']),
+      entries: V.list(V.obj({
+        label: V.str(300),
+        delta: V.int(-200, 200),
+        current: V.bool
+      }), 15)
+    },
     /* Address suggestions for the text of 'ui:addressInput', from
      * what is already on this device (bookmarks, closed tabs, open
      * tabs' history): at most eight, each naming where it came
@@ -248,14 +276,15 @@
      * A shell shortcut pressed while focus was inside a tab's page,
      * forwarded by the container so it does exactly what the same
      * shortcut does with focus in the interface (ui/shortcuts.js):
-     * Alt+T/W/L, Alt+1..9 (index is the digit, 9 meaning the last tab),
-     * and the mouse back / forward buttons. index is null for every
-     * action except activateAt.
+     * the Alt-based chords listed there and the mouse back / forward
+     * buttons. index is null for every action except activateAt
+     * (Alt+1..9, where 9 means the last tab).
      */
     'ui:shortcut': entry(
       {
-        action: V.oneOf(['newTab', 'closeActive', 'focusAddress',
-          'activateAt', 'back', 'forward']),
+        action: V.oneOf(['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
+          'forward', 'reload', 'home', 'openHistory',
+          'openBookmarks', 'reopenClosed', 'nextTab', 'prevTab']),
         index: V.nullable(V.int(1, 9))
       },
       function (msg) {

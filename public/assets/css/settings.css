@@ -24,6 +24,78 @@ body {
   letter-spacing: -0.01em;
 }
 
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.settings-search {
+  margin: 0 0 20px;
+}
+
+.settings-search input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-bg-elevated);
+  color: inherit;
+  font: inherit;
+}
+
+.settings-search input:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.shortcut-list {
+  margin: 12px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shortcut-list > div {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+}
+
+.shortcut-list dt {
+  flex: 0 0 190px;
+}
+
+.shortcut-list dd {
+  margin: 0;
+}
+
+.shortcut-list kbd {
+  padding: 1px 6px;
+  border: 1px solid var(--color-border);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  background: var(--color-bg-subtle);
+  font-family: inherit;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+@media (max-width: 520px) {
+  .shortcut-list > div {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .shortcut-list dt {
+    flex: none;
+  }
+}
+
 .banner {
   margin: 0 0 16px;
   padding: 12px 14px;

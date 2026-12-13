@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy interface</title>
-  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=020bec85397f" />
+  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=6687473889b9" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -27,20 +27,20 @@
 
     <div id="main" class="main" data-loading="false">
       <div id="toolbar" class="toolbar" role="toolbar" aria-label="Browser toolbar">
-        <button id="tabs-btn" class="tool-btn tabs-btn" type="button" title="Tabs" aria-label="Tabs, 1 tab open" aria-expanded="false" aria-controls="tabbar">
+        <button id="tabs-btn" class="tool-btn tabs-btn" type="button" title="List all tabs" aria-label="Tabs, 1 tab open" aria-haspopup="menu" aria-expanded="false" aria-controls="tabbar">
           <span class="icon" data-icon="tabs"></span>
           <span id="tab-count" class="badge" aria-hidden="true">1</span>
         </button>
-        <button id="back-btn" class="tool-btn" type="button" title="Back" aria-label="Back" disabled>
+        <button id="back-btn" class="tool-btn" type="button" title="Back (Alt+Left; right-click for history)" aria-label="Back" aria-haspopup="menu" disabled>
           <span class="icon" data-icon="back"></span>
         </button>
-        <button id="forward-btn" class="tool-btn" type="button" title="Forward" aria-label="Forward" disabled>
+        <button id="forward-btn" class="tool-btn" type="button" title="Forward (Alt+Right; right-click for history)" aria-label="Forward" aria-haspopup="menu" disabled>
           <span class="icon" data-icon="forward"></span>
         </button>
-        <button id="reload-btn" class="tool-btn" type="button" title="Reload" aria-label="Reload">
+        <button id="reload-btn" class="tool-btn" type="button" title="Reload (Alt+R)" aria-label="Reload">
           <span class="icon" data-icon="reload"></span>
         </button>
-        <button id="home-btn" class="tool-btn" type="button" title="Home" aria-label="Home">
+        <button id="home-btn" class="tool-btn" type="button" title="Home (Alt+Home)" aria-label="Home">
           <span class="icon" data-icon="home"></span>
         </button>
 
@@ -64,11 +64,14 @@
           />
         </form>
 
-        <button id="bookmark-btn" class="tool-btn" type="button" title="Bookmark this page" aria-label="Bookmark this page">
+        <button id="bookmark-btn" class="tool-btn" type="button" title="Bookmark this page (Alt+B lists bookmarks)" aria-label="Bookmark this page" aria-pressed="false">
           <span class="icon" data-icon="star"></span>
         </button>
         <button id="settings-btn" class="tool-btn" type="button" title="Settings" aria-label="Settings">
           <span class="icon" data-icon="settings"></span>
+        </button>
+        <button id="menu-btn" class="tool-btn" type="button" title="Menu" aria-label="Menu" aria-haspopup="menu" aria-expanded="false">
+          <span class="icon" data-icon="menu"></span>
         </button>
       </div>
       <div class="loadbar" aria-hidden="true"></div>
@@ -83,6 +86,6 @@
   <div id="drawer-backdrop" class="drawer-backdrop"></div>
   <div id="ctxmenu" class="ctxmenu" role="menu" tabindex="-1" hidden></div>
 
-  <script src="/assets/dist/shell-ui.js?v=b4b7e7bc6d19"></script>
+  <script src="/assets/dist/shell-ui.js?v=d966d8330b94"></script>
 </body>
 </html>
