@@ -24,7 +24,7 @@ Source: `@mercuryworkshop/wisp-js@0.5.4`, license **LGPL-3.0-or-later**. Copied 
 - `packet.js`, `logging.js`, `websocket.js`
 - `server/connection.js`, `server/filter.js`, `server/net.js`, `server/options.js`, `server/http.js`
 
-The client implementation, CLI, wsproxy mode, extension classes, entry points, and browser compatibility shims are not included. The server answers only the Wisp endpoint (`/wisp/`, query string allowed), advertises no extensions, and rejects UDP streams. Whether a connection speaks Wisp v2 is decided by the presence of the `sec-websocket-protocol` header; without it the connection is v1 and has no Info exchange. The LGPL-3.0 text is not vendored in this repository; the package metadata and this file record the license.
+The client implementation, CLI, wsproxy mode, extension classes, entry points, and browser compatibility shims are not included. The server answers only the Wisp endpoint (`/wisp/`, query string allowed), advertises no extensions, and rejects UDP streams. Whether a connection speaks Wisp v2 is decided by the presence of the `sec-websocket-protocol` header; without it the connection is v1 and has no Info exchange. The LGPL-3.0 text is in `LICENSE.LGPL-3.0` in this directory.
 
 Each vendored file carries one `Yoroxy patch` comment at the top summarising its changes; the changes themselves are extensive (hundreds of lines per file against upstream), so updating is a three-way merge between the old upstream, the vendored copy, and the new upstream — the comments alone do not re-apply the patches. The patches:
 
