@@ -97,7 +97,7 @@ eslint.config.js   Lint configuration (`npm run lint`)
 SECURITY.md        Security model and operator warnings
 LICENSE            AGPL-3.0 license text
 .gitignore         Ignored paths (node_modules/, OS/editor files)
-.gitattributes     Line-ending rules for text files
+.gitattributes     Line-ending and binary-file rules
 public/            Shell pages and static files
   index.html       Launcher page
   container.html   Shell container page

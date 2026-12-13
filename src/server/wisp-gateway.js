@@ -45,14 +45,14 @@ wispLogging.set_level(wispLogging.WARN);
  * one connection; a handful covers several shells and reconnects while
  * still bounding what one client can hold open.
  */
-export const MAX_CONNECTIONS_PER_CLIENT = 8;
+const MAX_CONNECTIONS_PER_CLIENT = 8;
 
 /*
  * Simultaneous Wisp connections across all clients. Each one can hold
  * hundreds of streams, so the total is bounded well below what the
  * process could otherwise be made to hold.
  */
-export const MAX_CONNECTIONS_TOTAL = 512;
+const MAX_CONNECTIONS_TOTAL = 512;
 
 // The path must be exactly /wisp/; a query string is allowed and
 // ignored (the vendored server applies the same rule to the pathname).
