@@ -9,7 +9,10 @@
  *   (or a plain real URL string, or 'about:blank').
  *
  * Events: 'tabs' (list changed), 'active' (active tab changed),
- *         'update' (tab fields changed), 'limit' (MAX_TABS reached),
+ *         'update' (tab fields changed), 'limit' (the tab limit was
+ *         reached), 'notice' (a page event the shell announces:
+ *         fullscreen entered or left), 'truncated' (a history entry
+ *         too long to reopen from its stored form),
  *         'focusAddress' (the last tab closed and its replacement is a New
  *         Tab page: focus belongs in the address bar).
  */
@@ -120,16 +123,17 @@
      * ask; whether a given site may actually use one is decided per
      * request by the shell's permission prompt (the patch intercepts the
      * APIs and asks through the bridge; see container.js), and the
-     * browser's own prompt or picker may still follow. Five of the
+     * browser's own prompt or picker may still follow. Six of the
      * intercepted features have no Permissions-Policy name -
      * notifications, credential-management, device-motion,
-     * device-orientation and persistent-storage - so they are not
-     * written here at all and are controlled by the patch's prompt
-     * alone. Fullscreen, clipboard-write, picture-in-picture and
-     * autoplay are ordinary page behaviour and are delegated without a
-     * prompt (the browser's own gesture and autoplay rules still apply).
-     * Everything else named here - the sensor readings, topics, ads,
-     * identity, sharing and similar features, which have no intercepted
+     * device-orientation, persistent-storage and device-enumeration -
+     * so they are not written here at all and are controlled by the
+     * patch's prompt alone. Fullscreen, clipboard-write,
+     * picture-in-picture, autoplay and web-share are ordinary page
+     * behaviour and are delegated without a prompt (the browser's own
+     * gesture, share-sheet and autoplay rules still apply).
+     * Everything else named here - the sensor readings, topics, ads
+     * and similar features, which have no intercepted
      * request API to prompt on - is denied outright, spelled out feature
      * by feature: a feature left unnamed keeps its default delegation,
      * which for a same-origin document is 'self'.
@@ -141,19 +145,19 @@
       "clipboard-read 'self'", "clipboard-write 'self'",
       "compute-pressure 'none'", "display-capture 'self'",
       "encrypted-media 'self'", "fullscreen 'self'",
-      "gamepad 'none'", "geolocation 'self'", "gyroscope 'none'",
-      "hid 'self'", "identity-credentials-get 'none'",
+      "gamepad 'self'", "geolocation 'self'", "gyroscope 'none'",
+      "hid 'self'", "identity-credentials-get 'self'",
       "idle-detection 'self'", "interest-cohort 'none'",
       "join-ad-interest-group 'none'", "keyboard-map 'none'",
       "local-fonts 'self'", "magnetometer 'none'",
-      "microphone 'self'", "midi 'self'", "otp-credentials 'none'",
+      "microphone 'self'", "midi 'self'", "otp-credentials 'self'",
       "payment 'self'", "picture-in-picture 'self'",
       "publickey-credentials-create 'self'",
       "publickey-credentials-get 'self'", "run-ad-auction 'none'",
       "screen-wake-lock 'self'", "serial 'self'",
       "shared-storage 'none'", "shared-storage-select-url 'none'",
       "speaker-selection 'self'", "storage-access 'self'",
-      "usb 'self'", "web-share 'none'", "window-management 'self'",
+      "usb 'self'", "web-share 'self'", "window-management 'self'",
       "xr-spatial-tracking 'self'"
     ].join('; ');
 
@@ -209,7 +213,7 @@
      * equal one.
      */
     var MAX_ERROR_NAME_CHARS = 512;
-    var ERROR_TYPES = { 'not-found': true, 'unsupported-scheme': true, 'credentials': true, 'sw-failed': true };
+    var ERROR_TYPES = { 'not-found': true, 'unsupported-scheme': true, 'credentials': true, 'sw-failed': true, 'invalid-address': true };
     var WEB_VIA = { url: true, host: true, search: true };
 
     /* An internal page's search ("?...") or hash ("#...") suffix, or ''.
@@ -290,11 +294,25 @@
      *      history, favicon, faviconSource, title }
      *   history: a tab history snapshot to start from (duplicate); favicon
      *   and title are what the duplicate shows until its page loads
-     * Returns the tab, or null when MAX_TABS is reached.
+     * Returns the tab, or null when the tab limit is reached.
      */
+    /* How many tabs may be open: the user's setting, within the hard
+     * cap. Read fresh so a Settings change applies to the next tab;
+     * lowering it below the open count closes nothing, it only stops
+     * new tabs until enough are closed. */
+    function tabLimit() {
+      try {
+        var value = Y.settings && Y.settings.load().maxTabs;
+        if (typeof value === 'number' && isFinite(value)) {
+          return Math.max(C.MIN_MAX_TABS, Math.min(C.MAX_TABS, Math.floor(value)));
+        }
+      } catch (err) { /* the default below */ }
+      return C.DEFAULT_MAX_TABS;
+    }
+
     function createTab(o) {
       o = o || {};
-      if (tabs.length >= C.MAX_TABS) {
+      if (tabs.length >= tabLimit()) {
         emit('limit');
         return null;
       }
@@ -481,6 +499,15 @@
             emit('update', tab);
           });
         } catch (err) { /* ignore */ }
+        try {
+          doc.addEventListener('fullscreenchange', function () {
+            if (tab.closed || tab.iframe.__yoroxyTab !== tab) return;
+            emit('notice', {
+              tab: tab,
+              kind: doc.fullscreenElement ? 'fullscreen' : 'fullscreen-exit'
+            });
+          });
+        } catch (err) { /* ignore */ }
         watchNavigation(tab, win);
       }
 
@@ -614,6 +641,12 @@
       if (!src) return null;
       /* While a step is in flight the copy starts at its target, matching
        * the snapshot's effective position. */
+      if (src.history.truncatedAt(-1) && !src.history.pendingUrl()) {
+        /* The current address is stored truncated; a copy opened
+         * from that form would show a different page. */
+        emit('truncated', src);
+        return null;
+      }
       var desc = Y.tabTraversal.describeUrl(src.history.pendingUrl() || src.url);
       if (desc.kind === 'none') desc = { kind: 'internal', name: 'newtab' };
       /* The copy starts from the source's history (at its effective
@@ -725,6 +758,7 @@
       emitUpdate: function (tab) { emit('update', tab); },
       markNativeTraverse: markNativeTraverse,
       clearNativeTraverse: clearNativeTraverse,
+      onTruncated: function (tab) { emit('truncated', tab); },
       settle: function (tab) {
         try {
           var href = tab.iframe.contentWindow.location.href;
@@ -759,6 +793,7 @@
       find: find,
       indexOf: indexOf,
       getTabs: function () { return tabs.slice(); },
+      tabLimit: tabLimit,
       getActive: getActive,
       framePrefix: function (tab) { return opts.scramjet.ensureFrame(tab); },
       findByName: findByName,

@@ -111,8 +111,9 @@
         queue = queue.filter(function (queued) {
           return queued.type !== 'ui:tabs' && queued.type !== 'ui:active' && queued.type !== 'ui:update';
         });
-      } else if (msg.type === 'ui:layout') {
-        queue = queue.filter(function (queued) { return queued.type !== 'ui:layout'; });
+      } else if (msg.type === 'ui:layout' || msg.type === 'ui:suggestions') {
+        /* The newest layout / suggestion list supersedes a queued one. */
+        queue = queue.filter(function (queued) { return queued.type !== msg.type; });
       } else if (msg.type === 'ui:permissionCancel') {
         /* A request still queued was never shown; the cancel alone is
          * enough for the interface to ignore it if it arrives later. */
@@ -127,7 +128,7 @@
          * which nothing re-sends.
          */
         var tiers = [
-          ['ui:focusAddress', 'ui:closeDrawer', 'ui:shortcut', 'ui:permissionCancel'],
+          ['ui:focusAddress', 'ui:suggestions', 'ui:shortcut', 'ui:permissionCancel'],
           ['ui:update', 'ui:layout'],
           ['ui:tabs', 'ui:active'],
           ['ui:toast', 'ui:permissionRequest']

@@ -460,17 +460,17 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
-  it('SEC-T6f: simultaneous connections per client are capped at 8', async () => {
+  it('SEC-T6f: simultaneous connections per client are capped at 32', async () => {
     covers('SEC-T6f', ['SECURITY-WISP-GUARD']);
     const app = await start();
     const open = [];
     try {
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 32; i++) {
         const attempt = await wispAttempt(app.port);
         assert.equal(attempt.status, 101, `connection ${i + 1}`);
         open.push(attempt.ws);
       }
-      assert.equal((await attemptStatus(app.port)).status, 429, 'the ninth simultaneous connection');
+      assert.equal((await attemptStatus(app.port)).status, 429, 'the 33rd simultaneous connection');
       // Closing one frees its slot (the server notices asynchronously).
       await closeWs(open.pop());
       const deadline = Date.now() + 15000;

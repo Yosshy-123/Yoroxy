@@ -9,6 +9,8 @@
  * R-UNIT-05  settings/engines.js  ids of custom search engines
  * R-UNIT-08  url-utils.js         credential-shaped input never reaches search
  * R-UNIT-09  url-codec.js         proxied-URL codec round-trip and obfuscation
+ * R-UNIT-10  ui-messages.js       container <-> interface message shapes
+ * R-UNIT-11  settings store       opt-in lists and stored-grant rules
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -166,6 +168,31 @@ describe('browser units', () => {
     assert.equal(last.timeout, 3000);
     toasts.toast({ message: 'plain' });
     assert.equal(sent.at(-1).actionLabel, null);
+
+    // onDismiss runs when the toast goes away without its action -
+    // closed, evicted past the kept-actions cap, or cleared with the
+    // interface - and never after the action ran.
+    const dismissed = [];
+    const acted = [];
+    const confirm = (n) => toasts.toast({
+      message: 'confirm ' + n,
+      actionLabel: 'Open',
+      onAction: () => acted.push(n),
+      onDismiss: () => dismissed.push(n),
+    });
+    confirm(1);
+    const firstId = sent.at(-1).id;
+    toasts.onAction(firstId);
+    toasts.onDismiss(firstId);
+    assert.deepEqual(acted, [1]);
+    assert.deepEqual(dismissed, [], 'no dismissal after the action');
+    confirm(2);
+    toasts.onDismiss(sent.at(-1).id);
+    assert.deepEqual(dismissed, [2], 'a closed toast dismisses');
+    for (let i = 3; i <= 11; i++) confirm(i);
+    assert.ok(dismissed.includes(3), 'an evicted toast dismisses');
+    toasts.clear();
+    assert.ok(dismissed.includes(11), 'clearing dismisses what is left');
   });
 
   it('R-UNIT-05: custom engine ids have the documented form and do not repeat', () => {
@@ -255,19 +282,23 @@ describe('browser units', () => {
       'https://ab',
     ]) {
       const encoded = enc(url);
-      assert.match(encoded, /^~[A-Za-z0-9_-]+$/, 'marker plus URL-safe alphabet only');
+      assert.match(encoded, /^~\.[A-Za-z0-9_-]+$/, 'marker, nonce, and URL-safe alphabet only');
+      assert.notEqual(enc(url), encoded, 'a random nonce: two encodings of one URL differ');
+      assert.equal(dec(enc(url)), url, 'the second encoding round-trips too');
       assert.equal(dec(encoded), url, 'round-trip: ' + url.slice(0, 60));
       for (const word of ['youtube', 'blockedkeyword', 'example', 'http', '127.0.0.1']) {
         assert.ok(!encoded.includes(word), word + ' must not appear in ' + encoded);
       }
       // A plain base64 decode of the encoded form is not readable either.
-      const plain = Buffer.from(encoded.slice(1).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('latin1');
+      const plain = Buffer.from(encoded.slice(2).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('latin1');
       assert.ok(!plain.includes('http') && !plain.includes('youtube'), 'no readable text under base64');
     }
     // Unicode outside percent-encoding (the codec is not URL-only input).
     assert.equal(dec(enc('https://\u4f8b\u3048.\u30c6\u30b9\u30c8/\u30d1\u30b9')), 'https://\u4f8b\u3048.\u30c6\u30b9\u30c8/\u30d1\u30b9');
     assert.equal(enc(''), '');
     assert.equal(dec(''), '');
+    // The nonce-less form decodes as it always did.
+    assert.equal(dec('~aIWymJzjkOesi515RikQLzsBLYnM6B7Cpyc'), 'https://example.com/legacy');
     // A lone surrogate becomes U+FFFD in both forms.
     assert.equal(dec(enc('https://example.com/\ud800')), 'https://example.com/\ufffd');
     assert.equal(enc('\ud800'), '%EF%BF%BD');
@@ -370,4 +401,121 @@ describe('browser units', () => {
     const foreign = Y.url.fromLocation('https://other.example' + prefix + '~ab=c');
     assert.equal(foreign.undecodable, undefined);
   });
+  it('R-UNIT-10: the interface protocol shapes suggestions, dismiss, and partial answers', () => {
+    covers('R-UNIT-10', ['BROWSER-UNITS']);
+    const Y = load('common/config.js', 'protocol/validators.js', 'protocol/ui-messages.js');
+    const { validate } = Y.validators;
+    const { FROM_UI, FROM_CONTAINER } = Y.uiMessages;
+    const ok = (table, msg) => validate(table, msg) !== null;
+
+    assert.equal(FROM_CONTAINER['ui:closeDrawer'], undefined, 'no closeDrawer message');
+    assert.ok(ok(FROM_UI, { type: 'ui:addressInput', text: 'x'.repeat(512) }));
+    assert.ok(!ok(FROM_UI, { type: 'ui:addressInput', text: 'x'.repeat(513) }), 'address input is capped');
+    assert.ok(!ok(FROM_UI, { type: 'ui:addressInput', text: 'a', extra: 1 }));
+
+    const item = { url: 'https://example.com/', title: 'Example', source: 'Bookmark' };
+    assert.ok(ok(FROM_CONTAINER, { type: 'ui:suggestions', items: Array(8).fill(item) }), 'eight suggestions');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: Array(9).fill(item) }), 'nine is too many');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: [{ ...item, source: 'Search' }] }), 'the source is named');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: [{ ...item, url: 'u'.repeat(2049) }] }));
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: [{ ...item, title: 't'.repeat(201) }] }));
+
+    const request = {
+      type: 'ui:permissionRequest', id: 'perm-1',
+      origin: 'https://frame.example', topOrigin: 'https://top.example',
+      features: ['camera'], detail: null,
+    };
+    assert.ok(ok(FROM_CONTAINER, request), 'an embedded request names both origins');
+    assert.ok(ok(FROM_CONTAINER, { ...request, topOrigin: null }), 'a top-level request names none');
+    assert.ok(!ok(FROM_CONTAINER, { ...request, topOrigin: 'https://top.example/path' }), 'an origin, not a URL');
+    const { topOrigin, ...withoutTop } = request;
+    void topOrigin;
+    assert.ok(!ok(FROM_CONTAINER, withoutTop), 'topOrigin is always sent');
+
+    for (const decision of ['allow', 'always', 'block', 'dismiss']) {
+      assert.ok(ok(FROM_UI, { type: 'ui:permissionDecision', id: 'perm-1', decision }), decision);
+    }
+    assert.ok(ok(FROM_UI, {
+      type: 'ui:permissionDecision', id: 'perm-1', decision: 'allow',
+      features: ['camera', 'gamepad'],
+    }), 'a partial answer names the allowed subset');
+    assert.ok(!ok(FROM_UI, {
+      type: 'ui:permissionDecision', id: 'perm-1', decision: 'allow',
+      features: ['camera', 'camera'],
+    }), 'no feature twice');
+    assert.ok(!ok(FROM_UI, {
+      type: 'ui:permissionDecision', id: 'perm-1', decision: 'allow',
+      features: ['web-share'],
+    }), 'only confirmed features');
+    assert.equal(Y.config.PERMISSION_FEATURES.length, 30, 'thirty confirmed features');
+  });
+
+  it('R-UNIT-11: opt-in lists store nothing while off, and stored grants follow the http and auto rules', () => {
+    covers('R-UNIT-11', ['BROWSER-UNITS']);
+    const Y = load(
+      'common/config.js',
+      'common/origin-display.js',
+      'common/settings/schema.js',
+      'common/settings/persistence.js',
+      'common/settings/engines.js',
+      'common/settings/store.js',
+    );
+    const S = Y.settings;
+
+    // Off by default: nothing is stored, and reads are empty.
+    assert.deepEqual(plain(S.getFeatures()), { bookmarks: false, closedTabs: false, sessionRestore: false });
+    assert.equal(S.toggleBookmark('https://example.com/', 'Example'), null);
+    assert.equal(S.recordClosedTab('https://example.com/', 'Example'), false);
+    assert.equal(S.saveSession([{ url: 'https://example.com/', title: 'Example' }], 0), false);
+    assert.deepEqual(plain(S.getBookmarks()), []);
+    assert.equal(S.getSession(), null);
+
+    S.setFeature('bookmarks', true);
+    S.setFeature('closedTabs', true);
+    S.setFeature('sessionRestore', true);
+    assert.equal(S.toggleBookmark('https://example.com/', 'Example'), 'added');
+    assert.equal(S.toggleBookmark('https://user:secret@example.com/', 'Creds'), null, 'credentials are never stored');
+    assert.equal(S.toggleBookmark('https://example.com/' + 'a'.repeat(9000), 'Long'), null, 'past the stored-URL cap');
+    assert.equal(S.getBookmarks().length, 1);
+    assert.equal(S.toggleBookmark('https://example.com/', 'Example'), 'removed');
+    assert.equal(S.recordClosedTab('https://example.com/a', 'A'), true);
+    assert.equal(S.getClosedTabs().length, 1);
+    assert.equal(S.saveSession([{ url: 'https://example.com/', title: 'Example' }], 0), true);
+    assert.equal(S.getSession().tabs.length, 1);
+
+    // Turning a feature off deletes what it stored.
+    S.setFeature('closedTabs', false);
+    assert.deepEqual(plain(S.getClosedTabs()), []);
+    S.setFeature('closedTabs', true);
+    assert.deepEqual(plain(S.getClosedTabs()), [], 'the list does not come back');
+
+    // Stored grants: https only, never for a feature allowed
+    // without a prompt, with a 90-day expiry.
+    assert.equal(S.grantPermissions('http://example.com', ['camera'], null), false, 'http is not stored');
+    assert.equal(S.grantPermissions('https://example.com', ['screen-wake-lock'], null), false);
+    assert.equal(S.grantPermissions('https://example.com', ['speaker-selection'], null), false);
+    assert.equal(S.grantPermissions('https://example.com', ['persistent-storage'], null), false);
+    assert.equal(S.grantPermissions('https://example.com', ['persistent-storage'], { fileSystemAccess: 'read' }), true);
+    assert.equal(S.grantPermissions('https://example.com', ['encrypted-media'], null), true);
+    assert.equal(S.grantPermissions('https://example.com', ['gamepad'], null), true);
+    const grants = plain(S.getPermissions());
+    assert.deepEqual(grants.map((g) => g.feature).sort(), ['encrypted-media', 'gamepad', 'persistent-storage']);
+    for (const grant of grants) {
+      const days = (grant.expiresAt - Date.now()) / 86400000;
+      assert.ok(days > 89 && days <= 90, `grant expires in about 90 days (${days})`);
+    }
+
+    // A stored value carrying an http grant or an auto-feature
+    // grant is read without them.
+    const cleaned = plain(Y.settingsSchema.sanitize({
+      permissions: [
+        { origin: 'http://example.com', feature: 'camera' },
+        { origin: 'https://example.com', feature: 'screen-wake-lock' },
+        { origin: 'https://example.com', feature: 'persistent-storage' },
+        { origin: 'https://example.com', feature: 'camera' },
+      ],
+    }));
+    assert.deepEqual(cleaned.permissions, [{ origin: 'https://example.com', feature: 'camera' }]);
+  });
+
 });

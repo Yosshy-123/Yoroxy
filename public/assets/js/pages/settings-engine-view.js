@@ -110,7 +110,9 @@
           'aria-label': 'Delete ' + engine.name, 'data-focus-key': 'delete:' + engine.id
         });
         del.addEventListener('click', function () {
+          var wasDefault = S.load().search.defaultEngineId === engine.id;
           var res = S.deleteEngine(engine.id);
+          if (res.ok && opts.onDeleted) opts.onDeleted(engine, wasDefault);
           var notice = '';
           if (res.resetDefault) {
             /* Name the engine that is default now, from the saved settings. */

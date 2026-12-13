@@ -5,14 +5,14 @@
  */
 import assert from 'node:assert/strict';
 import { ensureServers } from './ensure-servers.mjs';
-import { launchBrowser, launchBrowserStrictCsp } from './browser.mjs';
+import { launchBrowser } from './browser.mjs';
 import { withSettings, withStorageDisabled } from './settings.mjs';
 
 /*
  * The shell is two documents: the container (the page itself: tab manager,
  * window.Yoroxy in test mode, the tab frames) and the browser interface, a
  * sandboxed iframe (tab bar, address bar, toolbar, toasts, menus).
- * The tests were written against one document, so the Page returned by
+ * Specs address the shell as one page, so the Page returned by
  * openShell() is wrapped: Page methods that take a selector for something on
  * screen (click, fill, textContent, locator, waitForSelector, ...) act on the
  * interface frame, and everything else (evaluate, waitForFunction, keyboard,
@@ -38,8 +38,7 @@ const UI_FRAME_METHODS = new Set([
  * container then decides reaches the interface again, as messages: it takes a
  * moment. After an action the wrapper below waits for that round trip (two
  * animation frames in the interface, two in the container, and one more in the
- * interface for the reply), so a test can read the result straight away like
- * it could when there was one document.
+ * interface for the reply), so a test can read the result straight away.
  */
 const UI_ACTION_METHODS = new Set([
   'click', 'dblclick', 'fill', 'press', 'type', 'check', 'uncheck', 'dragAndDrop', 'selectOption', 'dispatchEvent', 'tap',
@@ -194,7 +193,7 @@ export async function openShell(context, base, path = '/container.html', { viaDo
  * Returns { page: the injected shell, opener, logs } with the same log
  * collection as openShell.
  */
-async function openInjectedShell(context, base, { path = '/', viaDom = false } = {}) {
+async function openInjectedShell(context, base, { path = '/' } = {}) {
   const opener = await context.newPage();
   // Attach log collection the moment the popup exists, before its scripts
   // run, matching openShell's before-navigation attachment.
@@ -209,13 +208,11 @@ async function openInjectedShell(context, base, { path = '/', viaDom = false } =
   context.off('page', onPage);
   page.testLogs = logs; // read by withFailureArtifacts on failure
   await waitForInterface(page);
-  if (!viaDom) {
-    await page.waitForFunction(
-      () => window.Yoroxy && window.Yoroxy.shell && window.Yoroxy.shell.tabs.getTabs().length >= 1,
-      null,
-      { timeout: 30000, polling: 100 }
-    );
-  }
+  await page.waitForFunction(
+    () => window.Yoroxy && window.Yoroxy.shell && window.Yoroxy.shell.tabs.getTabs().length >= 1,
+    null,
+    { timeout: 30000, polling: 100 }
+  );
   return { page, opener, logs };
 }
 
@@ -332,8 +329,6 @@ export async function readStoredSettings(page) {
  *   seed               boolean  default true; false = start from a genuinely empty profile
  *   disableStorage     boolean  simulate unavailable localStorage instead of seeding
  *   contextOptions     object   passed to browser.newContext (viewport, colorScheme, ...)
- *   strictCsp          boolean  enforce the pages' CSP (see launchBrowserStrictCsp);
- *                               only evaluate()/waitForSelector() may then be used
  *   blockExternalNetwork boolean  no host but loopback is reachable (see browser.mjs)
  *   injected           boolean  open the shell through the launcher (the
  *                               production shape) instead of /container.html
@@ -378,7 +373,6 @@ export async function withShellTest(opts, fn) {
     loadPath,
     extraTabs = 0,
     setup,
-    strictCsp = false,
     blockExternalNetwork = false,
     injected = false,
     launcherPath = '/',
@@ -386,8 +380,7 @@ export async function withShellTest(opts, fn) {
     allowPageErrors = false,
   } = opts || {};
   const { appBase, fixtureBase } = await ensureServers();
-  const launch = strictCsp ? launchBrowserStrictCsp : launchBrowser;
-  const browser = await launch({ blockExternalNetwork: blockExternalNetwork || injected, args: browserArgs });
+  const browser = await launchBrowser({ blockExternalNetwork: blockExternalNetwork || injected, args: browserArgs });
   try {
     const context = await browser.newContext(contextOptions);
     if (disableStorage) await withStorageDisabled(context);
@@ -400,12 +393,12 @@ export async function withShellTest(opts, fn) {
     const env = { browser, context, appBase, fixtureBase, logs: [] };
     if (beforeShell) await beforeShell(context, env);
     const opened = injected
-      ? await openInjectedShell(context, appBase, { path: launcherPath, viaDom: strictCsp })
-      : await openShell(context, appBase, '/container.html', { viaDom: strictCsp });
+      ? await openInjectedShell(context, appBase, { path: launcherPath })
+      : await openShell(context, appBase, '/container.html');
     const { page, logs } = opened;
     env.logs = logs;
     env.opener = opened.opener ?? null;
-    if (loadPath !== undefined && !strictCsp) await loadFixturePath(page, fixtureBase, loadPath);
+    if (loadPath !== undefined) await loadFixturePath(page, fixtureBase, loadPath);
     for (let i = 0; i < extraTabs; i++) await page.click('#new-tab-btn');
     if (setup) await setup(page, env);
     const result = await fn(page, env);

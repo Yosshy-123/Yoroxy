@@ -171,6 +171,9 @@
       tab.pendingInternal = null;
       tab.history.cancelTraversal();
       tab.traversalToken = (tab.traversalToken || 0) + 1;
+      /* The shell tells the user the load timed out and offers a
+       * retry; the flag is consumed there (container.js). */
+      tab.loadTimeoutNotice = true;
       loadingTimedOut = true;
     }
 
@@ -377,7 +380,6 @@
 
   Y.tabSyncPoller = {
     refresh: refresh,
-    displayUrl: displayUrl,
     identityUrl: identityUrl,
     hrefKey: hrefKey,
     recordNavigation: recordNavigation,

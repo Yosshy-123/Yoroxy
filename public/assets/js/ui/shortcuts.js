@@ -27,7 +27,12 @@
 
   function overlayOpen() {
     var menu = document.getElementById('ctxmenu');
-    if (menu && !menu.hidden) return true;
+    return !!(menu && !menu.hidden);
+  }
+
+  /* A permission prompt does not lock the tab bar: tab switching
+   * shortcuts run while it is shown, the rest do not. */
+  function promptOpen() {
     var prompt = document.getElementById('permission-backdrop');
     return !!(prompt && !prompt.hidden);
   }
@@ -42,7 +47,7 @@
     document.addEventListener('auxclick', function (ev) {
       if (ev.button !== 3 && ev.button !== 4) return;
       ev.preventDefault();
-      if (overlayOpen()) return;
+      if (overlayOpen() || promptOpen()) return;
       if (ev.button === 3) deps.back();
       else deps.forward();
     });
@@ -59,6 +64,8 @@
         return;
       }
       if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      if (promptOpen() && ev.code !== 'KeyT' && ev.code !== 'KeyW' &&
+          !/^Digit[1-9]$/.test(ev.code)) return;
       if (ev.code === 'KeyT') {
         ev.preventDefault();
         deps.newTab();

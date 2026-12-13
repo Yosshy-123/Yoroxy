@@ -12,11 +12,16 @@
  * CONS-T3  The permission caps, dialog timeout, block cooldown, and
  *          grant guard in the code match the numbers SECURITY.md and
  *          README.md state.
- * CONS-T4  Every YOROXY_* environment variable the test harness reads
+ * CONS-T4  Every YOROXY_* environment variable the test code reads
  *          is documented in README.md.
- * CONS-T5  The Firefox subset list names real spec files, is the one
- *          list CI and README.md both use, and includes the security
+ * CONS-T5  The Firefox subset list names real spec files (one file per
+ *          entry, no file twice), is the one list CI and README.md both
+ *          use, states its size in both, and includes the security
  *          specs whose behaviour differs by engine.
+ * CONS-T6  The caps and counts README.md, SECURITY.md, and
+ *          vendor/scramjet/UPSTREAM.md state (tabs, engines, bridge
+ *          functions, connection / stream / DNS / byte budgets, rate
+ *          limits) match the constants in the code.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -42,9 +47,18 @@ function matchOne(text, pattern, what) {
 
 /** A `var NAME = <digits and multiplications>;` constant's value. */
 function numericConstant(text, name) {
-  const expr = matchOne(text, new RegExp(`\\b${name}\\s*=\\s*([0-9][0-9* ]*);`), name)[1];
-  return expr.split('*').reduce((acc, part) => acc * Number(part.trim()), 1);
+  const expr = matchOne(text, new RegExp(`\\b${name}\\s*=\\s*([0-9][0-9*_ ]*);`), name)[1];
+  return expr.split('*').reduce((acc, part) => acc * Number(part.trim().replaceAll('_', '')), 1);
 }
+
+/** An object field's numeric value: `name: <digits and multiplications>,`. */
+function numericField(text, name) {
+  const expr = matchOne(text, new RegExp(`\\b${name}:\\s*([0-9][0-9*_ ]*),`), name)[1];
+  return expr.split('*').reduce((acc, part) => acc * Number(part.trim().replaceAll('_', '')), 1);
+}
+
+/** A count as the documents spell it: thousands grouped with commas. */
+const grouped = (n) => n.toLocaleString('en-US');
 
 describe('consistency', () => {
   it('CONS-T1: the residual reach-path counts agree across SECURITY.md, traceability.json, and the spec', () => {
@@ -93,7 +107,7 @@ describe('consistency', () => {
     const allow = matchOne(tabManager, /var TAB_ALLOW = \[([\s\S]*?)\]\.join/, 'TAB_ALLOW')[1];
     const delegated = [...allow.matchAll(/"([a-z-]+) 'self'"/g)].map((m) => m[1]);
     const noPolicyName = backticked(
-      matchOne(security, /Five prompted features \(([^)]+)\) have no `Permissions-Policy` name/, 'features without a policy name')[1]
+      matchOne(security, /Six prompted features \(([^)]+)\) have no `Permissions-Policy` name/, 'features without a policy name')[1]
     );
     const unprompted = backticked(
       matchOne(security, /^- `fullscreen`.*are delegated without the dialog/m, 'unprompted delegated features')[0]
@@ -169,19 +183,32 @@ describe('consistency', () => {
     assert.ok(security.includes(`ignore activation for ${guardMs} ms`), 'SECURITY.md grant guard');
   });
 
-  it('CONS-T4: every YOROXY_* variable the test harness reads is documented in README.md', () => {
+  it('CONS-T4: every YOROXY_* variable the test code reads is documented in README.md', () => {
     covers('CONS-T4', ['DOC-REFERENCES', 'TEST-TRACEABILITY']);
-    const harnessFiles = [
-      'test/run-all.mjs',
-      'test/run-coverage.mjs',
-      ...fs.readdirSync(path.join(root, 'test/support')).filter((f) => f.endsWith('.mjs')).map((f) => `test/support/${f}`),
-      ...fs.readdirSync(path.join(root, 'test/fixtures/target-site')).filter((f) => f.endsWith('.mjs')).map((f) => `test/fixtures/target-site/${f}`),
-    ];
+    // Every .mjs under test/, not only the harness: a variable a spec or
+    // a fixture route starts reading is a test variable like any other.
+    // A name counts when it is read (process.env.NAME), passed by name
+    // to a reader ('NAME'), or set in an environment object (NAME:);
+    // a name merely mentioned in a comment or a banned-string list is
+    // not a variable the code reads.
+    const files = [];
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+        const rel = path.posix.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== 'reports') walk(rel);
+        } else if (entry.name.endsWith('.mjs')) files.push(rel);
+      }
+    };
+    walk('test');
     const names = new Set();
-    for (const file of harnessFiles) {
-      for (const m of read(file).matchAll(/\b(YOROXY_[A-Z_]+)\b/g)) names.add(m[1]);
+    for (const file of files) {
+      const text = read(file);
+      for (const m of text.matchAll(/process\.env\.(YOROXY_[A-Z_]+)/g)) names.add(m[1]);
+      for (const m of text.matchAll(/\(\s*'(YOROXY_[A-Z_]+)'\s*\)/g)) names.add(m[1]);
+      for (const m of text.matchAll(/[{,]\s*(YOROXY_[A-Z_]+):/g)) names.add(m[1]);
     }
-    assert.ok(names.size > 0, 'harness variables found');
+    assert.ok(names.size > 0, 'test variables found');
     const readme = read('README.md');
     for (const name of names) {
       assert.ok(readme.includes(`\`${name}\``), `${name} is documented in README.md`);
@@ -202,14 +229,217 @@ describe('consistency', () => {
       }
     };
     for (const dir of ['test/specs', 'test/visual', 'test/a11y']) walk(dir);
-    for (const entry of entries) {
-      assert.ok(specFiles.some((f) => f.includes(entry)), `${entry} matches a spec file`);
-    }
-    for (const required of ['security/reach-paths', 'security/exposure', 'security/ui-isolation', 'security/top-isolation']) {
+    // One file per entry, and no file reached by two entries: run-all
+    // matches by substring, so an entry that also matched a second
+    // spec would silently grow the subset past the stated size.
+    const matched = entries.map((entry) => specFiles.filter((f) => f.includes(entry)));
+    entries.forEach((entry, i) => {
+      assert.equal(matched[i].length, 1, `${entry} matches exactly one spec file, got ${matched[i].join(', ') || 'none'}`);
+    });
+    assert.equal(new Set(matched.flat()).size, entries.length, 'no spec file is in the subset twice');
+    for (const required of [
+      'security/csp',
+      'security/permissions',
+      'security/reach-paths',
+      'security/exposure',
+      'security/ui-isolation',
+      'security/top-isolation',
+    ]) {
       assert.ok(entries.includes(required), `the subset includes ${required}`);
     }
 
-    assert.ok(read('.github/workflows/ci.yml').includes('test/firefox-subset.txt'), 'CI reads the subset list');
-    assert.ok(read('README.md').includes('test/firefox-subset.txt'), 'README.md reads the subset list');
+    const ci = read('.github/workflows/ci.yml');
+    const readme = read('README.md');
+    assert.ok(ci.includes('test/firefox-subset.txt'), 'CI reads the subset list');
+    assert.ok(readme.includes('test/firefox-subset.txt'), 'README.md reads the subset list');
+    assert.ok(ci.includes(`${entries.length} spec files`), 'CI states the subset size');
+    assert.ok(readme.includes(`${entries.length} spec files`), 'README.md states the subset size');
+  });
+
+  it('CONS-T6: the caps and counts the documents state match the code', () => {
+    covers('CONS-T6', ['DOC-REFERENCES']);
+    const readme = read('README.md');
+    const security = read('SECURITY.md');
+    const upstream = read('vendor/scramjet/UPSTREAM.md');
+    const config = read('public/assets/js/common/config.js');
+    const configValue = (name) => Number(matchOne(config, new RegExp(`${name}: (\\d+)`), name)[1]);
+
+    const maxTabs = configValue('MAX_TABS');
+    assert.ok(
+      readme.includes(
+        `at most ${configValue('DEFAULT_MAX_TABS')} by default, configurable in Settings from ${configValue('MIN_MAX_TABS')} to ${maxTabs}`
+      ),
+      'README.md tab cap'
+    );
+    assert.ok(readme.includes(`(${maxTabs} at most)`), 'README.md architecture tab cap');
+
+    const schema = read('public/assets/js/common/settings/schema.js');
+    const builtin = [...matchOne(schema, /BUILTIN_ENGINES = Object\.freeze\(\[([\s\S]*?)\]\);/, 'BUILTIN_ENGINES')[1]
+      .matchAll(/name: '([^']+)'/g)].map((m) => m[1]);
+    assert.ok(
+      readme.includes(`Built in: ${builtin.join(', ')}.`),
+      'README.md lists the built-in engines in order'
+    );
+    assert.ok(readme.includes(`at most ${configValue('MAX_CUSTOM_ENGINES')};`), 'README.md custom-engine cap');
+    assert.ok(readme.includes(`name at most ${configValue('MAX_ENGINE_NAME')} characters`), 'README.md engine-name cap');
+    assert.ok(
+      readme.includes(`template at most ${configValue('MAX_ENGINE_TEMPLATE')} characters`),
+      'README.md engine-template cap'
+    );
+
+    // The bridge table in SECURITY.md is the surface the exposure spec
+    // pins exactly; the stated count is the table's row count.
+    const exposure = read('test/specs/security/exposure.spec.mjs');
+    const allowed = quoted(matchOne(exposure, /const allowed = \[([\s\S]*?)\];/, 'bridge allowed list')[1]);
+    const bridgeSection = matchOne(security, /## Bridge\n([\s\S]*?)\nValidation:/, 'SECURITY.md bridge section')[1];
+    const tableNames = [...bridgeSection.matchAll(/^\| `([^`]+)` \|/gm)].map((m) => m[1]);
+    assert.deepEqual([...tableNames].sort(), [...allowed].sort(), 'SECURITY.md bridge table names the pinned surface');
+    assert.ok(
+      security.includes(`(frozen, ${tableNames.length} functions)`),
+      'SECURITY.md bridge function count'
+    );
+    assert.ok(
+      security.includes(`at most ${configValue('MAX_BRIDGE_URL')} characters`),
+      'SECURITY.md bridge URL cap'
+    );
+    assert.ok(
+      security.includes(`truncated to ${configValue('MAX_WINDOW_NAME')} characters`),
+      'SECURITY.md window-name cap'
+    );
+    const guard = read('public/assets/js/container/postmessage-guard.js');
+    assert.ok(
+      security.includes(`At most ${numericConstant(guard, 'MAX_TRUSTED_ORIGINS')} trusted origins per tab`),
+      'SECURITY.md trusted-origin cap'
+    );
+
+    // Server caps: the gateway/create-server constants and the Wisp
+    // options are stated in SECURITY.md, sized in README.md, and
+    // repeated in vendor/scramjet/UPSTREAM.md where the vendored limits live.
+    const gateway = read('src/server/wisp-gateway.js');
+    const createServer = read('src/server/create-server.js');
+    const options = read('src/server/wisp/server/options.js');
+    // The standard limit profile is the first profile in limits.js;
+    // its fields are the defaults the documents state.
+    const limits = read('src/server/limits.js');
+    const perClient = numericField(limits, 'maxWispConnectionsPerClient');
+    const totalConnections = numericField(limits, 'maxWispConnectionsTotal');
+    const httpConnections = numericField(limits, 'maxHttpConnections');
+    assert.ok(
+      security.includes(`capped at ${perClient} per client and ${totalConnections} overall`),
+      'SECURITY.md Wisp connection caps'
+    );
+    assert.ok(
+      security.includes(`Total HTTP sockets are capped at ${httpConnections}`),
+      'SECURITY.md HTTP socket cap'
+    );
+    const connectionRate = matchOne(
+      createServer,
+      /DEFAULT_RATE_LIMIT = Object\.freeze\(\{ capacity: (\d+), refillPerSecond: (\d+) \}\)/,
+      'connection rate limit'
+    );
+    assert.ok(
+      security.includes(`a burst of ${connectionRate[1]}, then ${connectionRate[2]} per second`),
+      'SECURITY.md connection rate limit'
+    );
+    const connectRate = matchOne(
+      gateway,
+      /CONNECT_RATE_LIMIT = Object\.freeze\(\{ capacity: (\d+), refillPerSecond: (\d+) \}\)/,
+      'CONNECT rate limit'
+    );
+    assert.ok(
+      security.includes(`a burst of ${connectRate[1]}, then ${connectRate[2]} per second`),
+      'SECURITY.md CONNECT rate limit'
+    );
+
+    const streamsPerConnection = numericField(options, 'stream_limit_total');
+    const streamsPerHost = numericField(options, 'stream_limit_per_host');
+    const streamsPerClient = numericField(options, 'stream_limit_per_client');
+    const streamsPerHostClient = numericField(options, 'stream_limit_per_host_per_client');
+    const streamsGlobal = numericField(options, 'stream_limit_global');
+    assert.ok(
+      security.includes(
+        `Streams are capped at ${streamsPerConnection} per connection and ${streamsPerHost} per host on one connection, ` +
+          `with aggregate budgets of ${streamsPerClient} streams per client, ${streamsPerHostClient} per client and destination host, and ${streamsGlobal} overall`
+      ),
+      'SECURITY.md stream caps'
+    );
+    assert.ok(
+      upstream.includes(
+        `streams ${streamsPerConnection} per connection, ${streamsPerHost} per host on one connection, ` +
+          `and aggregate budgets of ${streamsPerClient} per client, ${streamsPerHostClient} per client and destination host, and ${streamsGlobal} overall`
+      ),
+      'vendor/scramjet/UPSTREAM.md stream caps'
+    );
+    const connectingPerClient = numericField(options, 'connecting_limit_per_client');
+    const connectingGlobal = numericField(options, 'connecting_limit_global');
+    assert.ok(
+      security.includes(`connecting budget of ${connectingPerClient} units per client and ${connectingGlobal} overall`),
+      'SECURITY.md connecting budget'
+    );
+    assert.ok(
+      upstream.includes(`${connectingPerClient} per client and ${connectingGlobal} overall`),
+      'vendor/scramjet/UPSTREAM.md connecting budget'
+    );
+
+    const net = read('src/server/wisp/server/net.js');
+    const dnsConcurrent = numericConstant(net, 'MAX_CONCURRENT_LOOKUPS');
+    const dnsPerClient = numericConstant(net, 'MAX_LOOKUPS_PER_CLIENT');
+    const dnsWaiters = numericField(options, 'dns_max_waiters');
+    const dnsWaitersPerClient = numericConstant(net, 'MAX_LOOKUP_WAITERS_PER_CLIENT');
+    assert.ok(
+      security.includes(
+        `DNS lookups run ${dnsConcurrent} at a time overall and at most ${dnsPerClient} per client, ` +
+          `with a bounded wait queue (${dnsWaiters} overall, ${dnsWaitersPerClient} per client)`
+      ),
+      'SECURITY.md DNS concurrency and queue'
+    );
+    assert.ok(
+      upstream.includes(
+        `bounded in concurrency (${dnsConcurrent} lookups at once, at most ${dnsPerClient} of them for one client), ` +
+          `wait-queue length (${dnsWaiters} waiters, at most ${dnsWaitersPerClient} for one client`
+      ),
+      'vendor/scramjet/UPSTREAM.md DNS concurrency and queue'
+    );
+    const maxAddresses = numericConstant(net, 'MAX_CONNECT_ADDRESSES');
+    assert.ok(
+      security.includes(`At most ${maxAddresses} surviving addresses are attempted`),
+      'SECURITY.md address-attempt cap'
+    );
+    assert.ok(
+      upstream.includes(`connection attempts to at most ${maxAddresses} survivors`),
+      'vendor/scramjet/UPSTREAM.md address-attempt cap'
+    );
+
+    const mib = (bytes) => bytes / (1024 * 1024);
+    const connectionBytes = mib(numericField(options, 'connection_byte_budget'));
+    const clientBytes = mib(numericField(options, 'client_byte_budget'));
+    const globalBytes = mib(numericField(options, 'global_byte_budget'));
+    assert.ok(
+      security.includes(`${connectionBytes} MiB per connection`) &&
+        security.includes(`${clientBytes} MiB per client, and ${globalBytes} MiB overall`),
+      'SECURITY.md queued-byte budgets'
+    );
+    assert.ok(
+      upstream.includes(
+        `counted queued bytes ${connectionBytes} MiB per connection, ${clientBytes} MiB per client, and ${globalBytes} MiB overall`
+      ),
+      'vendor/scramjet/UPSTREAM.md queued-byte budgets'
+    );
+    assert.ok(readme.includes(`${globalBytes} MiB overall`), 'README.md queued-byte budget');
+    assert.ok(security.includes(`The ${globalBytes} MiB overall queued-byte budget`), 'SECURITY.md queued-byte budget');
+
+    // The socket arithmetic both sizing paragraphs rest on.
+    const sockets = httpConnections + totalConnections + streamsGlobal + connectingGlobal;
+    for (const [name, doc] of [['README.md', readme], ['SECURITY.md', security]]) {
+      assert.ok(
+        doc.includes(
+          `roughly ${grouped(Math.round(sockets / 100) * 100)} sockets`
+        ) || doc.includes(`roughly ${grouped(sockets)} sockets`),
+        `${name} socket total follows from the caps`
+      );
+      assert.ok(doc.includes(`${grouped(httpConnections)} HTTP connections`), `${name} HTTP connections in the sizing`);
+      assert.ok(doc.includes(`${grouped(totalConnections)} Wisp connections`), `${name} Wisp connections in the sizing`);
+      assert.ok(doc.includes(`${grouped(streamsGlobal)} upstream streams`), `${name} upstream streams in the sizing`);
+    }
   });
 });

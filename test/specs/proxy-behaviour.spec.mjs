@@ -406,8 +406,8 @@ describe('proxied-page behaviour', () => {
         }
         // The encoded part alone, plain-base64-decoded, is not readable.
         const encoded = new URL(proxied).pathname.split('/').pop();
-        assert.match(encoded, /^~[A-Za-z0-9_-]+$/);
-        const plain = Buffer.from(encoded.slice(1).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('latin1');
+        assert.match(encoded, /^~\.[A-Za-z0-9_-]+$/);
+        const plain = Buffer.from(encoded.slice(2).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('latin1');
         for (const word of ['blockedkeyword', 'youtube', 'http', host]) {
           assert.ok(!plain.includes(word), word + ' must not appear under base64');
         }

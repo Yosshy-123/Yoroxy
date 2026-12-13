@@ -16,6 +16,15 @@
  *     ensureFrame(tab): string|null    the tab frame's proxied-URL prefix,
  *                                      synchronously when possible (a POST
  *                                      form target cannot wait)
+ *     reconnect(): Promise<void>       discard the current host and
+ *                                      build a fresh controller (the
+ *                                      transport connection is gone:
+ *                                      an idle timeout, a network
+ *                                      change); pages already open keep
+ *                                      showing and need a reload to use
+ *                                      the new controller
+ *     connectionState(): string        'ready' when a controller has
+ *                                      started, 'none' otherwise
  *   }
  *
  * One budget governs a controller start, wherever it is spent: loading the
@@ -129,7 +138,7 @@
         state.reject(state.discardError);
       }
       state.discard(state.discardError);
-      if (state.controllerReady && deps.onHostLost) {
+      if (state.controllerReady && !state.deliberateDrop && deps.onHostLost) {
         try { deps.onHostLost(); } catch (err) { /* the notice must not break the drop */ }
       }
     }
@@ -432,7 +441,19 @@
       }
     }
 
-    return { registerSW: registerSW, ensure: ensure, navigate: navigate, ensureFrame: ensureFrame };
+    function reconnect() {
+      if (hostState) {
+        hostState.deliberateDrop = true;
+        dropHost(hostState.frame);
+      }
+      return ensure();
+    }
+
+    function connectionState() {
+      return hostState && hostState.controllerReady ? 'ready' : 'none';
+    }
+
+    return { registerSW: registerSW, ensure: ensure, navigate: navigate, ensureFrame: ensureFrame, reconnect: reconnect, connectionState: connectionState };
   }
 
   Y.containerScramjet = { create: create, CONTROLLER_TIMEOUT_MS: CONTROLLER_TIMEOUT_MS };

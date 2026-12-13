@@ -7,8 +7,14 @@
  *   1. Statically: every requirement ID a test declares must exist in the
  *      matrix, every requirement in the matrix must be declared by at
  *      least one test, no testId may be declared by two tests, and every
- *      covers() call must be in a form the reader understands. A
- *      mismatch fails the run even if every test passed.
+ *      covers() call must be in a form the reader understands. A spec
+ *      file outside the directories the runner executes (specs/, visual/,
+ *      a11y/), a spec file declaring nothing, an empty or duplicated
+ *      requirement list, a duplicated matrix ID, and a template
+ *      expansion no declaration uses are likewise mismatches: each would
+ *      otherwise leave a test, a requirement, or a reader rule orphaned
+ *      while the report still looked complete. A mismatch fails the run
+ *      even if every test passed.
  *   2. Against test/reports/coverage.ndjson (what passed, per covers()
  *      calls): every requirement in the matrix must have at least one
  *      passing test. A failing test leaves its requirement uncovered.
@@ -38,6 +44,10 @@ const matrix = JSON.parse(fs.readFileSync(matrixPath, 'utf8'));
  * run instead of being silently skipped: a declaration the matrix never
  * sees would leave its requirement reported uncovered (or, worse, let a
  * requirement look covered by a test that declares something else).
+ * The SAMPLE-* exemption is scoped to the one file that writes sample
+ * specs (specs/test-support.spec.mjs); a SAMPLE-* testId anywhere else
+ * is a declaration like any other, so the prefix cannot hide a real test
+ * from the matrix.
  */
 const TEMPLATE_EXPANSIONS = [
   ['SEC-T8-ok-', ['length', 'chunked']],
@@ -57,12 +67,34 @@ function specFiles(dir) {
   return out.sort();
 }
 
-/** Map requirement ID -> [testId, ...] as declared, plus duplicate testIds. */
+/* The directories test/run-all.mjs executes. A *.spec.mjs anywhere else
+ * under test/ (reports/ aside, which holds run output) would be read
+ * here as declaring coverage yet never run, so it is reported instead
+ * of counted. */
+const RUN_DIRS = ['specs', 'visual', 'a11y'];
+const SAMPLE_FILE = path.join('specs', 'test-support.spec.mjs');
+
+function orphanSpecFiles() {
+  return specFiles(root).filter((file) => {
+    const rel = path.relative(root, file);
+    return !RUN_DIRS.includes(rel.split(path.sep)[0]) && !rel.startsWith(`reports${path.sep}`);
+  });
+}
+
+/** Map requirement ID -> [testId, ...] as declared, plus shape problems. */
 function declaredCoverage() {
   const byRequirement = new Map();
   const declarations = new Map(); // testId -> [file, ...]
+  const problems = [];
+  const usedTemplatePrefixes = new Set();
   const declare = (testId, frIds, file) => {
-    if (testId.startsWith('SAMPLE-')) return;
+    if (testId.startsWith('SAMPLE-') && file === SAMPLE_FILE) return;
+    if (frIds.length === 0) {
+      problems.push(`${file}: covers('${testId}', []) declares no requirement; name one, or remove the declaration`);
+    }
+    if (new Set(frIds).size !== frIds.length) {
+      problems.push(`${file}: covers('${testId}', ...) lists a requirement more than once`);
+    }
     if (!declarations.has(testId)) declarations.set(testId, []);
     declarations.get(testId).push(file);
     for (const frId of frIds) {
@@ -71,9 +103,10 @@ function declaredCoverage() {
     }
   };
   const requirementIds = (list) => [...list.matchAll(/(['"])([^'"]+)\1/g)].map((x) => x[2]);
-  for (const file of specFiles(root)) {
+  for (const file of RUN_DIRS.flatMap((dir) => specFiles(path.join(root, dir)))) {
     const source = fs.readFileSync(file, 'utf8');
     const rel = path.relative(root, file);
+    const declaredBefore = [...declarations.values()].reduce((n, files) => n + files.length, 0);
     const parsedAt = new Set();
     for (const m of source.matchAll(/covers\(\s*(['"])([^'"]+)\1\s*,\s*\[([^\]]*)\]\s*\)/g)) {
       parsedAt.add(m.index);
@@ -85,6 +118,7 @@ function declaredCoverage() {
       if (!expansion) {
         throw new Error(`${rel}: covers() template \`${m[1]}...\` has no expansion in traceability-report.mjs`);
       }
+      usedTemplatePrefixes.add(m[1]);
       const frIds = requirementIds(m[2]);
       for (const suffix of expansion[1]) declare(m[1] + suffix, frIds, rel);
     }
@@ -98,13 +132,44 @@ function declaredCoverage() {
         );
       }
     }
+    const declaredAfter = [...declarations.values()].reduce((n, files) => n + files.length, 0);
+    if (declaredAfter === declaredBefore) {
+      problems.push(`${rel} declares no covers() test ID; a spec outside the matrix can shrink without the report noticing`);
+    }
+  }
+  for (const [prefix, suffixes] of TEMPLATE_EXPANSIONS) {
+    if (!usedTemplatePrefixes.has(prefix)) {
+      problems.push(`template expansion '${prefix}' in traceability-report.mjs is used by no declaration; remove it, or restore the loop it expands`);
+    }
+    if (new Set(suffixes).size !== suffixes.length) {
+      problems.push(`template expansion '${prefix}' in traceability-report.mjs lists a suffix more than once`);
+    }
+  }
+  if (new Set(TEMPLATE_EXPANSIONS.map(([prefix]) => prefix)).size !== TEMPLATE_EXPANSIONS.length) {
+    problems.push('TEMPLATE_EXPANSIONS in traceability-report.mjs lists a prefix more than once');
+  }
+  for (const file of orphanSpecFiles()) {
+    problems.push(
+      `${path.relative(root, file)} is a spec file outside ${RUN_DIRS.map((d) => `test/${d}/`).join(', ')}, ` +
+        'so test/run-all.mjs never runs it; move it into one of those directories or rename it'
+    );
   }
   const duplicates = [...declarations.entries()].filter(([, files]) => files.length > 1);
-  return { byRequirement, duplicates };
+  return { byRequirement, duplicates, problems };
 }
 
-const problems = [];
-const { byRequirement, duplicates } = declaredCoverage();
+const { byRequirement, duplicates, problems } = declaredCoverage();
+{
+  const seen = new Set();
+  for (const req of matrix.requirements) {
+    if (!req.id || !req.description) {
+      problems.push(`traceability.json has a requirement with no id or no description: ${JSON.stringify(req)}`);
+    } else if (seen.has(req.id)) {
+      problems.push(`traceability.json lists requirement ${req.id} more than once; the later entry would shadow the earlier`);
+    }
+    seen.add(req.id);
+  }
+}
 for (const [testId, files] of duplicates) {
   problems.push(`testId ${testId} is declared by ${files.length} tests (${files.join(', ')}); testIds must be unique`);
 }

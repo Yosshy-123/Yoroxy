@@ -9,8 +9,13 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
   var config = {
-    /* tabs */
-    MAX_TABS: 30,
+    /* tabs: MAX_TABS is the hard cap the protocol and the iframe pool
+     * are sized for; the number of tabs a user may open is a setting
+     * (settings.maxTabs, at most this). Inactive tabs stay alive, so
+     * the cap is a memory bound, not a layout one: the tab bar scrolls. */
+    MAX_TABS: 100,
+    DEFAULT_MAX_TABS: 50,
+    MIN_MAX_TABS: 5,
     SYNC_ACTIVE_MS: 500,
     SYNC_BACKGROUND_MS: 2000,
     LOADING_TIMEOUT_MS: 45000,
@@ -41,8 +46,17 @@
      * keeps the whole value below it (see settings/schema.js). */
     MAX_SETTINGS_LENGTH: 256 * 1024,
 
-    /* bridge */
-    MAX_BRIDGE_URL: 8192,
+    /* bridge: one address cap everywhere - what the interface may
+     * submit, what a tab view carries, and what a history entry
+     * stores (container/tab-history.js repeats the value, as it is
+     * loaded on its own). A longer URL a page settles on is shown
+     * truncated with an ellipsis and is never reopened from the
+     * truncated form. */
+    MAX_BRIDGE_URL: 32768,
+    /* The longest URL kept in stored bookmarks / closed tabs / a
+     * saved session: those lists hold many URLs in one storage
+     * value, so their cap is smaller than the address cap. */
+    MAX_STORED_URL: 8192,
     /* A tab's window name, as the shell keeps it: longer names are
      * truncated to this wherever the shell stores or compares one. */
     MAX_WINDOW_NAME: 200,
@@ -64,7 +78,8 @@
       'idle-detection', 'device-motion', 'device-orientation',
       'window-management', 'local-fonts', 'storage-access',
       'screen-wake-lock', 'xr-spatial-tracking', 'encrypted-media',
-      'speaker-selection', 'persistent-storage'
+      'speaker-selection', 'persistent-storage', 'gamepad',
+      'otp-credentials', 'identity-credentials-get', 'device-enumeration'
     ]),
     MAX_PERMISSION_ORIGIN: 512,
     MAX_PERMISSION_FEATURES: 8,

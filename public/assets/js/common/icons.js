@@ -29,6 +29,11 @@
     plus: stroke('<path d="M12 5v14M5 12h14"/>'),
     close: stroke('<path d="M6 6l12 12M18 6L6 18"/>'),
     globe: stroke('<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18z"/>'),
+    lock: stroke('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
+    unlock: stroke('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/>'),
+    star: stroke('<path d="M12 4l2.5 5.3 5.8.7-4.3 4 1.2 5.7L12 16.9 6.8 19.7 8 14 3.7 10l5.8-.7z"/>'),
+    share: stroke('<path d="M12 15V4"/><path d="M8 7l4-4 4 4"/><path d="M5 12v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7"/>'),
+    history: stroke('<path d="M4 12a8 8 0 1 1 2.3 5.6"/><path d="M4 18v-5h5"/><path d="M12 8v4l3 2"/>'),
     tabs: stroke('<rect x="4" y="5" width="16" height="14" rx="3"/><path d="M4 10h16"/>'),
     spinner: stroke('<path d="M12 3a9 9 0 1 0 9 9"/>'),
     discord:

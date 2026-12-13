@@ -40,10 +40,26 @@
    * tab whose document could not be written is closed again rather than left
    * behind as a blank page.
    */
+  /* A share link names its destination in this page's fragment
+   * (#goto=..., the address in encoded form) or query. It is handed
+   * to the shell window in its fragment, where the container reads
+   * and then removes it; the written document keeps that URL. */
+  function gotoFragment() {
+    try {
+      var goto = new URLSearchParams(global.location.search).get('goto');
+      if (!goto && global.location.hash.length > 1) {
+        goto = new URLSearchParams(global.location.hash.slice(1)).get('goto');
+      }
+      return goto ? '#goto=' + encodeURIComponent(goto) : '';
+    } catch (err) {
+      return '';
+    }
+  }
+
   function openNewShellTab(frameHtml) {
     var tab = null;
     try {
-      tab = global.open('about:blank', '_blank');
+      tab = global.open('about:blank' + gotoFragment(), '_blank');
       if (!tab) return false;
       try { tab.opener = null; } catch (err) { /* the write below still decides */ }
       var base = '<base href="' + global.location.origin + '">';

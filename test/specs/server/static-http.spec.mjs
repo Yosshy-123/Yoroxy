@@ -88,6 +88,10 @@ describe('server: security headers by response kind', () => {
         'fullscreen',
         'picture-in-picture',
         'autoplay',
+        'gamepad',
+        'identity-credentials-get',
+        'otp-credentials',
+        'web-share',
       ]) {
         assert.equal(directives.get(feature), '(self)', `${feature} is delegated on the container`);
       }
@@ -103,15 +107,12 @@ describe('server: security headers by response kind', () => {
         'browsing-topics',
         'compute-pressure',
         'document-domain',
-        'gamepad',
         'gyroscope',
-        'identity-credentials-get',
         'interest-cohort',
         'join-ad-interest-group',
         'keyboard-map',
         'magnetometer',
         'navigation-override',
-        'otp-credentials',
         'run-ad-auction',
         'shared-autofill',
         'shared-storage',
@@ -119,7 +120,6 @@ describe('server: security headers by response kind', () => {
         'sync-xhr',
         'unload',
         'vertical-scroll',
-        'web-share',
       ]) {
         assert.equal(directives.get(feature), '()', `${feature} is denied`);
       }

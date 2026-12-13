@@ -20,7 +20,7 @@
  */
 import net from 'node:net';
 import { domainToASCII } from 'node:url';
-import { isIpAddress, isLoopbackAddress, normalizeIp, normalizeIpExact } from './ip-address.js';
+import { ipInAnyCidr, isIpAddress, isLoopbackAddress, normalizeIp, normalizeIpExact } from './ip-address.js';
 
 
 /*
@@ -46,8 +46,66 @@ function trustedChainValue(header, trustedProxy) {
   return chain[chain.length - trustedProxy];
 }
 
-export function clientIp(req, trustedProxy = 0) {
-  const forwarded = trustedChainValue(req.headers['x-forwarded-for'], trustedProxy);
+/*
+ * Whether the forwarded headers may be believed for this request:
+ * a hop count is configured, and - when the operator named the
+ * proxies' source ranges (TRUSTED_PROXY_SOURCES) - the connection
+ * actually came from one of them. A client that reaches the
+ * server directly, bypassing the proxy, then cannot present
+ * forwarded headers of its own even though the hop count is set.
+ * Without source ranges any connection may present them, which is
+ * safe only when nothing but the proxies can reach the server.
+ */
+export function trustedProxyApplies(req, trustedProxy = 0, trustedProxySources = null) {
+  if (trustedProxy <= 0) return false;
+  if (!trustedProxySources) return true;
+  const address = req.socket && req.socket.remoteAddress;
+  return typeof address === 'string' && ipInAnyCidr(address, trustedProxySources);
+}
+
+function chainValue(req, header, trustedProxy, trustedProxySources) {
+  if (!trustedProxyApplies(req, trustedProxy, trustedProxySources)) return null;
+  return trustedChainValue(req.headers[header], trustedProxy);
+}
+
+const FORWARDING_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'forwarded', 'x-real-ip'];
+
+/*
+ * How the request's forwarding headers line up with the configured
+ * hop count, for operator diagnostics (the gateway logs a
+ * rate-limited warning on a mismatch; nothing here identifies the
+ * client):
+ *   'ok'             the chain is believed, or no proxy is
+ *                    configured and none presented itself
+ *   'unconfigured'   forwarding headers arrived but TRUSTED_PROXY
+ *                    is 0: a proxy is likely in front, every
+ *                    visitor shares its address and one bucket
+ *   'missing'        TRUSTED_PROXY is set but no chain arrived:
+ *                    the proxy is not appending, or the client
+ *                    reached the server directly
+ *   'short'          the chain has fewer entries than the hop
+ *                    count (or an empty entry): not believed
+ *   'untrusted-source' the connection is outside
+ *                    TRUSTED_PROXY_SOURCES: not believed
+ *   'invalid-entry'  the trusted entry is not an address: the
+ *                    socket address is used instead
+ */
+export function forwardedChainStatus(req, trustedProxy = 0, trustedProxySources = null) {
+  if (trustedProxy <= 0) {
+    return FORWARDING_HEADERS.some((name) => req.headers[name] !== undefined)
+      ? 'unconfigured'
+      : 'ok';
+  }
+  if (!trustedProxyApplies(req, trustedProxy, trustedProxySources)) return 'untrusted-source';
+  const header = req.headers['x-forwarded-for'];
+  if (typeof header !== 'string') return 'missing';
+  const chain = header.split(',').map((entry) => entry.trim());
+  if (chain.length < trustedProxy || chain.some((entry) => entry === '')) return 'short';
+  return isIpAddress(chain[chain.length - trustedProxy]) ? 'ok' : 'invalid-entry';
+}
+
+export function clientIp(req, trustedProxy = 0, trustedProxySources = null) {
+  const forwarded = chainValue(req, 'x-forwarded-for', trustedProxy, trustedProxySources);
   // The trusted entry is believed only when it is an address. An
   // entry that is not one - a proxy writing a name, a placeholder,
   // or arbitrary text - would otherwise become a rate-limit key of
@@ -81,8 +139,8 @@ export function hasDuplicateHost(req) {
   return false;
 }
 
-export function clientKey(req, trustedProxy = 0) {
-  return normalizeIp(clientIp(req, trustedProxy));
+export function clientKey(req, trustedProxy = 0, trustedProxySources = null) {
+  return normalizeIp(clientIp(req, trustedProxy, trustedProxySources));
 }
 
 /*
@@ -104,8 +162,8 @@ export function isMissingHost(req) {
   return major > 1 || (major === 1 && minor >= 1);
 }
 
-function expectedHost(req, trustedProxy) {
-  const forwarded = trustedChainValue(req.headers['x-forwarded-host'], trustedProxy);
+function expectedHost(req, trustedProxy, trustedProxySources = null) {
+  const forwarded = chainValue(req, 'x-forwarded-host', trustedProxy, trustedProxySources);
   if (forwarded !== null) return forwarded;
   const host = req.headers.host;
   return typeof host === 'string' ? host : '';
@@ -119,9 +177,9 @@ function expectedHost(req, trustedProxy) {
  * so HSTS and the spelled origin never claim a scheme no trusted
  * proxy reported.
  */
-export function isSecureRequest(req, trustedProxy = 0) {
+export function isSecureRequest(req, trustedProxy = 0, trustedProxySources = null) {
   if (req.socket && req.socket.encrypted) return true;
-  const proto = trustedChainValue(req.headers['x-forwarded-proto'], trustedProxy);
+  const proto = chainValue(req, 'x-forwarded-proto', trustedProxy, trustedProxySources);
   return proto !== null && proto.toLowerCase() === 'https';
 }
 
@@ -175,8 +233,8 @@ const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'ws:': 80, 'wss:': 443 };
  * grants nothing 'self' would not - a spoofed Host only changes the
  * policy in the response to that same request.
  */
-export function requestOrigin(req, trustedProxy = 0) {
-  const raw = expectedHost(req, trustedProxy);
+export function requestOrigin(req, trustedProxy = 0, trustedProxySources = null) {
+  const raw = expectedHost(req, trustedProxy, trustedProxySources);
   // A percent is never part of a host spelling here: in a name it is
   // an encoding the URL parser would silently decode, in an IPv6
   // literal a zone id naming a local interface.
@@ -185,7 +243,7 @@ export function requestOrigin(req, trustedProxy = 0) {
   if (!parts) return null;
   const { hostname, port, bracketed } = parts;
   if (port !== null && (port < 1 || port > 65535)) return null;
-  const scheme = isSecureRequest(req, trustedProxy) ? 'https' : 'http';
+  const scheme = isSecureRequest(req, trustedProxy, trustedProxySources) ? 'https' : 'http';
   let host;
   if (bracketed) {
     if (net.isIP(hostname) !== 6) return null;
@@ -220,7 +278,7 @@ export function requestOrigin(req, trustedProxy = 0) {
  * Hostnames compare after trailing-dot removal; address spellings
  * compare after normalization, so [0:0:0:0:0:0:0:1] matches [::1].
  */
-export function isSameSiteRequest(req, trustedProxy = 0) {
+export function isSameSiteRequest(req, trustedProxy = 0, trustedProxySources = null) {
   if (req.headers['sec-fetch-site'] === 'cross-site') return false;
   const origin = req.headers.origin;
   if (origin === undefined) return true;
@@ -233,7 +291,7 @@ export function isSameSiteRequest(req, trustedProxy = 0) {
   }
   const defaultPort = DEFAULT_PORTS[url.protocol];
   if (defaultPort === undefined) return false;
-  const expected = splitHost(expectedHost(req, trustedProxy));
+  const expected = splitHost(expectedHost(req, trustedProxy, trustedProxySources));
   if (!expected) return false;
   const originPort = url.port === '' ? defaultPort : Number(url.port);
   const expectedPort = expected.port === null ? defaultPort : expected.port;
@@ -247,8 +305,6 @@ export function isSameSiteRequest(req, trustedProxy = 0) {
   return normalizeIpExact(originName) === normalizeIpExact(expectedName) &&
     (isLoopbackAddress(originName) || originName.includes(':') || /^\d/.test(originName));
 }
-
-const FORWARDING_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'forwarded', 'x-real-ip'];
 
 /*
  * True when the person using the proxy is on the machine it runs on: the
@@ -275,4 +331,34 @@ export function isLocalUser(req, trustedProxy = 0) {
   if (name !== 'localhost' && !isLoopbackAddress(name)) return false;
   const address = req.socket && req.socket.remoteAddress;
   return typeof address === 'string' && isLoopbackAddress(address);
+}
+
+/*
+ * True when the request's Origin is one the operator explicitly
+ * allowed (ALLOWED_ORIGINS, config.js): pages of those origins
+ * may open Wisp connections in addition to this site's own. The
+ * comparison is on the origin as a browser spells it - scheme,
+ * host and port, normalized by the URL parser on both sides - so
+ * a default port spelled out, or an IDN name in Unicode, still
+ * matches its canonical entry. An opaque origin ("null") and a
+ * missing Origin are not allowed by the list: the list names
+ * sites, and a request that does not name one is judged by the
+ * same-site check alone.
+ */
+export function isAllowedOrigin(req, allowedOrigins) {
+  if (!allowedOrigins || allowedOrigins.length === 0) return false;
+  const origin = req.headers.origin;
+  if (typeof origin !== 'string') return false;
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) return false;
+  // ws/wss origins are spelled http/https by browsers; accept the
+  // entry in either spelling by comparing on the web scheme.
+  const spelled = url.origin.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
+  return allowedOrigins.some((entry) =>
+    entry.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:') === spelled);
 }

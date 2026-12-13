@@ -188,11 +188,42 @@
         return { kind: 'error', type: 'credentials' };
       }
 
+      /* A host shape with an out-of-range port is an address that
+       * cannot be opened, not a search: searching would hand the
+       * host and port to the search engine. */
+      if (!/\s/.test(text)) {
+        var portMatch = new RegExp(
+          '^(?:' + HOST_SOURCE + '|' + LABEL + '):(\\d+)(?:[/?#].*)?$', 'iu')
+          .exec(text);
+        if (portMatch) {
+          var port = Number(portMatch[1]);
+          if (!(port >= 1 && port <= 65535)) {
+            return { kind: 'error', type: 'invalid-address' };
+          }
+        }
+      }
+
       /* 8. host-like input */
       if (!/\s/.test(text) && HOST_RE.test(text)) {
         try {
           var scheme = LOOPBACK_RE.test(text) ? 'http://' : 'https://';
           return { kind: 'web', url: new URL(scheme + text).href, via: 'host' };
+        } catch (err) { /* fall through to search */ }
+      }
+
+      /* 8b. a single-label host with a port ("nas:5000", "printer:631/ipp"):
+       * an intranet name, read as the address it is over plain http -
+       * a bare name without a port stays a search, and searching for
+       * "nas:5000" would hand the name and port to the search engine.
+       * The label is one DNS label; the URL constructor has the final
+       * say on the port. */
+      if (!/\s/.test(text) &&
+          new RegExp('^' + LABEL + ':\\d{1,5}([/?#].*)?$', 'iu').test(text)) {
+        try {
+          var single = new URL('http://' + text);
+          if (single.hostname && single.port) {
+            return { kind: 'web', url: single.href, via: 'host' };
+          }
         } catch (err) { /* fall through to search */ }
       }
     }
@@ -396,6 +427,31 @@
     }
   }
 
+  /* The form of a URL that may be stored (bookmarks, closed tabs, a
+   * saved session) or shared (a #goto= link): http(s) with no user
+   * name and no password, or null when the URL is not that. A stored
+   * or shared credential would outlive the visit that typed it. */
+  function stripCredentials(url) {
+    try {
+      var u = new URL(url);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      u.username = '';
+      u.password = '';
+      return u.href;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function hasCredentials(url) {
+    try {
+      var u = new URL(url);
+      return !!(u.username || u.password);
+    } catch (err) {
+      return false;
+    }
+  }
+
   function hostOf(url) {
     try {
       return new URL(url).hostname;
@@ -413,6 +469,8 @@
     decodeProxyPath: decodeProxyPath,
     fromLocation: fromLocation,
     stripPassword: stripPassword,
+    stripCredentials: stripCredentials,
+    hasCredentials: hasCredentials,
     hostOf: hostOf
   };
 })(window);

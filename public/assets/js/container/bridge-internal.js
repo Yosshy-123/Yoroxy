@@ -22,13 +22,22 @@
  *   yoroxy:newTab              only from /internal/error.html
  *   yoroxy:settingsChanged     from any internal page; the shell only re-reads
  *                              the saved settings
+ *   yoroxy:suggestions { id, text }
+ *                              from New Tab / Settings; answered with a
+ *                              'yoroxy:response' naming the id
+ *   yoroxy:historyList { id }  from Settings; answered the same way
+ *   yoroxy:openHistory { tabId, delta }
+ *                              from Settings; bring that tab forward and
+ *                              step it through its history
  *
  * A source window may send at most MAX_MESSAGES_PER_SECOND messages (counted
  * before validation, so malformed floods are dropped as cheaply as valid
  * ones), and settingsChanged reports are coalesced: at most one re-read per
  * SETTINGS_COALESCE_MS, with a trailing one if more arrived meanwhile.
  *
- * deps: { tabs, submitText(text, tab), newTab(), settingsChanged() }
+ * deps: { tabs, submitText(text, tab), newTab(), settingsChanged(),
+ *         suggestions?(text) -> data, historyList?() -> data,
+ *         openHistory?(tabId, delta) }
  */
 (function (global) {
   'use strict';
@@ -42,12 +51,26 @@
   var FROM = {
     'yoroxy:submit': ['newtab', 'error'],
     'yoroxy:newTab': 'error',
-    'yoroxy:settingsChanged': ANY_INTERNAL
+    'yoroxy:settingsChanged': ANY_INTERNAL,
+    'yoroxy:suggestions': ['newtab', 'settings'],
+    'yoroxy:historyList': 'settings',
+    'yoroxy:openHistory': 'settings'
+  };
+  var REQUEST_ID = function (v) {
+    return typeof v === 'string' && /^req-\d{1,9}$/.test(v)
+      ? Y.validators.ok(v) : Y.validators.NO;
+  };
+  var TAB_ID = function (v) {
+    return typeof v === 'string' && /^tab-\d{1,9}$/.test(v)
+      ? Y.validators.ok(v) : Y.validators.NO;
   };
   var SHAPES = {
     'yoroxy:submit': { text: V.str(C.MAX_BRIDGE_URL) },
     'yoroxy:newTab': {},
-    'yoroxy:settingsChanged': {}
+    'yoroxy:settingsChanged': {},
+    'yoroxy:suggestions': { id: REQUEST_ID, text: V.str(512) },
+    'yoroxy:historyList': { id: REQUEST_ID },
+    'yoroxy:openHistory': { tabId: TAB_ID, delta: V.int(-200, 200) }
   };
 
   var MAX_MESSAGES_PER_SECOND = 30;
@@ -132,6 +155,23 @@
           break;
         case 'yoroxy:settingsChanged':
           settingsChanged();
+          break;
+        case 'yoroxy:suggestions':
+        case 'yoroxy:historyList': {
+          var data;
+          try {
+            data = msg.type === 'yoroxy:suggestions'
+              ? (deps.suggestions ? deps.suggestions(msg.text) : null)
+              : (deps.historyList ? deps.historyList() : null);
+          } catch (err) { data = null; }
+          try {
+            ev.source.postMessage(
+              { type: 'yoroxy:response', id: msg.id, data: data }, appOrigin);
+          } catch (err) { /* the page went away */ }
+          break;
+        }
+        case 'yoroxy:openHistory':
+          if (deps.openHistory) deps.openHistory(msg.tabId, msg.delta);
           break;
       }
     }

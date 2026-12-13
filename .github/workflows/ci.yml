@@ -146,7 +146,7 @@ jobs:
           retention-days: 14
 
   firefox:
-    name: Firefox subset (injected shell, internal pages, permissions, shell isolation)
+    name: Firefox subset (16 spec files)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -179,10 +179,13 @@ jobs:
       - name: Install Firefox system libraries
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: npx playwright install-deps firefox
-      # The routes whose behaviour differs by engine: the launcher-injected
-      # shell, the internal pages (new tab / error / settings), the
-      # site-permission prompt, and the shell-isolation security specs.
-      # The full suite runs on Chromium above. The spec list is
+      # The routes whose behaviour differs by engine, as 16 spec files:
+      # the launcher and its standalone fallback, window.open handle
+      # modes, tab history, the Discord call to action, settings
+      # (appearance, search engines, storage fallback), the English UI,
+      # address-bar resolution, and the six security specs (CSP, site
+      # permissions, reach paths, exposure, UI isolation, top
+      # isolation). The full suite runs on Chromium above. The spec list is
       # test/firefox-subset.txt, the same list README.md gives for a
       # local run, so the two cannot drift apart.
       # YOROXY_TEST_JOBS is set explicitly for the same reason as in the

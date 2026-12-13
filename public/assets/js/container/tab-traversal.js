@@ -11,6 +11,8 @@
  *                                      URL as shown in the address bar
  *
  *   navigate(tab, descriptor)   loads the descriptor in the tab
+ *   onTruncated(tab)            a step whose entry is stored truncated
+ *                               could not move natively (optional)
  *   refresh(tab)                re-reads the tab's state from its frame
  *   emitUpdate(tab)             tells listeners the tab changed
  *   markNativeTraverse(tab)     lets the frame's next history traversal run
@@ -126,6 +128,27 @@
         if (tab.history.pendingIndex() !== step.index) return; // settled or superseded
         if (deps.clearNativeTraverse) deps.clearNativeTraverse(tab);
         deps.navigate(tab, desc);
+      }
+      /* A truncated entry's stored URL is not the address that was
+       * shown: loading it would reopen a different page. Move
+       * through the frame's own history, which holds the whole
+       * address, or not at all. */
+      if (step.truncated) {
+        var giveUp = function () {
+          if (generation !== tab.traversalToken) return;
+          cancel(tab);
+          if (deps.onTruncated) deps.onTruncated(tab);
+          deps.refresh(tab);
+          deps.emitUpdate(tab);
+        };
+        if (nativeTraverse(tab, step, giveUp, deps.markNativeTraverse,
+            deps.clearNativeTraverse, generation)) {
+          deps.refresh(tab);
+          deps.emitUpdate(tab);
+          return true;
+        }
+        giveUp();
+        return false;
       }
       if (step.sameDocument &&
           nativeTraverse(tab, step, load, deps.markNativeTraverse, deps.clearNativeTraverse, generation)) {

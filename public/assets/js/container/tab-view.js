@@ -71,7 +71,14 @@
       tab.faviconSent = icon;
       tab.faviconId = faviconId(icon);
     }
-    var url = truncate(stripPassword(tab.url), C.MAX_BRIDGE_URL);
+    var shown = stripPassword(tab.url);
+    /* Past the address cap the view carries a truncated form marked
+     * with an ellipsis, so it is never mistaken for the whole
+     * address (the interface shows the truncation and does not
+     * submit the marked text as an address). */
+    var url = shown.length > C.MAX_BRIDGE_URL
+      ? truncate(shown, C.MAX_BRIDGE_URL - 1) + '\u2026'
+      : shown;
     return {
       id: tab.id,
       url: url,

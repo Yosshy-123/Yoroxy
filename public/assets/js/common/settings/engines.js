@@ -93,6 +93,21 @@
       return { ok: true, resetDefault: resetDefault };
     }
 
+    /* Puts back a deleted custom engine exactly as it was, id
+     * included (the undo of a deletion in Settings). */
+    function restoreEngine(engine, makeDefault) {
+      if (!engine || typeof engine.id !== 'string') return false;
+      var s = store.load();
+      if (Schema.engineExists(s, engine.id)) return false;
+      if (s.search.customEngines.length >= C.MAX_CUSTOM_ENGINES) return false;
+      var v = validateEngine(engine, s, null);
+      if (!v.ok) return false;
+      s.search.customEngines.push({ id: engine.id, name: v.name, template: v.template });
+      if (makeDefault) s.search.defaultEngineId = engine.id;
+      store.save(s);
+      return true;
+    }
+
     function setDefaultEngine(id) {
       var s = store.load();
       if (!Schema.engineExists(s, id)) return false;
@@ -108,6 +123,7 @@
       addEngine: addEngine,
       updateEngine: updateEngine,
       deleteEngine: deleteEngine,
+      restoreEngine: restoreEngine,
       setDefaultEngine: setDefaultEngine
     };
   }

@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { covers } from '../support/traceability.mjs';
 import { assertCentered, assertSymmetricPadding } from '../support/assert-layout.mjs';
-import { assertScreenshotMatches } from '../support/visual.mjs';
+import { assertScreenshotMatches, pinFonts } from '../support/visual.mjs';
 import { activeFrame, withShellTest } from '../support/shell.mjs';
 
 /** Context options that keep screenshots identical across hosts. */
@@ -58,18 +58,26 @@ describe('visual regression', () => {
             () => window.Yoroxy.shell.tabs.getActive().internalName === 'settings' && !window.Yoroxy.shell.tabs.getActive().loading
           );
           const frame = await activeFrame(page);
-          await frame.evaluate(() => document.getElementById('about').scrollIntoView({ block: 'center' }));
-          // The screenshot is only meaningful once the scrolled-to section
-          // has stopped moving and sits inside the viewport.
+          // Pin the test fonts before scrolling: pinning swaps glyph
+          // metrics and changes the content height, so a scroll offset
+          // chosen with host fonts lands elsewhere once pinned.
+          await pinFonts(page);
+          // Scroll to the very bottom: a fixed end position, unlike
+          // scrollIntoView({ block: 'center' }), whose resting offset
+          // depends on how much content fits and varies by host.
+          await frame.evaluate(() => {
+            const scroller = document.scrollingElement;
+            scroller.scrollTop = scroller.scrollHeight;
+          });
           await frame.waitForFunction(() => {
-            const rect = document.getElementById('about').getBoundingClientRect();
-            const previousTop = window.__aboutSectionTop;
-            window.__aboutSectionTop = rect.top;
+            const scroller = document.scrollingElement;
+            const previousTop = window.__settingsScrollTop;
+            window.__settingsScrollTop = scroller.scrollTop;
             return (
               previousTop !== undefined &&
-              Math.abs(rect.top - previousTop) < 0.5 &&
-              rect.top < window.innerHeight &&
-              rect.bottom > 0
+              scroller.scrollTop === previousTop &&
+              scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1 &&
+              document.getElementById('about').getBoundingClientRect().top < window.innerHeight
             );
           });
           await screenshot(page, `settings-about-${scheme}`);

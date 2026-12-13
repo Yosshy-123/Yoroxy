@@ -271,6 +271,10 @@
       return {
         index: t,
         url: entries[t].url,
+        /* True when the stored URL is a truncated form of the real
+         * one: loading it would reopen a different address, so the
+         * caller must move natively or not at all. */
+        truncated: !!entries[t].hash,
         key: entries[t].key,
         delta: t - index,
         sameDocument: !inFlight && t !== index && entries[t].doc === entries[index].doc
@@ -296,13 +300,18 @@
       cancelTraversal: cancelTraversal,
       resumeTraversal: resumeTraversal,
       pendingIndex: function () { return target; },
-      currentUrl: function () { return index === NONE ? null : entries[index].url; },
       pendingUrl: function () { return target === NONE ? null : entries[target].url; },
+      /* Whether the entry at `at` (or the committed entry, for -1)
+       * is stored truncated: its URL is not the whole address. */
+      truncatedAt: function (at) {
+        var i = at === -1 ? index : at;
+        return i >= 0 && i < entries.length && !!entries[i].hash;
+      },
       /* Whether `url` (in full, however long) is the entry at `at`,
        * the committed entry, or the traversal target, judged in the
        * stored form: a caller comparing a displayed URL - capped far
-       * below this module's cap - against currentUrl() /
-       * pendingUrl() would call two URLs that differ only past the
+       * below this module's cap - against pendingUrl() would call
+       * two URLs that differ only past the
        * display cap the same, and one URL past that cap different
        * from itself. */
       matchesAt: function (at, url) {

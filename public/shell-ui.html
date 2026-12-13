@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy interface</title>
-  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=b6cb13251856" />
+  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=020bec85397f" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -44,6 +44,10 @@
           <span class="icon" data-icon="home"></span>
         </button>
 
+        <button id="site-btn" class="tool-btn site-btn" type="button" title="Site information" aria-label="Site information" aria-expanded="false" aria-controls="site-panel">
+          <span class="icon" data-icon="globe"></span>
+        </button>
+
         <form id="address-form" class="address-form" autocomplete="off">
           <input
             id="address"
@@ -60,11 +64,16 @@
           />
         </form>
 
+        <button id="bookmark-btn" class="tool-btn" type="button" title="Bookmark this page" aria-label="Bookmark this page">
+          <span class="icon" data-icon="star"></span>
+        </button>
         <button id="settings-btn" class="tool-btn" type="button" title="Settings" aria-label="Settings">
           <span class="icon" data-icon="settings"></span>
         </button>
       </div>
-      <div id="loadbar" class="loadbar" aria-hidden="true"></div>
+      <div class="loadbar" aria-hidden="true"></div>
+      <div id="suggestions" class="suggestions" role="listbox" aria-label="Address suggestions" hidden></div>
+      <section id="site-panel" class="site-panel" aria-label="Site information" hidden></section>
       <p id="loading-status" class="visually-hidden" role="status" aria-live="polite"></p>
       <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
       <div id="content" class="content" role="tabpanel"></div>
@@ -74,6 +83,6 @@
   <div id="drawer-backdrop" class="drawer-backdrop"></div>
   <div id="ctxmenu" class="ctxmenu" role="menu" tabindex="-1" hidden></div>
 
-  <script src="/assets/dist/shell-ui.js?v=aaf86fde1639"></script>
+  <script src="/assets/dist/shell-ui.js?v=b4b7e7bc6d19"></script>
 </body>
 </html>
