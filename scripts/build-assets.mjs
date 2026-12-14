@@ -81,9 +81,11 @@ export const PAGES = [
   {
     html: 'index.html',
     name: 'launcher',
-    css: ['assets/css/launcher.css'],
+    css: ['assets/css/tokens.css', 'assets/css/launcher.css'],
     js: [
       'assets/js/common/config.js',
+      'assets/js/common/theme.js',
+      'assets/js/common/url-codec.js',
       'assets/js/common/sw-register.js',
       'assets/js/pages/launcher.js',
       'assets/js/common/boot-seal.js',
@@ -179,6 +181,7 @@ export const PAGES = [
       'assets/js/common/settings/persistence.js',
       'assets/js/common/settings/engines.js',
       'assets/js/common/settings/store.js',
+      'assets/js/common/theme.js',
       'assets/js/common/url-utils.js',
       'assets/js/common/sw-register.js',
       'assets/js/pages/discord-link.js',
@@ -191,6 +194,8 @@ export const PAGES = [
     name: 'error',
     css: ['assets/css/tokens.css', 'assets/css/error.css'],
     js: [
+      'assets/js/common/config.js',
+      'assets/js/common/theme.js',
       'assets/js/common/shell-client.js',
       'assets/js/pages/error.js',
       'assets/js/common/boot-seal.js',
@@ -209,6 +214,8 @@ export const PAGES = [
       'assets/js/common/settings/persistence.js',
       'assets/js/common/settings/engines.js',
       'assets/js/common/settings/store.js',
+      'assets/js/common/theme.js',
+      'assets/js/common/url-codec.js',
       'assets/js/pages/discord-link.js',
       'assets/js/pages/settings-engine-view.js',
       'assets/js/pages/settings.js',

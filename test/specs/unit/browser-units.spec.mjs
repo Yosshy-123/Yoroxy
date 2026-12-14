@@ -11,6 +11,8 @@
  * R-UNIT-09  url-codec.js         proxied-URL codec round-trip and obfuscation
  * R-UNIT-10  ui-messages.js       container <-> interface message shapes
  * R-UNIT-11  settings store       opt-in lists and stored-grant rules
+ * R-UNIT-12  settings store       theme, export / import validation
+ * R-UNIT-13  url-utils.js         malformed and unknown-scheme input
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -118,8 +120,8 @@ describe('browser units', () => {
 
     assert.deepEqual(view({}), {
       id: 'tab-1', url: 'https://example.com/', title: 'T', favicon: null, faviconId: null,
-      loading: true, canGoBack: false, canGoForward: false, address: 'https://example.com/',
-      bookmarked: false,
+      loading: true, loadState: 'loading', canGoBack: false, canGoForward: false, address: 'https://example.com/',
+      bookmarked: false, permissionWaiting: 0,
     });
     assert.equal(view({ title: 'x'.repeat(C.MAX_TAB_TITLE + 100) }).title.length, C.MAX_TAB_TITLE);
     assert.equal(view({ title: 'x'.repeat(C.MAX_TAB_TITLE) }).title.length, C.MAX_TAB_TITLE);
@@ -147,7 +149,7 @@ describe('browser units', () => {
     const ran = [];
     for (let i = 1; i <= 9; i++) toasts.toast({ message: 'm' + i, actionLabel: 'Undo', onAction: () => ran.push(i) });
     assert.equal(sent.length, 9);
-    assert.deepEqual(sent[0], { type: 'ui:toast', id: 'toast-1', message: 'm1', actionLabel: 'Undo', timeout: 0 });
+    assert.deepEqual(sent[0], { type: 'ui:toast', id: 'toast-1', message: 'm1', actionLabel: 'Undo', timeout: 0, kind: 'info' });
 
     toasts.onAction('toast-1');
     assert.deepEqual(ran, [], 'the oldest of nine was dropped');
@@ -415,11 +417,11 @@ describe('browser units', () => {
     assert.ok(!ok(FROM_UI, { type: 'ui:addressInput', text: 'a', extra: 1 }));
 
     const item = { url: 'https://example.com/', title: 'Example', source: 'Bookmark' };
-    assert.ok(ok(FROM_CONTAINER, { type: 'ui:suggestions', items: Array(8).fill(item) }), 'eight suggestions');
-    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: Array(9).fill(item) }), 'nine is too many');
-    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: [{ ...item, source: 'Search' }] }), 'the source is named');
-    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: [{ ...item, url: 'u'.repeat(2049) }] }));
-    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: [{ ...item, title: 't'.repeat(201) }] }));
+    assert.ok(ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: Array(8).fill(item) }), 'eight suggestions');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: Array(9).fill(item) }), 'nine is too many');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, source: 'Search' }] }), 'the source is named');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, url: 'u'.repeat(2049) }] }));
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, title: 't'.repeat(201) }] }));
 
     const request = {
       type: 'ui:permissionRequest', id: 'perm-1',
@@ -517,6 +519,108 @@ describe('browser units', () => {
       ],
     }));
     assert.deepEqual(cleaned.permissions, [{ origin: 'https://example.com', feature: 'camera' }]);
+  });
+
+  it('R-UNIT-12: theme defaults to system and export/import validate and exclude credentials', () => {
+    covers('R-UNIT-12', ['BROWSER-UNITS']);
+    const Y = load(
+      'common/config.js',
+      'common/origin-display.js',
+      'common/settings/schema.js',
+      'common/settings/persistence.js',
+      'common/settings/engines.js',
+      'common/settings/store.js',
+    );
+    const S = Y.settings;
+    assert.equal(S.load().theme, 'system');
+    assert.equal(S.setTheme('dark'), true);
+    assert.equal(S.load().theme, 'dark');
+    assert.equal(S.setTheme('purple'), false);
+    assert.equal(Y.settingsSchema.sanitize({ theme: 'light' }).theme, 'light');
+    assert.equal(Y.settingsSchema.sanitize({ theme: 'purple' }).theme, 'system');
+
+    S.setFeature('bookmarks', true);
+    S.toggleBookmark('https://example.com/', 'Example');
+    const added = S.addEngine({ name: 'Secret', template: 'https://user:pw@example.com/?q=%s' });
+    assert.equal(added.ok, true);
+    const exported = plain(S.exportData());
+    assert.equal(exported.format, 'yoroxy-export');
+    assert.equal(exported.settings.theme, 'dark');
+    assert.equal(exported.bookmarks.length, 1);
+    assert.equal(exported.settings.search.customEngines.length, 0,
+      'a credential-bearing engine is left out of an export');
+    assert.equal(exported.excludedEngines, 1);
+    // The in-memory snapshot keeps it, so Undo restores exactly.
+    assert.equal(plain(S.snapshotData()).settings.search.customEngines.length, 1);
+
+    const checked = S.validateImport(exported);
+    assert.equal(checked.ok, true, JSON.stringify(checked.errors));
+    assert.equal(checked.counts.bookmarks, 1);
+
+    for (const bad of [
+      null,
+      { format: 'other', version: 1, settings: {} },
+      { format: 'yoroxy-export', version: 2, settings: {} },
+      { format: 'yoroxy-export', version: 1, settings: { theme: 'purple' } },
+      {
+        format: 'yoroxy-export', version: 1,
+        settings: { features: { bookmarks: true } },
+        bookmarks: [{ url: 'https://user:pw@example.com/', title: 'x' }],
+      },
+      {
+        format: 'yoroxy-export', version: 1,
+        settings: { features: { bookmarks: true } },
+        bookmarks: [{ url: 'javascript:alert(1)', title: 'x' }],
+      },
+    ]) {
+      assert.equal(S.validateImport(bad).ok, false, JSON.stringify(bad));
+    }
+
+    // A list for a feature the file leaves off is not restored.
+    const offList = S.validateImport({
+      format: 'yoroxy-export', version: 1,
+      settings: { features: { bookmarks: false } },
+      bookmarks: [{ url: 'https://example.com/', title: 'Example' }],
+    });
+    assert.equal(offList.ok, true);
+    assert.equal(offList.counts.bookmarks, 0);
+    assert.deepEqual(plain(offList.data.bookmarks), []);
+  });
+
+  it('R-UNIT-13: malformed https and unknown schemes are errors, never searches', () => {
+    covers('R-UNIT-13', ['BROWSER-UNITS', 'URL-CREDENTIALS']);
+    const Y = load(
+      'common/config.js',
+      'common/origin-display.js',
+      'common/settings/schema.js',
+      'common/settings/persistence.js',
+      'common/settings/engines.js',
+      'common/settings/store.js',
+      'common/url-utils.js',
+    );
+    const settings = plain(Y.settingsSchema.defaults());
+    const resolve = (input) => plain(Y.url.resolve(input, settings));
+    for (const input of [
+      'https://example.com:99999/',
+      'https://[::1',
+      'https://user:pw@example.com:99999/',
+      'example.com:abc',
+    ]) {
+      const out = resolve(input);
+      assert.equal(out.kind, 'error', input);
+      assert.notEqual(out.via, 'search', input);
+    }
+    assert.deepEqual(resolve('foo://example.com/'),
+      { kind: 'error', type: 'unsupported-scheme', scheme: 'foo' });
+    assert.deepEqual(resolve('foo:bar'),
+      { kind: 'error', type: 'unsupported-scheme', scheme: 'foo' });
+    // Controls: host:port, search operators and phrases still work.
+    assert.equal(resolve('localhost:8080/x').kind, 'web');
+    assert.equal(resolve('nas:5000').kind, 'web');
+    assert.equal(resolve('site:example.com').via, 'search');
+    assert.equal(resolve('note: remember this').via, 'search');
+    assert.equal(resolve('//example.com/x').url, 'https://example.com/x');
+    assert.equal(resolve('https:example.com').url, 'https://example.com/');
   });
 
 });

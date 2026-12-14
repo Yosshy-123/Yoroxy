@@ -23,6 +23,9 @@
       title: 'Loading…',
       favicon: null,
       loading: false,
+      /* idle | loading | loaded | stopped | failed: how the last
+       * load ended, for the interface's announcement */
+      loadState: 'idle',
       openerId: opts.openerId || null,
       origin: opts.origin || 'user',
       name: opts.name || null,

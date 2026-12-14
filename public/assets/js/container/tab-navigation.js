@@ -112,6 +112,7 @@
     tab.awaiting = true;
     tab.wantBlank = desc.kind === 'blank';
     tab.loading = true;
+    tab.loadState = 'loading';
     tab.loadStarted = performance.now();
     tab.pending = disp.url;
     tab.pendingKind = disp.kind;
@@ -124,6 +125,7 @@
         /* same-document navigation: no load event will follow */
         tab.awaiting = false;
         tab.loading = false;
+        tab.loadState = desc.kind === 'error' ? 'failed' : 'loaded';
         tab.pending = null;
         tab.pendingKind = null;
         tab.pendingTitle = null;
@@ -153,6 +155,7 @@
            * fire, pending is already clear and the entry is recorded. */
           tab.awaiting = false;
           tab.loading = false;
+          tab.loadState = 'loaded';
           tab.pending = null;
           tab.pendingKind = null;
           tab.pendingTitle = null;

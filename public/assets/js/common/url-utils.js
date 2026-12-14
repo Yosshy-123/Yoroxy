@@ -39,9 +39,13 @@
    * of these shapes is an error naming the scheme, never a search: a
    * search for "mailto:someone@example.com" would send the address to
    * the search engine, and "ws://host" is an address the user meant,
-   * not words they meant to search for. An unlisted word before a colon
-   * ("localhost:8080", "site:example.com") is not a scheme here and
-   * keeps its host / search reading below.
+   * not words they meant to search for. The same holds for any other
+   * scheme-shaped input (resolve() below): "foo://host" and a bare
+   * "foo:bar" are addresses in a scheme this shell cannot open, not
+   * search terms. What keeps its host / search reading is a host with
+   * a port ("localhost:8080", "nas:5000"), credential-shaped input
+   * ("user:password@host"), and the search operators a search engine
+   * itself understands ("site:example.com" and its kin).
    */
   var UNSUPPORTED_SCHEME_RE = /^(javascript|data|file|ftp|ftps|blob|vbscript|view-source|chrome|chrome-extension|moz-extension|safari-extension|edge|brave|opera|vivaldi|arc|devtools|about|mailto|tel|sms|callto|skype|facetime|im|geo|magnet|bitcoin|urn|mid|cid|news|nntp|gopher|dict|dns|ipfs|ipns|webcal|ws|wss|ssh|git|svn|hg|irc|ircs|xmpp|sip|sips|ldap|ldaps|smb|afp|nfs|pop|imap|smtp|telnet|filesystem|intent):/i;
   /*
@@ -150,15 +154,63 @@
     /* 4. about:blank */
     if (/^about:blank$/i.test(text)) return { kind: 'blank' };
 
-    /* 5. http(s) URL */
-    if (/^https?:\/\/\S+$/i.test(text)) {
+    /* 5. http(s) in any of its shapes ("https://host", "https:host",
+     * backslash spellings): the URL constructor has the final say, and
+     * one it cannot parse - or that names no host - is an invalid
+     * address, never a search: searching for it would hand the whole
+     * address, credentials included, to the search engine. */
+    if (!/\s/.test(text) && /^https?:/i.test(text)) {
       try {
-        return { kind: 'web', url: new URL(text).href, via: 'url' };
-      } catch (err) { /* fall through to search */ }
-    } else {
+        var httpUrl = new URL(text);
+        if (httpUrl.hostname) {
+          return { kind: 'web', url: httpUrl.href, via: 'url' };
+        }
+      } catch (err) { /* the error below */ }
+      return looksLikeCredentials(text)
+        ? { kind: 'error', type: 'credentials' }
+        : { kind: 'error', type: 'invalid-address' };
+    }
+    /* A scheme-relative address ("//host/path") names a host the same
+     * way; it opens over https (loopback over http), or is invalid. */
+    if (!/\s/.test(text) && /^\/\//.test(text)) {
+      try {
+        var relScheme = LOOPBACK_RE.test(text.slice(2)) ? 'http:' : 'https:';
+        var relUrl = new URL(relScheme + text);
+        if (relUrl.hostname) {
+          return { kind: 'web', url: relUrl.href, via: 'url' };
+        }
+      } catch (err) { /* the error below */ }
+      return looksLikeCredentials(text)
+        ? { kind: 'error', type: 'credentials' }
+        : { kind: 'error', type: 'invalid-address' };
+    }
+    {
+      /* An address-shaped first token followed by more words is still
+       * an address that cannot be opened as typed, not a search
+       * phrase carrying it to the search engine. */
+      if (/\s/.test(text)) {
+        var firstToken = text.split(/\s+/)[0];
+        var tokenScheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(firstToken);
+        if (tokenScheme && !looksLikeCredentials(firstToken)) {
+          return /^https?$/i.test(tokenScheme[1])
+            ? { kind: 'error', type: 'invalid-address' }
+            : { kind: 'error', type: 'unsupported-scheme',
+                scheme: tokenScheme[1].toLowerCase() };
+        }
+      }
       /* 6. known unsupported schemes */
       var sm = UNSUPPORTED_SCHEME_RE.exec(text);
       if (sm) return { kind: 'error', type: 'unsupported-scheme', scheme: sm[1].toLowerCase() };
+
+      /* Any other scheme with an authority ("foo://host") is an
+       * address in a scheme this shell cannot open. */
+      if (!/\s/.test(text)) {
+        var authorityScheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(text);
+        if (authorityScheme) {
+          return { kind: 'error', type: 'unsupported-scheme',
+            scheme: authorityScheme[1].toLowerCase() };
+        }
+      }
 
       /* 7. credential-shaped input (user:password@host): an address, never
        * a search, so the password cannot leak to the search engine. */
@@ -225,6 +277,26 @@
             return { kind: 'web', url: single.href, via: 'host' };
           }
         } catch (err) { /* fall through to search */ }
+      }
+
+      /* A bare scheme-shaped token ("foo:bar") that reached here is
+       * not a host with a port, not credentials, and not a search
+       * operator: it is an address in an unknown scheme. A dotted
+       * word before the colon ("example.com:abc") is a host shape
+       * with a bad port instead. */
+      if (!/\s/.test(text) && !looksLikeCredentials(text)) {
+        var bareScheme = /^([a-z][a-z0-9+-]*):\S/i.exec(text);
+        var SEARCH_OPERATORS = ['site', 'inurl', 'intitle', 'intext',
+          'filetype', 'cache', 'related', 'link', 'define', 'weather',
+          'stocks', 'map', 'news', 'source', 'author', 'before', 'after'];
+        if (bareScheme &&
+            SEARCH_OPERATORS.indexOf(bareScheme[1].toLowerCase()) === -1) {
+          return { kind: 'error', type: 'unsupported-scheme',
+            scheme: bareScheme[1].toLowerCase() };
+        }
+        if (/^[^\s/:?#@]+\.[^\s/:?#@]+:\S/.test(text)) {
+          return { kind: 'error', type: 'invalid-address' };
+        }
       }
     }
 

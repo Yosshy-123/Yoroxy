@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="system">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>New Tab</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/newtab.css?v=1e88a061980a" />
+  <link rel="stylesheet" href="/assets/dist/newtab.css?v=daa9d2b59cb2" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -14,9 +14,12 @@
       <section class="center-panel">
         <div class="card" role="region" aria-labelledby="brand-title">
           <header class="card-header">
-            <div class="brand" id="brand-title">
-              <span>Yoroxy</span>
-            </div>
+            <h1 class="brand" id="brand-title">Yoroxy</h1>
+            <nav class="page-nav" aria-label="Yoroxy pages">
+              <a class="nav-link" data-internal="settings" href="/internal/settings.html">Settings</a>
+              <a class="nav-link" data-internal="settings" data-hash="#bookmarks" href="/internal/settings.html#bookmarks">Bookmarks</a>
+              <a class="nav-link" data-internal="settings" data-hash="#history" href="/internal/settings.html#history">History</a>
+            </nav>
           </header>
 
           <div class="search-area">
@@ -31,11 +34,20 @@
                 autocapitalize="off"
                 autocomplete="off"
                 enterkeyhint="search"
+                role="combobox"
                 aria-label="Search"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-controls="suggestions"
+                aria-autocomplete="list"
                 aria-describedby="search-error"
                 placeholder="Search or enter address"
               />
             </form>
+            <p class="engine-line">
+              <span id="engine-chip" class="engine-chip" role="status"></span>
+              <span class="engine-hint">Alt+Enter opens in a new tab</span>
+            </p>
             <p id="search-error" class="search-error" role="alert" hidden></p>
             <div id="suggestions" class="suggestions" role="listbox" aria-label="Address suggestions" hidden></div>
           </div>
@@ -45,12 +57,12 @@
     </main>
 
     <footer class="page-footer">
-      <a id="discord-link" class="discord-btn" target="_blank" rel="noopener noreferrer" aria-label="Join our Discord (opens in a new tab)">
+      <a id="discord-link" class="discord-btn" href="https://discord.gg/QcrEzNtgVc" target="_blank" rel="noopener noreferrer" aria-label="Join our Discord (opens in a new tab)">
         <span>Join our Discord</span>
       </a>
     </footer>
   </div>
 
-  <script src="/assets/dist/newtab.js?v=103c516dedb4"></script>
+  <script src="/assets/dist/newtab.js?v=34a36ea50391"></script>
 </body>
 </html>

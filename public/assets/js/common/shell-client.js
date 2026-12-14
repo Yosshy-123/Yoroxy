@@ -3,7 +3,11 @@
  * that hosts it. Internal pages run in a tab's iframe, so the shell is their
  * parent window; they send it a message and it decides what to do.
  *
- *   Y.shellClient.submit(text)       "navigate this tab to what was typed"
+ *   Y.shellClient.submit(text, newTab?)
+ *                                    "navigate this tab to what was typed"
+ *                                    (or a new tab, with newTab)
+ *   Y.shellClient.restoreSession(tabs, activeIndex)
+ *                                    "open these saved-session tabs"
  *   Y.shellClient.newTab()           "open a new tab"
  *   Y.shellClient.settingsChanged()  "settings were saved, re-read them"
  *   Y.shellClient.suggestions(text)  Promise of address suggestions
@@ -52,7 +56,8 @@
 
   /* Which internal pages may send each message (null: any internal page). */
   var SENDER = {
-    'yoroxy:submit': ['/internal/newtab.html', '/internal/error.html'],
+    'yoroxy:submit': ['/internal/newtab.html', '/internal/error.html', '/internal/settings.html'],
+    'yoroxy:restoreSession': '/internal/settings.html',
     'yoroxy:newTab': '/internal/error.html',
     'yoroxy:settingsChanged': null,
     'yoroxy:suggestions': ['/internal/newtab.html', '/internal/settings.html'],
@@ -165,12 +170,21 @@
     inShell: inShell,
     /* Exposed so a caller can tell "too long" apart from "no shell". */
     get maxSubmitLength() { return maxSubmitLength(); },
-    submit: function (text) {
+    submit: function (text, newTab) {
       text = String(text);
       /* The shell drops over-long submissions; report that up front so the
        * caller can keep the input and say so instead of losing it. */
       if (text.length > maxSubmitLength()) return false;
-      return post({ type: 'yoroxy:submit', text: text });
+      return post({ type: 'yoroxy:submit', text: text, newTab: !!newTab });
+    },
+    restoreSession: function (tabs, activeIndex) {
+      return post({
+        type: 'yoroxy:restoreSession',
+        tabs: (tabs || []).map(function (tab) {
+          return { url: String(tab.url), title: String(tab.title || '') };
+        }),
+        activeIndex: activeIndex || 0
+      });
     },
     newTab: function () { return post({ type: 'yoroxy:newTab' }); },
     settingsChanged: function () { return post({ type: 'yoroxy:settingsChanged' }); },
@@ -205,12 +219,12 @@
         action = 'reload';
       } else {
         if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
-        if (ev.shiftKey && ev.code !== 'KeyT') return;
+        if (ev.shiftKey && ev.code !== 'KeyT' && ev.code !== 'KeyB') return;
         if (ev.code === 'KeyT') action = ev.shiftKey ? 'reopenClosed' : 'newTab';
         else if (ev.code === 'KeyW') action = 'closeActive';
         else if (ev.code === 'KeyL' || ev.code === 'KeyD') action = 'focusAddress';
         else if (ev.code === 'KeyR') action = 'reload';
-        else if (ev.code === 'KeyB') action = 'openBookmarks';
+        else if (ev.code === 'KeyB') action = ev.shiftKey ? 'bookmarkPage' : 'openBookmarks';
         else if (ev.code === 'KeyH') action = 'openHistory';
         else if (ev.code === 'ArrowLeft') action = 'back';
         else if (ev.code === 'ArrowRight') action = 'forward';

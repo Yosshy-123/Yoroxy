@@ -1,26 +1,41 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="system">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Error</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/error.css?v=38de59db85f3" />
+  <link rel="stylesheet" href="/assets/dist/error.css?v=36580851a5b9" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
   <main class="panel">
     <span class="code" id="code"></span>
-    <h1 id="heading"></h1>
+    <h1 id="heading" tabindex="-1"></h1>
     <p id="detail"></p>
+    <div id="destination-box" class="destination" hidden>
+      <span class="destination-label" id="destination-label">Address</span>
+      <span class="destination-text" id="destination"></span>
+      <button type="button" id="copy-destination">Copy</button>
+    </div>
     <p id="action-error" class="action-error" role="alert" hidden></p>
     <div class="actions">
-      <button type="button" class="primary" id="back">Back</button>
+      <button type="button" id="back">Back</button>
       <button type="button" id="new-tab">New tab</button>
       <button type="button" id="reload">Reload</button>
     </div>
+    <form id="search-form" class="search-form" role="search" autocomplete="off">
+      <label class="visually-hidden" for="search-input">Search or enter address</label>
+      <input id="search-input" type="search" placeholder="Search or enter address"
+        autocapitalize="off" autocomplete="off" spellcheck="false" />
+      <button type="submit">Search</button>
+    </form>
+    <nav class="page-nav" aria-label="Yoroxy pages">
+      <a id="home-link" href="/internal/newtab.html">Home</a>
+      <a id="prefs-link" href="/internal/settings.html">Settings</a>
+    </nav>
   </main>
 
-  <script src="/assets/dist/error.js?v=3f9424472f72"></script>
+  <script src="/assets/dist/error.js?v=71143da71651"></script>
 </body>
 </html>

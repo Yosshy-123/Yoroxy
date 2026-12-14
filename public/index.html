@@ -1,18 +1,27 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="system">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Redirecting...</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/launcher.css?v=03db62d3df91" />
+  <link rel="stylesheet" href="/assets/dist/launcher.css?v=623a9231e206" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
-  <p id="message">Redirecting...</p>
+  <h1>Yoroxy</h1>
+  <p class="description">Yoroxy opens its browser in a new tab, so this
+    site's address stays out of the address bar. This tab then moves to a
+    neutral page.</p>
+  <p id="destination" class="destination" hidden></p>
+  <div id="progress" class="progress" role="progressbar"
+    aria-label="Opening Yoroxy" aria-busy="true">
+    <span class="progress-bar"></span>
+  </div>
+  <p id="message" role="status" aria-live="polite">Opening Yoroxy…</p>
   <p id="popup-blocked-notice" role="status" hidden></p>
   <button id="goButton" hidden>Open proxy tab</button>
 
-  <script src="/assets/dist/launcher.js?v=4b535d8bd2de"></script>
+  <script src="/assets/dist/launcher.js?v=16a8d703f29c"></script>
 </body>
 </html>

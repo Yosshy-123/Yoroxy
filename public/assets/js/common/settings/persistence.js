@@ -186,8 +186,18 @@
     }
   }
 
+  /* Drops the stored settings value itself (the Settings page's way
+   * out of an unreadable value): the memory copy and the stored one. */
+  function discardRaw() {
+    memoryHolder().raw = null;
+    if (ls && canWrite) {
+      try { ls.removeItem(C.SETTINGS_KEY); } catch (err) { /* already gone */ }
+    }
+  }
+
   Y.settingsPersistence = {
     readRaw: readRaw,
+    discardRaw: discardRaw,
     writeRaw: writeRaw,
     readKey: readKey,
     writeKey: writeKey,

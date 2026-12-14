@@ -756,3 +756,264 @@ body {
 .undo-bar[hidden] {
   display: none;
 }
+
+/* ---- header, table of contents, save state ---- */
+
+.page-header h1 {
+  margin-bottom: 4px;
+}
+
+.save-status {
+  margin: 0 0 14px;
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+}
+
+.save-status.is-warning {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+
+.settings-search {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.settings-search input {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+}
+
+.toc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 20px;
+}
+
+.toc a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  font-size: 0.8125rem;
+  text-decoration: none;
+}
+
+.toc a:hover {
+  background: var(--color-hover);
+}
+
+.toc a:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.toc a[hidden] {
+  display: none;
+}
+
+.banner p {
+  margin: 0 0 10px;
+}
+
+.field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+}
+
+/* ---- touch targets and disabled state ---- */
+
+.btn {
+  min-height: 44px;
+}
+
+.btn-small {
+  min-height: 36px;
+}
+
+.btn:disabled,
+.field input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.seg span {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+.feature-toggle {
+  min-height: 44px;
+}
+
+.feature-toggle input {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--color-accent-strong);
+}
+
+.max-tabs-control input,
+.permission-tools input,
+.field input {
+  min-height: 44px;
+  box-sizing: border-box;
+}
+
+label.btn {
+  cursor: pointer;
+}
+
+/* ---- features ---- */
+
+.feature-block {
+  padding: 10px 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.feature-block .row-desc {
+  margin-top: 2px;
+}
+
+.feature-state {
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+#feature-status {
+  margin-top: 10px;
+}
+
+/* ---- saved rows ---- */
+
+.saved-row {
+  flex-wrap: wrap;
+}
+
+.saved-title {
+  color: var(--color-accent-text-on-tint);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.saved-title:hover {
+  text-decoration: underline;
+}
+
+.saved-title:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.saved-url {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.saved-meta {
+  color: var(--color-text-secondary);
+  font-size: 0.75rem;
+}
+
+.saved-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.saved-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.history-tab-title {
+  font-size: 0.9375rem;
+}
+
+/* ---- permissions ---- */
+
+.permission-desc-list {
+  margin: 0 0 12px;
+  padding-left: 20px;
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.permission-site {
+  margin: 0;
+  padding: 10px 12px 2px;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.permission-row {
+  flex-wrap: wrap;
+}
+
+.permission-tools {
+  flex-wrap: wrap;
+}
+
+.notice-action {
+  margin-left: 10px;
+}
+
+/* ---- dialog and undo bar ---- */
+
+.dialog-title {
+  margin: 0 0 10px;
+  font-size: 1.0625rem;
+}
+
+.dialog .actions {
+  margin-top: 16px;
+}
+
+.undo-bar {
+  flex-wrap: wrap;
+  justify-content: center;
+  text-align: center;
+}
+
+.undo-bar .btn {
+  min-height: 44px;
+}
+
+@media (max-width: 560px) {
+  .saved-actions {
+    margin-left: 0;
+  }
+
+  .undo-bar {
+    left: 16px;
+    right: 16px;
+    transform: none;
+    max-width: none;
+  }
+
+  .settings-search {
+    flex-wrap: wrap;
+  }
+}

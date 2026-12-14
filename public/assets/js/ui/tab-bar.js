@@ -19,6 +19,11 @@
  * text or a link opens it (on a tab, in that tab; on the empty
  * strip, in a new one).
  *
+ * While the narrow drawer is open (handlers.isDrawerOpen), arrow
+ * keys move focus between tabs without activating them; Enter or
+ * Space activates the focused tab. Elsewhere arrows activate as
+ * they move, as in a browser's tab strip.
+ *
  *   Y.ui.createTabBar(listEl, handlers)
  *     -> { render, updateTab, setLayout, setMenuOpen, hitElement }
  */
@@ -31,7 +36,7 @@
   /*
    * handlers: { onActivate(id), onClose(id), onMove(id, index),
    *             onContext(id, x, y), onNewTab(), onEmptyContext(x, y),
-   *             onDropText(text, tabIdOrNull) }
+   *             onDropText(text, tabIdOrNull), isDrawerOpen?() }
    */
   function createTabBar(listEl, handlers) {
     /* Null-prototype maps: tab ids are arbitrary strings, and a plain {}
@@ -93,6 +98,14 @@
       title.className = 'tab-title';
       hit.appendChild(title);
 
+      /* A permission request held for a background tab: the count is
+       * in the tab's accessible name; the badge itself is decorative. */
+      var badge = document.createElement('span');
+      badge.className = 'tab-permission-badge';
+      badge.setAttribute('aria-hidden', 'true');
+      badge.hidden = true;
+      hit.appendChild(badge);
+
       var close = document.createElement('button');
       close.type = 'button';
       close.className = 'tab-close';
@@ -113,7 +126,7 @@
        * users; keyboard/AT users close a tab via Delete, Alt+W or the
        * "Close tab" context-menu item instead. */
       close.setAttribute('aria-hidden', 'true');
-      close.title = 'Close tab';
+      close.title = 'Close tab (Delete closes the focused tab)';
       close.innerHTML = Y.icons.svg('close');
       el.appendChild(close);
 
@@ -127,7 +140,12 @@
         ev.preventDefault();
       });
 
-      el.addEventListener('click', function () { handlers.onActivate(tab.id); });
+      el.addEventListener('click', function () {
+        /* A click focuses the tab it activates, so keyboard use
+         * continues from the tab the pointer chose. */
+        hit.focus();
+        handlers.onActivate(tab.id);
+      });
       el.addEventListener('auxclick', function (ev) {
         if (ev.button === 1) {
           ev.preventDefault();
@@ -163,6 +181,7 @@
       /* direct references, so updates never query the subtree */
       el.tabHit = hit;
       el.tabTitle = title;
+      el.tabBadge = badge;
       el.tabFavicon = fav;
       el.tabClose = close;
       el.tabSig = null;
@@ -211,15 +230,27 @@
       /* The accessible name is stated outright on every update, not read
        * off the visible title: the title is truncated, may be replaced by
        * the loading spinner's tab, and says nothing about loading. */
-      var label = name + (tab.loading ? ' (loading)' : '');
+      var waiting = tab.permissionWaiting || 0;
+      var label = name + (tab.loading ? ' (loading)' : '') +
+        (waiting ? ' (' + waiting + ' permission request' +
+          (waiting === 1 ? '' : 's') + ' waiting)' : '');
       if (hit.getAttribute('aria-label') !== label) {
         hit.setAttribute('aria-label', label);
       }
-      var tip = name + (tab.url && tab.url !== 'yoroxy://newtab' ? '\n' + tab.url : '');
+      var tip = name + (tab.url && tab.url !== 'yoroxy://newtab' ? '\n' + tab.url : '') +
+        '\nDrag to reorder. Delete closes the focused tab; ' +
+        'Alt+Arrow moves it; right-click for the tab menu.';
       if (el.title !== tip) el.title = tip;
       if (el.tabTitle.textContent !== name) el.tabTitle.textContent = name;
+      el.tabBadge.hidden = !waiting;
+      el.tabBadge.textContent = waiting ? String(waiting) : '';
+      el.tabBadge.title = waiting
+        ? waiting + ' permission request' + (waiting === 1 ? '' : 's') +
+          ' waiting for this tab'
+        : '';
       /* The pointer label names the tab it closes. */
-      var closeLabel = 'Close tab: ' + name;
+      var closeLabel = 'Close tab: ' + name +
+        ' (Delete closes the focused tab)';
       if (el.tabClose.title !== closeLabel) el.tabClose.title = closeLabel;
 
       /* The signature covers whether the icon data is actually present,
@@ -258,6 +289,8 @@
           elements[tab.id] = el;
         }
         updateTab(tab, activeId);
+        el.tabHit.setAttribute('aria-posinset', String(index + 1));
+        el.tabHit.setAttribute('aria-setsize', String(tabs.length));
         if (listEl.children[index] !== el) listEl.insertBefore(el, listEl.children[index] || null);
       });
       Object.keys(elements).forEach(function (id) {
@@ -288,11 +321,25 @@
         lastScrolledId = activeId;
         active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       }
+      updateOverflow();
+    }
+
+    /* Fades at the strip's edges while more tabs lie that way, so
+     * an overflowing strip reads as scrollable. */
+    function updateOverflow() {
+      var bar = listEl.parentNode;
+      if (!bar || !bar.classList) return;
+      var horizontal = layout === 'horizontal';
+      var before = horizontal && listEl.scrollLeft > 1;
+      var after = horizontal &&
+        listEl.scrollLeft + listEl.clientWidth < listEl.scrollWidth - 1;
+      bar.classList.toggle('has-overflow-before', !!before);
+      bar.classList.toggle('has-overflow-after', !!after);
     }
 
     function moveKeys() {
       var move = layout === 'vertical' ? 'Alt+ArrowUp Alt+ArrowDown' : 'Alt+ArrowLeft Alt+ArrowRight';
-      return move + ' Delete';
+      return move + ' Delete Shift+F10';
     }
 
     /* --- keyboard navigation (roving tabindex) --- */
@@ -306,11 +353,13 @@
        * pointer-only close button. */
       if (ev.key === 'Delete' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
         ev.preventDefault();
+        ev.stopPropagation();
         handlers.onClose(id);
         return;
       }
       if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
         ev.preventDefault();
+        ev.stopPropagation();
         var r = elements[id].tabHit.getBoundingClientRect();
         handlers.onContext(id, r.left, r.bottom);
         return;
@@ -322,7 +371,11 @@
         var delta = ev.key === (vertical ? 'ArrowDown' : 'ArrowRight') ? 1
           : ev.key === (vertical ? 'ArrowUp' : 'ArrowLeft') ? -1 : 0;
         if (!delta) return;
+        /* The chord moves the tab here; it must not also reach the
+         * shell shortcuts, where Alt+Left / Alt+Right step through
+         * history. */
         ev.preventDefault();
+        ev.stopPropagation();
         var to = i + delta;
         if (to < 0 || to >= ids.length) return;
         var movedEl = elements[id];
@@ -339,13 +392,19 @@
       else if (ev.key === 'End') next = ids[ids.length - 1];
       else if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
+        ev.stopPropagation();
         handlers.onActivate(id);
         return;
       }
       if (next) {
         ev.preventDefault();
-        handlers.onActivate(next);
+        ev.stopPropagation();
         var el = elements[next];
+        /* In the drawer the arrows only move focus; Enter or Space
+         * chooses. Elsewhere moving activates, as in a browser. */
+        if (!(handlers.isDrawerOpen && handlers.isDrawerOpen())) {
+          handlers.onActivate(next);
+        }
         if (el && el.tabHit) el.tabHit.focus();
       }
     }
@@ -422,7 +481,11 @@
     /* Scrolling moves every tab, so cached rectangles no longer apply. */
     listEl.addEventListener('scroll', function () {
       rectCache = Object.create(null);
+      updateOverflow();
     }, true);
+    if (global.ResizeObserver) {
+      new global.ResizeObserver(updateOverflow).observe(listEl);
+    }
 
     /* --- the empty strip and dropped text --- */
 
@@ -508,6 +571,7 @@
       updateTab: updateTab,
       setLayout: function (value) {
         layout = value;
+        updateOverflow();
         rectCache = Object.create(null);
         Object.keys(elements).forEach(function (key) {
           elements[key].tabHit.setAttribute('aria-keyshortcuts', moveKeys());

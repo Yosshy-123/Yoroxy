@@ -129,10 +129,12 @@
     favicon: FAVICON,
     faviconId: FAVICON_ID,
     loading: V.bool,
+    loadState: V.oneOf(['idle', 'loading', 'loaded', 'stopped', 'failed']),
     canGoBack: V.bool,
     canGoForward: V.bool,
     address: V.str(C.MAX_BRIDGE_URL),
-    bookmarked: V.bool
+    bookmarked: V.bool,
+    permissionWaiting: V.int(0, 8)
   }, function (tab) {
     /* An icon sent without its id could not be cached or shown. */
     return tab.favicon === null || tab.faviconId !== null;
@@ -149,7 +151,8 @@
   }
 
   var TABS = entry(
-    { tabs: V.list(TAB_VIEW, C.MAX_TABS), activeId: V.nullable(ID) },
+    { tabs: V.list(TAB_VIEW, C.MAX_TABS), activeId: V.nullable(ID),
+      reopenCount: V.int(0, 25) },
     tabsCheck
   );
 
@@ -188,7 +191,7 @@
     /* index is a position in the tab list, so its last valid value is
      * MAX_TABS - 1, not MAX_TABS */
     'ui:move': { id: ID, index: V.int(0, C.MAX_TABS - 1) },
-    'ui:context': { id: ID, action: V.oneOf(['reload', 'duplicate', 'close', 'closeOthers', 'closeAfter']) },
+    'ui:context': { id: ID, action: V.oneOf(['reload', 'stop', 'duplicate', 'close', 'closeOthers', 'closeAfter']) },
     'ui:back': NONE,
     'ui:forward': NONE,
     'ui:reload': NONE,
@@ -245,8 +248,10 @@
     'ui:tabs': TABS,
     'ui:active': TABS,
     'ui:update': { tab: TAB_VIEW, activeId: V.nullable(ID) },
-    'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']) },
-    'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT },
+    'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']),
+      theme: V.optional(V.oneOf(['system', 'light', 'dark'])) },
+    'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT,
+      kind: V.oneOf(['info', 'success', 'warning', 'error']) },
     'ui:focusAddress': NONE,
     /* Entries around the current one for the Back / Forward list,
      * nearest first; the current entry is marked and its step is 0.
@@ -256,6 +261,7 @@
       direction: V.oneOf(['back', 'forward']),
       entries: V.list(V.obj({
         label: V.str(300),
+        title: V.str(200),
         delta: V.int(-200, 200),
         current: V.bool
       }), 15)
@@ -266,10 +272,13 @@
      * from. The address and title caps are the ones the container
      * offers suggestions within (container.js suggestionsFor). */
     'ui:suggestions': {
+      /* The text the list answers, echoed so a list for older input
+       * is never shown against newer input. */
+      text: V.str(512),
       items: V.list(V.obj({
         url: V.str(2048),
         title: V.str(200),
-        source: V.oneOf(['Bookmark', 'Open tab', 'Closed tab'])
+        source: V.oneOf(['Bookmark', 'Open tab history', 'Closed tab'])
       }), 8)
     },
     /*
@@ -284,7 +293,7 @@
       {
         action: V.oneOf(['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
           'forward', 'reload', 'home', 'openHistory',
-          'openBookmarks', 'reopenClosed', 'nextTab', 'prevTab']),
+          'openBookmarks', 'bookmarkPage', 'reopenClosed', 'nextTab', 'prevTab']),
         index: V.nullable(V.int(1, 9))
       },
       function (msg) {

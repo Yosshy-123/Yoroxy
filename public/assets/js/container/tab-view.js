@@ -6,7 +6,11 @@
  * limits again on the way out.
  *
  *   Y.tabView.viewOf(tab) -> { id, url, title, favicon, faviconId, loading,
- *                              canGoBack, canGoForward, address, bookmarked }
+ *                              canGoBack, canGoForward, address, bookmarked,
+ *                              permissionWaiting }
+ *
+ * permissionWaiting (requests held for this tab) is likewise filled
+ * in by the container, which holds the queue; here it is 0.
  *
  * bookmarked is filled in by the container, which holds the
  * bookmark list; this file only states the shape (false).
@@ -89,10 +93,14 @@
       favicon: sendIcon ? icon : null,
       faviconId: tab.faviconId || null,
       loading: !!tab.loading,
+      loadState: tab.loading ? 'loading'
+        : (tab.internalName === 'error' ? 'failed'
+          : (tab.loadState && tab.loadState !== 'loading' ? tab.loadState : 'idle')),
       canGoBack: !!tab.canGoBack,
       canGoForward: !!tab.canGoForward,
       address: tab.kind === 'internal' && tab.internalName === 'newtab' ? '' : url,
-      bookmarked: false
+      bookmarked: false,
+      permissionWaiting: 0
     };
   }
 

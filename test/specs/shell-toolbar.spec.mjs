@@ -54,11 +54,11 @@ describe('shell toolbar', () => {
         await frame.click('#self');
         await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
 
-        assert.equal(await page.getAttribute('#back-btn', 'disabled'), null, 'back should be enabled');
+        assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'false', 'back should be enabled');
         await page.click('#back-btn');
         await waitForActiveTab(page, (t) => t.title === 'Target Home' && !t.loading);
 
-        assert.equal(await page.getAttribute('#forward-btn', 'disabled'), null, 'forward should be enabled');
+        assert.equal(await page.getAttribute('#forward-btn', 'aria-disabled'), 'false', 'forward should be enabled');
         await page.click('#forward-btn');
         await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
 
@@ -79,16 +79,16 @@ describe('shell toolbar', () => {
     covers('T-06b', ['FR-URL-05', 'FR-URL-06']);
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-06b', page, async () => {
-        assert.equal(await page.getAttribute('#back-btn', 'disabled'), '', 'nothing to go back to yet');
+        assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'true', 'nothing to go back to yet');
         await loadFixturePath(page, fixtureBase, '/');
-        assert.equal(await page.getAttribute('#back-btn', 'disabled'), null, 'back to the New Tab');
+        assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'false', 'back to the New Tab');
         const frame = await activeFrame(page);
         await frame.click('#self');
         await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
 
         await page.click('#back-btn');
         await waitForActiveTab(page, (t) => t.title === 'Target Home' && !t.loading);
-        assert.equal(await page.getAttribute('#forward-btn', 'disabled'), null, 'forward should be enabled');
+        assert.equal(await page.getAttribute('#forward-btn', 'aria-disabled'), 'false', 'forward should be enabled');
         await page.click('#forward-btn');
         await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
 
@@ -96,7 +96,7 @@ describe('shell toolbar', () => {
         await waitForActiveTab(page, (t) => t.title === 'Target Home' && !t.loading);
         await page.click('#back-btn');
         await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
-        assert.equal(await page.getAttribute('#back-btn', 'disabled'), '', 'start of history');
+        assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'true', 'start of history');
       });
     });
   });
@@ -110,7 +110,7 @@ describe('shell toolbar', () => {
         await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
         await (await activeFrame(page)).click('#back');
         await waitForActiveTab(page, (t) => t.title === 'Target Home' && !t.loading);
-        assert.equal(await page.getAttribute('#forward-btn', 'disabled'), '', 'no forward entry after a new navigation');
+        assert.equal(await page.getAttribute('#forward-btn', 'aria-disabled'), 'true', 'no forward entry after a new navigation');
 
         await page.click('#back-btn');
         await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
@@ -127,7 +127,7 @@ describe('shell toolbar', () => {
         await loadFixturePath(page, fixtureBase, '/spa');
         await (await activeFrame(page)).click('#push');
         await waitForActiveTab(page, (t) => t.url.endsWith('/spa/route2'));
-        assert.equal(await page.getAttribute('#back-btn', 'disabled'), null);
+        assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'false');
 
         await (await activeFrame(page)).evaluate(() => history.replaceState(null, '', '/spa/replaced'));
         await waitForActiveTab(page, (t) => t.url.endsWith('/spa/replaced'));

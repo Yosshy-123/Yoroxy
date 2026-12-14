@@ -10,7 +10,8 @@
  *   Alt+PageDown / Alt+PageUp        next / previous tab
  *   Alt+Left / Alt+Right             history back / forward
  *   Alt+R or F5   reload             Alt+Home  home page
- *   Alt+B         bookmarks          Alt+H   history
+ *   Alt+B         bookmarks          Alt+Shift+B  bookmark this page
+ *   Alt+H         history
  *   Escape        close the tab drawer, else stop loading
  *   mouse back / forward buttons     history back / forward
  *
@@ -70,9 +71,16 @@
          * drawer open does Escape stop the loading page, as in a
          * browser. */
         var target = ev.target;
-        var editing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
-          target.isContentEditable);
-        if (!editing && !deps.closeDrawer()) deps.stopLoading();
+        /* Only an address draft (or its suggestion list) owns
+         * Escape in the address bar; with nothing typed, Escape
+         * falls through to the drawer / panel / stop layers. */
+        var editing = target && target.id === 'address' &&
+          (target.getAttribute('data-draft') === 'true' ||
+           target.getAttribute('aria-expanded') === 'true');
+        var otherField = target && target.id !== 'address' &&
+          (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
+           target.isContentEditable);
+        if (!editing && !otherField && !deps.closeDrawer()) deps.stopLoading();
         return;
       }
       /* F5 reloads the tab, not this interface document. */
@@ -83,9 +91,10 @@
         return;
       }
       if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
-      /* Shift belongs to exactly one chord (Alt+Shift+T); every other
-       * shifted Alt chord is left to the browser / operating system. */
-      if (ev.shiftKey && ev.code !== 'KeyT') return;
+      /* Shift belongs to exactly two chords (Alt+Shift+T and
+       * Alt+Shift+B); every other shifted Alt chord is left to the
+       * browser / operating system. */
+      if (ev.shiftKey && ev.code !== 'KeyT' && ev.code !== 'KeyB') return;
       /* A permission prompt does not lock the tab bar: opening,
        * closing and switching tabs run while it is shown. */
       if (promptOpen() && !(ev.code === 'KeyT' && !ev.shiftKey) &&
@@ -96,7 +105,7 @@
       else if (ev.code === 'KeyW') action = 'closeActive';
       else if (ev.code === 'KeyL' || ev.code === 'KeyD') action = 'focusAddress';
       else if (ev.code === 'KeyR') action = 'reload';
-      else if (ev.code === 'KeyB') action = 'openBookmarks';
+      else if (ev.code === 'KeyB') action = ev.shiftKey ? 'bookmarkPage' : 'openBookmarks';
       else if (ev.code === 'KeyH') action = 'openHistory';
       else if (ev.code === 'ArrowLeft') action = 'back';
       else if (ev.code === 'ArrowRight') action = 'forward';

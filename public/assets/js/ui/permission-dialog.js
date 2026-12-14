@@ -26,10 +26,16 @@
  *
  * One prompt is shown at a time. Requests for the same origin and the same
  * features join the prompt already waiting for them and share its answer;
- * different requests queue in arrival order. While a prompt is shown
- * the tab bar stays usable - switching tabs does not answer or move
- * the prompt, which stays attributed to the tab that asked - and
- * Tab cycles the prompt's controls only while focus is inside it.
+ * different requests queue in arrival order, and the prompt says how
+ * many are waiting behind it. While a prompt is shown the tab bar
+ * stays usable - switching tabs does not answer or move the prompt,
+ * which stays attributed to the tab that asked - so the prompt is
+ * not modal: Tab cycles the prompt's controls (the feature
+ * checkboxes, then the answer buttons) only while focus is inside
+ * it. The prompt states what each answer does: Allow covers this
+ * request, Always allow is remembered for 90 days (never saved for
+ * an http site), Block refuses and the site cannot ask again for
+ * 5 minutes, and a feature left unchecked is refused.
  * Closing the last prompt returns focus to the control that had it
  * when the first one appeared, when focus is still in the prompt.
  *
@@ -170,7 +176,8 @@
   backdrop.hidden = true;
   var dialog = el('div', 'permission-dialog', 'permission-dialog');
   dialog.setAttribute('role', 'alertdialog');
-  dialog.setAttribute('aria-modal', 'true');
+  /* Not aria-modal: the tab bar stays usable while the prompt is
+   * shown, so the declaration would not match the behaviour. */
   dialog.setAttribute('aria-labelledby', 'permission-title');
   dialog.setAttribute('aria-describedby', 'permission-desc');
   dialog.tabIndex = -1;
@@ -195,12 +202,26 @@
 
   var featureList = el('div', null, 'permission-features');
   dialog.appendChild(featureList);
+  var consequences = el('ul', 'permission-consequences',
+    'permission-consequences');
+  dialog.appendChild(consequences);
+  var guardNote = el('p', 'permission-guard', 'permission-guard',
+    'Allow becomes available in a moment, so a click or key press ' +
+    'already on its way cannot grant access unseen. Block answers ' +
+    'at once.');
+  guardNote.hidden = true;
+  dialog.appendChild(guardNote);
+  var queueNote = el('p', 'permission-queue', 'permission-queue');
+  queueNote.hidden = true;
+  dialog.appendChild(queueNote);
   var actions = el('div', null, 'permission-actions');
   var blockBtn = el('button', 'permission-block', 'permission-btn', 'Block');
   var alwaysBtn = el('button', 'permission-always', 'permission-btn', 'Always allow');
   var allowBtn = el('button', 'permission-allow', 'permission-btn permission-btn-primary', 'Allow');
   [blockBtn, alwaysBtn, allowBtn].forEach(function (btn) {
     btn.type = 'button';
+    btn.setAttribute('aria-describedby',
+      'permission-consequences permission-guard');
     actions.appendChild(btn);
   });
   dialog.appendChild(actions);
@@ -226,13 +247,31 @@
     /* Allow / Always allow read as unavailable while the guard runs. They
      * stay focusable (aria-disabled, not disabled) so the Tab cycle and
      * the button names do not change under the user. */
+    function noneChecked() {
+      var entry = queue[0];
+      return !!(entry && entry.checkboxes && entry.checkboxes.length &&
+        !entry.checkboxes.some(function (box) { return box.checked; }));
+    }
+
     function reflectGuard() {
       var guarded = grantGuarded();
+      var empty = noneChecked();
+      guardNote.hidden = !guarded;
       [alwaysBtn, allowBtn].forEach(function (btn) {
-        if (guarded) btn.setAttribute('aria-disabled', 'true');
+        if (guarded || empty) btn.setAttribute('aria-disabled', 'true');
         else btn.removeAttribute('aria-disabled');
-        btn.classList.toggle('permission-btn-guarded', guarded);
+        btn.classList.toggle('permission-btn-guarded', guarded || empty);
       });
+    }
+
+    function reflectQueue() {
+      var waiting = Math.max(0, queue.length - 1);
+      queueNote.hidden = waiting === 0;
+      queueNote.textContent = waiting
+        ? waiting + (waiting === 1
+          ? ' more request is waiting after this one.'
+          : ' more requests are waiting after this one.')
+        : '';
     }
 
     function keyOf(req) {
@@ -300,15 +339,36 @@
           label.appendChild(box);
           label.appendChild(document.createTextNode(
             ' ' + (FEATURE_PHRASES[feature] || feature)));
+          box.addEventListener('change', reflectGuard);
           featureList.appendChild(label);
           entry.checkboxes.push(box);
         });
       }
-      if (entry.origin.indexOf('http://') === 0) {
+      var isHttp = entry.origin.indexOf('http://') === 0;
+      if (isHttp) {
         notes.push('This site uses http://, so its connection is not ' +
           'encrypted, and Always allow is not saved for it: the answer ' +
           'covers this request only.');
       }
+      alwaysBtn.textContent = isHttp
+        ? 'Always allow (this time only)'
+        : 'Always allow (90 days)';
+      consequences.textContent = '';
+      var lines = [
+        'Allow: this request only.',
+        isHttp
+          ? 'Always allow: not saved for an http site, so it also ' +
+            'covers this request only.'
+          : 'Always allow: remembered for this site for 90 days.',
+        'Block: refused, and this site cannot ask again for 5 minutes.'
+      ];
+      if (entry.features.length > 1) {
+        lines.push('A feature left unchecked is refused. ' +
+          'With none checked, Allow and Always allow are unavailable.');
+      }
+      lines.forEach(function (line) {
+        consequences.appendChild(el('li', null, null, line));
+      });
       if (entry.features.some(function (f) {
         return f === 'camera' || f === 'microphone' || f === 'display-capture';
       })) {
@@ -317,9 +377,12 @@
           'site asks.');
       }
       desc.textContent = notes.join(' ');
+      reflectQueue();
+      reflectGuard();
       announcer.textContent = '';
       announcer.textContent = originEl.textContent + ' wants to ' +
-        featureEl.textContent + '. ' + desc.textContent;
+        featureEl.textContent + '. ' + desc.textContent +
+        (queueNote.hidden ? '' : ' ' + queueNote.textContent);
       if (backdrop.hidden) {
         returnFocus = document.activeElement;
         backdrop.hidden = false;
@@ -366,7 +429,7 @@
        * queued: the prompt stays up for a deliberate answer. Block
        * and dismiss grant nothing and answer at once. */
       if ((decision === 'allow' || decision === 'always') &&
-          grantGuarded()) return;
+          (grantGuarded() || noneChecked())) return;
       var entry = queue.shift();
       if (!entry) return;
       var features = null;
@@ -390,12 +453,15 @@
         return;
       }
       /* Modified keys are shell shortcuts. Tab switching (Alt+1..9,
-       * Alt+T, Alt+W) still runs while the prompt is open; the rest
-       * do not, so a shortcut cannot answer or bypass the prompt. */
+       * Alt+T, Alt+W, Alt+PageDown / Alt+PageUp) still runs while
+       * the prompt is open - the same list shortcuts.js and the
+       * container's forwarded-shortcut gate allow; the rest do not,
+       * so a shortcut cannot answer or bypass the prompt. */
       if (ev.altKey || ev.ctrlKey || ev.metaKey) {
         if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey &&
             (/^Digit[1-9]$/.test(ev.code) || ev.code === 'KeyT' ||
-             ev.code === 'KeyW')) {
+             ev.code === 'KeyW' || ev.code === 'PageDown' ||
+             ev.code === 'PageUp')) {
           return; /* the shortcut handler runs it */
         }
         ev.preventDefault();
@@ -417,7 +483,12 @@
         if (!dialog.contains(document.activeElement)) return;
         ev.preventDefault();
         ev.stopPropagation();
-        var buttons = [blockBtn, alwaysBtn, allowBtn];
+        /* The cycle follows the visual order: the feature
+         * checkboxes first, then the answer buttons. */
+        var entry = queue[0];
+        var buttons = (entry && entry.checkboxes
+          ? entry.checkboxes.slice() : [])
+          .concat([blockBtn, alwaysBtn, allowBtn]);
         var at = buttons.indexOf(document.activeElement);
         var step = ev.shiftKey ? -1 : 1;
         /* Focus outside the cycle (the dialog itself, say) enters it at
@@ -457,6 +528,7 @@
         var entry = { ids: [req.id], origin: req.origin, topOrigin: req.topOrigin || null, features: req.features.slice(), detail: req.detail || null, key: key, checkboxes: [] };
         queue.push(entry);
         if (queue.length === 1) show(entry);
+        else reflectQueue();
       },
       /* The requester went away: close or dequeue without a decision. */
       cancel: function (id) {
@@ -469,6 +541,8 @@
           if (i === 0) {
             if (queue.length) show(queue[0]);
             else hide();
+          } else {
+            reflectQueue();
           }
           return;
         }

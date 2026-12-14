@@ -254,6 +254,7 @@
       var host = openerTab ? Y.url.hostOf(openerTab.url) : '';
       var destination = target === 'about:blank' ? 'a blank tab' : Y.url.hostOf(target);
       toast({
+        kind: 'warning',
         message: 'Pop-up blocked: ' + (host || 'this site') + ' tried to open ' +
           (destination || 'a new tab') + '.',
         actionLabel: 'Open',
@@ -373,6 +374,7 @@
      * into a browsing context the form did not name. */
     function abortFormTarget() {
       toast({
+        kind: 'error',
         message: 'Form submission blocked: the target tab could not be prepared.',
         timeout: 10000
       });
@@ -396,6 +398,7 @@
       if (!existing && source === 'script' &&
           (!isActiveTab(openerTab) || !allowScriptOpen(openerTab, options.userActivated))) {
         toast({
+          kind: 'warning',
           message: 'Pop-up blocked: a form submission to a new tab was blocked.',
           timeout: 10000,
           dedupeKey: 'popup-form\n' + openerTab.id + '\n' + (name || '')
@@ -716,7 +719,7 @@
     var SHORTCUT_ACTIONS = Object.create(null);
     ['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
       'forward', 'reload', 'home', 'openHistory',
-      'openBookmarks', 'reopenClosed', 'nextTab', 'prevTab']
+      'openBookmarks', 'bookmarkPage', 'reopenClosed', 'nextTab', 'prevTab']
       .forEach(function (action) { SHORTCUT_ACTIONS[action] = 1; });
 
     /*

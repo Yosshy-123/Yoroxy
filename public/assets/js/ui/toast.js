@@ -14,7 +14,12 @@
  * then, since that toast may be gone (pushed out by this one, say) by the
  * time this one goes.
  *
- *   Y.ui.toast({ message, actionLabel?, onAction?, onClose?, timeout? }) -> { dismiss, element } | null
+ *   Y.ui.toast({ message, actionLabel?, onAction?, onClose?, timeout?,
+ *                kind? }) -> { dismiss, element } | null
+ * kind is 'info' (default), 'success', 'warning' or 'error': it is
+ * labelled in the toast, and an error is read assertively. Alt+Z
+ * uses the newest toast's action. A toast with an action, and an
+ * error, are not pushed out by a plainer toast.
  *
  * onClose is called exactly once, however the toast went away.
  * Repetitions are the sender's to fold (the container's toast
@@ -30,12 +35,54 @@
 
   var MAX_TOASTS = 3;
   var DEFAULT_TIMEOUT = 6000;
+  var KIND_LABELS = {
+    info: 'Info', success: 'Success', warning: 'Warning', error: 'Error'
+  };
+  var KIND_ICONS = {
+    info: 'info', success: 'check', warning: 'warning', error: 'warning'
+  };
+
+  /* Alt+Z uses the newest toast action, so an Undo does not need
+   * the pointer or a Tab walk to reach in time. It does not run
+   * while a menu or a permission prompt owns the keyboard. */
+  document.addEventListener('keydown', function (ev) {
+    if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey ||
+        ev.code !== 'KeyZ' || ev.repeat || ev.isComposing) return;
+    var menu = document.getElementById('ctxmenu');
+    var prompt = document.getElementById('permission-backdrop');
+    if ((menu && !menu.hidden) || (prompt && !prompt.hidden)) return;
+    var host = document.getElementById('toasts');
+    if (!host) return;
+    for (var i = host.children.length - 1; i >= 0; i--) {
+      var action = host.children[i].querySelector('.toast-action');
+      if (action) {
+        ev.preventDefault();
+        action.click();
+        return;
+      }
+    }
+  });
 
   function toast(opts) {
     var host = document.getElementById('toasts');
     if (!host) return null;
+    var kind = KIND_LABELS[opts.kind] ? opts.kind : 'info';
     var el = document.createElement('div');
-    el.className = 'toast';
+    el.className = 'toast toast-' + kind;
+    el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    el.__kind = kind;
+    el.__hasAction = !!opts.actionLabel;
+    var chip = document.createElement('span');
+    chip.className = 'toast-kind';
+    if (Y.icons) {
+      var chipIcon = document.createElement('span');
+      chipIcon.className = 'toast-kind-icon';
+      chipIcon.setAttribute('aria-hidden', 'true');
+      chipIcon.innerHTML = Y.icons.svg(KIND_ICONS[kind]);
+      chip.appendChild(chipIcon);
+    }
+    chip.appendChild(document.createTextNode(KIND_LABELS[kind]));
+    el.appendChild(chip);
     var returnFocus = document.activeElement;
     /* Focus inside another toast resolves to that toast's own return
      * target, so the chain never points into a toast that has gone. */
@@ -100,6 +147,8 @@
       btn.type = 'button';
       btn.className = 'toast-action';
       btn.textContent = opts.actionLabel;
+      btn.title = opts.actionLabel + ' (Alt+Z)';
+      btn.setAttribute('aria-keyshortcuts', 'Alt+Z');
       btn.addEventListener('click', function () {
         if (opts.onAction) opts.onAction();
         dismiss();
@@ -110,7 +159,9 @@
     var close = document.createElement('button');
     close.type = 'button';
     close.className = 'toast-close';
-    close.setAttribute('aria-label', 'Dismiss');
+    var dismissLabel = 'Dismiss notification: ' +
+      String(opts.message || '').slice(0, 80);
+    close.setAttribute('aria-label', dismissLabel);
     close.title = 'Dismiss';
     close.textContent = '\u00d7';
     close.addEventListener('click', dismiss);
@@ -133,10 +184,28 @@
       if (!el.matches(':hover') && timer === null && !closed) startTimer();
     });
 
+    /* Room is made by pushing out the plainest toast first: an
+     * error or a toast carrying an action (an Undo, say) stays
+     * while a plainer one can go, and a plain toast arriving over
+     * three important ones is dropped rather than displacing one. */
+    function importance(node) {
+      return (node.__kind === 'error' ? 2 : 0) +
+        (node.__hasAction ? 1 : 0);
+    }
     while (host.children.length >= MAX_TOASTS) {
-      var oldest = host.firstChild;
-      if (oldest && oldest.__dismiss) oldest.__dismiss();
-      else host.removeChild(oldest);
+      var victim = null;
+      for (var i = 0; i < host.children.length; i++) {
+        if (!victim || importance(host.children[i]) < importance(victim)) {
+          victim = host.children[i];
+        }
+      }
+      if (victim && importance(el) < importance(victim)) {
+        if (opts.onClose) opts.onClose();
+        return null;
+      }
+      if (victim && victim.__dismiss) victim.__dismiss();
+      else if (victim) host.removeChild(victim);
+      else break;
     }
     el.__dismiss = dismiss;
     host.appendChild(el);

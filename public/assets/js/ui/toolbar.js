@@ -15,7 +15,8 @@
 
   /*
    * els: { back, forward, reload, home, settings, menu?, tabs, form,
-   *        input, tabCount, main, site?, bookmark?, suggestions? }
+   *        input, tabCount, main, site?, bookmark?, suggestions?,
+   *        clear?, draft?, error?, warning?, toolbar? }
    * handlers: { onBack, onForward, onReload, onStop, onHome, onSettings,
    *             onMenu?, onTabsToggle, onSubmit(text, { newTab }),
    *             maxLength?, onSite?, onBookmark?,
@@ -38,12 +39,23 @@
     /* Set by a long press that opened the history list: the click
      * that follows the release must not also step. */
     var suppressStep = { back: false, forward: false };
+    /* Back / Forward are never disabled outright: with nowhere to
+     * step they still open the history list (the way to the full
+     * history), so they carry aria-disabled instead of disabled. */
     els.back.addEventListener('click', function () {
       if (suppressStep.back) { suppressStep.back = false; return; }
+      if (els.back.getAttribute('aria-disabled') === 'true') {
+        if (handlers.onHistory) handlers.onHistory('back');
+        return;
+      }
       handlers.onBack();
     });
     els.forward.addEventListener('click', function () {
       if (suppressStep.forward) { suppressStep.forward = false; return; }
+      if (els.forward.getAttribute('aria-disabled') === 'true') {
+        if (handlers.onHistory) handlers.onHistory('forward');
+        return;
+      }
       handlers.onForward();
     });
     els.reload.addEventListener('click', function () {
@@ -97,10 +109,36 @@
       btn.addEventListener('keydown', function (ev) {
         if (handlers.onHistory && ev.altKey && ev.key === 'ArrowDown') {
           ev.preventDefault();
+          ev.stopPropagation();
           handlers.onHistory(direction);
         }
       });
     });
+
+    /* Left / Right move between the toolbar's buttons (Home / End
+     * to its ends) while focus is on one of them; the address bar
+     * keeps its own arrow keys for the text and the suggestions. */
+    if (els.toolbar) {
+      els.toolbar.addEventListener('keydown', function (ev) {
+        if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+        if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].indexOf(ev.key) === -1) return;
+        var target = ev.target;
+        if (!target || target.tagName !== 'BUTTON') return;
+        var buttons = Array.prototype.filter.call(
+          els.toolbar.querySelectorAll('button'),
+          function (b) {
+            return !b.hidden && b.offsetParent !== null;
+          });
+        var at = buttons.indexOf(target);
+        if (at === -1 || !buttons.length) return;
+        ev.preventDefault();
+        var next = ev.key === 'Home' ? 0
+          : ev.key === 'End' ? buttons.length - 1
+          : (at + (ev.key === 'ArrowRight' ? 1 : -1) + buttons.length) %
+            buttons.length;
+        buttons[next].focus();
+      });
+    }
 
     /* --- address suggestions --- */
     var suggestionItems = [];
@@ -114,45 +152,85 @@
         els.suggestions.textContent = '';
       }
       els.input.removeAttribute('aria-activedescendant');
+      els.input.setAttribute('aria-expanded', 'false');
     }
 
-    function renderSuggestions(items) {
+    var SOURCE_ICONS = {
+      'Bookmark': 'star',
+      'Open tab history': 'clock',
+      'Closed tab': 'tabs'
+    };
+
+    /* The address as read at a glance: host first, then the path,
+     * so a long address truncates at its tail, not its host. */
+    function displayAddress(url) {
+      try {
+        var u = new URL(url);
+        return u.host + (u.pathname === '/' ? '' : u.pathname) +
+          u.search + u.hash;
+      } catch (err) {
+        return url;
+      }
+    }
+
+    function renderSuggestions(items, forText) {
       if (!els.suggestions) return;
+      /* A list answering older input, or arriving after focus left
+       * the address bar, is not shown against the current text. */
+      if (forText !== undefined &&
+          (els.input.value.slice(0, 512) !== forText ||
+           document.activeElement !== els.input)) return;
       suggestionItems = Array.isArray(items) ? items.slice(0, 8) : [];
       suggestionIndex = -1;
       els.suggestions.textContent = '';
+      els.input.removeAttribute('aria-activedescendant');
       if (!suggestionItems.length) {
         els.suggestions.hidden = true;
+        els.input.setAttribute('aria-expanded', 'false');
         return;
       }
       suggestionItems.forEach(function (item, i) {
-        var row = document.createElement('button');
-        row.type = 'button';
+        var row = document.createElement('div');
         row.id = 'suggestion-' + i;
         row.className = 'suggestion';
         row.setAttribute('role', 'option');
         row.setAttribute('aria-selected', 'false');
+        row.title = item.url;
+        var text = document.createElement('span');
+        text.className = 'suggestion-text';
         var title = document.createElement('span');
         title.className = 'suggestion-title';
-        title.textContent = item.title || item.url;
+        title.textContent = item.title || displayAddress(item.url);
         var url = document.createElement('span');
         url.className = 'suggestion-url';
-        url.textContent = item.url;
+        url.textContent = displayAddress(item.url);
+        text.appendChild(title);
+        text.appendChild(url);
         var source = document.createElement('span');
         source.className = 'suggestion-source';
-        source.textContent = item.source || '';
-        row.appendChild(title);
-        row.appendChild(url);
+        if (Y.icons && SOURCE_ICONS[item.source]) {
+          var sourceIcon = document.createElement('span');
+          sourceIcon.className = 'suggestion-source-icon';
+          sourceIcon.setAttribute('aria-hidden', 'true');
+          sourceIcon.innerHTML = Y.icons.svg(SOURCE_ICONS[item.source]);
+          source.appendChild(sourceIcon);
+        }
+        source.appendChild(document.createTextNode(item.source || ''));
+        row.appendChild(text);
         row.appendChild(source);
         row.addEventListener('mousedown', function (ev) {
-          /* Keep the address bar's focus and draft handling: the
-           * choice is made on mousedown, before blur. */
+          /* Keep the address bar's focus and draft handling; the
+           * choice itself is the click that follows, so touch and
+           * assistive-technology activation choose the same way. */
           ev.preventDefault();
+        });
+        row.addEventListener('click', function () {
           chooseSuggestion(i);
         });
         els.suggestions.appendChild(row);
       });
       els.suggestions.hidden = false;
+      els.input.setAttribute('aria-expanded', 'true');
     }
 
     function highlightSuggestion(index) {
@@ -213,11 +291,50 @@
     function markValidity() {
       /* The limit applies to the trimmed text: surrounding whitespace is
        * not part of the address that gets opened. */
-      if (maxLength && els.input.value.trim().length > maxLength) {
+      var length = els.input.value.trim().length;
+      var tooLong = !!(maxLength && length > maxLength);
+      if (tooLong) {
         els.input.setAttribute('aria-invalid', 'true');
+        if (els.error) {
+          els.error.textContent = 'This address is too long to open (' +
+            length + ' characters; the limit is ' + maxLength +
+            '). Shorten it and try again.';
+          els.error.hidden = false;
+          els.input.setAttribute('aria-describedby', els.error.id);
+        }
       } else {
         els.input.removeAttribute('aria-invalid');
+        els.input.removeAttribute('aria-describedby');
+        if (els.error) {
+          els.error.hidden = true;
+          els.error.textContent = '';
+        }
       }
+      reflectDraft();
+    }
+
+    /* The draft state is visible: an Edited marker and a clear
+     * button while the bar holds typed text that is not the tab's
+     * address, and data-draft for the Escape layering. */
+    function reflectDraft() {
+      var isDraft = editing && els.input.value !== currentUrl;
+      els.input.setAttribute('data-draft', isDraft ? 'true' : 'false');
+      if (els.draft) els.draft.hidden = !isDraft;
+      if (els.clear) els.clear.hidden = !els.input.value;
+    }
+
+    if (els.clear) {
+      els.clear.addEventListener('mousedown', function (ev) {
+        ev.preventDefault(); /* keep the address bar's focus */
+      });
+      els.clear.addEventListener('click', function () {
+        els.input.value = '';
+        editing = true;
+        markValidity();
+        hideSuggestions();
+        if (handlers.onAddressInput) handlers.onAddressInput('');
+        els.input.focus();
+      });
     }
 
     els.input.addEventListener('input', function () {
@@ -254,9 +371,11 @@
           (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
         ev.preventDefault();
         var step = ev.key === 'ArrowDown' ? 1 : -1;
+        /* The cycle includes the typed text itself (-1), so the
+         * user can always arrow back to what they typed. */
         var next = suggestionIndex + step;
-        if (next < 0) next = suggestionItems.length - 1;
-        if (next >= suggestionItems.length) next = 0;
+        if (next < -1) next = suggestionItems.length - 1;
+        if (next >= suggestionItems.length) next = -1;
         highlightSuggestion(next);
         return;
       }
@@ -267,11 +386,13 @@
       }
       if (ev.key === 'Escape' && suggestionItems.length) {
         ev.preventDefault();
+        ev.stopPropagation();
         hideSuggestions();
         return;
       }
-      if (ev.key === 'Escape') {
+      if (ev.key === 'Escape' && editing && els.input.value !== currentUrl) {
         ev.preventDefault();
+        ev.stopPropagation();
         revert();
         els.input.select();
       } else if (ev.key === 'Enter') {
@@ -333,6 +454,7 @@
       /* The draft stays: blur is not a decision to discard typed text.
        * Escape reverts it and a tab switch swaps in that tab's draft. */
       if (editing && els.input.value === currentUrl) editing = false;
+      reflectDraft();
     });
 
     /* Fallback for submissions that don't go through the keydown handler
@@ -347,6 +469,7 @@
     function revert() {
       editing = false;
       setValue(currentUrl);
+      reflectDraft();
     }
 
     /* Write a value without losing the selection: a full selection stays a
@@ -371,6 +494,7 @@
       currentUrl = url || '';
       if (force) editing = false;
       if (!editing) setValue(currentUrl);
+      reflectDraft();
       /* The site button names the connection: a lock for https, an
        * open lock and a warning label for plain http, a globe for
        * internal pages. A truncated address says so. */
@@ -399,6 +523,22 @@
         }
         els.site.setAttribute('aria-label', label);
         els.site.title = label;
+        /* The warning is text, not only colour and a dot: a bar
+         * under the toolbar names it while it applies. */
+        if (els.warning) {
+          var warnings = [];
+          if (icon === 'unlock') {
+            warnings.push('Not secure: this site uses http://, so ' +
+              'what you send and receive is not encrypted on its ' +
+              'way through the proxy.');
+          }
+          if (hasFragment) {
+            warnings.push('The part of this address after # is ' +
+              'readable in the proxied address.');
+          }
+          els.warning.textContent = warnings.join(' ');
+          els.warning.hidden = !warnings.length;
+        }
         els.site.classList.toggle('is-http', icon === 'unlock');
         els.site.classList.toggle('has-fragment', hasFragment);
         var slot = els.site.querySelector('[data-icon]');
@@ -410,31 +550,43 @@
     }
 
     function setNav(state) {
-      var back = !state.canGoBack;
-      var forward = !state.canGoForward;
-      /* Disabling the focused button drops focus to the document body;
-       * hand it to the address bar so keyboard use continues from a
-       * known place. */
-      var rescue = (back && document.activeElement === els.back) ||
-        (forward && document.activeElement === els.forward);
-      if (els.back.disabled !== back) els.back.disabled = back;
-      if (els.forward.disabled !== forward) els.forward.disabled = forward;
-      if (rescue) els.input.focus();
+      /* aria-disabled, not disabled: the button stays reachable
+       * and opens the history list when there is nowhere to step,
+       * so the full history is never behind a dead control. */
+      els.back.setAttribute('aria-disabled',
+        state.canGoBack ? 'false' : 'true');
+      els.back.classList.toggle('is-disabled', !state.canGoBack);
+      els.forward.setAttribute('aria-disabled',
+        state.canGoForward ? 'false' : 'true');
+      els.forward.classList.toggle('is-disabled', !state.canGoForward);
     }
 
-    function setLoading(value) {
+    var lastLoadState = 'idle';
+    function setLoading(value, loadState, silent) {
       value = !!value;
-      if (value === loading) return;
+      var state = value ? 'loading' : (loadState || 'loaded');
+      if (value === loading && state === lastLoadState) return;
+      var wasLoading = loading;
       loading = value;
+      lastLoadState = state;
       els.main.setAttribute('data-loading', loading ? 'true' : 'false');
       var label = loading ? 'Stop' : 'Reload';
       els.reload.setAttribute('aria-label', label);
-      els.reload.title = label;
+      els.reload.title = loading
+        ? 'Stop (Escape)' : 'Reload (Alt+R or F5)';
+      els.reload.setAttribute('aria-keyshortcuts',
+        loading ? 'Escape' : 'Alt+R F5');
       reloadIcon.setAttribute('data-icon', loading ? 'close' : 'reload'); /* "stop" is the same cross as "close" */
       reloadIcon.innerHTML = Y.icons.svg(loading ? 'close' : 'reload');
-      /* The load bar is visual only; the same transitions are announced. */
-      if (loadingStatus) {
-        loadingStatus.textContent = loading ? 'Loading page' : 'Page loaded';
+      /* The load bar is visual only; the same transitions are
+       * announced, telling a finished load from a stopped or a
+       * failed one. A silent sync (a tab switch) only re-labels. */
+      if (loadingStatus && !silent &&
+          (loading || wasLoading || state === 'failed')) {
+        loadingStatus.textContent = loading ? 'Loading page'
+          : state === 'stopped' ? 'Loading stopped'
+          : state === 'failed' ? 'Page failed to load'
+          : 'Page loaded';
       }
     }
 
@@ -445,13 +597,14 @@
       value = !!value;
       els.bookmark.classList.toggle('is-bookmarked', value);
       els.bookmark.setAttribute('aria-pressed', value ? 'true' : 'false');
-      var label = value ? 'Edit bookmark' : 'Bookmark this page';
-      els.bookmark.title = label + ' (Alt+B lists bookmarks)';
+      var label = value ? 'Remove bookmark' : 'Bookmark this page';
+      els.bookmark.title = label +
+        ' (Alt+Shift+B; Alt+B lists bookmarks)';
       els.bookmark.setAttribute('aria-label', label);
     }
 
     function setTabCount(n) {
-      var text = String(n);
+      var text = n > 99 ? '99+' : String(n);
       if (els.tabCount.textContent !== text) els.tabCount.textContent = text;
       /* The badge itself is decorative; the count is part of the button's
        * name so it is announced with the control. */
@@ -480,6 +633,7 @@
         setValue(text);
       }
       markValidity();
+      reflectDraft();
     }
 
     return {

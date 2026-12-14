@@ -169,7 +169,7 @@ describe('browser chrome', () => {
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn').getAttribute('aria-pressed') === 'true',
           );
-          assert.equal(await page.getAttribute('#bookmark-btn', 'aria-label'), 'Edit bookmark');
+          assert.equal(await page.getAttribute('#bookmark-btn', 'aria-label'), 'Remove bookmark');
           await page.click('#bookmark-btn');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn').getAttribute('aria-pressed') === 'false',

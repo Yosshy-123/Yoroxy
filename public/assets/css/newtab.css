@@ -3,8 +3,9 @@
 ========================= */
 
 body {
-  /* Designed to fit one screen without scrolling. */
-  height: 100dvh;
+  /* At least one screen; saved lists make the page scroll normally
+   * rather than clipping inside a fixed height. */
+  min-height: 100dvh;
   background: linear-gradient(
     180deg,
     var(--color-bg-base),
@@ -19,14 +20,15 @@ body {
   position: relative;
   width: 100%;
   max-width: 1200px;
-  height: 100%;
+  min-height: 100dvh;
   padding: clamp(16px, 4vw, 32px);
   display: flex;
+  flex-direction: column;
 }
 
 .layout {
   width: 100%;
-  height: 100%;
+  flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -69,12 +71,68 @@ body {
 .card-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  width: 100%;
 }
 
 .brand {
+  margin: 0;
   font-weight: 600;
-  font-size: 1rem;
+  font-size: 1.25rem;
   color: var(--color-accent-strong);
+}
+
+.page-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nav-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  color: var(--color-text-primary);
+  font-size: 0.875rem;
+  text-decoration: none;
+}
+
+.nav-link:hover {
+  background: var(--color-hover);
+}
+
+.nav-link:focus-visible,
+.saved-settings-link:focus-visible,
+.saved-item:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.engine-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 4px 0;
+}
+
+.engine-chip {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--color-selected);
+  color: var(--color-accent-text-on-tint);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.engine-hint {
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
 }
 
 /* ---- search ---- */
@@ -161,32 +219,20 @@ body {
 /* ---- community link ---- */
 
 .page-footer {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: clamp(12px, 3vw, 24px);
   display: flex;
   justify-content: center;
-  pointer-events: none;
+  padding-top: clamp(12px, 3vw, 24px);
 }
 
-.page-footer .discord-btn {
-  pointer-events: auto;
+/* The card is one column at every width: header, search, then the
+ * saved lists full-width on the next row. */
+.card {
+  flex-direction: column;
 }
 
-@media (min-width: 768px) {
-  .card {
-    flex-direction: row;
-    align-items: center;
-  }
-
-  .card-header {
-    margin-right: 16px;
-  }
-
-  .search-area {
-    flex: 1;
-  }
+.search-area,
+.saved {
+  width: 100%;
 }
 
 /* Short screens: the card and the footer no longer fit one fixed screen,
@@ -283,6 +329,7 @@ body {
   display: flex;
   align-items: baseline;
   gap: 10px;
+  min-height: 44px;
   padding: 9px 14px;
   border: 0;
   background: var(--color-bg-elevated);
@@ -340,7 +387,10 @@ body {
 .saved-item {
   display: flex;
   flex-direction: column;
+  justify-content: center;
+  min-height: 44px;
   padding: 8px 12px;
+  text-decoration: none;
   border: 1px solid var(--color-border);
   border-radius: 10px;
   background: var(--color-bg-elevated);
@@ -368,4 +418,29 @@ body {
   white-space: nowrap;
   color: var(--color-text-secondary);
   font-size: 12px;
+}
+
+
+.saved-intro,
+.saved-empty,
+.saved-more {
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.saved-intro p {
+  margin: 0 0 8px;
+}
+
+.saved-settings-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  color: var(--color-accent-text-on-tint);
+  font-weight: 600;
+}
+
+.saved-more {
+  margin: 8px 0 0;
 }

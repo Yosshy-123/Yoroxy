@@ -119,7 +119,14 @@ describe('security: interface isolation', () => {
         const containerAfter = await containerState(page);
         assert.deepEqual(containerAfter.ids, containerBefore.ids, 'no tab opened or closed');
         assert.equal(containerAfter.urls.some((u) => u.includes('/p3')), false, 'no forged address submission');
-        assert.deepEqual(containerAfter.box, containerBefore.box, 'the pages were not moved by a forged geometry');
+        // The forged geometry asked for a 10x10 box at the origin. The
+        // real box keeps its width; its top moves down only by the
+        // not-secure banner the http fixture page legitimately shows.
+        assert.notDeepEqual(containerAfter.box, ['0px', '0px', '10px', '10px'],
+          'the pages were not moved by a forged geometry');
+        assert.equal(containerAfter.box[0], containerBefore.box[0]);
+        assert.equal(containerAfter.box[2], containerBefore.box[2]);
+        assert.ok(parseFloat(containerAfter.box[1]) >= parseFloat(containerBefore.box[1]));
         assert.equal(containerAfter.clip, containerBefore.clip, 'the interface clip was not changed');
 
         const interfaceAfter = await interfaceState(page);
@@ -241,24 +248,24 @@ describe('security: interface isolation', () => {
           const Y = window.Yoroxy;
           const U = { validate: Y.validators.validate, FROM_UI: Y.uiMessages.FROM_UI, FROM_CONTAINER: Y.uiMessages.FROM_CONTAINER };
           const ok = (table, m) => U.validate(table, m) !== null;
-          const tab = { id: 'tab-1', url: 'https://a/', title: 't', favicon: null, faviconId: null, loading: false, canGoBack: false, canGoForward: true, address: 'https://a/', bookmarked: false };
+          const tab = { id: 'tab-1', url: 'https://a/', title: 't', favicon: null, faviconId: null, loading: false, canGoBack: false, canGoForward: true, address: 'https://a/', bookmarked: false, loadState: 'idle', permissionWaiting: 0 };
           const iconTab = { ...tab, id: 'tab-2', favicon: 'data:image/png;base64,AAAA', faviconId: '4-abc' };
           const original = { type: 'ui:submit', text: 'x', newTab: false };
           const copy = U.validate(U.FROM_UI, original);
           return {
             validUi: ok(U.FROM_UI, { type: 'ui:activate', id: 'tab-12' }),
-            validTabs: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: [tab, iconTab], activeId: 'tab-1' }),
-            nullActive: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: [], activeId: null }),
+            validTabs: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: [tab, iconTab], activeId: 'tab-1', reopenCount: 0 }),
+            nullActive: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: [], activeId: null, reopenCount: 0 }),
             blobIcon: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, favicon: 'blob:http://x/1' }, activeId: null }),
             scriptIcon: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, favicon: 'javascript:alert(1)' }, activeId: null }),
             tooLongTitle: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, title: 'x'.repeat(513) }, activeId: null }),
-            tooManyTabs: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: Array.from({ length: 31 }, () => tab), activeId: null }),
-            duplicateTabIds: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: [tab, tab], activeId: 'tab-1' }),
+            tooManyTabs: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: Array.from({ length: 31 }, () => tab), activeId: null, reopenCount: 0 }),
+            duplicateTabIds: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: [tab, tab], activeId: 'tab-1', reopenCount: 0 }),
             tabExtraField: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, extra: 1 }, activeId: null }),
             tabMissingField: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { id: 'tab-1' }, activeId: null }),
             badLayout: ok(U.FROM_CONTAINER, { type: 'ui:layout', layout: 'diagonal' }),
             wrongDirection: ok(U.FROM_CONTAINER, { type: 'ui:new' }),
-            wrongDirection2: ok(U.FROM_UI, { type: 'ui:tabs', tabs: [], activeId: null }),
+            wrongDirection2: ok(U.FROM_UI, { type: 'ui:tabs', tabs: [], activeId: null, reopenCount: 0 }),
             isCopy: copy !== null && copy !== original && copy.text === 'x',
             nonPlain: ok(U.FROM_UI, Object.assign(Object.create({ inherited: 1 }), { type: 'ui:new' })),
             date: ok(U.FROM_UI, new Date()),

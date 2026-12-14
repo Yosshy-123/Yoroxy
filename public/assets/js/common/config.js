@@ -9,6 +9,7 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
   var config = {
+    APP_VERSION: '1.0.0',
     /* tabs: MAX_TABS is the hard cap the protocol and the iframe pool
      * are sized for; the number of tabs a user may open is a setting
      * (settings.maxTabs, at most this). Inactive tabs stay alive, so

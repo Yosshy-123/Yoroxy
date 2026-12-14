@@ -480,6 +480,7 @@
       tab.awaiting = false;
       tab.wantBlank = false;
       tab.loading = false;
+      tab.loadState = tab.pendingInternal === 'error' ? 'failed' : 'loaded';
       tab.pending = null;
       tab.pendingKind = null;
       tab.pendingTitle = null;
@@ -495,6 +496,7 @@
           win.addEventListener('pagehide', function () {
             if (tab.closed || tab.iframe.__yoroxyTab !== tab) return;
             tab.loading = true;
+            tab.loadState = 'loading';
             tab.loadStarted = performance.now();
             emit('update', tab);
           });
@@ -675,6 +677,7 @@
       tab.lateLoad = null;
       tab.fragmentRecorded = null;
       tab.loading = true;
+      tab.loadState = 'loading';
       tab.loadStarted = performance.now();
       try {
         win.location.reload();
@@ -691,6 +694,7 @@
        * its completion stale. */
       tab.navToken = ++navSeq;
       tab.loading = false;
+      tab.loadState = 'stopped';
       tab.pending = null;
       tab.pendingKind = null;
       tab.pendingTitle = null;

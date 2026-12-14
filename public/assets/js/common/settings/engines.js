@@ -108,6 +108,20 @@
       return true;
     }
 
+    /* Moves a custom engine one place among the custom engines. */
+    function moveEngine(id, delta) {
+      var s = store.load();
+      var list = s.search.customEngines;
+      var at = -1;
+      list.forEach(function (e, i) { if (e.id === id) at = i; });
+      var to = at + delta;
+      if (at === -1 || to < 0 || to >= list.length) return false;
+      var moved = list.splice(at, 1)[0];
+      list.splice(to, 0, moved);
+      store.save(s);
+      return true;
+    }
+
     function setDefaultEngine(id) {
       var s = store.load();
       if (!Schema.engineExists(s, id)) return false;
@@ -124,7 +138,8 @@
       updateEngine: updateEngine,
       deleteEngine: deleteEngine,
       restoreEngine: restoreEngine,
-      setDefaultEngine: setDefaultEngine
+      setDefaultEngine: setDefaultEngine,
+      moveEngine: moveEngine
     };
   }
 

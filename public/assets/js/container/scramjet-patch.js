@@ -4585,14 +4585,14 @@
           action = 'reload';
         } else {
           if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
-          if (ev.shiftKey && ev.code !== 'KeyT') return;
+          if (ev.shiftKey && ev.code !== 'KeyT' && ev.code !== 'KeyB') return;
           if (ev.code === 'KeyT') {
             action = ev.shiftKey ? 'reopenClosed' : 'newTab'; key = 't';
           } else if (ev.code === 'KeyW') { action = 'closeActive'; key = 'w'; }
           else if (ev.code === 'KeyL') { action = 'focusAddress'; key = 'l'; }
           else if (ev.code === 'KeyD') { action = 'focusAddress'; key = 'd'; }
           else if (ev.code === 'KeyR') { action = 'reload'; key = 'r'; }
-          else if (ev.code === 'KeyB') { action = 'openBookmarks'; key = 'b'; }
+          else if (ev.code === 'KeyB') { action = ev.shiftKey ? 'bookmarkPage' : 'openBookmarks'; key = 'b'; }
           else if (ev.code === 'KeyH') { action = 'openHistory'; key = 'h'; }
           else if (ev.code === 'ArrowLeft') action = 'back';
           else if (ev.code === 'ArrowRight') action = 'forward';

@@ -165,6 +165,7 @@
         targetIndex: tab.history.pendingIndex()
       } : null;
       tab.loading = false;
+      tab.loadState = 'failed';
       tab.pending = null;
       tab.pendingKind = null;
       tab.pendingTitle = null;
@@ -273,6 +274,7 @@
       tab.awaiting = false;
       tab.wantBlank = false;
       tab.loading = false;
+      tab.loadState = 'loaded';
       tab.pending = null;
       tab.pendingKind = null;
       tab.pendingTitle = null;

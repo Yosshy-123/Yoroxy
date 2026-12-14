@@ -4,7 +4,10 @@
  *
  *   var toasts = Y.toastRegistry.create(send);   send(message) -> delivers a 'ui:toast'
  *   toasts.toast({ message, actionLabel?, onAction?, onDismiss?,
- *                  timeout?, dedupeKey? })
+ *                  timeout?, dedupeKey?, kind? })
+ *                  kind is 'info' (default), 'success', 'warning'
+ *                  or 'error'; the interface labels it and reads
+ *                  errors assertively
  *                  onDismiss runs when the toast goes away without
  *                  its action being taken (closed, expired, pushed
  *                  out, or the interface replaced)
@@ -78,12 +81,15 @@
       }
       var timeout = typeof opts.timeout === 'number' && isFinite(opts.timeout)
         ? Math.max(0, Math.min(C.MAX_TOAST_TIMEOUT_MS, Math.floor(opts.timeout))) : 0;
+      var kind = ['success', 'warning', 'error'].indexOf(opts.kind) !== -1
+        ? opts.kind : 'info';
       send({
         type: 'ui:toast',
         id: id,
         message: message,
         actionLabel: actionLabel,
-        timeout: timeout
+        timeout: timeout,
+        kind: kind
       });
     }
 
