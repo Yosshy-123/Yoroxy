@@ -286,7 +286,7 @@ describe('settings: search engines', () => {
       await withFailureArtifacts('reset-defaults', page, async () => {
         const frame = await openSettings(page);
         await frame.click('#reset-btn');
-        await frame.click('#reset-dialog button[value=reset]');
+        await frame.click('#confirm-dialog button[value=confirm]');
         await page.ui.waitForFunction(
           () => document.documentElement.getAttribute('data-tab-layout') === 'horizontal',
           null,

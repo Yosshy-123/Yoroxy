@@ -10,7 +10,9 @@
  *
  * Pure logic: no DOM, no timers.
  *
- * An entry is { url, doc, key, hash }; two entries with the same URL stay
+ * An entry is { url, doc, key, hash, title }; title is the document
+ * title last seen on that entry (capped), so history lists can name
+ * past entries, not only the current one. two entries with the same URL stay
  * distinct. `url` is capped at MAX_URL_LENGTH characters: a longer URL is
  * stored truncated, with `hash` identifying the full URL, so two URLs that
  * differ only past the cap stay distinct entries and a truncated entry is
@@ -120,8 +122,13 @@
     var docSeq = 0;
     var totalChars = 0; // stored URL characters, for MAX_TOTAL_CHARS
 
-    function makeEntry(stored, doc, key) {
-      return { url: stored.url, doc: doc, key: key || null, hash: stored.hash || null };
+    function cleanTitle(title) {
+      return typeof title === 'string' ? title.trim().slice(0, 200) : '';
+    }
+
+    function makeEntry(stored, doc, key, title) {
+      return { url: stored.url, doc: doc, key: key || null,
+        hash: stored.hash || null, title: cleanTitle(title) };
     }
 
     if (snapshot && Array.isArray(snapshot.urls) && snapshot.urls.length) {
@@ -134,7 +141,8 @@
         var doc = snapshot.docs && snapshot.docs[dropped + i];
         doc = typeof doc === 'number' && isFinite(doc) && doc > 0 ? Math.floor(doc) : ++docSeq;
         if (doc > docSeq) docSeq = doc;
-        entries.push(makeEntry(stored, doc, null));
+        entries.push(makeEntry(stored, doc, null,
+          snapshot.titles && snapshot.titles[dropped + i]));
         totalChars += stored.url.length;
       });
       var at = typeof snapshot.index === 'number' && isFinite(snapshot.index) ? Math.floor(snapshot.index) - dropped : entries.length - 1;
@@ -183,20 +191,21 @@
       return NONE;
     }
 
-    function push(stored, sameDocument, key) {
+    function push(stored, sameDocument, key, title) {
       var doc = sameDocument && index !== NONE ? entries[index].doc : ++docSeq;
       var dropped = entries.splice(index + 1);
       dropped.forEach(function (entry) { totalChars -= entry.url.length; });
-      entries.push(makeEntry(stored, doc, key));
+      entries.push(makeEntry(stored, doc, key, title));
       totalChars += stored.url.length;
       index = entries.length - 1;
       trim();
     }
 
-    function refreshEntry(entry, stored, sameDocument, key) {
+    function refreshEntry(entry, stored, sameDocument, key, title) {
       totalChars += stored.url.length - entry.url.length;
       entry.url = stored.url;
       entry.hash = stored.hash;
+      if (cleanTitle(title)) entry.title = cleanTitle(title);
       if (key) entry.key = key;
       if (!sameDocument) entry.doc = ++docSeq;
       trim(); // a longer replacement URL counts against the same cap
@@ -209,26 +218,27 @@
       var sameDocument = !!opts.sameDocument;
       var key = storedKey(opts.key);
       var stored = storedUrl(url);
+      var title = opts.title;
 
       if (target !== NONE) {
         index = target;
         target = NONE;
-        refreshEntry(entries[index], stored, sameDocument, key);
+        refreshEntry(entries[index], stored, sameDocument, key, title);
         return;
       }
       if (index === NONE) {
-        push(stored, false, key);
+        push(stored, false, key, title);
         return;
       }
       if (type === 'replace') {
-        refreshEntry(entries[index], stored, sameDocument, key);
+        refreshEntry(entries[index], stored, sameDocument, key, title);
         return;
       }
       if (type === 'traverse') {
         var landing = findLanding(stored, key);
         if (landing !== NONE) {
           index = landing;
-          refreshEntry(entries[index], stored, sameDocument, key);
+          refreshEntry(entries[index], stored, sameDocument, key, title);
           return;
         }
       }
@@ -238,19 +248,19 @@
          * makes one here; a load of the same URL, a reload and a traverse
          * that landed here only refresh the entry. */
         if (type === 'push' && sameDocument) {
-          push(stored, true, key);
+          push(stored, true, key, title);
         } else {
-          refreshEntry(entries[index], stored, sameDocument, key);
+          refreshEntry(entries[index], stored, sameDocument, key, title);
         }
         return;
       }
       if (type === 'reload') {
         /* A reload that ended on another URL (a redirect): the entry keeps
          * its URL; only the bookkeeping moves. */
-        refreshEntry(entries[index], { url: entries[index].url, hash: entries[index].hash }, sameDocument, key);
+        refreshEntry(entries[index], { url: entries[index].url, hash: entries[index].hash }, sameDocument, key, title);
         return;
       }
-      push(stored, sameDocument, key);
+      push(stored, sameDocument, key, title);
     }
 
     /*
@@ -329,11 +339,22 @@
       canGoBack: function () { return effective() > 0; },
       canGoForward: function () { var e = effective(); return e !== NONE && e < entries.length - 1; },
       /* plain data, for tests and for duplicating a tab */
+      /* The document title changed without a navigation (or arrived
+       * after the entry was recorded): keep it on the current entry. */
+      setTitle: function (title) {
+        var clean = cleanTitle(title);
+        if (index !== NONE && clean && entries[index].title !== clean) {
+          entries[index].title = clean;
+          return true;
+        }
+        return false;
+      },
       snapshot: function () {
         return {
           urls: entries.map(function (e) { return e.url; }),
           docs: entries.map(function (e) { return e.doc; }),
           hashes: entries.map(function (e) { return e.hash; }),
+          titles: entries.map(function (e) { return e.title; }),
           index: effective()
         };
       }

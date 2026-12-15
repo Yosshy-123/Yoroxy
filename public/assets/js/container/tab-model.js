@@ -8,10 +8,21 @@
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
-  var INTERNAL_TITLES = { newtab: 'New Tab', settings: 'Settings', error: 'Error' };
+  var INTERNAL_TITLES = {
+    newtab: 'New Tab', history: 'History', bookmarks: 'Bookmarks',
+    downloads: 'Downloads', settings: 'Settings', version: 'Version',
+    error: 'Error'
+  };
+  /* Settings sub-page titles, by sub-path (yoroxy://settings/content). */
+  var SETTINGS_TITLES = {
+    appearance: 'Appearance - Settings', search: 'Search - Settings',
+    content: 'Site settings - Settings',
+    shortcuts: 'Keyboard shortcuts - Settings',
+    reset: 'Reset - Settings'
+  };
 
   /*
-   * opts: { id, iframe, openerId, origin = 'user', name }
+   * opts: { id, iframe, openerId, origin = 'user', name, pinned }
    * `iframe` is stored as given; creating it is the caller's job.
    */
   function createTabRecord(opts) {
@@ -23,7 +34,23 @@
       title: 'Loading…',
       favicon: null,
       loading: false,
+      /* idle | loading | loaded | stopped | failed: how the last
+       * load ended, for the interface's announcement */
+      loadState: 'idle',
       openerId: opts.openerId || null,
+      /* pinned tabs sit at the left (top in vertical layout) of the
+       * strip, icon-only, ahead of every unpinned tab
+       * (tab-registry.js keeps that order) */
+      pinned: !!opts.pinned,
+      /* the tab's site is muted (tab-manager.js holds the muted
+       * origins; this is the derived state for the tab's current
+       * page) and whether its media is playing sound (tab-audio.js) */
+      muted: false,
+      audible: false,
+      /* the page zoom in percent (tab-manager.js holds the level
+       * per site and per internal page; this is the derived state
+       * for the tab's current page, one of config.js ZOOM_LEVELS) */
+      zoom: 100,
       origin: opts.origin || 'user',
       name: opts.name || null,
       /* opener group the window name resolves in (tab-registry.js);
@@ -96,5 +123,5 @@
     };
   }
 
-  Y.tabModel = { INTERNAL_TITLES: INTERNAL_TITLES, createTabRecord: createTabRecord };
+  Y.tabModel = { INTERNAL_TITLES: INTERNAL_TITLES, SETTINGS_TITLES: SETTINGS_TITLES, createTabRecord: createTabRecord };
 })(window);

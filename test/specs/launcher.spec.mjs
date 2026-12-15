@@ -112,7 +112,7 @@ describe('launcher (index.html)', () => {
       await withFailureArtifacts('L-05', original, async () => {
         await original.goto(appBase + '/');
         await original.waitForSelector('#goButton', { state: 'visible' });
-        assert.match(await original.textContent('#message'), /Failed to load/i);
+        assert.match(await original.textContent('#message'), /could not be loaded/i);
         assert.equal(await original.locator('a').count(), 0, 'no link to /container.html');
         assert.doesNotMatch(await original.textContent('body'), /container\.html|manually/i);
 

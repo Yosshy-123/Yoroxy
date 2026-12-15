@@ -86,7 +86,7 @@ describe('saved pages and address signals', () => {
         await page.locator('.tab .tab-close').first().click();
         await waitForTabCount(page, 1);
         await page.waitForSelector('#toasts .toast');
-        assert.match(await page.textContent('#toasts'), /Tab closed/);
+        assert.match(await page.textContent('#toasts'), /1 tab closed\. Undo restores it\./);
         await page.click('.toast-action');
         await waitForTabCount(page, 2);
         const after = await tabsInfo(page);

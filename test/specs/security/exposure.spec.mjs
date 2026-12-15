@@ -244,7 +244,7 @@ describe('security: messages from internal pages (SEC-T11)', () => {
     await withProdShell(async (page) => {
       await withFailureArtifacts('SEC-T11c', page, async () => {
         const target = fixtureBase + '/p3';
-        const valid = { type: 'yoroxy:submit', text: target };
+        const valid = { type: 'yoroxy:submit', text: target, newTab: false };
 
         // a tab showing about:blank
         await page.click('#address');

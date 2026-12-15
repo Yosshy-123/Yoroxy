@@ -9,6 +9,7 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
   var config = {
+    APP_VERSION: '1.0.0',
     /* tabs: MAX_TABS is the hard cap the protocol and the iframe pool
      * are sized for; the number of tabs a user may open is a setting
      * (settings.maxTabs, at most this). Inactive tabs stay alive, so
@@ -93,6 +94,25 @@
     MAX_PERMISSION_DETAIL_ITEM: 100,
     MAX_PERMISSION_DETAIL_JSON: 1024,
     MAX_PERMISSION_DETAIL_TOTAL_JSON: 32 * 1024,
+
+    /* page zoom: the levels the shell steps through, in percent.
+     * One definition, read by the tab manager (which applies a
+     * level), the protocol validator (a tab view carries exactly
+     * one of these) and the interface (the menu's bounds). */
+    ZOOM_LEVELS: Object.freeze([
+      25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250,
+      300, 400, 500
+    ]),
+
+    /* find in page: the longest query the find bar sends, and the
+     * most matches one search highlights and counts. Both are read
+     * by the interface (the input's limit and the count it shows),
+     * the container (which searches) and the protocol validator
+     * (which bounds both on the wire). A search that reaches the
+     * match cap, or stops at the container's scan bounds, reports
+     * its count as a lower bound (the count carries a +). */
+    MAX_FIND_QUERY: 512,
+    MAX_FIND_MATCHES: 1000,
 
     /* toasts (protocol/ui-messages.js enforces these on the wire) */
     MAX_TOAST_MESSAGE: 300,
@@ -276,6 +296,27 @@
     normalize: normalizeDetail,
     key: function (detail) {
       return detail ? JSON.stringify(detail) : '';
+    }
+  });
+
+  /*
+   * Stepping a zoom level: step(percent, direction) is the next
+   * level up (direction > 0) or down (direction < 0), held at the
+   * ends. A percent that is not a level steps from the nearest
+   * level in that direction, and a missing or unreadable percent
+   * is read as 100, so no caller can land outside the levels.
+   */
+  Y.zoom = Object.freeze({
+    levels: config.ZOOM_LEVELS,
+    isLevel: function (percent) {
+      return config.ZOOM_LEVELS.indexOf(percent) !== -1;
+    },
+    step: function (percent, direction) {
+      var levels = config.ZOOM_LEVELS;
+      var current = levels.indexOf(percent) !== -1 ? percent : 100;
+      var at = levels.indexOf(current);
+      var next = direction > 0 ? at + 1 : direction < 0 ? at - 1 : at;
+      return levels[Math.max(0, Math.min(levels.length - 1, next))];
     }
   });
 

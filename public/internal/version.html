@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Version</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/assets/dist/version.css?v=3be895b0871d" />
+</head>
+<body>
+  <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
+  <div class="page">
+    <header class="page-header">
+      <nav class="internal-nav" data-internal-nav aria-label="Yoroxy pages"></nav>
+      <h1>Version</h1>
+    </header>
+
+    <main class="sections">
+      <section id="about" class="section" tabindex="-1" aria-labelledby="about-title">
+        <h2 id="about-title">About Yoroxy</h2>
+        <p class="row-desc">Yoroxy is a web proxy with a tabbed browser
+          interface. Pages you open are fetched through this site's
+          server; your settings and saved pages stay in this browser.</p>
+        <div class="row-block">
+          <div class="row">
+            <div class="row-title">Version</div>
+            <span id="about-version"></span>
+          </div>
+        </div>
+        <div class="row-block">
+          <div class="row">
+            <div class="row-title">Community</div>
+            <a id="discord-link" class="discord-btn" href="https://discord.gg/QcrEzNtgVc" target="_blank" rel="noopener noreferrer" aria-label="Join our Discord (opens in a new tab)">
+              <span>Join our Discord</span>
+            </a>
+          </div>
+          <p class="row-desc">Get help, share feedback, and talk with other Yoroxy users.</p>
+        </div>
+        <div class="row-block">
+          <div class="row-title">Storage</div>
+          <p id="storage-info" class="row-desc" role="status"></p>
+          <p class="row-desc">Settings, bookmarks, closed tabs, the
+            saved session, the download list and site-permission
+            grants are kept in this browser's storage for this site.
+            They are not sent to the server and do not follow you to
+            another browser. Clearing this site's browser data
+            deletes them.</p>
+        </div>
+        <div class="row-block">
+          <div class="row-title">License</div>
+          <p class="row-desc">Yoroxy is free software under the GNU
+            Affero General Public License, version 3 (AGPL-3.0-only).
+            The proxy engine is Scramjet with its controller and the
+            libcurl transport, vendored in this repository; their
+            licences and the exact upstream versions are recorded
+            with the vendored code.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="undo-bar" class="undo-bar" role="status" hidden>
+    <span id="undo-text"></span>
+    <button type="button" id="undo-btn" class="btn btn-small">Undo</button>
+    <button type="button" id="undo-close" class="btn btn-small" aria-label="Dismiss undo">Dismiss</button>
+  </div>
+
+  <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-text">
+    <form method="dialog">
+      <h2 id="confirm-dialog-title" class="dialog-title">Are you sure?</h2>
+      <p id="confirm-text"></p>
+      <div class="actions actions-end">
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-danger-solid">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/assets/dist/version.js?v=d77e3de3606b"></script>
+</body>
+</html>

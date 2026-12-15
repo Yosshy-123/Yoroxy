@@ -229,6 +229,10 @@ export function tabsInfo(page) {
       active: active ? t.id === active.id : false,
       loading: t.loading,
       origin: t.origin,
+      pinned: t.pinned,
+      muted: t.muted,
+      audible: t.audible,
+      zoom: t.zoom,
       name: t.name,
       favicon: t.favicon,
     }));

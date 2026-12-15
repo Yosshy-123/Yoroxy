@@ -146,7 +146,7 @@ jobs:
           retention-days: 14
 
   firefox:
-    name: Firefox subset (17 spec files)
+    name: Firefox subset (21 spec files)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -179,11 +179,12 @@ jobs:
       - name: Install Firefox system libraries
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: npx playwright install-deps firefox
-      # The routes whose behaviour differs by engine, as 17 spec files:
+      # The routes whose behaviour differs by engine, as 21 spec files:
       # the launcher and its standalone fallback, window.open handle
-      # modes, tab history, browser-chrome behaviour, the Discord
-      # call to action, settings
-      # (appearance, search engines, storage fallback), the English UI,
+      # modes, tab history, browser-chrome behaviour, page zoom, find
+      # in page, the Discord call to action, settings
+      # (appearance, search engines, storage fallback) and the internal
+      # pages, the English UI,
       # address-bar resolution, and the six security specs (CSP, site
       # permissions, reach paths, exposure, UI isolation, top
       # isolation). The full suite runs on Chromium above. The spec list is

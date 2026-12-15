@@ -23,7 +23,12 @@
   function displayFor(desc) {
     switch (desc.kind) {
       case 'internal':
-        return { kind: 'internal', url: 'yoroxy://' + desc.name + (desc.search || '') + (desc.hash || ''), title: INTERNAL_TITLES[desc.name] || 'Untitled' };
+        return { kind: 'internal',
+          url: 'yoroxy://' + desc.name + (desc.path ? '/' + desc.path : '') +
+            (desc.search || '') + (desc.hash || ''),
+          title: (desc.name === 'settings' && desc.path &&
+            Y.tabModel.SETTINGS_TITLES[desc.path]) ||
+            INTERNAL_TITLES[desc.name] || 'Untitled' };
       case 'error':
         return { kind: 'internal', url: 'yoroxy://error', title: INTERNAL_TITLES.error };
       case 'blank':
@@ -112,6 +117,7 @@
     tab.awaiting = true;
     tab.wantBlank = desc.kind === 'blank';
     tab.loading = true;
+    tab.loadState = 'loading';
     tab.loadStarted = performance.now();
     tab.pending = disp.url;
     tab.pendingKind = disp.kind;
@@ -124,6 +130,7 @@
         /* same-document navigation: no load event will follow */
         tab.awaiting = false;
         tab.loading = false;
+        tab.loadState = desc.kind === 'error' ? 'failed' : 'loaded';
         tab.pending = null;
         tab.pendingKind = null;
         tab.pendingTitle = null;
@@ -153,6 +160,7 @@
            * fire, pending is already clear and the entry is recorded. */
           tab.awaiting = false;
           tab.loading = false;
+          tab.loadState = 'loaded';
           tab.pending = null;
           tab.pendingKind = null;
           tab.pendingTitle = null;

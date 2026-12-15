@@ -111,7 +111,7 @@ describe('shell: toasts', () => {
         await provokeToast(page);
         const close = page.locator('#toasts .toast .toast-close');
         assert.equal(await close.count(), 1);
-        assert.equal(await close.getAttribute('aria-label'), 'Dismiss');
+        assert.match(await close.getAttribute('aria-label'), /^Dismiss notification: /);
         await close.click();
         await page.ui.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0);
         assert.equal((await tabsInfo(page)).length, 1, 'closing a toast must not run its action');

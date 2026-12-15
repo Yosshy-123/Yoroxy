@@ -26,6 +26,7 @@ import {
 } from './routes/probes.mjs';
 import { handleIconSized, handleFaviconPage, handleTitlePage } from './routes/icons.mjs';
 import { handleUiAttack } from './routes/ui-attack.mjs';
+import { handleFind, handleFindInner } from './routes/find.mjs';
 import {
   handleMetaRefreshDelayed,
   handleFragmentLinks,
@@ -92,6 +93,8 @@ const ROUTES = [
   { method: 'GET', path: '/nested-close', desc: 'Page with a nested iframe (/nested-close-inner) and a target=_blank link to itself' },
   { method: 'GET', path: '/nested-close-inner', desc: 'Nested page whose button calls window.close()' },
   { method: 'GET', path: '/spa-push3', desc: 'Button #push3 calls history.pushState three times in a row (/spa-push3/1, /2, /3)' },
+  { method: 'GET', path: '/find', desc: 'Find-in-page fixture: matches, hidden text, shadow trees, a nested frame, a dynamic match button' },
+  { method: 'GET', path: '/find-inner', desc: 'Nested frame of the find fixture, with a match of its own' },
   { method: 'GET', path: '/__test/health', desc: 'This route list, as JSON' },
 ];
 
@@ -147,6 +150,8 @@ const server = http.createServer((req, res) => {
   if (p === '/nested-close') return handleNestedClose(res);
   if (p === '/nested-close-inner') return handleNestedCloseInner(res);
   if (p === '/spa-push3') return handleSpaPush3(res);
+  if (p === '/find') return handleFind(res);
+  if (p === '/find-inner') return handleFindInner(res);
   if (p === '/slow') return handleSlow(res, url.searchParams);
   if (p === '/xss-title') return handleXssTitle(res);
   if (p === '/xss-favicon') return handleXssFavicon(res);

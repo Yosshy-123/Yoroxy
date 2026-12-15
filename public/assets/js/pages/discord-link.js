@@ -1,9 +1,12 @@
 /*
  * The Discord invite link shown on the New Tab and Settings pages.
  *
- *   Y.pages.initDiscordLink(linkElement)   sets its address and adds the icon
+ *   Y.pages.initDiscordLink(linkElement)   adds the icon
  *
- * Needs common/config.js and common/icons.js. Does nothing without an element.
+ * The address is written in the page markup, so the link works as a
+ * link (hover, copy, open in a new tab) before any script runs; it
+ * matches config.js DISCORD_INVITE_URL. Needs common/icons.js. Does
+ * nothing without an element.
  */
 (function (global) {
   'use strict';
@@ -14,7 +17,6 @@
 
   Y.pages.initDiscordLink = function (link) {
     if (!link) return;
-    link.href = Y.config.DISCORD_INVITE_URL;
     Y.icons.prepend(link, 'discord');
   };
 })(window);

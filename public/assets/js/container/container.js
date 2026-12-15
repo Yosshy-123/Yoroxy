@@ -65,6 +65,7 @@
       var anyWeb = tabs.getTabs().some(function (tab) { return tab.kind === 'web'; });
       if (!anyWeb) return;
       toast({
+        kind: 'warning',
         message: 'The proxy controller restarted. Pages already open may need to be reloaded.',
         actionLabel: 'Reload active tab',
         timeout: 10000,
@@ -79,6 +80,23 @@
   var contentEl = $('content');
   var tabs = Y.createTabManager({ content: contentEl, scramjet: scramjet });
   var uiFrame = $('ui');
+
+  /* Find in page (container/tab-find.js): the search runs here,
+   * over the tab's documents directly; the interface holds the
+   * bar and reports the user's side of it ('ui:find'), and every
+   * result goes back as 'ui:findResult', including the ones a
+   * page change under an open bar produces on its own. */
+  var find = Y.tabFind.create({
+    isActive: function (tab) { return tabs.getActive() === tab; },
+    onResult: function (tab, result) { sendFindResult(tab, result); }
+  });
+  function sendFindResult(tab, result) {
+    sendToUi({
+      type: 'ui:findResult', id: tab.id, query: result.query,
+      current: result.current, total: result.total,
+      capped: result.capped, seeded: result.seeded
+    });
+  }
 
   /* ---- to the interface: views of tabs (what the tab bar and toolbar need) ---- */
 
@@ -102,6 +120,11 @@
     var url = tab.kind === 'web' && tab.url
       ? Y.url.stripCredentials(tab.url) : null;
     view.bookmarked = !!(url && bookmarkedUrls[url]);
+    view.permissionWaiting = typeof permissionQueue !== 'undefined'
+      ? permissionQueue.filter(function (entry) {
+          return entry.tab === tab;
+        }).length
+      : 0;
     return view;
   }
 
@@ -158,7 +181,8 @@
       tabsSendScheduled = false;
       var sendType = pendingTabsType;
       pendingTabsType = null;
-      sendToUi({ type: sendType, tabs: tabs.getTabs().map(viewOf), activeId: activeId() });
+      sendToUi({ type: sendType, tabs: tabs.getTabs().map(viewOf), activeId: activeId(),
+        reopenCount: typeof closedStack !== 'undefined' ? closedStack.length : 0 });
     };
     if (typeof queueMicrotask === 'function') queueMicrotask(flush);
     else setTimeout(flush, 0);
@@ -186,16 +210,11 @@
    * repeat the specific one below. The limit event fires synchronously. */
   var suppressLimitToast = false;
 
-  /* Shell actions the interface asks for by submitting an internal
-   * address: yoroxy://bookmark, yoroxy://share and yoroxy://site,
-   * each optionally naming a tab (?tab=tab-N; the submitting tab
-   * otherwise). They act on that tab and navigate nothing, except
-   * share/site, which open a Settings tab showing the link / the
-   * site's settings. Typing the same address does the same thing. */
-  function actionTab(text, tab) {
-    var match = /[?&]tab=(tab-\d{1,9})(?:&|$)/.exec(text);
-    return match ? tabs.find(match[1]) : tab;
-  }
+  /* Actions on a tab that are not navigations, asked for by the
+   * interface as 'ui:action' naming the tab: bookmark it, copy its
+   * address, make a share link, or open its site settings. They
+   * act on that tab and navigate nothing, except share/site, which
+   * open Settings showing the link / the site's settings. */
 
   function webUrlOf(tab) {
     if (!tab || tab.closed || tab.kind !== 'web' || !tab.url) return null;
@@ -207,52 +226,84 @@
     }
   }
 
-  function openSettingsAt(hash) {
-    var existing = tabs.findInternal('settings');
+  /* Opens an internal page, reusing its tab when one is open (the
+   * way a browser keeps one History / Bookmarks / Settings tab).
+   * opts: { section } for a Settings sub-page, { hash } for the
+   * Settings sections addressed by fragment (share / site). */
+  function openInternal(name, opts) {
+    opts = opts || {};
+    var desc = { kind: 'internal', name: name };
+    if (opts.section) desc.path = opts.section;
+    if (opts.hash) desc.hash = opts.hash;
+    var existing = tabs.findInternal(name);
     if (existing) {
       tabs.activate(existing.id);
-      tabs.navigate(existing, { kind: 'internal', name: 'settings', hash: hash });
+      tabs.navigate(existing, desc);
     } else {
-      tabs.createTab({
-        target: { kind: 'internal', name: 'settings', hash: hash },
-        active: true, origin: 'user'
-      });
+      tabs.createTab({ target: desc, active: true, origin: 'user' });
     }
   }
 
-  function shellAction(text, tab) {
-    var match = /^yoroxy:\/\/(bookmark|share|site|copy)(\?[^\s]*)?$/i.exec(text.trim());
-    if (!match) return false;
-    var target = actionTab(text, tab);
+  function openSettingsAt(hash) {
+    openInternal('settings', { hash: hash });
+  }
+
+  function shellAction(action, target) {
     var url = webUrlOf(target);
     if (!url) {
-      toast({ message: 'That action needs a web page tab.' });
-      return true;
+      toast({ message: 'That action needs a web page tab.', kind: 'warning' });
+      return;
     }
-    var action = match[1].toLowerCase();
     if (action === 'bookmark') {
       if (!Y.settings.load().features.bookmarks) {
         toast({
+          kind: 'warning',
           message: 'Bookmarks are off. Turn them on in Settings to save pages.',
           actionLabel: 'Open Settings',
           timeout: 10000,
           onAction: function () { openSettingsAt('#features'); }
         });
-        return true;
+        return;
       }
+      var before = Y.settings.getBookmarks();
+      var removedAt = -1;
+      var removedEntry = null;
+      before.forEach(function (b, i) {
+        if (b.url === Y.url.stripCredentials(url)) {
+          removedAt = i;
+          removedEntry = b;
+        }
+      });
       var result = Y.settings.toggleBookmark(url, target.title);
       refreshBookmarks();
       sendTabs('ui:tabs');
-      if (result === 'added') toast({ message: 'Bookmarked: ' + (target.title || Y.url.hostOf(url)) });
-      else if (result === 'removed') toast({ message: 'Bookmark removed.' });
+      if (result === 'added') {
+        toast({ message: 'Bookmarked: ' + (target.title || Y.url.hostOf(url)), kind: 'success' });
+      } else if (result === 'removed') {
+        toast({
+          message: 'Bookmark removed.',
+          kind: 'info',
+          actionLabel: 'Undo',
+          timeout: 10000,
+          onAction: function () {
+            if (removedEntry &&
+                Y.settings.restoreBookmark(removedEntry, removedAt)) {
+              refreshBookmarks();
+              sendTabs('ui:tabs');
+              toast({ message: 'Bookmark restored.', kind: 'success' });
+            }
+          }
+        });
+      }
       else {
         toast({
+          kind: 'error',
           message: Y.url.hasCredentials(url)
             ? 'This address contains credentials, so it was not bookmarked.'
             : 'This page could not be bookmarked (the address is too long, or the bookmark limit is reached).'
         });
       }
-      return true;
+      return;
     }
     if (action === 'copy') {
       /* The whole address, however long: the interface only ever
@@ -262,47 +313,48 @@
       if (global.navigator && global.navigator.clipboard &&
           global.navigator.clipboard.writeText) {
         global.navigator.clipboard.writeText(full).then(function () {
-          toast({ message: 'Address copied.' });
+          toast({ message: 'Address copied.', kind: 'success' });
         }, function () {
           toast({
+            kind: 'error',
             message: 'The address could not be copied. It is shown ' +
               'in the address bar.'
           });
         });
       } else {
         toast({
+          kind: 'error',
           message: 'Copying is not available here. The address is ' +
             'shown in the address bar.'
         });
       }
-      return true;
+      return;
     }
     if (action === 'share') {
       var clean = Y.url.stripCredentials(url);
       if (!clean) {
-        toast({ message: 'This page cannot be shared as a link.' });
-        return true;
+        toast({ message: 'This page cannot be shared as a link.', kind: 'error' });
+        return;
       }
       if (Y.url.hasCredentials(url)) {
-        toast({ message: 'The share link leaves out the credentials in this address.' });
+        toast({ kind: 'warning', message: 'The share link leaves out the credentials in this address.' });
       }
       var link = Y.url.appOrigin() + '/#goto=' +
         encodeURIComponent(Y.urlCodec.encode(clean));
       if (link.length > 20000) {
-        toast({ message: 'This address is too long to share as a link.' });
-        return true;
+        toast({ message: 'This address is too long to share as a link.', kind: 'error' });
+        return;
       }
       openSettingsAt('#share=' + encodeURIComponent(link));
-      return true;
+      return;
     }
     /* site */
     var origin = new URL(url).origin;
     openSettingsAt('#site=' + encodeURIComponent(origin));
-    return true;
+    return;
   }
 
   function submitText(text, tab, newTab) {
-    if (shellAction(text, tab)) return;
     /* A truncated address (marked with an ellipsis, tab-view.js) is
      * not the whole address: submitting it unchanged must not open
      * the truncated form as if it were the page. */
@@ -312,6 +364,7 @@
         Y.url.stripPassword(tab.url || '')
           .indexOf(trimmedText.slice(0, -1)) === 0) {
       toast({
+        kind: 'warning',
         message: 'This address is too long to show in full. Reloading the tab keeps the whole address.',
         actionLabel: 'Reload',
         timeout: 10000,
@@ -333,6 +386,7 @@
         /* At the tab limit the typed address must not just vanish: it stays
          * in the address bar, and the toast can open it in this tab. */
         toast({
+          kind: 'error',
           message: 'Tab limit reached (' + tabs.tabLimit() + '). The address was not opened.',
           actionLabel: 'Open here',
           timeout: 10000,
@@ -362,12 +416,6 @@
     if (tab) focusAddress();
   }
 
-  function openSettings() {
-    var existing = tabs.findInternal('settings');
-    if (existing) tabs.activate(existing.id);
-    else tabs.createTab({ target: { kind: 'internal', name: 'settings' }, active: true, origin: 'user' });
-  }
-
   function withActive(fn) {
     var active = tabs.getActive();
     if (active) fn(active);
@@ -387,6 +435,7 @@
       kind: tab.kind,
       internalName: tab.internalName,
       index: tabs.indexOf(tab.id),
+      pinned: !!tab.pinned,
       wasActive: tabs.getActive() === tab,
       history: tab.history.snapshot(),
       truncated: tab.history.truncatedAt(-1)
@@ -402,13 +451,30 @@
   var closedStack = [];
   var MAX_CLOSED_STACK = 25;
 
+  /* A snapshot whose address is past this length is not kept for
+   * restoring: the history stack's own character cap is the bound
+   * one tab's addresses may pin in memory. */
+  var MAX_RESTORE_URL = 256 * 1024;
+
+  function restorable(snap) {
+    if (snap.kind === 'internal' && snap.internalName) return true;
+    if (snap.kind === 'blank') return true;
+    return snap.kind === 'web' && !!snap.url &&
+      snap.url.length <= MAX_RESTORE_URL;
+  }
+
   function restoreTabs(snapshots, forceActive) {
     var restored = 0;
     snapshots.forEach(function (snap) {
       var desc;
       if (snap.kind === 'internal' && snap.internalName) {
         desc = { kind: 'internal', name: snap.internalName };
-      } else if (snap.kind === 'web' && snap.url && !snap.truncated) {
+      } else if (snap.kind === 'web' && snap.url &&
+          snap.url.length <= MAX_RESTORE_URL) {
+        /* The snapshot holds the whole address in memory, even when
+         * the history entry for it is stored truncated: loading the
+         * whole address settles on that entry (its stored form
+         * matches), so the history position is restored with it. */
         desc = Y.tabTraversal.describeUrl(snap.url);
       } else if (snap.kind === 'blank') {
         desc = { kind: 'blank' };
@@ -421,12 +487,25 @@
         origin: 'user',
         index: Math.min(snap.index, tabs.getTabs().length),
         history: snap.history,
-        title: snap.title
+        title: snap.title,
+        /* A reopened tab keeps its pin; the registry clamps its
+         * position into the pinned region. */
+        pinned: !!snap.pinned
       });
       if (tab) restored++;
     });
     if (!restored) {
-      toast({ message: 'The tab could not be restored (the tab limit is reached).' });
+      toast({
+        message: 'No tab could be restored (the tab limit is reached).',
+        kind: 'error'
+      });
+    } else if (restored < snapshots.length) {
+      toast({
+        message: 'Restored ' + restored + ' of ' + snapshots.length +
+          ' tabs; the rest could not be restored (the tab limit ' +
+          'is reached).',
+        kind: 'warning'
+      });
     }
     return restored;
   }
@@ -446,29 +525,48 @@
       var active = tabs.getActive();
       if (active) focusContent(active);
     }
-    var undoable = snapshots.filter(function (snap) { return !snap.truncated; });
+    var undoable = snapshots.filter(restorable);
+    var total = snapshots.length;
+    var text = message;
+    if (undoable.length === total) {
+      text += total === 1
+        ? ' Undo restores it.'
+        : ' Undo restores all ' + total + '.';
+    } else if (undoable.length) {
+      text += ' Undo restores ' + undoable.length + ' of ' + total +
+        '; ' + (total - undoable.length) +
+        ' cannot be restored (the address is too long).';
+    } else {
+      text += total === 1
+        ? ' It cannot be restored (the address is too long).'
+        : ' None of them can be restored (the addresses are too long).';
+    }
     if (undoable.length) {
       closedStack.push(undoable);
       while (closedStack.length > MAX_CLOSED_STACK) closedStack.shift();
-      toast({
-        message: message,
-        actionLabel: 'Undo',
-        timeout: 10000,
-        onAction: function () {
-          /* Undone tabs leave the reopen stack: they are open again,
-           * and reopening would duplicate them. */
-          var at = closedStack.indexOf(undoable);
-          if (at !== -1) closedStack.splice(at, 1);
-          restoreTabs(undoable);
-        }
-      });
     }
+    /* The reopen count in the menus follows the stack. */
+    sendTabs('ui:tabs');
+    toast({
+      message: text,
+      kind: undoable.length === total ? 'info' : 'warning',
+      actionLabel: undoable.length ? 'Undo' : undefined,
+      timeout: 10000,
+      onAction: undoable.length ? function () {
+        /* Undone tabs leave the reopen stack: they are open again,
+         * and reopening would duplicate them. */
+        var at = closedStack.indexOf(undoable);
+        if (at !== -1) closedStack.splice(at, 1);
+        restoreTabs(undoable);
+        sendTabs('ui:tabs');
+      } : undefined
+    });
   }
 
   function reopenClosed() {
     var snapshots = closedStack.pop();
     if (!snapshots) {
-      toast({ message: 'No closed tab to reopen.' });
+      toast({ message: 'No closed tab to reopen.', kind: 'warning' });
       return;
     }
     if (restoreTabs(snapshots, true)) {
@@ -493,6 +591,8 @@
         out.length < 15; i += step) {
       out.push({
         label: Y.url.stripPassword(snapshot.urls[i]).slice(0, 300),
+        title: String((snapshot.titles && snapshot.titles[i]) ||
+          (i === index ? tab.title : '') || '').slice(0, 200),
         delta: i - index,
         current: i === index
       });
@@ -505,16 +605,31 @@
     var tab = tabs.find(id);
     if (!tab) return;
     if (action === 'reload') tabs.reload(tab);
+    else if (action === 'stop') tabs.stop(tab);
     else if (action === 'duplicate') tabs.duplicate(id);
-    else if (action === 'close') closeWithUndo([tab], 'Tab closed.');
+    else if (action === 'pin') tabs.setPinned(id, true);
+    else if (action === 'unpin') tabs.setPinned(id, false);
+    else if (action === 'mute') tabs.setMuted(tab, true);
+    else if (action === 'unmute') tabs.setMuted(tab, false);
+    /* The context menu's Close tab is an explicit close and closes
+     * a pinned tab too; the incidental closes (the close button,
+     * middle-click, Delete, Alt+W) come through 'ui:close' below
+     * and never close a pinned tab. The bulk closes spare pinned
+     * tabs, as a browser's do. */
+    else if (action === 'close') closeWithUndo([tab], '1 tab closed.');
     else if (action === 'closeOthers') {
-      closeWithUndo(
-        tabs.getTabs().filter(function (t) { return t.id !== id; }),
-        'Other tabs closed.');
+      var others = tabs.getTabs().filter(function (t) {
+        return t.id !== id && !t.pinned;
+      });
+      closeWithUndo(others,
+        others.length + (others.length === 1 ? ' other tab' : ' other tabs') +
+        ' closed.');
       if (tabs.find(id)) tabs.activate(id);
     } else if (action === 'closeAfter') {
-      closeWithUndo(tabs.getTabs().slice(tabs.indexOf(id) + 1),
-        'Tabs closed.');
+      var after = tabs.getTabs().slice(tabs.indexOf(id) + 1)
+        .filter(function (t) { return !t.pinned; });
+      closeWithUndo(after,
+        after.length + (after.length === 1 ? ' tab' : ' tabs') + ' closed.');
     }
   }
 
@@ -729,6 +844,23 @@
   var permissionCooldowns = Object.create(null); // origin + feature + detail -> expiry
   var permissionCooldownOrder = [];
 
+  /* The tab bar badges a tab whose permission requests are waiting
+   * for it to come forward; every queue change re-sends the list. */
+  function syncPermissionBadges() {
+    sendTabs('ui:tabs');
+  }
+
+  function permissionExpiredToast(entry) {
+    toast({
+      kind: 'warning',
+      message: 'A permission request from ' +
+        Y.settings.displayOrigin(entry.origin) +
+        ' expired without an answer and was refused.',
+      timeout: 10000,
+      dedupeKey: 'permission-expired\n' + entry.origin
+    });
+  }
+
   function cooldownKey(origin, feature, detail) {
     return origin + '\n' + feature + '\n' + Y.permissionDetail.key(detail);
   }
@@ -936,6 +1068,7 @@
         saveAlwaysAllow(entry.origin, allowed, entry.detail);
       if (!saved) {
         toast({
+          kind: 'warning',
           message: entry.origin.indexOf('https://') === 0
             ? 'Always allow could not be saved, so this site will ask again next time.'
             : 'Always allow is not saved for http sites, so this site will ask again next time.',
@@ -963,12 +1096,14 @@
   /* Withdraws the showing dialog, and drops queued requests, whose tab
    * has closed or navigated since asking. */
   function invalidateStalePermissions() {
+    var queuedBefore = permissionQueue.length;
     permissionQueue = permissionQueue.filter(function (entry) {
       if (permissionTabCurrent(entry)) return true;
       clearTimeout(entry.backgroundTimer);
       answerWaiters(entry, []);
       return false;
     });
+    if (permissionQueue.length !== queuedBefore) syncPermissionBadges();
     if (permissionActive && !permissionTabCurrent(permissionActive)) {
       cancelPermission(permissionActive);
     }
@@ -985,6 +1120,7 @@
         permissionQueue.splice(i, 1);
         i--;
         clearTimeout(entry.backgroundTimer);
+        permissionExpiredToast(entry);
         answerWaiters(entry,
           coveredFeatures(alwaysAllowEntries(), entry.origin,
             entry.requested, entry.detail));
@@ -1016,6 +1152,7 @@
       }
       permissionActive = entry;
       entry.timer = setTimeout(function () {
+        permissionExpiredToast(entry);
         cancelPermission(entry);
       }, PERMISSION_DIALOG_TIMEOUT_MS);
       try {
@@ -1034,8 +1171,10 @@
          * waiting. */
         settlePermission(entry, 'block');
       }
+      syncPermissionBadges();
       return;
     }
+    syncPermissionBadges();
   }
 
   function onPermissionDecision(m) {
@@ -1123,6 +1262,14 @@
       }
       if (permissionQueue.length + (permissionActive ? 1 : 0) >=
           MAX_PERMISSION_QUEUE) {
+        toast({
+          kind: 'warning',
+          message: 'Too many permission requests are already waiting, ' +
+            'so the request from ' + Y.settings.displayOrigin(req.origin) +
+            ' was refused.',
+          timeout: 10000,
+          dedupeKey: 'permission-queue-full'
+        });
         resolve(permissionResult(features, covered));
         return;
       }
@@ -1148,11 +1295,14 @@
         var at = permissionQueue.indexOf(entry);
         if (at === -1) return; /* shown, settled or withdrawn already */
         permissionQueue.splice(at, 1);
+        permissionExpiredToast(entry);
+        syncPermissionBadges();
         answerWaiters(entry,
           coveredFeatures(alwaysAllowEntries(), entry.origin,
             entry.requested, entry.detail));
       }, PERMISSION_BACKGROUND_TIMEOUT_MS);
       permissionQueue.push(entry);
+      syncPermissionBadges();
       pumpPermissionQueue();
     });
   }
@@ -1273,6 +1423,9 @@
         });
       }
       Y.tabView.resetFavicons(tabs.getTabs());
+      /* A restored interface starts with no find bar open on any
+       * tab, so no highlights or search state outlive it here. */
+      find.closeAll();
       sendLayout();
       sendTabs('ui:active');
       pumpPermissionQueue();
@@ -1287,7 +1440,10 @@
     'ui:activate': function (m) { if (tabs.find(m.id)) tabs.activate(m.id); },
     'ui:close': function (m) {
       var tab = tabs.find(m.id);
-      if (tab) closeWithUndo([tab], 'Tab closed.');
+      /* A pinned tab has no close button and is not closed by
+       * middle-click, Delete or Alt+W; only the tab menu's Close
+       * tab (contextAction) closes it. */
+      if (tab && !tab.pinned) closeWithUndo([tab], '1 tab closed.');
     },
     'ui:move': function (m) { if (tabs.find(m.id)) tabs.move(m.id, Math.min(m.index, tabs.getTabs().length - 1)); },
     'ui:context': function (m) { contextAction(m.id, m.action); },
@@ -1296,9 +1452,43 @@
     'ui:reload': function () { withActive(tabs.reload); },
     'ui:stop': function () { withActive(tabs.stop); },
     'ui:home': function () { withActive(function (t) { tabs.navigate(t, { kind: 'internal', name: 'newtab' }); }); },
-    'ui:settings': openSettings,
-    'ui:settingsAt': function (m) { openSettingsAt(m.hash); },
+    'ui:internal': function (m) {
+      openInternal(m.page, { section: m.section || undefined });
+    },
+    'ui:action': function (m) {
+      var tab = tabs.find(m.id);
+      if (tab) shellAction(m.action, tab);
+    },
     'ui:reopenClosed': reopenClosed,
+    'ui:zoom': function (m) {
+      withActive(function (t) { tabs.setZoom(t, m.action); });
+    },
+    'ui:find': function (m) {
+      withActive(function (t) {
+        if (m.action === 'close') {
+          find.close(t);
+          focusContent(t);
+          return;
+        }
+        if (m.action === 'open') {
+          /* A selection in the page seeds the bar, as in a
+           * browser; without one the bar's own query stands. */
+          var seed = find.selectionText(t);
+          var query = seed || m.query;
+          sendFindResult(t, find.search(t, query, {
+            scroll: true, seeded: !!seed && seed !== m.query
+          }));
+          return;
+        }
+        if (m.action === 'search') {
+          sendFindResult(t, find.search(t, m.query, {
+            preserve: m.preserve, scroll: !m.preserve
+          }));
+          return;
+        }
+        sendFindResult(t, find.step(t, m.query, m.action === 'prev' ? -1 : 1));
+      });
+    },
     'ui:historyMenu': function (m) {
       sendToUi({
         type: 'ui:historyEntries', direction: m.direction,
@@ -1310,7 +1500,7 @@
     },
     'ui:submit': function (m) { withActive(function (t) { submitText(m.text, t, m.newTab); }); },
     'ui:addressInput': function (m) {
-      sendToUi({ type: 'ui:suggestions', items: suggestionsFor(m.text) });
+      sendToUi({ type: 'ui:suggestions', text: m.text, items: suggestionsFor(m.text) });
     },
     'ui:toastAction': function (m) { toasts.onAction(m.id); },
     /* A toast is gone (closed, expired, acted on): drop its action. */
@@ -1440,15 +1630,28 @@
   /* ------------------------------------------------------------ settings */
 
   function sendLayout() {
-    sendToUi({ type: 'ui:layout', layout: Y.settings.load().tabLayout });
+    var settings = Y.settings.load();
+    sendToUi({
+      type: 'ui:layout',
+      layout: settings.tabLayout,
+      theme: ['light', 'dark'].indexOf(settings.theme) !== -1
+        ? settings.theme : 'system'
+    });
   }
 
   /* Settings changed (in a Settings tab, or another window): the
    * layout, the bookmark star and the tab limit all follow. */
+  var sessionRestoreWasOn = Y.settings.load().features.sessionRestore;
   function settingsChanged() {
     refreshBookmarks();
     sendLayout();
     if (uiReady) sendTabs('ui:tabs');
+    /* Turning session restore on saves the current session at once,
+     * not at the next tab change: what is open now is the session
+     * the user just asked to keep. */
+    var sessionRestoreOn = Y.settings.load().features.sessionRestore;
+    if (sessionRestoreOn && !sessionRestoreWasOn) saveSessionNow();
+    sessionRestoreWasOn = sessionRestoreOn;
   }
 
   tryStep('settings subscription', function () {
@@ -1458,30 +1661,39 @@
   /* ------------------------------------------------------------ tab events */
 
   /* The saved session (only while session restore is on): the web
-   * tabs' addresses and which one is active, written as tabs change
-   * so a shell that goes away leaves the last state behind. URLs
-   * with credentials are left out by the store. */
+   * tabs' addresses, which of them are pinned, and which one is
+   * active, written as tabs change so a shell that goes away
+   * leaves the last state behind. URLs with credentials are left
+   * out by the store. */
   var sessionSaveTimer = null;
+  function saveSessionNow() {
+    if (!Y.settings.load().features.sessionRestore) return;
+    var list = tabs.getTabs();
+    var webTabs = list.filter(function (tab) { return webUrlOf(tab); });
+    var active = tabs.getActive();
+    Y.settings.saveSession(
+      webTabs.map(function (tab) {
+        return { url: tab.url, title: tab.title, pinned: !!tab.pinned };
+      }),
+      Math.max(0, webTabs.indexOf(active)));
+  }
   function saveSessionSoon() {
     if (!Y.settings.load().features.sessionRestore) return;
     if (sessionSaveTimer !== null) return;
     sessionSaveTimer = setTimeout(function () {
       sessionSaveTimer = null;
-      var list = tabs.getTabs();
-      var webTabs = list.filter(function (tab) { return webUrlOf(tab); });
-      var active = tabs.getActive();
-      Y.settings.saveSession(
-        webTabs.map(function (tab) { return { url: tab.url, title: tab.title }; }),
-        Math.max(0, webTabs.indexOf(active)));
+      saveSessionNow();
     }, 2000);
   }
 
   tabs.on('tabs', function () {
     invalidateStalePermissions();
+    find.prune(tabs.getTabs());
     sendTabs('ui:tabs');
     saveSessionSoon();
   });
   tabs.on('active', function () {
+    find.setActive(tabs.getActive());
     sendTabs('ui:active');
     saveSessionSoon();
     /* A permission request held for the tab just brought forward can
@@ -1491,9 +1703,13 @@
   tabs.on('update', function (tab) {
     if (tab.closed) return;
     invalidateStalePermissions();
+    /* A navigation or reload under an open find bar re-searches
+     * the new document (container/tab-find.js). */
+    find.refresh(tab);
     if (tab.loadTimeoutNotice) {
       tab.loadTimeoutNotice = false;
       toast({
+        kind: 'warning',
         message: 'This page is taking too long to load. It may still ' +
           'finish, or you can try again.',
         actionLabel: 'Retry',
@@ -1508,6 +1724,7 @@
   tabs.on('limit', function () {
     if (suppressLimitToast) return;
     toast({
+      kind: 'error',
       message: 'Tab limit reached (' + tabs.tabLimit() +
         '). Close a tab to open a new one, or raise the limit in Settings.'
     });
@@ -1525,6 +1742,7 @@
   });
   tabs.on('truncated', function () {
     toast({
+      kind: 'warning',
       message: 'That address is too long to reopen from history. ' +
         'The tab stays where it is.',
       timeout: 10000,
@@ -1547,36 +1765,81 @@
     var query = String(text || '').trim().toLowerCase();
     if (!query) return [];
     var seen = Object.create(null);
-    var out = [];
-    function offer(url, title, source) {
-      if (out.length >= 8 || !url || url.length > 2048) return;
+    var candidates = [];
+    /* Ranked by how the match reads - a host or title starting with
+     * the query first, then a word in the title, then any substring -
+     * with the source as a tiebreak, and no source taking more than
+     * half the list while another source has matches, so a run of
+     * bookmarks cannot crowd closed tabs out entirely. */
+    function offer(url, title, source, sourceRank) {
+      if (!url || url.length > 2048) return;
       var clean = Y.url.stripCredentials(url);
       if (!clean || seen[clean]) return;
-      var haystack = (title + '\n' + clean).toLowerCase();
+      var shownTitle = String(title || Y.url.hostOf(clean));
+      var host = (Y.url.hostOf(clean) || '').toLowerCase();
+      var titleLower = shownTitle.toLowerCase();
+      var haystack = (shownTitle + '\n' + clean).toLowerCase();
       if (haystack.indexOf(query) === -1) return;
+      var score = 3;
+      if (host.indexOf(query) === 0 || titleLower.indexOf(query) === 0) score = 0;
+      else if (titleLower.indexOf(' ' + query) !== -1) score = 1;
+      else if (host.indexOf(query) !== -1) score = 2;
       seen[clean] = true;
-      out.push({
+      candidates.push({
         url: clean,
-        title: String(title || Y.url.hostOf(clean)).slice(0, 200),
-        source: source
+        title: shownTitle.slice(0, 200),
+        source: source,
+        score: score,
+        sourceRank: sourceRank,
+        order: candidates.length
       });
     }
     Y.settings.getBookmarks().forEach(function (b) {
-      offer(b.url, b.title, 'Bookmark');
+      offer(b.url, b.title, 'Bookmark', 0);
     });
     tabs.getTabs().forEach(function (tab) {
-      tab.history.snapshot().urls.forEach(function (url) {
-        offer(url, tab.title, 'Open tab');
+      var snapshot = tab.history.snapshot();
+      snapshot.urls.forEach(function (url, i) {
+        offer(url,
+          (snapshot.titles && snapshot.titles[i]) ||
+            (i === snapshot.index ? tab.title : Y.url.hostOf(url)),
+          'Open tab history', 1);
       });
     });
     Y.settings.getClosedTabs().forEach(function (t) {
-      offer(t.url, t.title, 'Closed tab');
+      offer(t.url, t.title, 'Closed tab', 2);
     });
-    return out;
+    candidates.sort(function (a, b) {
+      return a.score - b.score || a.sourceRank - b.sourceRank ||
+        a.order - b.order;
+    });
+    var out = [];
+    var perSource = Object.create(null);
+    var sourcesPresent = Object.create(null);
+    candidates.forEach(function (c) { sourcesPresent[c.source] = true; });
+    var cap = Object.keys(sourcesPresent).length > 1 ? 4 : 8;
+    candidates.forEach(function (c) {
+      if (out.length >= 8) return;
+      if ((perSource[c.source] || 0) >= cap) return;
+      perSource[c.source] = (perSource[c.source] || 0) + 1;
+      out.push(c);
+    });
+    if (out.length < 8) {
+      candidates.forEach(function (c) {
+        if (out.length >= 8 || out.indexOf(c) !== -1) return;
+        out.push(c);
+      });
+      out.sort(function (a, b) {
+        return a.score - b.score || a.sourceRank - b.sourceRank ||
+          a.order - b.order;
+      });
+    }
+    return out.map(function (c) {
+      return { url: c.url, title: c.title, source: c.source };
+    });
   }
 
-  /* The open tabs and their history entries, for the history list
-   * in Settings. Addresses are shown without passwords and capped;
+  /* The open tabs and their history entries, for the History page. Addresses are shown without passwords and capped;
    * an entry past the cap is marked truncated and cannot be jumped
    * to from the list (the tab's own Back / Forward still can, when
    * the frame's history holds it). */
@@ -1587,6 +1850,8 @@
         var shown = Y.url.stripPassword(url);
         return {
           url: shown.slice(0, 2048),
+          title: String((snapshot.titles && snapshot.titles[i]) || '')
+            .slice(0, 200),
           truncated: shown.length > 2048 || !!snapshot.hashes[i],
           current: i === snapshot.index,
           delta: i - snapshot.index
@@ -1619,7 +1884,8 @@
         if (uiSwapped) return false;
         sendToUi({ type: 'ui:shortcut', action: action, index: index });
         return true;
-      }
+      },
+      openDownloads: function () { openInternal('downloads'); }
     });
     Object.defineProperty(global, '__yoroxyShell', {
       value: shellBridge,
@@ -1633,7 +1899,41 @@
   tryStep('internal bridge', function () {
     Y.createBridgeInternal({
       tabs: tabs,
-      submitText: function (text, tab) { submitText(text, tab, false); },
+      submitText: function (text, tab, newTab) {
+        submitText(text, tab, !!newTab);
+      },
+      restoreSession: function (savedTabs, activeIndex) {
+        var opened = [];
+        var skipped = 0;
+        (savedTabs || []).forEach(function (item) {
+          var clean = item && Y.url.stripCredentials(item.url);
+          if (!clean || clean !== item.url) { skipped++; return; }
+          var created = tabs.createTab({
+            target: { kind: 'web', url: clean, via: 'url' },
+            active: false, origin: 'user', pinned: !!item.pinned
+          });
+          if (created) opened.push(created);
+          else skipped++;
+        });
+        if (opened.length) {
+          var focus = opened[Math.min(activeIndex || 0, opened.length - 1)];
+          tabs.activate(focus.id);
+          focusContent(focus);
+        }
+        if (skipped) {
+          toast({
+            kind: 'warning',
+            message: skipped + ' saved tab(s) could not be opened ' +
+              '(tab limit reached, or an address that may not be stored).',
+            timeout: 10000
+          });
+        } else if (opened.length) {
+          toast({
+            kind: 'success',
+            message: 'Restored ' + opened.length + ' saved tab(s).'
+          });
+        }
+      },
       newTab: newTab,
       settingsChanged: settingsChanged,
       suggestions: suggestionsFor,
@@ -1654,7 +1954,7 @@
       },
       back: function (tab) {
         if (tab.canGoBack) tabs.back(tab);
-        else toast({ message: 'There is no previous page in this tab.' });
+        else toast({ message: 'There is no previous page in this tab.', kind: 'warning' });
       }
     });
   });
@@ -1783,12 +2083,13 @@
   try { settingsProblem = Y.settings.loadError(); } catch (err) { /* defaults */ }
   if (settingsProblem) {
     toast({
+      kind: 'error',
       message: 'Your saved settings could not be read, so defaults ' +
         'are in use. Saving a setting will replace the unreadable value.',
       actionLabel: 'Open Settings',
       timeout: 15000,
       dedupeKey: 'settings-broken',
-      onAction: function () { openSettingsAt('#about'); }
+      onAction: function () { openInternal('settings'); }
     });
   }
 
@@ -1801,6 +2102,7 @@
   function offerReconnect(message) {
     if (!tabs.getTabs().some(function (tab) { return tab.kind === 'web'; })) return;
     toast({
+      kind: 'warning',
       message: message,
       actionLabel: 'Reconnect',
       timeout: 20000,
@@ -1811,9 +2113,10 @@
           if (active && !active.closed && active.kind === 'web') {
             tabs.reload(active);
           }
-          toast({ message: 'Reconnected.' });
+          toast({ message: 'Reconnected.', kind: 'success' });
         }, function () {
           toast({
+            kind: 'error',
             message: 'Reconnecting failed. Check your connection and ' +
               'reload the tab to try again.',
             timeout: 10000
@@ -1860,7 +2163,8 @@
             target: { kind: 'web', url: item.url, via: 'url' },
             active: i === Math.min(session.activeIndex, restored.length - 1),
             origin: 'user',
-            title: item.title
+            title: item.title,
+            pinned: !!item.pinned
           });
         });
         if (tabs.getTabs().length) return;

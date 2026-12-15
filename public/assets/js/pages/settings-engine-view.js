@@ -4,7 +4,7 @@
  *
  *   Y.settingsEngineView.showError / setInvalid        DOM helpers
  *   Y.settingsEngineView.create(opts)                  -> { render(settings), stopEditing() }
- *     opts = { listEl, showNotice(message), rerender() }
+ *     opts = { listEl, showNotice(message), rerender(), onDeleted?, onTest? }
  *
  * Rendering rebuilds the list, so it carries over what a rebuild would
  * otherwise lose: the focused control (by its data-focus-key, with the text
@@ -94,7 +94,33 @@
         el('label', { class: 'engine-main' }, [radio, nameLine, urlLine])
       ]);
 
+      var actions = el('span', { class: 'engine-actions' });
+      if (opts.onTest) {
+        var test = el('button', {
+          type: 'button', class: 'btn btn-small', text: 'Test',
+          'aria-label': 'Test search with ' + engine.name,
+          'data-focus-key': 'test:' + engine.id
+        });
+        test.addEventListener('click', function () { opts.onTest(engine); });
+        actions.appendChild(test);
+      }
       if (!engine.builtin) {
+        var custom = settings.search.customEngines;
+        var customIndex = -1;
+        custom.forEach(function (e, i) { if (e.id === engine.id) customIndex = i; });
+        [['Move up', -1, 'up'], ['Move down', 1, 'down']].forEach(function (move) {
+          var btn = el('button', {
+            type: 'button', class: 'btn btn-small', text: move[0].replace('Move ', ''),
+            'aria-label': move[0] + ': ' + engine.name,
+            'data-focus-key': move[2] + ':' + engine.id
+          });
+          btn.disabled = customIndex === -1 ||
+            customIndex + move[1] < 0 || customIndex + move[1] >= custom.length;
+          btn.addEventListener('click', function () {
+            if (S.moveEngine(engine.id, move[1])) opts.rerender();
+          });
+          actions.appendChild(btn);
+        });
         var edit = el('button', {
           type: 'button', class: 'btn btn-small', text: 'Edit',
           'aria-label': 'Edit ' + engine.name, 'data-focus-key': 'edit:' + engine.id
@@ -124,8 +150,10 @@
           }
           opts.showNotice(notice);
         });
-        row.appendChild(el('span', { class: 'engine-actions' }, [edit, del]));
+        actions.appendChild(edit);
+        actions.appendChild(del);
       }
+      row.appendChild(actions);
       return row;
     }
 
@@ -237,7 +265,8 @@
       if (!captured) return;
       var target = opts.listEl.querySelector('[data-focus-key="' + captured.key + '"]');
       if (!target && captured.index >= 0 &&
-          (captured.kind === 'default' || captured.kind === 'edit' || captured.kind === 'delete')) {
+          (captured.kind === 'default' || captured.kind === 'edit' || captured.kind === 'delete' ||
+          captured.kind === 'test' || captured.kind === 'up' || captured.kind === 'down')) {
         var sameKind = opts.listEl.querySelectorAll('[data-focus-key^="' + captured.kind + ':"]');
         target = sameKind[Math.min(captured.index, sameKind.length - 1)] || null;
       }

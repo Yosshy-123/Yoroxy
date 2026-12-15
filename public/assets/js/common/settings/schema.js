@@ -14,6 +14,7 @@
 
   var DEFAULT_ENGINE_ID = 'startpage';
   var LAYOUTS = ['horizontal', 'vertical'];
+  var THEMES = ['system', 'light', 'dark'];
   var CUSTOM_ID_RE = /^custom-[a-z0-9]{8}$/;
 
   /*
@@ -173,16 +174,19 @@
   }
 
   /* Opt-in features, each off until the user turns it on in
-   * Settings: bookmarks, restoring closed tabs, and restoring the
-   * previous session's tabs. Nothing is stored for a feature that
-   * is off, and turning one off deletes what it stored. */
-  var FEATURES = ['bookmarks', 'closedTabs', 'sessionRestore'];
+   * Settings: bookmarks, restoring closed tabs, restoring the
+   * previous session's tabs, and the download list. Nothing is
+   * stored for a feature that is off, and turning one off deletes
+   * what it stored. */
+  var FEATURES = ['bookmarks', 'closedTabs', 'sessionRestore', 'downloads'];
 
   function defaults() {
     return {
       tabLayout: 'horizontal',
+      theme: 'system',
       maxTabs: C.DEFAULT_MAX_TABS,
-      features: { bookmarks: false, closedTabs: false, sessionRestore: false },
+      features: { bookmarks: false, closedTabs: false, sessionRestore: false,
+        downloads: false },
       search: { defaultEngineId: DEFAULT_ENGINE_ID, customEngines: [] },
       permissions: []
     };
@@ -307,6 +311,7 @@
     var budget = newUnknownBudget();
 
     if (LAYOUTS.indexOf(raw.tabLayout) !== -1) out.tabLayout = raw.tabLayout;
+    if (THEMES.indexOf(raw.theme) !== -1) out.theme = raw.theme;
     if (typeof raw.maxTabs === 'number' && isFinite(raw.maxTabs)) {
       out.maxTabs = Math.max(C.MIN_MAX_TABS,
         Math.min(C.MAX_TABS, Math.floor(raw.maxTabs)));
@@ -319,7 +324,7 @@
       keepUnknown(raw.features, out.features, FEATURES, budget);
     }
     keepUnknown(raw, out,
-      ['tabLayout', 'maxTabs', 'features', 'search', 'permissions'], budget);
+      ['tabLayout', 'theme', 'maxTabs', 'features', 'search', 'permissions'], budget);
 
     /* Permission entries keep exactly their fields: anything else on an
      * entry is dropped, never carried along. An entry whose detail is
@@ -396,6 +401,7 @@
     BUILTIN_ENGINES: BUILTIN_ENGINES,
     DEFAULT_ENGINE_ID: DEFAULT_ENGINE_ID,
     LAYOUTS: LAYOUTS,
+    THEMES: THEMES,
     PERMISSION_FEATURES: PERMISSION_FEATURES,
     MAX_PERMISSIONS: MAX_PERMISSIONS,
     PERMISSION_TTL_MS: PERMISSION_TTL_MS,

@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en" data-tab-layout="horizontal">
+<html lang="en" data-tab-layout="horizontal" data-theme="system">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy interface</title>
-  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=6687473889b9" />
+  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=120bf29ee49a" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -12,6 +12,10 @@
        runs; shell-ui.js hides it as soon as the interface is up. The link
        reloads this document, and the container re-sends the tab state
        when the interface announces itself again. -->
+  <div id="boot-spinner" class="boot-spinner" role="status" aria-label="Loading interface">
+    <span class="boot-spinner-ring" aria-hidden="true"></span>
+    <span>Loading interface…</span>
+  </div>
   <div id="boot-fallback" class="boot-fallback" role="alert">
     <p>The browser interface did not start.</p>
     <a href="/shell-ui.html">Reload the interface</a>
@@ -26,25 +30,25 @@
     </nav>
 
     <div id="main" class="main" data-loading="false">
-      <div id="toolbar" class="toolbar" role="toolbar" aria-label="Browser toolbar">
-        <button id="tabs-btn" class="tool-btn tabs-btn" type="button" title="List all tabs" aria-label="Tabs, 1 tab open" aria-haspopup="menu" aria-expanded="false" aria-controls="tabbar">
+      <div id="toolbar" class="toolbar" role="group" aria-label="Browser toolbar">
+        <button id="tabs-btn" class="tool-btn tabs-btn" type="button" title="List all tabs (right-click a tab for its menu)" aria-label="Tabs, 1 tab open" aria-haspopup="menu" aria-expanded="false" aria-controls="ctxmenu">
           <span class="icon" data-icon="tabs"></span>
           <span id="tab-count" class="badge" aria-hidden="true">1</span>
         </button>
-        <button id="back-btn" class="tool-btn" type="button" title="Back (Alt+Left; right-click for history)" aria-label="Back" aria-haspopup="menu" disabled>
+        <button id="back-btn" class="tool-btn" type="button" title="Back (Alt+Left; right-click, long-press, or Alt+Down for history)" aria-label="Back" aria-haspopup="menu" aria-expanded="false" aria-controls="ctxmenu" aria-keyshortcuts="Alt+ArrowLeft" aria-disabled="true">
           <span class="icon" data-icon="back"></span>
         </button>
-        <button id="forward-btn" class="tool-btn" type="button" title="Forward (Alt+Right; right-click for history)" aria-label="Forward" aria-haspopup="menu" disabled>
+        <button id="forward-btn" class="tool-btn" type="button" title="Forward (Alt+Right; right-click, long-press, or Alt+Down for history)" aria-label="Forward" aria-haspopup="menu" aria-expanded="false" aria-controls="ctxmenu" aria-keyshortcuts="Alt+ArrowRight" aria-disabled="true">
           <span class="icon" data-icon="forward"></span>
         </button>
-        <button id="reload-btn" class="tool-btn" type="button" title="Reload (Alt+R)" aria-label="Reload">
+        <button id="reload-btn" class="tool-btn" type="button" title="Reload (Alt+R or F5)" aria-label="Reload" aria-keyshortcuts="Alt+R F5">
           <span class="icon" data-icon="reload"></span>
         </button>
-        <button id="home-btn" class="tool-btn" type="button" title="Home (Alt+Home)" aria-label="Home">
+        <button id="home-btn" class="tool-btn" type="button" title="Home (Alt+Home)" aria-label="Home" aria-keyshortcuts="Alt+Home">
           <span class="icon" data-icon="home"></span>
         </button>
 
-        <button id="site-btn" class="tool-btn site-btn" type="button" title="Site information" aria-label="Site information" aria-expanded="false" aria-controls="site-panel">
+        <button id="site-btn" class="tool-btn site-btn" type="button" title="Site information" aria-label="Site information" aria-haspopup="dialog" aria-expanded="false" aria-controls="site-panel">
           <span class="icon" data-icon="globe"></span>
         </button>
 
@@ -53,8 +57,14 @@
             id="address"
             class="address"
             type="text"
+            role="combobox"
             aria-label="Address bar"
-            aria-keyshortcuts="Alt+L"
+            aria-keyshortcuts="Alt+L Alt+D"
+            aria-haspopup="listbox"
+            aria-expanded="false"
+            aria-controls="suggestions"
+            aria-autocomplete="list"
+            title="Address bar (Alt+L; Alt+Enter opens in a new tab)"
             placeholder="Search or enter address"
             autocapitalize="off"
             autocomplete="off"
@@ -62,23 +72,60 @@
             spellcheck="false"
             enterkeyhint="go"
           />
+          <button id="zoom-btn" class="zoom-btn" type="button" title="Zoom: 100%" aria-label="Zoom: 100%" aria-haspopup="menu" aria-expanded="false" aria-controls="ctxmenu" hidden>
+            <span class="icon" data-icon="zoom-in"></span>
+          </button>
+          <span id="address-draft" class="address-draft" hidden>Edited</span>
+          <button id="address-clear" class="address-clear" type="button" title="Clear address bar" aria-label="Clear address bar" hidden>
+            <span class="icon" data-icon="close"></span>
+          </button>
         </form>
 
-        <button id="bookmark-btn" class="tool-btn" type="button" title="Bookmark this page (Alt+B lists bookmarks)" aria-label="Bookmark this page" aria-pressed="false">
+        <button id="bookmark-btn" class="tool-btn" type="button" title="Bookmark this page (Alt+Shift+B; Alt+B lists bookmarks)" aria-label="Bookmark this page" aria-pressed="false" aria-keyshortcuts="Alt+Shift+B">
           <span class="icon" data-icon="star"></span>
         </button>
         <button id="settings-btn" class="tool-btn" type="button" title="Settings" aria-label="Settings">
           <span class="icon" data-icon="settings"></span>
         </button>
-        <button id="menu-btn" class="tool-btn" type="button" title="Menu" aria-label="Menu" aria-haspopup="menu" aria-expanded="false">
+        <button id="menu-btn" class="tool-btn" type="button" title="Menu" aria-label="Menu" aria-haspopup="menu" aria-expanded="false" aria-controls="ctxmenu">
           <span class="icon" data-icon="menu"></span>
         </button>
       </div>
       <div class="loadbar" aria-hidden="true"></div>
+      <div id="find-bar" class="find-bar" role="search" aria-label="Find in page" hidden>
+        <div class="find-box">
+          <input
+            id="find-input"
+            class="find-input"
+            type="text"
+            aria-label="Find in page"
+            aria-keyshortcuts="Control+F"
+            title="Find in page (Ctrl+F; Enter for the next match, Shift+Enter for the previous)"
+            placeholder="Find in page"
+            autocapitalize="off"
+            autocomplete="off"
+            autocorrect="off"
+            spellcheck="false"
+            enterkeyhint="search"
+          />
+          <span id="find-count" class="find-count" role="status" aria-live="polite"></span>
+          <button id="find-prev" class="find-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
+            <span class="icon" data-icon="chevron-up"></span>
+          </button>
+          <button id="find-next" class="find-btn" type="button" title="Next match (Enter)" aria-label="Next match">
+            <span class="icon" data-icon="chevron-down"></span>
+          </button>
+          <button id="find-close" class="find-btn" type="button" title="Close find bar (Escape)" aria-label="Close find bar">
+            <span class="icon" data-icon="close"></span>
+          </button>
+        </div>
+      </div>
+      <p id="site-warning" class="site-warning" hidden></p>
+      <p id="address-error" class="address-error" role="alert" hidden></p>
       <div id="suggestions" class="suggestions" role="listbox" aria-label="Address suggestions" hidden></div>
-      <section id="site-panel" class="site-panel" aria-label="Site information" hidden></section>
+      <section id="site-panel" class="site-panel" role="dialog" aria-modal="false" aria-label="Site information" hidden></section>
       <p id="loading-status" class="visually-hidden" role="status" aria-live="polite"></p>
-      <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+      <div id="toasts" class="toasts"></div>
       <div id="content" class="content" role="tabpanel"></div>
     </div>
   </div>
@@ -86,6 +133,6 @@
   <div id="drawer-backdrop" class="drawer-backdrop"></div>
   <div id="ctxmenu" class="ctxmenu" role="menu" tabindex="-1" hidden></div>
 
-  <script src="/assets/dist/shell-ui.js?v=b2862881b135"></script>
+  <script src="/assets/dist/shell-ui.js?v=d179ca832473"></script>
 </body>
 </html>

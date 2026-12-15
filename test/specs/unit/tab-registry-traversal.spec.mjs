@@ -102,6 +102,33 @@ describe('tab registry', () => {
     assert.equal(reg3.move('nope', 0), false);
   });
 
+  it('R-UNIT-06: pinned tabs lead the list and no insert or move crosses the boundary', () => {
+    covers('R-UNIT-06c', ['BROWSER-UNITS', 'FR-TAB-17']);
+    const Y = load('container/tab-registry.js');
+    const reg = Y.tabRegistry.create();
+    for (const id of ['a', 'b', 'c']) reg.insert({ id }, {});
+
+    assert.equal(reg.setPinned('c', true), true);
+    assert.deepEqual(ids(reg), ['c', 'a', 'b'], 'pinning moves the tab to the pinned region');
+    assert.equal(reg.setPinned('c', true), false, 'pinning a pinned tab changes nothing');
+    assert.equal(reg.pinnedCount(), 1);
+    reg.insert({ id: 'p', pinned: true }, { index: 99 });
+    assert.deepEqual(ids(reg), ['c', 'p', 'a', 'b'], 'a pinned insert lands at the end of the pinned region');
+    reg.insert({ id: 'u' }, { index: 0 });
+    assert.deepEqual(ids(reg), ['c', 'p', 'u', 'a', 'b'], 'an unpinned insert cannot enter the pinned region');
+    reg.insert({ id: 'v', openerId: 'c' }, { openerId: 'c' });
+    assert.deepEqual(ids(reg), ['c', 'p', 'v', 'u', 'a', 'b'], 'a tab spawned by a pinned tab opens after the pinned region');
+
+    assert.equal(reg.move('a', 0), true);
+    assert.deepEqual(ids(reg), ['c', 'p', 'a', 'v', 'u', 'b'], 'an unpinned move stops at the boundary');
+    assert.equal(reg.move('c', 99), true);
+    assert.deepEqual(ids(reg), ['p', 'c', 'a', 'v', 'u', 'b'], 'a pinned move stops at the boundary');
+
+    assert.equal(reg.setPinned('p', false), true);
+    assert.deepEqual(ids(reg), ['c', 'p', 'a', 'v', 'u', 'b'], 'unpinning lands at the start of the unpinned region');
+    assert.equal(reg.setPinned('nope', true), false);
+  });
+
   it('R-UNIT-06: tabForWindow finds the tab of a nested frame and stops on odd parents', () => {
     covers('R-UNIT-06b', ['BROWSER-UNITS']);
     const Y = load('container/tab-registry.js');

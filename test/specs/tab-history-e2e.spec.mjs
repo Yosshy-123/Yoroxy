@@ -71,7 +71,7 @@ describe('tab history in a real shell', () => {
     covers('HIST-T1', ['TAB-HISTORY']);
     covers('HIST-T2', ['TAB-HISTORY']);
     await inEachMode('HIST-T1', async (page, { fixtureBase }) => {
-      assert.equal(await page.getAttribute('#back-btn', 'disabled'), '', 'nothing to go back to at first');
+      assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'true', 'nothing to go back to at first');
       for (const p of ['/p2', '/p3', '/search?q=x']) await goTo(page, fixtureBase, p);
 
       // two presses, one right after the other, before the first load settled
@@ -81,18 +81,18 @@ describe('tab history in a real shell', () => {
 
       await clickBack(page); // the New Tab page
       await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
-      assert.equal(await page.getAttribute('#back-btn', 'disabled'), '', 'Back is off at the first entry');
-      assert.equal(await page.getAttribute('#forward-btn', 'disabled'), null);
+      assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'true', 'Back is off at the first entry');
+      assert.equal(await page.getAttribute('#forward-btn', 'aria-disabled'), 'false');
 
       await page.ui.evaluate(() => { document.getElementById('forward-btn').click(); document.getElementById('forward-btn').click(); document.getElementById('forward-btn').click(); });
       await atUrl(page, fixtureBase + '/search?q=x');
-      assert.equal(await page.getAttribute('#forward-btn', 'disabled'), '', 'Forward is off at the last entry');
+      assert.equal(await page.getAttribute('#forward-btn', 'aria-disabled'), 'true', 'Forward is off at the last entry');
 
       // going back and then somewhere new drops what was ahead
       await clickBack(page);
       await atUrl(page, fixtureBase + '/p3');
       await goTo(page, fixtureBase, '/p2');
-      assert.equal(await page.getAttribute('#forward-btn', 'disabled'), '');
+      assert.equal(await page.getAttribute('#forward-btn', 'aria-disabled'), 'true');
       await clickBack(page);
       await atUrl(page, fixtureBase + '/p3');
     });

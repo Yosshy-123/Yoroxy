@@ -28,6 +28,51 @@
   var message = doc.getElementById('message');
   var button = doc.getElementById('goButton');
   var notice = doc.getElementById('popup-blocked-notice');
+  var progress = doc.getElementById('progress');
+
+  function setProgress(busy, text) {
+    if (progress) {
+      progress.hidden = !busy;
+      progress.setAttribute('aria-busy', busy ? 'true' : 'false');
+    }
+    if (text) message.textContent = text;
+  }
+
+  /* A share link's destination, named before the shell opens so the
+   * person following it can see where they are going. The encoded
+   * form is decoded with the same codec that wrote it; a plain
+   * address is shown as written. Any password is left out. */
+  function showDestination() {
+    var node = doc.getElementById('destination');
+    if (!node) return;
+    var goto = null;
+    try {
+      goto = new URLSearchParams(global.location.search).get('goto');
+      if (!goto && global.location.hash.length > 1) {
+        goto = new URLSearchParams(global.location.hash.slice(1)).get('goto');
+      }
+    } catch (err) { /* no destination to name */ }
+    if (!goto) return;
+    var destination = '';
+    var candidates = [goto];
+    try {
+      if (Y.urlCodec) candidates.unshift(Y.urlCodec.decode(goto));
+    } catch (err) { /* the plain form below */ }
+    for (var i = 0; i < candidates.length && !destination; i++) {
+      try {
+        var parsed = new URL(candidates[i]);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          parsed.password = '';
+          destination = parsed.href;
+        }
+      } catch (err) { /* next candidate */ }
+    }
+    node.textContent = destination
+      ? 'This link opens ' + destination + ' in Yoroxy.'
+      : 'This link carries a destination Yoroxy will open.';
+    node.hidden = false;
+  }
+  showDestination();
 
   function showNotice(text) {
     notice.textContent = text;
@@ -129,7 +174,8 @@
   }
 
   function handlePopupBlocked(frameHtml, fetchedAt) {
-    message.textContent = 'Popup was blocked. Please click the button to open the new tab.';
+    setProgress(false,
+      'The new tab was blocked. Use the button to open Yoroxy.');
     showButton(function () {
       button.disabled = true;
       if (performance.now() - fetchedAt > FRAME_HTML_TTL_MS) {
@@ -151,7 +197,8 @@
 
   function handleLoadFailure(err) {
     console.error('Failed to load ' + FRAME_URL, err);
-    message.textContent = 'Failed to load content. Click the button to try again.';
+    setProgress(false,
+      'Yoroxy could not be loaded. Use the button to try again.');
     showButton(function () {
       button.disabled = true;
       notice.hidden = true;
@@ -165,6 +212,7 @@
   function start() {
     if (starting) return;
     starting = true;
+    setProgress(true, 'Opening Yoroxy…');
     var generation = ++startGeneration;
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
     var timer = setTimeout(function () {
@@ -188,6 +236,7 @@
       })
     ]).then(function (html) {
       if (generation !== startGeneration) return;
+      setProgress(true, 'Opening the Yoroxy tab…');
       /* The reuse age runs from when the HTML arrived, not from when the
        * fetch started: time spent fetching is not time the copy has been
        * sitting unused. */

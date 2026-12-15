@@ -1,15 +1,8 @@
-/* The launcher page (index.html): a message, a notice and one button. */
-
-:root {
-  color-scheme: light dark;
-}
-
-* {
-  box-sizing: border-box;
-}
+/* The launcher page (index.html): a heading, one line of explanation,
+ * a progress bar, a status message, a notice and one button. Colours
+ * come from tokens.css, so the theme choice applies here too. */
 
 body {
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -20,70 +13,107 @@ body {
   min-height: 100dvh;
   margin: 0;
   padding: 24px 16px;
-  background: #f6f9fc;
-  color: #0b1220;
+  background: linear-gradient(180deg, var(--color-bg-base), var(--color-bg-subtle));
+  color: var(--color-text-primary);
+  text-align: center;
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 1.5rem;
+  color: var(--color-accent-strong);
+}
+
+.description,
+#message,
+#popup-blocked-notice,
+.destination {
+  max-width: 34rem;
+  overflow-wrap: anywhere;
+}
+
+.description {
+  margin: 0 0 16px;
+  color: var(--color-text-secondary);
+  line-height: 1.55;
+}
+
+.destination {
+  margin: 0 0 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-bg-elevated);
+  font-size: 0.875rem;
+}
+
+.destination[hidden],
+#popup-blocked-notice[hidden],
+button[hidden],
+.progress[hidden] {
+  display: none;
+}
+
+.progress {
+  width: min(320px, 80vw);
+  height: 6px;
+  margin: 4px 0 12px;
+  border-radius: 999px;
+  background: var(--color-selected);
+  overflow: hidden;
+}
+
+.progress-bar {
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-accent-strong);
+  animation: launcher-progress 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes launcher-progress {
+  from { transform: translateX(-60%); }
+  to { transform: translateX(210%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-bar {
+    animation: none;
+    width: 100%;
+  }
 }
 
 button {
+  min-height: 44px;
   padding: 0.5em 1em;
   font: inherit;
   font-size: 1rem;
   cursor: pointer;
   margin-top: 1em;
-  border: 1px solid rgba(11, 18, 32, 0.25);
+  border: 1px solid var(--color-border);
   border-radius: 10px;
-  background: #ffffff;
+  background: var(--color-bg-elevated);
   color: inherit;
 }
 
 button:hover:not(:disabled) {
-  filter: brightness(0.97);
+  background: var(--color-hover);
 }
 
-button:focus-visible {
-  outline: 2px solid #2d7be6;
-  outline-offset: 2px;
-}
-
-#message,
-#popup-blocked-notice {
-  max-width: 34rem;
-  text-align: center;
-  overflow-wrap: anywhere;
-}
-
-#popup-blocked-notice[hidden],
-button[hidden] {
-  display: none;
-}
-
-@media (prefers-color-scheme: dark) {
-  body {
-    background: #071026;
-    color: #e6eef8;
-  }
-
-  button {
-    border-color: rgba(230, 238, 248, 0.3);
-    background: #0b162f;
-  }
-
-  button:hover:not(:disabled) {
-    filter: brightness(1.25);
-  }
-
-  button:focus-visible {
-    outline-color: #3f8cff;
-  }
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 @media (forced-colors: active) {
-  button {
-    border-color: ButtonText;
+  button,
+  .destination,
+  .progress {
+    border: 1px solid ButtonText;
   }
 
-  button:focus-visible {
-    outline: 2px solid Highlight;
-    outline-offset: 2px;
+  .progress-bar {
+    background: Highlight;
   }
 }

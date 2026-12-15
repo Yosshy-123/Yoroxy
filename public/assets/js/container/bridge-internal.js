@@ -1,5 +1,6 @@
 /*
- * Receives the messages the internal pages (New Tab, Error, Settings) send
+ * Receives the messages the internal pages (New Tab, History,
+ * Bookmarks, Downloads, Settings, Version, Error) send
  * through common/shell-client.js and carries them out.
  *
  * Every message is checked before anything happens; anything that fails a
@@ -15,19 +16,25 @@
  *      whose fields are exactly the expected ones, with the expected types
  *      (the rules are those of protocol/validators.js).
  *
- *   yoroxy:submit { text }     only from /internal/newtab.html or
- *                              /internal/error.html (the retry address);
- *                              text: string,
- *                              at most MAX_BRIDGE_URL characters
+ *   yoroxy:submit { text, newTab }
+ *                              from New Tab, Error (the retry address),
+ *                              History, Bookmarks, Downloads, Settings
+ *                              or Version (a saved page, a download to
+ *                              fetch again, or another internal page);
+ *                              text: string, at most MAX_BRIDGE_URL
+ *                              characters
+ *   yoroxy:restoreSession { tabs, activeIndex }
+ *                              only from History; the saved session's
+ *                              tabs, at most MAX_TABS of them
  *   yoroxy:newTab              only from /internal/error.html
  *   yoroxy:settingsChanged     from any internal page; the shell only re-reads
  *                              the saved settings
  *   yoroxy:suggestions { id, text }
  *                              from New Tab / Settings; answered with a
  *                              'yoroxy:response' naming the id
- *   yoroxy:historyList { id }  from Settings; answered the same way
+ *   yoroxy:historyList { id }  from History; answered the same way
  *   yoroxy:openHistory { tabId, delta }
- *                              from Settings; bring that tab forward and
+ *                              from History; bring that tab forward and
  *                              step it through its history
  *   yoroxy:shortcut { action, index }
  *                              from any internal page; a shell shortcut
@@ -41,7 +48,8 @@
  * ones), and settingsChanged reports are coalesced: at most one re-read per
  * SETTINGS_COALESCE_MS, with a trailing one if more arrived meanwhile.
  *
- * deps: { tabs, submitText(text, tab), newTab(), settingsChanged(),
+ * deps: { tabs, submitText(text, tab, newTab), restoreSession?(tabs, activeIndex),
+ *         newTab(), settingsChanged(),
  *         suggestions?(text) -> data, historyList?() -> data,
  *         openHistory?(tabId, delta), shortcut?(tab, action, index),
  *         back?(tab) }
@@ -56,12 +64,14 @@
   /* Which message exists, which internal page may send it, and its fields. */
   var ANY_INTERNAL = null;
   var FROM = {
-    'yoroxy:submit': ['newtab', 'error'],
+    'yoroxy:submit': ['newtab', 'error', 'settings', 'history',
+      'bookmarks', 'downloads', 'version'],
+    'yoroxy:restoreSession': 'history',
     'yoroxy:newTab': 'error',
     'yoroxy:settingsChanged': ANY_INTERNAL,
     'yoroxy:suggestions': ['newtab', 'settings'],
-    'yoroxy:historyList': 'settings',
-    'yoroxy:openHistory': 'settings',
+    'yoroxy:historyList': 'history',
+    'yoroxy:openHistory': 'history',
     'yoroxy:shortcut': ANY_INTERNAL,
     'yoroxy:back': 'error'
   };
@@ -74,7 +84,14 @@
       ? Y.validators.ok(v) : Y.validators.NO;
   };
   var SHAPES = {
-    'yoroxy:submit': { text: V.str(C.MAX_BRIDGE_URL) },
+    'yoroxy:submit': { text: V.str(C.MAX_BRIDGE_URL), newTab: V.bool },
+    'yoroxy:restoreSession': {
+      tabs: V.list(V.obj({
+        url: V.str(C.MAX_STORED_URL), title: V.str(200),
+        pinned: V.optional(V.bool)
+      }), C.MAX_TABS),
+      activeIndex: V.int(0, C.MAX_TABS - 1)
+    },
     'yoroxy:newTab': {},
     'yoroxy:settingsChanged': {},
     'yoroxy:suggestions': { id: REQUEST_ID, text: V.str(512) },
@@ -84,8 +101,9 @@
       {
         action: V.oneOf(['newTab', 'closeActive', 'focusAddress',
           'activateAt', 'back', 'forward', 'reload', 'home',
-          'openHistory', 'openBookmarks',
-          'reopenClosed', 'nextTab', 'prevTab']),
+          'openHistory', 'openBookmarks', 'openDownloads', 'bookmarkPage',
+          'reopenClosed', 'nextTab', 'prevTab', 'zoomIn', 'zoomOut',
+          'zoomReset', 'find', 'findNext', 'findPrev']),
         index: V.nullable(V.int(1, 9))
       },
       function (msg) {
@@ -172,7 +190,12 @@
 
       switch (msg.type) {
         case 'yoroxy:submit':
-          deps.submitText(msg.text, tab);
+          deps.submitText(msg.text, tab, msg.newTab);
+          break;
+        case 'yoroxy:restoreSession':
+          if (deps.restoreSession) {
+            deps.restoreSession(msg.tabs, msg.activeIndex);
+          }
           break;
         case 'yoroxy:newTab':
           deps.newTab();

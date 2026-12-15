@@ -11,6 +11,10 @@
  * R-UNIT-09  url-codec.js         proxied-URL codec round-trip and obfuscation
  * R-UNIT-10  ui-messages.js       container <-> interface message shapes
  * R-UNIT-11  settings store       opt-in lists and stored-grant rules
+ * R-UNIT-12  settings store       theme, export / import validation
+ * R-UNIT-13  url-utils.js         malformed and unknown-scheme input
+ * R-UNIT-14  config.js            zoom levels and stepping
+ * R-UNIT-15  ui-messages.js       find-in-page message shapes
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -118,9 +122,20 @@ describe('browser units', () => {
 
     assert.deepEqual(view({}), {
       id: 'tab-1', url: 'https://example.com/', title: 'T', favicon: null, faviconId: null,
-      loading: true, canGoBack: false, canGoForward: false, address: 'https://example.com/',
-      bookmarked: false,
+      loading: true, loadState: 'loading', canGoBack: false, canGoForward: false, address: 'https://example.com/',
+      bookmarked: false, permissionWaiting: 0,
+      pinned: false, muted: false, audible: false, zoom: 100,
     });
+    assert.equal(view({ zoom: 150 }).zoom, 150, 'a zoom level passes');
+    for (const bad of [149, 0, -100, '150', null, undefined, NaN]) {
+      assert.equal(view({ zoom: bad }).zoom, 100, `zoom ${String(bad)} is not a level`);
+    }
+    const flagged = view({ pinned: 1, muted: 'yes', audible: undefined });
+    assert.deepEqual(
+      [flagged.pinned, flagged.muted, flagged.audible],
+      [true, true, false],
+      'the pin and sound flags are coerced to booleans'
+    );
     assert.equal(view({ title: 'x'.repeat(C.MAX_TAB_TITLE + 100) }).title.length, C.MAX_TAB_TITLE);
     assert.equal(view({ title: 'x'.repeat(C.MAX_TAB_TITLE) }).title.length, C.MAX_TAB_TITLE);
     const long = view({ url: 'u'.repeat(C.MAX_BRIDGE_URL + 5) });
@@ -147,7 +162,7 @@ describe('browser units', () => {
     const ran = [];
     for (let i = 1; i <= 9; i++) toasts.toast({ message: 'm' + i, actionLabel: 'Undo', onAction: () => ran.push(i) });
     assert.equal(sent.length, 9);
-    assert.deepEqual(sent[0], { type: 'ui:toast', id: 'toast-1', message: 'm1', actionLabel: 'Undo', timeout: 0 });
+    assert.deepEqual(sent[0], { type: 'ui:toast', id: 'toast-1', message: 'm1', actionLabel: 'Undo', timeout: 0, kind: 'info' });
 
     toasts.onAction('toast-1');
     assert.deepEqual(ran, [], 'the oldest of nine was dropped');
@@ -415,11 +430,11 @@ describe('browser units', () => {
     assert.ok(!ok(FROM_UI, { type: 'ui:addressInput', text: 'a', extra: 1 }));
 
     const item = { url: 'https://example.com/', title: 'Example', source: 'Bookmark' };
-    assert.ok(ok(FROM_CONTAINER, { type: 'ui:suggestions', items: Array(8).fill(item) }), 'eight suggestions');
-    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: Array(9).fill(item) }), 'nine is too many');
-    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: [{ ...item, source: 'Search' }] }), 'the source is named');
-    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: [{ ...item, url: 'u'.repeat(2049) }] }));
-    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', items: [{ ...item, title: 't'.repeat(201) }] }));
+    assert.ok(ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: Array(8).fill(item) }), 'eight suggestions');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: Array(9).fill(item) }), 'nine is too many');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, source: 'Search' }] }), 'the source is named');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, url: 'u'.repeat(2049) }] }));
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, title: 't'.repeat(201) }] }));
 
     const request = {
       type: 'ui:permissionRequest', id: 'perm-1',
@@ -449,6 +464,31 @@ describe('browser units', () => {
       features: ['web-share'],
     }), 'only confirmed features');
     assert.equal(Y.config.PERMISSION_FEATURES.length, 30, 'thirty confirmed features');
+
+    for (const action of ['in', 'out', 'reset']) {
+      assert.ok(ok(FROM_UI, { type: 'ui:zoom', action }), `ui:zoom ${action}`);
+    }
+    assert.ok(!ok(FROM_UI, { type: 'ui:zoom', action: '150' }), 'no level crosses');
+    assert.ok(!ok(FROM_UI, { type: 'ui:zoom', action: 'in', id: 'tab-1' }),
+      'zoom names no tab');
+    for (const action of ['zoomIn', 'zoomOut', 'zoomReset']) {
+      assert.ok(ok(FROM_CONTAINER, { type: 'ui:shortcut', action, index: null }), action);
+      assert.ok(!ok(FROM_CONTAINER, { type: 'ui:shortcut', action, index: 1 }),
+        `${action} carries no index`);
+    }
+    const tabView = {
+      id: 'tab-1', url: 'https://example.com/', title: 'T', favicon: null,
+      faviconId: null, loading: false, loadState: 'loaded',
+      canGoBack: false, canGoForward: false,
+      address: 'https://example.com/', bookmarked: false,
+      permissionWaiting: 0, pinned: false, muted: false, audible: false,
+      zoom: 125,
+    };
+    assert.ok(ok(FROM_CONTAINER,
+      { type: 'ui:update', tab: tabView, activeId: 'tab-1' }), 'a zoom level');
+    assert.ok(!ok(FROM_CONTAINER,
+      { type: 'ui:update', tab: { ...tabView, zoom: 126 }, activeId: 'tab-1' }),
+      'only a level');
   });
 
   it('R-UNIT-11: opt-in lists store nothing while off, and stored grants follow the http and auto rules', () => {
@@ -464,16 +504,19 @@ describe('browser units', () => {
     const S = Y.settings;
 
     // Off by default: nothing is stored, and reads are empty.
-    assert.deepEqual(plain(S.getFeatures()), { bookmarks: false, closedTabs: false, sessionRestore: false });
+    assert.deepEqual(plain(S.getFeatures()), { bookmarks: false, closedTabs: false, sessionRestore: false, downloads: false });
     assert.equal(S.toggleBookmark('https://example.com/', 'Example'), null);
     assert.equal(S.recordClosedTab('https://example.com/', 'Example'), false);
     assert.equal(S.saveSession([{ url: 'https://example.com/', title: 'Example' }], 0), false);
+    assert.equal(S.recordDownload({ filename: 'a.txt', url: 'https://example.com/a.txt', source: 'https://example.com' }), null);
     assert.deepEqual(plain(S.getBookmarks()), []);
+    assert.deepEqual(plain(S.getDownloads()), []);
     assert.equal(S.getSession(), null);
 
     S.setFeature('bookmarks', true);
     S.setFeature('closedTabs', true);
     S.setFeature('sessionRestore', true);
+    S.setFeature('downloads', true);
     assert.equal(S.toggleBookmark('https://example.com/', 'Example'), 'added');
     assert.equal(S.toggleBookmark('https://user:secret@example.com/', 'Creds'), null, 'credentials are never stored');
     assert.equal(S.toggleBookmark('https://example.com/' + 'a'.repeat(9000), 'Long'), null, 'past the stored-URL cap');
@@ -483,6 +526,12 @@ describe('browser units', () => {
     assert.equal(S.getClosedTabs().length, 1);
     assert.equal(S.saveSession([{ url: 'https://example.com/', title: 'Example' }], 0), true);
     assert.equal(S.getSession().tabs.length, 1);
+    assert.ok(S.recordDownload({ filename: 'a.txt', url: 'https://example.com/a.txt', source: 'https://example.com' }));
+    assert.equal(S.recordDownload({ filename: 'b.txt', url: 'https://user:secret@example.com/b.txt', source: 'https://example.com' }), null, 'credentials are never stored');
+    assert.ok(S.recordDownload({ filename: 'c.bin', url: null, source: 'https://example.com' }), 'page-generated downloads record no address');
+    assert.equal(S.getDownloads().length, 2);
+    assert.equal(S.getDownloads()[0].filename, 'c.bin', 'newest first');
+    assert.equal(S.getDownloads()[0].url, null);
 
     // Turning a feature off deletes what it stored.
     S.setFeature('closedTabs', false);
@@ -519,4 +568,189 @@ describe('browser units', () => {
     assert.deepEqual(cleaned.permissions, [{ origin: 'https://example.com', feature: 'camera' }]);
   });
 
+  it('R-UNIT-12: theme defaults to system and export/import validate and exclude credentials', () => {
+    covers('R-UNIT-12', ['BROWSER-UNITS']);
+    const Y = load(
+      'common/config.js',
+      'common/origin-display.js',
+      'common/settings/schema.js',
+      'common/settings/persistence.js',
+      'common/settings/engines.js',
+      'common/settings/store.js',
+    );
+    const S = Y.settings;
+    assert.equal(S.load().theme, 'system');
+    assert.equal(S.setTheme('dark'), true);
+    assert.equal(S.load().theme, 'dark');
+    assert.equal(S.setTheme('purple'), false);
+    assert.equal(Y.settingsSchema.sanitize({ theme: 'light' }).theme, 'light');
+    assert.equal(Y.settingsSchema.sanitize({ theme: 'purple' }).theme, 'system');
+
+    S.setFeature('bookmarks', true);
+    S.toggleBookmark('https://example.com/', 'Example');
+    const added = S.addEngine({ name: 'Secret', template: 'https://user:pw@example.com/?q=%s' });
+    assert.equal(added.ok, true);
+    const exported = plain(S.exportData());
+    assert.equal(exported.format, 'yoroxy-export');
+    assert.equal(exported.settings.theme, 'dark');
+    assert.equal(exported.bookmarks.length, 1);
+    assert.equal(exported.settings.search.customEngines.length, 0,
+      'a credential-bearing engine is left out of an export');
+    assert.equal(exported.excludedEngines, 1);
+    // The in-memory snapshot keeps it, so Undo restores exactly.
+    assert.equal(plain(S.snapshotData()).settings.search.customEngines.length, 1);
+
+    const checked = S.validateImport(exported);
+    assert.equal(checked.ok, true, JSON.stringify(checked.errors));
+    assert.equal(checked.counts.bookmarks, 1);
+
+    for (const bad of [
+      null,
+      { format: 'other', version: 1, settings: {} },
+      { format: 'yoroxy-export', version: 2, settings: {} },
+      { format: 'yoroxy-export', version: 1, settings: { theme: 'purple' } },
+      {
+        format: 'yoroxy-export', version: 1,
+        settings: { features: { bookmarks: true } },
+        bookmarks: [{ url: 'https://user:pw@example.com/', title: 'x' }],
+      },
+      {
+        format: 'yoroxy-export', version: 1,
+        settings: { features: { bookmarks: true } },
+        bookmarks: [{ url: 'javascript:alert(1)', title: 'x' }],
+      },
+    ]) {
+      assert.equal(S.validateImport(bad).ok, false, JSON.stringify(bad));
+    }
+
+    // A list for a feature the file leaves off is not restored.
+    const offList = S.validateImport({
+      format: 'yoroxy-export', version: 1,
+      settings: { features: { bookmarks: false } },
+      bookmarks: [{ url: 'https://example.com/', title: 'Example' }],
+    });
+    assert.equal(offList.ok, true);
+    assert.equal(offList.counts.bookmarks, 0);
+    assert.deepEqual(plain(offList.data.bookmarks), []);
+  });
+
+  it('R-UNIT-13: malformed https and unknown schemes are errors, never searches', () => {
+    covers('R-UNIT-13', ['BROWSER-UNITS', 'URL-CREDENTIALS']);
+    const Y = load(
+      'common/config.js',
+      'common/origin-display.js',
+      'common/settings/schema.js',
+      'common/settings/persistence.js',
+      'common/settings/engines.js',
+      'common/settings/store.js',
+      'common/url-utils.js',
+    );
+    const settings = plain(Y.settingsSchema.defaults());
+    const resolve = (input) => plain(Y.url.resolve(input, settings));
+    for (const input of [
+      'https://example.com:99999/',
+      'https://[::1',
+      'https://user:pw@example.com:99999/',
+      'example.com:abc',
+    ]) {
+      const out = resolve(input);
+      assert.equal(out.kind, 'error', input);
+      assert.notEqual(out.via, 'search', input);
+    }
+    assert.deepEqual(resolve('foo://example.com/'),
+      { kind: 'error', type: 'unsupported-scheme', scheme: 'foo' });
+    assert.deepEqual(resolve('foo:bar'),
+      { kind: 'error', type: 'unsupported-scheme', scheme: 'foo' });
+    // Controls: host:port, search operators and phrases still work.
+    assert.equal(resolve('localhost:8080/x').kind, 'web');
+    assert.equal(resolve('nas:5000').kind, 'web');
+    assert.equal(resolve('site:example.com').via, 'search');
+    assert.equal(resolve('note: remember this').via, 'search');
+    assert.equal(resolve('//example.com/x').url, 'https://example.com/x');
+    assert.equal(resolve('https:example.com').url, 'https://example.com/');
+  });
+
+
+  it('R-UNIT-14: zoom levels are the Chrome steps and stepping holds at the ends', () => {
+    covers('R-UNIT-14', ['BROWSER-UNITS', 'FR-TAB-19']);
+    const Y = load('common/config.js');
+    const levels = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175,
+      200, 250, 300, 400, 500];
+    assert.deepEqual(plain(Y.config.ZOOM_LEVELS), levels);
+    assert.deepEqual(plain(Y.zoom.levels), levels);
+    for (let i = 0; i < levels.length; i++) {
+      assert.ok(Y.zoom.isLevel(levels[i]));
+      assert.equal(Y.zoom.step(levels[i], 1),
+        levels[Math.min(i + 1, levels.length - 1)], `up from ${levels[i]}`);
+      assert.equal(Y.zoom.step(levels[i], -1),
+        levels[Math.max(i - 1, 0)], `down from ${levels[i]}`);
+      assert.equal(Y.zoom.step(levels[i], 0), levels[i], 'no direction, no step');
+    }
+    for (const bad of [0, 26, 149, 501, '150', null, undefined, NaN]) {
+      assert.ok(!Y.zoom.isLevel(bad), String(bad));
+      assert.equal(Y.zoom.step(bad, 1), 110, 'a non-level steps from 100');
+      assert.equal(Y.zoom.step(bad, -1), 90);
+    }
+  });
+
+  it('R-UNIT-15: find messages name no tab, bound the query and the count, and close carries nothing', () => {
+    covers('R-UNIT-15', ['BROWSER-UNITS', 'FR-TAB-20']);
+    const Y = load('common/config.js', 'protocol/validators.js',
+      'protocol/ui-messages.js');
+    const { validate } = Y.validators;
+    const { FROM_UI, FROM_CONTAINER } = Y.uiMessages;
+    const ok = (table, msg) => validate(table, msg) !== null;
+    const maxQuery = Y.config.MAX_FIND_QUERY;
+    const maxMatches = Y.config.MAX_FIND_MATCHES;
+    assert.equal(maxQuery, 512);
+    assert.equal(maxMatches, 1000);
+
+    for (const action of ['open', 'next', 'prev']) {
+      assert.ok(ok(FROM_UI,
+        { type: 'ui:find', action, query: 'needle', preserve: false }), action);
+      assert.ok(!ok(FROM_UI,
+        { type: 'ui:find', action, query: 'needle', preserve: true }),
+      `${action} does not preserve`);
+    }
+    assert.ok(ok(FROM_UI,
+      { type: 'ui:find', action: 'search', query: 'x'.repeat(maxQuery), preserve: true }));
+    assert.ok(!ok(FROM_UI,
+      { type: 'ui:find', action: 'search', query: 'x'.repeat(maxQuery + 1), preserve: false }),
+    'the query is capped');
+    assert.ok(ok(FROM_UI,
+      { type: 'ui:find', action: 'close', query: '', preserve: false }));
+    assert.ok(!ok(FROM_UI,
+      { type: 'ui:find', action: 'close', query: 'needle', preserve: false }),
+    'close carries no query');
+    assert.ok(!ok(FROM_UI,
+      { type: 'ui:find', action: 'search', query: 'a', preserve: false, id: 'tab-1' }),
+    'find names no tab: it acts on the active one');
+    assert.ok(!ok(FROM_UI,
+      { type: 'ui:find', action: 'highlight', query: 'a', preserve: false }));
+
+    const result = {
+      type: 'ui:findResult', id: 'tab-1', query: 'needle',
+      current: 1, total: 6, capped: false, seeded: false,
+    };
+    assert.ok(ok(FROM_CONTAINER, result));
+    assert.ok(ok(FROM_CONTAINER,
+      { ...result, current: maxMatches, total: maxMatches, capped: true }),
+    'the cap itself is a count');
+    assert.ok(!ok(FROM_CONTAINER, { ...result, total: maxMatches + 1 }));
+    assert.ok(!ok(FROM_CONTAINER, { ...result, current: 7 }),
+      'the current match is within the total');
+    assert.ok(!ok(FROM_CONTAINER, { ...result, current: 1, total: 0 }));
+    assert.ok(ok(FROM_CONTAINER, { ...result, current: 0, total: 0 }),
+      'no match is 0 of 0');
+    assert.ok(!ok(FROM_CONTAINER, { ...result, query: 'x'.repeat(maxQuery + 1) }));
+    assert.ok(!ok(FROM_CONTAINER, { ...result, id: 'tab-x' }));
+
+    for (const action of ['find', 'findNext', 'findPrev']) {
+      assert.ok(ok(FROM_CONTAINER,
+        { type: 'ui:shortcut', action, index: null }), action);
+      assert.ok(!ok(FROM_CONTAINER,
+        { type: 'ui:shortcut', action, index: 1 }),
+      `${action} carries no index`);
+    }
+  });
 });

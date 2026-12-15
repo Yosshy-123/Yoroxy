@@ -1,9 +1,14 @@
 /*
- * How an internal page (New Tab, Error, Settings) talks to the browser shell
+ * How an internal page (New Tab, History, Bookmarks, Downloads,
+ * Settings, Version, Error) talks to the browser shell
  * that hosts it. Internal pages run in a tab's iframe, so the shell is their
  * parent window; they send it a message and it decides what to do.
  *
- *   Y.shellClient.submit(text)       "navigate this tab to what was typed"
+ *   Y.shellClient.submit(text, newTab?)
+ *                                    "navigate this tab to what was typed"
+ *                                    (or a new tab, with newTab)
+ *   Y.shellClient.restoreSession(tabs, activeIndex)
+ *                                    "open these saved-session tabs"
  *   Y.shellClient.newTab()           "open a new tab"
  *   Y.shellClient.settingsChanged()  "settings were saved, re-read them"
  *   Y.shellClient.suggestions(text)  Promise of address suggestions
@@ -52,12 +57,16 @@
 
   /* Which internal pages may send each message (null: any internal page). */
   var SENDER = {
-    'yoroxy:submit': ['/internal/newtab.html', '/internal/error.html'],
+    'yoroxy:submit': ['/internal/newtab.html', '/internal/error.html',
+      '/internal/settings.html', '/internal/history.html',
+      '/internal/bookmarks.html', '/internal/downloads.html',
+      '/internal/version.html'],
+    'yoroxy:restoreSession': '/internal/history.html',
     'yoroxy:newTab': '/internal/error.html',
     'yoroxy:settingsChanged': null,
     'yoroxy:suggestions': ['/internal/newtab.html', '/internal/settings.html'],
-    'yoroxy:historyList': '/internal/settings.html',
-    'yoroxy:openHistory': '/internal/settings.html',
+    'yoroxy:historyList': '/internal/history.html',
+    'yoroxy:openHistory': '/internal/history.html',
     'yoroxy:shortcut': null,
     'yoroxy:back': '/internal/error.html'
   };
@@ -165,12 +174,22 @@
     inShell: inShell,
     /* Exposed so a caller can tell "too long" apart from "no shell". */
     get maxSubmitLength() { return maxSubmitLength(); },
-    submit: function (text) {
+    submit: function (text, newTab) {
       text = String(text);
       /* The shell drops over-long submissions; report that up front so the
        * caller can keep the input and say so instead of losing it. */
       if (text.length > maxSubmitLength()) return false;
-      return post({ type: 'yoroxy:submit', text: text });
+      return post({ type: 'yoroxy:submit', text: text, newTab: !!newTab });
+    },
+    restoreSession: function (tabs, activeIndex) {
+      return post({
+        type: 'yoroxy:restoreSession',
+        tabs: (tabs || []).map(function (tab) {
+          return { url: String(tab.url), title: String(tab.title || ''),
+            pinned: !!tab.pinned };
+        }),
+        activeIndex: activeIndex || 0
+      });
     },
     newTab: function () { return post({ type: 'yoroxy:newTab' }); },
     settingsChanged: function () { return post({ type: 'yoroxy:settingsChanged' }); },
@@ -198,20 +217,51 @@
       });
     };
     global.addEventListener('keydown', function (ev) {
-      if (!ev.isTrusted || ev.repeat || ev.isComposing || ev.keyCode === 229) return;
+      if (!ev.isTrusted || ev.isComposing || ev.keyCode === 229) return;
       var action = null;
       var index = null;
-      if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+      if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
+          (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd' ||
+           ev.key === '-' || ev.key === '_' ||
+           ev.code === 'NumpadSubtract' ||
+           ev.key === '0' || ev.code === 'Numpad0')) {
+        /* Zoom, as ui/shortcuts.js reads it; Alt or Meta beside
+         * Ctrl is not a zoom chord, and a held key repeats. */
+        action = ev.key === '+' || ev.key === '=' ||
+            ev.code === 'NumpadAdd' ? 'zoomIn'
+          : ev.key === '0' || ev.code === 'Numpad0' ? 'zoomReset'
+          : 'zoomOut';
+      } else if (ev.code === 'F3' && !ev.ctrlKey && !ev.altKey &&
+          !ev.metaKey) {
+        /* Find next / previous; a held key repeats. */
+        action = ev.shiftKey ? 'findPrev' : 'findNext';
+      } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
+          typeof ev.key === 'string' &&
+          (ev.key.toLowerCase() === 'f' && !ev.shiftKey ||
+           ev.key.toLowerCase() === 'g')) {
+        /* Find in page and find next / previous, as
+         * ui/shortcuts.js reads them. Opening does not repeat;
+         * stepping does. */
+        if (ev.key.toLowerCase() === 'f') {
+          if (ev.repeat) return;
+          action = 'find';
+        } else {
+          action = ev.shiftKey ? 'findPrev' : 'findNext';
+        }
+      } else if (ev.repeat) {
+        return;
+      } else if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
         action = 'reload';
       } else {
         if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
-        if (ev.shiftKey && ev.code !== 'KeyT') return;
+        if (ev.shiftKey && ev.code !== 'KeyT' && ev.code !== 'KeyB') return;
         if (ev.code === 'KeyT') action = ev.shiftKey ? 'reopenClosed' : 'newTab';
         else if (ev.code === 'KeyW') action = 'closeActive';
         else if (ev.code === 'KeyL' || ev.code === 'KeyD') action = 'focusAddress';
         else if (ev.code === 'KeyR') action = 'reload';
-        else if (ev.code === 'KeyB') action = 'openBookmarks';
+        else if (ev.code === 'KeyB') action = ev.shiftKey ? 'bookmarkPage' : 'openBookmarks';
         else if (ev.code === 'KeyH') action = 'openHistory';
+        else if (ev.code === 'KeyJ') action = 'openDownloads';
         else if (ev.code === 'ArrowLeft') action = 'back';
         else if (ev.code === 'ArrowRight') action = 'forward';
         else if (ev.code === 'Home') action = 'home';

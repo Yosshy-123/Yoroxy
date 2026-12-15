@@ -45,6 +45,7 @@ html[data-tab-layout="vertical"] #app {
 
 .tabbar {
   grid-area: tabs;
+  position: relative;
   display: flex;
   min-width: 0;
   min-height: 0;
@@ -57,6 +58,10 @@ html[data-tab-layout="vertical"] #app {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  /* The toolbar folds by the width it actually has, which in the
+   * vertical layout is the window minus the tab column. */
+  container-type: inline-size;
+  container-name: main;
   /* no background here: the toolbar, load bar and toast bar have their own,
      and the slot for the tab pages must stay transparent */
 }
@@ -70,6 +75,7 @@ html[data-tab-layout="vertical"] #app {
 
 .icon svg,
 .tab-favicon svg,
+.tab-audio svg,
 .tab-close svg {
   display: block;
   fill: none;
@@ -253,10 +259,10 @@ html[data-tab-layout="vertical"] .tab.is-active::before {
   opacity: 0.45;
 }
 
-html[data-tab-layout="horizontal"] .tab.drop-before { box-shadow: inset 2px 0 0 var(--color-accent-strong); }
-html[data-tab-layout="horizontal"] .tab.drop-after { box-shadow: inset -2px 0 0 var(--color-accent-strong); }
-html[data-tab-layout="vertical"] .tab.drop-before { box-shadow: inset 0 2px 0 var(--color-accent-strong); }
-html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 var(--color-accent-strong); }
+html[data-tab-layout="horizontal"] .tab.drop-before { box-shadow: inset 3px 0 0 var(--color-accent-strong); background: var(--color-selected); }
+html[data-tab-layout="horizontal"] .tab.drop-after { box-shadow: inset -3px 0 0 var(--color-accent-strong); background: var(--color-selected); }
+html[data-tab-layout="vertical"] .tab.drop-before { box-shadow: inset 0 3px 0 var(--color-accent-strong); background: var(--color-selected); }
+html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -3px 0 var(--color-accent-strong); background: var(--color-selected); }
 
 .tab-favicon {
   flex: 0 0 16px;
@@ -342,6 +348,66 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   .tab-close { opacity: 1; pointer-events: auto; }
 }
 
+/* The speaker button: present only while the tab is audible or
+ * muted, always visible then (it is the mute toggle). */
+.tab-audio {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tab-audio[hidden] {
+  display: none;
+}
+
+.tab-audio svg {
+  width: 15px;
+  height: 15px;
+}
+
+.tab-audio:hover {
+  background: var(--color-pressed);
+}
+
+/* Pinned tabs: icon only, no title and no close button. In the
+ * horizontal strip they take a fixed narrow width; in the vertical
+ * strip the icon centres in the row. While a pinned tab is audible
+ * or muted the speaker takes the icon's place, so the width never
+ * changes with the sound state. */
+.tab.is-pinned .tab-title,
+.tab.is-pinned .tab-close {
+  display: none;
+}
+
+html[data-tab-layout="horizontal"] .tab.is-pinned {
+  width: 40px;
+  min-width: 40px;
+  padding: 0 4px;
+  justify-content: center;
+}
+
+html[data-tab-layout="vertical"] .tab.is-pinned {
+  justify-content: center;
+  padding: 0 6px;
+}
+
+.tab.is-pinned .tab-hit {
+  flex: 0 0 auto;
+  justify-content: center;
+}
+
+.tab.is-pinned.has-audio .tab-favicon {
+  display: none;
+}
+
 /* very narrow tabs: favicon only, close button only on the active one */
 @container (max-width: 92px) {
   .tab-title { display: none; }
@@ -408,7 +474,8 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   background: var(--color-pressed);
 }
 
-.tool-btn:disabled {
+.tool-btn:disabled,
+.tool-btn.is-disabled {
   opacity: 0.35;
   cursor: default;
 }
@@ -420,7 +487,7 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 }
 
 #bookmark-btn.is-bookmarked {
-  color: var(--color-accent);
+  color: var(--color-accent-strong);
 }
 
 #bookmark-btn.is-bookmarked svg {
@@ -446,10 +513,15 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   flex: 1;
   min-width: 0;
   margin: 0 6px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  position: relative;
 }
 
 .address {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   height: 34px;
   padding: 0 16px;
   border: 1px solid var(--color-border);
@@ -528,6 +600,119 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 }
 
 /* =========================
+   Find bar
+   A bar in the layout at the top right, under the toolbar, like
+   the toasts: it takes room from the page slot instead of
+   covering the page, so the page stays reachable while it is
+   open. The box inside it is the browser-shaped part.
+========================= */
+
+.find-bar {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 8px;
+  background: var(--color-bg-elevated);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.find-bar[hidden] {
+  display: none;
+}
+
+.find-box {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 2px 4px 2px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-bg-subtle);
+  box-shadow: var(--shadow-soft);
+}
+
+.find-box:focus-within {
+  border-color: var(--color-accent);
+  background: var(--color-bg-elevated);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 25%, transparent);
+}
+
+.find-input {
+  flex: 0 1 220px;
+  min-width: 0;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  /* 16px keeps touch browsers from zooming the page on focus. */
+  font-size: 16px;
+  outline: none;
+}
+
+.find-input::placeholder {
+  color: var(--color-text-secondary);
+  opacity: 1;
+}
+
+/* No matches: the query and the count take the danger colour,
+   as a browser marks a search that found nothing. */
+.find-input.is-none {
+  color: var(--color-danger);
+}
+
+.find-count {
+  flex: 0 0 auto;
+  min-width: 44px;
+  padding: 0 4px;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.find-count.is-none {
+  color: var(--color-danger);
+}
+
+.find-btn {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.find-btn:hover:not(:disabled) {
+  background: var(--color-hover);
+  color: var(--color-text-primary);
+}
+
+.find-btn:active:not(:disabled) {
+  background: var(--color-pressed);
+}
+
+.find-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.find-btn:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* =========================
    Content slot
    The tab pages are not in this document (they live in the container,
    container.css). This empty element only reserves the space they occupy;
@@ -602,7 +787,9 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 .toasts {
   /* A bar between the toolbar and the page area: it takes room from the pages
      instead of covering them, and is not there when there is no toast. */
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-height: 35dvh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   background: var(--color-bg-elevated);
@@ -730,6 +917,37 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   background: var(--color-border);
 }
 
+/* The menu's Zoom row: label, current percent, minus / plus. */
+.ctx-zoom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(420px, calc(100vw - 20px));
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
+.ctx-zoom-percent {
+  flex: 0 0 auto;
+  min-width: 44px;
+  text-align: right;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ctxmenu .ctx-zoom-btn {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--color-border);
+  border-radius: 50%;
+  font-size: 16px;
+  line-height: 1;
+}
+
 .ctxmenu button:hover:not(:disabled) {
   background: var(--color-hover);
 }
@@ -810,7 +1028,7 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   }
 
   .permission-actions {
-    flex-direction: column-reverse;
+    flex-direction: column;
     align-items: stretch;
   }
 
@@ -1031,7 +1249,9 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 }
 
 .site-panel {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-height: 45dvh;
+  overflow-y: auto;
   padding: 10px 16px;
   background: var(--color-bg-elevated);
   border-bottom: 1px solid var(--color-border);
@@ -1080,7 +1300,9 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 }
 
 .suggestions {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-height: 45dvh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   background: var(--color-bg-elevated);
@@ -1093,7 +1315,7 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
 
 .suggestion {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
   padding: 8px 16px;
   border: 0;
@@ -1111,19 +1333,25 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -2px 0 va
   background: var(--color-hover);
 }
 
+.suggestion-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .suggestion-title {
-  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .suggestion-url {
-  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--color-text-secondary);
+  font-size: 12px;
 }
 
 .suggestion-source {
@@ -1159,4 +1387,510 @@ html[data-tab-layout="vertical"] .permission-backdrop {
   gap: 6px;
   font-size: 0.875rem;
   cursor: pointer;
+}
+
+/* =========================
+   Toolbar folding by main width, warnings, draft state
+========================= */
+
+@container main (max-width: 760px) {
+  #settings-btn { display: none; }
+}
+
+@container main (max-width: 620px) {
+  #home-btn { display: none; }
+}
+
+@container main (max-width: 520px) {
+  #bookmark-btn { display: none; }
+}
+
+@container main (max-width: 440px) {
+  .tool-btn { width: 32px; }
+  .address { padding: 0 10px; }
+}
+
+.site-warning,
+.address-error {
+  flex: 0 1 auto;
+  max-height: 25dvh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 6px 16px;
+  background: var(--color-bg-elevated);
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-danger);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.site-warning[hidden],
+.address-error[hidden] {
+  display: none;
+}
+
+.address-draft {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid var(--color-warning);
+  border-radius: 999px;
+  color: var(--color-warning);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.address-draft[hidden] {
+  display: none;
+}
+
+.address-clear {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.address-clear:hover {
+  background: var(--color-hover);
+  color: var(--color-text-primary);
+}
+
+.address-clear[hidden] {
+  display: none;
+}
+
+.address-clear .icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* The zoom button in the address bar, shown off 100% only. */
+.zoom-btn {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.zoom-btn:hover {
+  background: var(--color-hover);
+  color: var(--color-text-primary);
+}
+
+.zoom-btn[hidden] {
+  display: none;
+}
+
+.zoom-btn .icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Tab strip overflow fades (tab-bar.js toggles the classes). */
+html[data-tab-layout="horizontal"] .tabbar.has-overflow-before::before,
+html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 28px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+html[data-tab-layout="horizontal"] .tabbar.has-overflow-before::before {
+  left: 0;
+  background: linear-gradient(to right, var(--color-bg-subtle), transparent);
+}
+
+html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
+  right: 0;
+  background: linear-gradient(to left, var(--color-bg-subtle), transparent);
+}
+
+/* Boot spinner: shown at once, hidden by the interface bundle. */
+.boot-spinner {
+  position: fixed;
+  left: 16px;
+  bottom: 16px;
+  z-index: 89;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  box-shadow: var(--shadow-pop);
+  font-size: 13px;
+}
+
+.boot-spinner[hidden] {
+  display: none;
+}
+
+.boot-spinner-ring {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--color-border);
+  border-top-color: var(--color-accent-strong);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+/* Toast kinds */
+.toast {
+  border-left: 4px solid var(--color-accent-strong);
+}
+
+.toast-success { border-left-color: var(--color-accent-strong); }
+.toast-warning { border-left-color: var(--color-warning); }
+.toast-error { border-left-color: var(--color-danger); }
+
+.toast-kind {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.toast-warning .toast-kind { color: var(--color-warning); }
+.toast-error .toast-kind { color: var(--color-danger); }
+.toast-success .toast-kind { color: var(--color-accent-strong); }
+
+.toast-kind-icon {
+  display: inline-grid;
+  place-items: center;
+}
+
+.toast-kind-icon svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Context menu detail lines and icons */
+.ctx-icon {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--color-text-secondary);
+}
+
+.ctx-icon svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ctx-icon img {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+  border-radius: 3px;
+}
+
+.ctx-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ctx-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-secondary);
+  font-size: 11.5px;
+}
+
+.suggestion-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.suggestion-source-icon {
+  display: inline-grid;
+  place-items: center;
+}
+
+.suggestion-source-icon svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Site panel header */
+.site-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.site-panel-title {
+  font-weight: 700;
+}
+
+.site-panel-close {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.site-panel-close:hover {
+  background: var(--color-hover);
+  color: var(--color-text-primary);
+}
+
+.site-panel-close svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+/* Permission prompt consequences, guard and queue notes */
+.permission-consequences {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.permission-guard,
+.permission-queue {
+  margin: 10px 0 0;
+  color: var(--color-warning);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.permission-queue {
+  color: var(--color-text-secondary);
+  font-weight: 600;
+}
+
+.permission-guard[hidden],
+.permission-queue[hidden] {
+  display: none;
+}
+
+/* The prompt covers the main area only in the vertical layout, but
+ * on a narrow screen the tab bar is a drawer: the prompt takes the
+ * whole width instead of being squeezed against the right edge. */
+@media (max-width: 639px) {
+  html[data-tab-layout="vertical"] .permission-backdrop {
+    left: 0;
+  }
+
+  html[data-tab-layout="horizontal"] .permission-backdrop {
+    top: var(--toolbar-h);
+  }
+}
+
+/* Touch targets */
+@media (pointer: coarse) {
+  :root {
+    --toolbar-h: 54px;
+  }
+
+  .tool-btn {
+    width: 42px;
+    height: 44px;
+  }
+
+  .address {
+    height: 44px;
+  }
+
+  .address-clear {
+    width: 40px;
+    height: 44px;
+  }
+
+  html[data-tab-layout="horizontal"] .tab {
+    height: 42px;
+  }
+
+  html[data-tab-layout="vertical"] .tab {
+    height: 44px;
+  }
+
+  .tab-close,
+  .tab-audio {
+    width: 34px;
+    height: 34px;
+  }
+
+  html[data-tab-layout="horizontal"] .tab.is-pinned {
+    width: 48px;
+    min-width: 48px;
+  }
+
+  html[data-tab-layout="horizontal"] .new-tab-btn {
+    width: 44px;
+    height: 42px;
+  }
+
+  html[data-tab-layout="vertical"] .new-tab-btn {
+    height: 44px;
+  }
+
+  .ctxmenu button {
+    min-height: 44px;
+  }
+
+  .suggestion {
+    min-height: 48px;
+  }
+
+  .site-panel-btn,
+  .site-panel-close,
+  .toast-action,
+  .toast-close,
+  .permission-btn {
+    min-height: 44px;
+  }
+
+  .site-panel-close,
+  .toast-close {
+    min-width: 44px;
+  }
+
+  .permission-feature-choice {
+    min-height: 40px;
+  }
+
+  .permission-feature-choice input {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+/* Low screens: the stacked bars scroll instead of overflowing. */
+@media (max-height: 480px) {
+  .suggestions { max-height: 38dvh; }
+  .site-panel { max-height: 38dvh; }
+  .toasts { max-height: 30dvh; }
+  .site-warning,
+  .address-error { max-height: 18dvh; }
+}
+
+@media (forced-colors: active) {
+  .toast,
+  .toast-kind,
+  .site-panel,
+  .suggestions,
+  .site-warning,
+  .address-error,
+  .address-draft,
+  .permission-consequences,
+  .boot-spinner {
+    border: 1px solid CanvasText;
+  }
+
+  .toast-error { border-left: 4px solid Highlight; }
+  .toast-warning { border-left: 4px solid CanvasText; }
+
+  .suggestion.is-active,
+  .ctxmenu button[aria-checked="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  #bookmark-btn.is-bookmarked,
+  .site-btn.is-http,
+  .site-btn.has-fragment {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .tab.drop-before,
+  .tab.drop-after {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .loadbar::after {
+    background: Highlight;
+  }
+
+  .address[aria-invalid="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  .tool-btn.is-disabled {
+    color: GrayText;
+  }
+}
+
+/* Permission requests waiting for a background tab. */
+.tab-permission-badge {
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--color-warning);
+  color: #1a1200;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+.tab-permission-badge[hidden] {
+  display: none;
 }

@@ -22,6 +22,8 @@
  *          vendor/scramjet/UPSTREAM.md state (tabs, engines, bridge
  *          functions, connection / stream / DNS / byte budgets, rate
  *          limits) match the constants in the code.
+ * CONS-T7  The app version and Discord invite stated in more than
+ *          one place agree.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -442,4 +444,23 @@ describe('consistency', () => {
       assert.ok(doc.includes(`${grouped(streamsGlobal)} upstream streams`), `${name} upstream streams in the sizing`);
     }
   });
+  it('CONS-T7: the app version and Discord invite agree wherever stated', () => {
+    covers('CONS-T7', ['DOC-REFERENCES']);
+    const pkg = JSON.parse(read('package.json'));
+    const config = read('public/assets/js/common/config.js');
+    assert.equal(
+      matchOne(config, /APP_VERSION: '([^']+)'/, 'APP_VERSION')[1],
+      pkg.version,
+      'config APP_VERSION matches package.json',
+    );
+    const invite = matchOne(
+      config, /DISCORD_INVITE_URL: '([^']+)'/, 'DISCORD_INVITE_URL')[1];
+    for (const page of ['public/internal/newtab.html', 'public/internal/version.html']) {
+      assert.ok(
+        read(page).includes(`href="${invite}"`),
+        `${page} links the Discord invite in its markup`,
+      );
+    }
+  });
+
 });

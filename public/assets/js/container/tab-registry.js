@@ -13,6 +13,12 @@
  *   registry.insert(tab, opts)    at opts.index, after the opener's tabs, or last
  *   registry.remove(id)           -> the index it had, or -1
  *   registry.move(id, toIndex)    -> true when the tab exists
+ *   registry.setPinned(id, pinned) -> true when the state changed
+ *   registry.pinnedCount()        how many pinned tabs lead the list
+ *
+ * Pinned tabs always lead the list: insert and move clamp their
+ * position to the pinned region for a pinned tab and to the rest
+ * for an unpinned one, so no caller can interleave the two.
  *   Y.tabRegistry.frameWindow(tab) the tab's window, or null when it is gone
  */
 (function (global) {
@@ -79,18 +85,33 @@
       return null;
     }
 
-    function insertIndex(o) {
-      if (typeof o.index === 'number') return Math.max(0, Math.min(o.index, tabs.length));
-      if (o.openerId) {
-        var oi = indexOf(o.openerId);
-        if (oi !== -1) {
-          /* right after the opener and after the tabs it already spawned */
-          var i = oi + 1;
-          while (i < tabs.length && tabs[i].openerId === o.openerId) i++;
-          return i;
-        }
-      }
-      return tabs.length;
+    function pinnedCount() {
+      var n = 0;
+      while (n < tabs.length && tabs[n].pinned) n++;
+      return n;
+    }
+
+    /* The position a tab may take, clamped to its region: pinned
+     * tabs stay within [0, pinnedCount], unpinned tabs within
+     * [pinnedCount, length]. `excludeId` is the tab being moved,
+     * already out of the list when this runs for it. */
+    function clampIndex(tab, index) {
+      var pins = pinnedCount();
+      var lo = tab.pinned ? 0 : pins;
+      var hi = tab.pinned ? pins : tabs.length;
+      return Math.max(lo, Math.min(index, hi));
+    }
+
+    function insertIndex(tab, o) {
+      var index;
+      if (typeof o.index === 'number') index = o.index;
+      else if (o.openerId && indexOf(o.openerId) !== -1) {
+        /* right after the opener and after the tabs it already spawned */
+        var i = indexOf(o.openerId) + 1;
+        while (i < tabs.length && tabs[i].openerId === o.openerId) i++;
+        index = i;
+      } else index = tabs.length;
+      return clampIndex(tab, Math.max(0, Math.min(index, tabs.length)));
     }
 
     /* Claims the scoped name mapping for a live tab in the registry
@@ -111,7 +132,7 @@
     function insert(tab, o) {
       o = o || {};
       if (o.groupId) tab.groupId = o.groupId;
-      tabs.splice(insertIndex(o), 0, tab);
+      tabs.splice(insertIndex(tab, o), 0, tab);
       claimName(tab);
     }
 
@@ -163,7 +184,19 @@
       var from = indexOf(id);
       if (from === -1) return false;
       var tab = tabs.splice(from, 1)[0];
-      tabs.splice(Math.max(0, Math.min(toIndex, tabs.length)), 0, tab);
+      tabs.splice(clampIndex(tab, toIndex), 0, tab);
+      return true;
+    }
+
+    /* Pinning puts the tab at the end of the pinned region;
+     * unpinning puts it at the start of the unpinned region, so it
+     * stays as close to where it was as the region rule allows. */
+    function setPinned(id, pinned) {
+      var from = indexOf(id);
+      if (from === -1 || !!tabs[from].pinned === !!pinned) return false;
+      var tab = tabs.splice(from, 1)[0];
+      tab.pinned = !!pinned;
+      tabs.splice(pinnedCount(), 0, tab);
       return true;
     }
 
@@ -177,7 +210,9 @@
       insert: insert,
       rename: rename,
       remove: remove,
-      move: move
+      move: move,
+      setPinned: setPinned,
+      pinnedCount: pinnedCount
     };
   }
 

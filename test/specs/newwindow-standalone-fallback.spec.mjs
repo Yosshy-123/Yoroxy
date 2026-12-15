@@ -156,7 +156,7 @@ describe('new-window: standalone fallback and internal races', () => {
         assert.equal(
           await frame.textContent('#detail'),
           'Something Yoroxy needs in order to open pages failed to start. ' +
-            'Reload the page and try again.'
+            'Reload to try the same address again.'
         );
         assert.equal(await frame.locator('#reload').isVisible(), true, 'Reload must be offered');
       });

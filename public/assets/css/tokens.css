@@ -67,8 +67,12 @@
    Dark Theme
 ========================= */
 
+/* The theme choice is carried by html[data-theme]: "system" (the
+   default, and what a page without the attribute gets) follows the
+   operating system, "light" and "dark" pin the palette. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
     /* background */
     --color-bg-base: #071026;
     --color-bg-subtle: #07152a;
@@ -99,6 +103,43 @@
     --shadow-strong: 0 30px 80px rgba(0, 0, 0, 0.7);
     --shadow-pop: 0 14px 40px rgba(0, 0, 0, 0.65);
   }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  /* background */
+  --color-bg-base: #071026;
+  --color-bg-subtle: #07152a;
+  --color-bg-elevated: #0b162f;
+
+  /* text */
+  --color-text-primary: #e6eef8;
+  --color-text-secondary: #9aa3b2;
+  --color-text-tertiary-on-subtle: #9aa3b2;
+
+  /* brand */
+  --color-accent: #6aa8ff;
+  --color-accent-strong: #3f8cff;
+  --color-accent-solid: #1f68d6;
+  --color-accent-text-on-tint: #7ab3ff;
+
+  /* status */
+  --color-danger: #f97066;
+  --color-danger-solid: #c81e1e;
+  --color-warning: #f0b429;
+
+  /* glass */
+  --color-glass-bg: rgba(12, 16, 24, 0.6);
+  --color-glass-border: rgba(255, 255, 255, 0.06);
+
+  /* effects */
+  --shadow-soft: 0 10px 40px rgba(0, 0, 0, 0.6);
+  --shadow-strong: 0 30px 80px rgba(0, 0, 0, 0.7);
+  --shadow-pop: 0 14px 40px rgba(0, 0, 0, 0.65);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
 }
 
 /* =========================

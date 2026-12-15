@@ -8,6 +8,16 @@
  * - Navigations are described by descriptors from Yoroxy.url.resolve()
  *   (or a plain real URL string, or 'about:blank').
  *
+ * Pinned tabs lead the list (tab-registry.js). Muting is by site:
+ * the muted origins are held here for the life of the shell, a
+ * tab's `muted` follows its current page's origin, and
+ * tab-audio.js holds the tab's media elements muted and reports
+ * whether it is audible. Zoom is by site too: the level for each
+ * origin (and each internal page) is held here for the life of
+ * the shell, a tab's `zoom` follows its current page, and the
+ * level is applied to the tab's iframe alone, never to the
+ * interface.
+ *
  * Events: 'tabs' (list changed), 'active' (active tab changed),
  *         'update' (tab fields changed), 'limit' (the tab limit was
  *         reached), 'notice' (a page event the shell announces:
@@ -39,6 +49,164 @@
     var navSeq = 0;
     var handlers = {};
     var traversal = null; // created below, once its dependencies exist
+
+    /* ----------------------------------------------------- pin / mute */
+    var mutedOrigins = Object.create(null); // origin -> true, for this shell only
+    var audio = Y.tabAudio.create({
+      onChange: function (tab) { emit('update', tab); }
+    });
+
+    /* The origin a tab's displayed page belongs to, or null for an
+     * internal or blank page. The displayed URL may be capped, but
+     * the scheme and host sit at its start, so the origin parses. */
+    function originOf(tab) {
+      if (!tab || tab.kind !== 'web' || !tab.url) return null;
+      try {
+        var u = new URL(tab.url);
+        return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
+      } catch (err) {
+        return null;
+      }
+    }
+
+    /* Brings tab.muted in line with its site. Muting applies at
+     * once, including to a page still loading; unmuting waits
+     * until no load is in flight, so the page being left cannot
+     * sound again while it is still showing. Returns whether the
+     * state changed. */
+    function syncMuted(tab) {
+      var origin = originOf(tab);
+      var want = !!(origin && mutedOrigins[origin]);
+      if (want === tab.muted) return false;
+      if (!want && (tab.pending || tab.loading)) return false;
+      tab.muted = want;
+      return true;
+    }
+
+    function setPinned(id, pinned) {
+      if (registry.setPinned(id, pinned)) emit('tabs');
+    }
+
+    /* Mutes or unmutes the tab's site: every tab showing that
+     * origin follows, and a tab that later opens it starts muted.
+     * A tab with no site (internal, blank) cannot be muted. */
+    function setMuted(tab, muted) {
+      var origin = originOf(tab);
+      if (!origin) return false;
+      if (muted) mutedOrigins[origin] = true;
+      else delete mutedOrigins[origin];
+      tabs.forEach(function (t) {
+        var changed = syncMuted(t);
+        audio.scan(t);
+        if (changed) emit('update', t);
+      });
+      return true;
+    }
+
+    /* ---------------------------------------------------------- zoom */
+    /*
+     * The zoom level per site, in percent, for this shell only:
+     * keyed by the page's origin, and by internal page
+     * ('yoroxy://settings' and its kin, one level per page, the
+     * Settings sections sharing theirs). Nothing is written to
+     * storage: a list of zoomed origins would name sites the user
+     * visited, and saved pages are opt-in (Settings), so zoom
+     * follows the site mute and lives in memory, gone when the
+     * shell closes. The map is bounded, oldest first out, so a
+     * long session cannot grow it without limit; a level of 100%
+     * is the default and is not kept at all.
+     */
+    var MAX_ZOOM_SITES = 200;
+    var zoomLevels = new Map(); // origin or yoroxy://page -> percent
+
+    /* The zoom key of the page a tab shows (or is heading to: the
+     * displayed fields name the destination while it loads, so the
+     * page arrives at its level instead of reflowing after it
+     * lands), or null for a blank page, which zooms at 100%. */
+    function zoomKeyOf(tab) {
+      if (!tab) return null;
+      if (tab.kind === 'internal' && tab.internalName) {
+        return 'yoroxy://' + tab.internalName;
+      }
+      return originOf(tab);
+    }
+
+    /* Applies the tab's level to its frame. The CSS zoom of the
+     * iframe element is the browser's own page zoom for the
+     * document inside it: its viewport shrinks or grows in CSS
+     * pixels and media queries follow (devicePixelRatio follows
+     * in Chromium; in Firefox it depends on the version), and
+     * the frame's box in the shell does not move, so the
+     * interface around it is not zoomed. */
+    function applyZoom(tab) {
+      var value = tab.zoom === 100 ? '' : String(tab.zoom / 100);
+      if (tab.iframe.style.zoom !== value) tab.iframe.style.zoom = value;
+    }
+
+    /* Brings tab.zoom in line with its site. Returns whether the
+     * level changed. */
+    function syncZoom(tab) {
+      var key = zoomKeyOf(tab);
+      var want = (key && zoomLevels.get(key)) || 100;
+      var changed = want !== tab.zoom;
+      tab.zoom = want;
+      applyZoom(tab);
+      return changed;
+    }
+
+    /* A refresh can move a tab to another site (a load landing, a
+     * page-started navigation, a traversal): the zoom follows in
+     * the same step, so no update ever carries the old site's
+     * level for the new page. Returns whether anything changed. */
+    function refreshTab(tab) {
+      var changed = Poller.refresh(tab, registry.rename);
+      if (syncZoom(tab)) changed = true;
+      return changed;
+    }
+
+    /* Zooms the tab's site one level in or out, or back to 100%
+     * ('in' / 'out' / 'reset'): every tab showing that site
+     * follows, and a tab that later opens it starts at the level.
+     * A tab with no site and no internal page (blank) has nothing
+     * to remember a level for and does not zoom. */
+    function setZoom(tab, action) {
+      var key = zoomKeyOf(tab);
+      if (!key || !tab || tab.closed) return false;
+      var current = zoomLevels.get(key) || 100;
+      var next = action === 'reset' ? 100
+        : Y.zoom.step(current, action === 'in' ? 1 : -1);
+      if (next === 100) zoomLevels.delete(key);
+      else {
+        /* Re-inserted, so the bound evicts the site zoomed
+         * longest ago, not the one just used. */
+        zoomLevels.delete(key);
+        zoomLevels.set(key, next);
+        while (zoomLevels.size > MAX_ZOOM_SITES) {
+          zoomLevels.delete(zoomLevels.keys().next().value);
+        }
+      }
+      tabs.forEach(function (t) {
+        if (syncZoom(t)) emit('update', t);
+      });
+      return true;
+    }
+
+    /* New media and page-started navigations fire no shell event:
+     * re-read every tab's sound on the active-tab poll cadence.
+     * The capture listeners tab-audio.js installs cover the gaps
+     * for documents already seen. The zoom sync rides along as a
+     * backstop: a page-started navigation to another site is
+     * picked up by the poller, and this keeps the level right
+     * even if that report is missed. */
+    var audioTimer = setInterval(function () {
+      if (document.hidden) return;
+      tabs.forEach(function (tab) {
+        var changed = syncMuted(tab);
+        if (syncZoom(tab)) changed = true;
+        audio.scan(tab);
+        if (changed) emit('update', tab);
+      });
+    }, C.SYNC_ACTIVE_MS);
 
     /* ---------------------------------------------------------- events */
     function on(type, fn) {
@@ -169,6 +337,7 @@
         iframeElements++;
       }
       iframe.__yoroxyReleased = false;
+      iframe.style.zoom = '';
       iframe.className = 'tab-frame';
       iframe.name = frameName(id);
       /* Named after the page once it is known (tab-sync-poller.js). */
@@ -192,6 +361,7 @@
       if (iframe.__yoroxyReleased) return; // one release per use of the element
       iframe.__yoroxyReleased = true;
       iframe.__yoroxyTab = null;
+      iframe.style.zoom = '';
       iframe.classList.remove('is-active');
       iframe.removeAttribute('name');
       iframe.removeAttribute('data-tab-id');
@@ -264,6 +434,12 @@
           return validateError({ type: 'not-found', name: String(target.name || '') });
         }
         var desc = { kind: 'internal', name: target.name };
+        if (target.name === 'settings' && typeof target.path === 'string' &&
+            Y.url.SETTINGS_SECTIONS &&
+            Object.prototype.hasOwnProperty.call(
+              Y.url.SETTINGS_SECTIONS, target.path)) {
+          desc.path = target.path;
+        }
         var search = internalSuffix(target.search, '?');
         var hash = internalSuffix(target.hash, '#');
         if (search) desc.search = search;
@@ -291,7 +467,7 @@
     }
     /*
      * o: { target, active = true, openerId, origin = 'user', name, index,
-     *      history, favicon, faviconSource, title }
+     *      history, favicon, faviconSource, title, pinned }
      *   history: a tab history snapshot to start from (duplicate); favicon
      *   and title are what the duplicate shows until its page loads
      * Returns the tab, or null when the tab limit is reached.
@@ -326,7 +502,7 @@
         return null;
       }
 
-      var tab = Model.createTabRecord({ id: id, iframe: iframe, openerId: o.openerId, origin: o.origin, name: o.name });
+      var tab = Model.createTabRecord({ id: id, iframe: iframe, openerId: o.openerId, origin: o.origin, name: o.name, pinned: o.pinned });
       if (o.history) tab.history = Y.tabHistory.create(o.history); // a duplicate starts with its source's entries
       iframe.__yoroxyTab = tab;
 
@@ -335,6 +511,7 @@
 
       emit('tabs');
       navigate(tab, validateTarget(o.target || { kind: 'internal', name: 'newtab' }));
+      if (syncMuted(tab) || syncZoom(tab)) emit('update', tab);
       if (tab.pendingKind === 'web') {
         if (typeof o.favicon === 'string' && /^data:image\//i.test(o.favicon) &&
             o.favicon.length <= C.MAX_FAVICON_DATA_URL) {
@@ -405,7 +582,7 @@
         tab.webNavChain = chain.then(function () {}, function () {});
         return chain;
       },
-      refresh: function (tab) { return Poller.refresh(tab, registry.rename); },
+      refresh: function (tab) { return refreshTab(tab); },
       /* A fragment step fires no load event, so it is recorded here. An
        * unchanged fragment records nothing unless a traversal is waiting to
        * settle on it. The step is remembered briefly so the navigation
@@ -431,7 +608,18 @@
       if (!target || target.kind === 'none') return;
       tab.replaceNext = false;
       if (traversal) traversal.cancel(tab);
-      Nav.navigate(tab, validateTarget(target), navCtx);
+      var desc = validateTarget(target);
+      /* Heading to a muted site mutes the tab before the page
+       * loads, so its media cannot sound on the way in; leaving a
+       * muted site unmutes only once the load lands (syncMuted). */
+      if (desc.kind === 'web') {
+        try {
+          if (mutedOrigins[new URL(desc.url).origin]) tab.muted = true;
+        } catch (err) { /* validateTarget already parsed it */ }
+      }
+      Nav.navigate(tab, desc, navCtx);
+      if (syncZoom(tab)) emit('update', tab);
+      audio.scan(tab);
     }
 
     function onFaviconChange(tab) {
@@ -480,6 +668,7 @@
       tab.awaiting = false;
       tab.wantBlank = false;
       tab.loading = false;
+      tab.loadState = tab.pendingInternal === 'error' ? 'failed' : 'loaded';
       tab.pending = null;
       tab.pendingKind = null;
       tab.pendingTitle = null;
@@ -495,6 +684,7 @@
           win.addEventListener('pagehide', function () {
             if (tab.closed || tab.iframe.__yoroxyTab !== tab) return;
             tab.loading = true;
+            tab.loadState = 'loading';
             tab.loadStarted = performance.now();
             emit('update', tab);
           });
@@ -537,7 +727,9 @@
       }
       Poller.recordNavigation(tab, recordType, 'load');
       if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
-      Poller.refresh(tab, registry.rename);
+      refreshTab(tab);
+      syncMuted(tab);
+      audio.scan(tab);
       Favicon.updateFaviconWithRetry(tab, onFaviconChange);
       emit('update', tab);
     }
@@ -560,14 +752,14 @@
          * recordNavigation clears the pending state and records the step. */
         Poller.recordNavigation(tab, event.navigationType, 'event');
         if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
-        if (Poller.refresh(tab, registry.rename)) emit('update', tab);
+        if (refreshTab(tab)) emit('update', tab);
       });
     }
 
     var pollerTimer = Poller.startSyncPoller(
       function () { return tabs; },
       function () { return activeId; },
-      function (tab) { emit('update', tab); },
+      function (tab) { syncZoom(tab); emit('update', tab); },
       registry.rename
     );
 
@@ -579,7 +771,7 @@
       activeId = id;
       if (previous && previous !== tab) previous.iframe.classList.remove('is-active');
       tab.iframe.classList.add('is-active');
-      Poller.refresh(tab, registry.rename);
+      refreshTab(tab);
       emit('active', tab);
     }
 
@@ -651,7 +843,10 @@
       if (desc.kind === 'none') desc = { kind: 'internal', name: 'newtab' };
       /* The copy starts from the source's history (at its effective
        * position, document groupings intact) and shows its title and icon
-       * until the page loads. */
+       * until the page loads. It is not pinned, even when the source
+       * is: the copy lands after the pinned tabs. A muted site's
+       * copy is muted and a zoomed site's copy is zoomed, because
+       * both belong to the site. */
       return createTab({
         target: desc,
         active: true,
@@ -675,6 +870,7 @@
       tab.lateLoad = null;
       tab.fragmentRecorded = null;
       tab.loading = true;
+      tab.loadState = 'loading';
       tab.loadStarted = performance.now();
       try {
         win.location.reload();
@@ -691,6 +887,7 @@
        * its completion stale. */
       tab.navToken = ++navSeq;
       tab.loading = false;
+      tab.loadState = 'stopped';
       tab.pending = null;
       tab.pendingKind = null;
       tab.pendingTitle = null;
@@ -701,7 +898,9 @@
       tab.lateLoad = null;
       tab.fragmentRecorded = null;
       if (traversal) traversal.cancel(tab);
-      Poller.refresh(tab, registry.rename);
+      refreshTab(tab);
+      syncMuted(tab);
+      audio.scan(tab);
       emit('update', tab);
     }
 
@@ -736,7 +935,7 @@
 
     traversal = Y.tabTraversal.create({
       navigate: function (tab, desc) { Nav.navigate(tab, desc, navCtx); },
-      refresh: function (tab) { return Poller.refresh(tab, registry.rename); },
+      refresh: function (tab) { return refreshTab(tab); },
       emitUpdate: function (tab) { emit('update', tab); },
       markNativeTraverse: markNativeTraverse,
       clearNativeTraverse: clearNativeTraverse,
@@ -763,6 +962,9 @@
       activate: activate,
       close: close,
       move: move,
+      setPinned: setPinned,
+      setMuted: setMuted,
+      setZoom: setZoom,
       duplicate: duplicate,
       reload: reload,
       stop: stop,
@@ -785,12 +987,12 @@
         if (!tab || tab.closed) return;
         Poller.noteHistory(tab, type);
         if (tab.history.pendingIndex() === -1) clearNativeTraverse(tab);
-        if (Poller.refresh(tab, registry.rename)) emit('update', tab);
+        if (refreshTab(tab)) emit('update', tab);
       },
       /* Stops the background poller. The tabs themselves are left as they are
        * (close them first if they should go): for a manager that is discarded,
        * such as in a test, so its interval does not keep running. */
-      destroy: function () { clearInterval(pollerTimer); }
+      destroy: function () { clearInterval(pollerTimer); clearInterval(audioTimer); }
     };
   }
 
