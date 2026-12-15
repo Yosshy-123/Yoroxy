@@ -134,9 +134,10 @@
     /* Applies the tab's level to its frame. The CSS zoom of the
      * iframe element is the browser's own page zoom for the
      * document inside it: its viewport shrinks or grows in CSS
-     * pixels, media queries and devicePixelRatio follow, and the
-     * frame's box in the shell does not move, so the interface
-     * around it is not zoomed. */
+     * pixels and media queries follow (devicePixelRatio follows
+     * in Chromium; in Firefox it depends on the version), and
+     * the frame's box in the shell does not move, so the
+     * interface around it is not zoomed. */
     function applyZoom(tab) {
       var value = tab.zoom === 100 ? '' : String(tab.zoom / 100);
       if (tab.iframe.style.zoom !== value) tab.iframe.style.zoom = value;

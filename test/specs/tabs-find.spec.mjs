@@ -223,9 +223,13 @@ describe('find in page', () => {
         await waitCount(page, '1/1');
 
         // Back on the first tab its bar, query and place stand.
+        // Both tabs have the bar open, so visibility alone does
+        // not say the switch landed: wait for the query itself.
         await page.locator('.tab:nth-child(1)').click();
+        await page.ui.waitForFunction(
+          () => document.getElementById('find-input').value === 'needle',
+          null, { timeout: 15000, polling: 50 });
         await waitBar(page, true);
-        assert.equal(await page.locator('#find-input').inputValue(), 'needle');
         await waitCount(page, '2/6');
 
         // Navigating the tab re-searches the new page; going back

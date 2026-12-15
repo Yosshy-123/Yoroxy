@@ -7,6 +7,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { browserEngineName } from '../support/browser.mjs';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { covers } from '../support/traceability.mjs';
 import {
@@ -107,9 +108,11 @@ describe('page zoom', () => {
         assert.equal(await page.locator('#ctxmenu').isVisible(), false);
         assert.equal(await page.locator('#zoom-btn').isVisible(), false);
 
-        // At 200% the page's viewport halves in CSS pixels and
-        // its devicePixelRatio doubles, while the shell interface
-        // keeps its own size.
+        // At 200% the page's viewport halves in CSS pixels,
+        // while the shell interface keeps its own size. The
+        // devicePixelRatio doubles in Chromium; in Firefox it
+        // depends on the version (1 or 2), so only the viewport
+        // is the invariant there.
         await page.click('#address');
         for (let i = 0; i < 5; i++) await page.keyboard.press('Control+Equal');
         await waitZoom(page, 200);
@@ -119,7 +122,12 @@ describe('page zoom', () => {
         }));
         assert.ok(Math.abs(zoomed.width - pageWidth / 2) <= 1,
           `viewport ${zoomed.width} is half of ${pageWidth}`);
-        assert.equal(zoomed.dpr, 2);
+        if (browserEngineName() === 'firefox') {
+          assert.ok(zoomed.dpr === 1 || zoomed.dpr === 2,
+            `devicePixelRatio ${zoomed.dpr}`);
+        } else {
+          assert.equal(zoomed.dpr, 2);
+        }
         assert.equal(await page.ui.evaluate(() => window.innerWidth),
           shellWidth, 'the interface is not zoomed');
 
