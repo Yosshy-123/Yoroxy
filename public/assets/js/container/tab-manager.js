@@ -264,6 +264,12 @@
           return validateError({ type: 'not-found', name: String(target.name || '') });
         }
         var desc = { kind: 'internal', name: target.name };
+        if (target.name === 'settings' && typeof target.path === 'string' &&
+            Y.url.SETTINGS_SECTIONS &&
+            Object.prototype.hasOwnProperty.call(
+              Y.url.SETTINGS_SECTIONS, target.path)) {
+          desc.path = target.path;
+        }
         var search = internalSuffix(target.search, '?');
         var hash = internalSuffix(target.hash, '#');
         if (search) desc.search = search;

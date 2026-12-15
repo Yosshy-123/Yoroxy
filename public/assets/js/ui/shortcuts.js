@@ -11,7 +11,7 @@
  *   Alt+Left / Alt+Right             history back / forward
  *   Alt+R or F5   reload             Alt+Home  home page
  *   Alt+B         bookmarks          Alt+Shift+B  bookmark this page
- *   Alt+H         history
+ *   Alt+H         history            Alt+J   downloads
  *   Escape        close the tab drawer, else stop loading
  *   mouse back / forward buttons     history back / forward
  *
@@ -19,7 +19,7 @@
  *                        closeDrawer() -> boolean, stopLoading(),
  *                        activateAt(n), back(), forward(), reload(),
  *                        home(), bookmarkPage(), openHistory(),
- *                        openBookmarks(), reopenClosed(), nextTab(),
+ *                        openBookmarks(), openDownloads(), reopenClosed(), nextTab(),
  *                        prevTab() })
  *
  * activateAt(n): n is 1..8 for that position, 9 for the last tab. The
@@ -107,6 +107,7 @@
       else if (ev.code === 'KeyR') action = 'reload';
       else if (ev.code === 'KeyB') action = ev.shiftKey ? 'bookmarkPage' : 'openBookmarks';
       else if (ev.code === 'KeyH') action = 'openHistory';
+      else if (ev.code === 'KeyJ') action = 'openDownloads';
       else if (ev.code === 'ArrowLeft') action = 'back';
       else if (ev.code === 'ArrowRight') action = 'forward';
       else if (ev.code === 'Home') action = 'home';

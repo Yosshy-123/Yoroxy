@@ -515,11 +515,15 @@
     },
     {
       "id": "FR-SAVED-PAGES",
-      "description": "Opt-in bookmarks, closed tabs, and session restore store nothing while off; tab close offers Undo"
+      "description": "Opt-in bookmarks, closed tabs, session restore, and the download list store nothing while off; tab close offers Undo"
     },
     {
       "id": "FR-BROWSER-CHROME",
-      "description": "Browser chrome behaviour: main menu, tab list, strip gestures, dropped text, Back/Forward history list, reopen closed tab, bookmark star state, settings search, error-page Back"
+      "description": "Browser chrome behaviour: main menu, tab list, strip gestures, dropped text, Back/Forward history list, reopen closed tab, bookmark star state, settings search, error-page Back, internal-page navigation and shortcuts"
+    },
+    {
+      "id": "FR-INTERNAL-PAGES",
+      "description": "Internal pages history, bookmarks, downloads, settings sub-pages, and version open by address, menu, shortcut, and mutual navigation; unknown yoroxy:// paths error without searching"
     }
   ]
 }

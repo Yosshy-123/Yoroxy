@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Downloads</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/assets/dist/downloads.css?v=3be895b0871d" />
+</head>
+<body>
+  <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
+  <div class="page">
+    <header class="page-header">
+      <nav class="internal-nav" data-internal-nav aria-label="Yoroxy pages"></nav>
+      <h1>Downloads</h1>
+      <div class="settings-search">
+        <label class="visually-hidden" for="download-search">Search downloads</label>
+        <input id="download-search" type="search" placeholder="Search downloads"
+          autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <button type="button" id="download-search-clear" class="btn btn-small" hidden>Clear search</button>
+      </div>
+    </header>
+
+    <main class="sections">
+      <section id="downloads" class="section" tabindex="-1" aria-labelledby="downloads-title">
+        <h2 id="downloads-title">Downloads</h2>
+        <p id="download-count" class="row-desc" role="status"></p>
+        <p class="row-desc">Downloads you start in Yoroxy, newest first.
+          The list is kept only while the download list is on in
+          Settings. Yoroxy cannot see the browser's own download
+          progress, so an entry says when the download started, not
+          whether it finished. A download from a page-generated file
+          (blob: or data:) has no address to fetch again.</p>
+        <p id="downloads-status" class="notice" role="status" hidden></p>
+        <div id="download-list" class="saved-list"></div>
+        <div class="actions actions-end">
+          <button type="button" id="download-clear" class="btn btn-danger">Clear download list</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="undo-bar" class="undo-bar" role="status" hidden>
+    <span id="undo-text"></span>
+    <button type="button" id="undo-btn" class="btn btn-small">Undo</button>
+    <button type="button" id="undo-close" class="btn btn-small" aria-label="Dismiss undo">Dismiss</button>
+  </div>
+
+  <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-text">
+    <form method="dialog">
+      <h2 id="confirm-dialog-title" class="dialog-title">Are you sure?</h2>
+      <p id="confirm-text"></p>
+      <div class="actions actions-end">
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-danger-solid">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/assets/dist/downloads.js?v=64579cf47355"></script>
+</body>
+</html>

@@ -74,7 +74,7 @@ describe('browser chrome', () => {
         assert.match(menuText, /Reopen closed tab/);
         assert.match(menuText, /Keyboard shortcuts/);
         await page.getByRole('menuitem', { name: 'Keyboard shortcuts' }).click();
-        await waitForActiveTab(page, (t) => t.title === 'Settings' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Keyboard shortcuts - Settings' && !t.loading);
         const frame = await activeFrame(page);
         assert.ok(await frame.isVisible('#shortcuts'), 'the shortcuts section shows');
 

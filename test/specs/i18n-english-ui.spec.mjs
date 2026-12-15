@@ -77,7 +77,7 @@ describe('i18n: English-only UI', () => {
         assertNoJapanese(await frame.textContent('#add-name-error'), 'engine name validation error');
 
         await frame.click('#reset-btn');
-        assertNoJapanese(await frame.textContent('#reset-text'), 'reset confirmation dialog');
+        assertNoJapanese(await frame.textContent('#confirm-text'), 'reset confirmation dialog');
       });
     });
   });

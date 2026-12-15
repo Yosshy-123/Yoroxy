@@ -5,12 +5,13 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Settings</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/settings.css?v=829d0e579879" />
+  <link rel="stylesheet" href="/assets/dist/settings.css?v=3be895b0871d" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
   <div class="page">
     <header class="page-header">
+      <nav class="internal-nav" data-internal-nav aria-label="Yoroxy pages"></nav>
       <h1>Settings</h1>
       <p id="save-status" class="save-status" role="status"></p>
       <div class="settings-search">
@@ -20,19 +21,15 @@
         <button type="button" id="settings-search-clear" class="btn btn-small" hidden>Clear search</button>
       </div>
       <nav class="toc" aria-label="Settings sections">
-        <a href="#appearance">Appearance</a>
-        <a href="#search">Search</a>
+        <a href="#appearance" data-settings-section="appearance">Appearance</a>
+        <a href="#search" data-settings-section="search">Search</a>
         <a href="#features">Saved pages</a>
-        <a href="#bookmarks">Bookmarks</a>
-        <a href="#closed-tabs">Closed tabs</a>
-        <a href="#session">Saved session</a>
-        <a href="#history">History</a>
-        <a href="#permissions">Site permissions</a>
+        <a href="#permissions" data-settings-section="content">Site permissions</a>
         <a id="toc-site" href="#site" hidden>Site</a>
         <a id="toc-share" href="#share" hidden>Share link</a>
-        <a href="#shortcuts">Shortcuts</a>
-        <a href="#about">About</a>
-        <a href="#reset">Reset</a>
+        <a href="#shortcuts" data-settings-section="shortcuts">Shortcuts</a>
+        <a href="#export">Export and import</a>
+        <a href="#reset" data-settings-section="reset">Reset</a>
       </nav>
     </header>
     <p id="settings-no-results" class="banner" role="status" hidden>
@@ -169,8 +166,8 @@
             <span id="feature-bookmarks-state" class="feature-state"></span>
           </div>
           <p class="row-desc">Save pages with the star in the toolbar
-            (or Alt+Shift+B), up to 200. They appear under Bookmarks
-            below and on the New Tab page, and feed address
+            (or Alt+Shift+B), up to 200. They appear on the Bookmarks
+            page (Alt+B) and on the New Tab page, and feed address
             suggestions. Open one from either list.</p>
         </div>
         <div class="feature-block">
@@ -182,10 +179,10 @@
             <span id="feature-closed-tabs-state" class="feature-state"></span>
           </div>
           <p class="row-desc">Keep the last 25 tabs you close, listed
-            under Closed tabs below and on the New Tab page. While the
-            shell is open, Alt+Shift+T reopens the most recent one;
-            after the shell restarts, open them from the list with
-            Open. Opening one keeps it in the list.</p>
+            on the History page (Alt+H) and on the New Tab page.
+            While the shell is open, Alt+Shift+T reopens the most
+            recent one; after the shell restarts, open them from the
+            list with Open. Opening one keeps it in the list.</p>
         </div>
         <div class="feature-block">
           <div class="row">
@@ -197,55 +194,26 @@
           </div>
           <p class="row-desc">Save the open web tabs as they change (and
             at once when you turn this on), so a later shell can reopen
-            them. Only web tabs are saved: New Tab, Settings and error
-            pages, and addresses with credentials, are left out. They
-            are not reopened by themselves; use Restore in the Saved
-            session section below.</p>
+            them. Only web tabs are saved: internal pages and addresses
+            with credentials are left out. They
+            are not reopened by themselves; use Restore on the
+            History page.</p>
         </div>
-      </section>
-
-      <section id="bookmarks" class="section" tabindex="-1" aria-labelledby="bookmarks-title">
-        <h2 id="bookmarks-title">Bookmarks</h2>
-        <p id="bookmark-count" class="row-desc" role="status"></p>
-        <div id="bookmark-list" class="saved-list"></div>
-        <div class="actions actions-end">
-          <button type="button" id="bookmark-clear" class="btn btn-danger">Delete all bookmarks</button>
+        <div class="feature-block">
+          <div class="row">
+            <label class="feature-toggle">
+              <input type="checkbox" id="feature-downloads" />
+              <span>Download list</span>
+            </label>
+            <span id="feature-downloads-state" class="feature-state"></span>
+          </div>
+          <p class="row-desc">Keep a list of downloads you start, on
+            the Downloads page (Alt+J), up to 200. The file name, the
+            site it came from, when it started, and - for a download
+            from a same-site address - that address are kept, so it
+            can be fetched again. Nothing is kept while this is
+            off.</p>
         </div>
-      </section>
-
-      <section id="closed-tabs" class="section" tabindex="-1" aria-labelledby="closed-tabs-title">
-        <h2 id="closed-tabs-title">Closed tabs</h2>
-        <p id="closed-count" class="row-desc" role="status"></p>
-        <p class="row-desc">Opening a closed tab keeps it in this list;
-          delete it here when you no longer want it kept.</p>
-        <div id="closed-list" class="saved-list"></div>
-        <div class="actions actions-end">
-          <button type="button" id="closed-clear" class="btn btn-danger">Delete all closed tabs</button>
-        </div>
-      </section>
-
-      <section id="session" class="section" tabindex="-1" aria-labelledby="session-title">
-        <h2 id="session-title">Saved session</h2>
-        <p id="session-count" class="row-desc" role="status"></p>
-        <p id="session-status" class="notice" role="status" hidden></p>
-        <div id="session-list" class="saved-list"></div>
-        <div class="actions actions-end">
-          <button type="button" id="session-restore" class="btn btn-primary">Restore session</button>
-          <button type="button" id="session-clear" class="btn btn-danger">Delete saved session</button>
-        </div>
-      </section>
-
-      <section id="history" class="section" tabindex="-1" aria-labelledby="history-title">
-        <h2 id="history-title">History</h2>
-        <p class="row-desc">The open tabs and the pages each has visited
-          in this session (the most recent 50 entries per tab).
-          Choosing an entry brings that tab forward and steps it to
-          the entry. Nothing here is stored.</p>
-        <div class="actions">
-          <button type="button" id="history-refresh" class="btn btn-small">Refresh history</button>
-        </div>
-        <p id="history-status" class="notice" role="status" hidden></p>
-        <div id="history-list" class="saved-list"></div>
       </section>
 
       <section id="site" class="section" tabindex="-1" aria-labelledby="site-title" hidden>
@@ -302,6 +270,7 @@
           <div><dt><kbd>Alt+B</kbd></dt><dd>Bookmarks</dd></div>
           <div><dt><kbd>Alt+Shift+B</kbd></dt><dd>Bookmark this page / remove bookmark</dd></div>
           <div><dt><kbd>Alt+H</kbd></dt><dd>History</dd></div>
+          <div><dt><kbd>Alt+J</kbd></dt><dd>Downloads</dd></div>
           <div><dt><kbd>Alt+Z</kbd></dt><dd>Use the newest notification action (such as Undo)</dd></div>
           <div><dt>Mouse back / forward</dt><dd>Back / forward in the active tab</dd></div>
           <div><dt><kbd>Escape</kbd></dt><dd>Close the tab drawer or a panel, discard the address draft, or stop loading, in that order. In a proxied page Escape is the page's first (it leaves fullscreen, for example); the shell acts on the press the page does not claim</dd></div>
@@ -334,54 +303,24 @@
           <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>First / last menu item</dd></div>
           <div><dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt><dd>Choose the menu item or press the focused button</dd></div>
           <div><dt><kbd>Escape</kbd></dt><dd>Close the menu or dialog without choosing; a permission prompt dismissed this way refuses the request with no cooldown</dd></div>
-          <div><dt><kbd>Ctrl+Z</kbd></dt><dd>Undo the newest deletion on this Settings page</dd></div>
+          <div><dt><kbd>Ctrl+Z</kbd></dt><dd>Undo the newest deletion on this page</dd></div>
         </dl>
       </section>
 
-      <section id="about" class="section" tabindex="-1" aria-labelledby="about-title">
-        <h2 id="about-title">About</h2>
-        <p class="row-desc">Yoroxy is a web proxy with a tabbed browser
-          interface. Pages you open are fetched through this site's
-          server; your settings and saved pages stay in this browser.</p>
-        <div class="row-block">
-          <div class="row">
-            <div class="row-title">Version</div>
-            <span id="about-version"></span>
-          </div>
+      <section id="export" class="section" tabindex="-1" aria-labelledby="export-title">
+        <h2 id="export-title">Export and import</h2>
+        <p class="row-desc">Export downloads one JSON file with your
+          settings and saved pages. A search engine whose URL
+          contains a username or password is left out, and saved
+          addresses never contain credentials. Import replaces the
+          current settings and saved pages with the file's; you see
+          what it holds and confirm first, and can undo.</p>
+        <div class="actions">
+          <button type="button" id="export-btn" class="btn">Export settings and saved pages</button>
+          <label class="btn" for="import-file">Import from a file</label>
+          <input id="import-file" class="visually-hidden" type="file" accept="application/json,.json" />
         </div>
-        <div class="row-block">
-          <div class="row">
-            <div class="row-title">Community</div>
-            <a id="discord-link" class="discord-btn" href="https://discord.gg/QcrEzNtgVc" target="_blank" rel="noopener noreferrer" aria-label="Join our Discord (opens in a new tab)">
-              <span>Join our Discord</span>
-            </a>
-          </div>
-          <p class="row-desc">Get help, share feedback, and talk with other Yoroxy users.</p>
-        </div>
-        <div class="row-block">
-          <div class="row-title">Storage</div>
-          <p id="storage-info" class="row-desc" role="status"></p>
-          <p class="row-desc">Settings, bookmarks, closed tabs, the
-            saved session and site-permission grants are kept in this
-            browser's storage for this site. They are not sent to the
-            server and do not follow you to another browser. Clearing
-            this site's browser data deletes them.</p>
-        </div>
-        <div class="row-block">
-          <div class="row-title">Export and import</div>
-          <p class="row-desc">Export downloads one JSON file with your
-            settings and saved pages. A search engine whose URL
-            contains a username or password is left out, and saved
-            addresses never contain credentials. Import replaces the
-            current settings and saved pages with the file's; you see
-            what it holds and confirm first, and can undo.</p>
-          <div class="actions">
-            <button type="button" id="export-btn" class="btn">Export settings and saved pages</button>
-            <label class="btn" for="import-file">Import from a file</label>
-            <input id="import-file" class="visually-hidden" type="file" accept="application/json,.json" />
-          </div>
-          <p id="export-status" class="notice" role="status" hidden></p>
-        </div>
+        <p id="export-status" class="notice" role="status" hidden></p>
       </section>
 
       <section id="reset" class="section" tabindex="-1" aria-labelledby="reset-title">
@@ -400,17 +339,17 @@
     <button type="button" id="undo-close" class="btn btn-small" aria-label="Dismiss undo">Dismiss</button>
   </div>
 
-  <dialog id="reset-dialog" class="dialog" aria-labelledby="reset-dialog-title" aria-describedby="reset-text">
+  <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-text">
     <form method="dialog">
-      <h2 id="reset-dialog-title" class="dialog-title">Are you sure?</h2>
-      <p id="reset-text">Reset all settings to their defaults?</p>
+      <h2 id="confirm-dialog-title" class="dialog-title">Are you sure?</h2>
+      <p id="confirm-text"></p>
       <div class="actions actions-end">
         <button type="submit" value="cancel" class="btn">Cancel</button>
-        <button type="submit" value="reset" class="btn btn-danger-solid">Reset</button>
+        <button type="submit" value="confirm" class="btn btn-danger-solid">Confirm</button>
       </div>
     </form>
   </dialog>
 
-  <script src="/assets/dist/settings.js?v=c43cab3f29a7"></script>
+  <script src="/assets/dist/settings.js?v=2134e5cbffa3"></script>
 </body>
 </html>

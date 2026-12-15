@@ -107,7 +107,7 @@
   global.addEventListener('storage', function (ev) {
     if (ev.key !== null && ev.key !== C.SETTINGS_KEY &&
         ev.key !== 'yoroxy:bookmarks' && ev.key !== 'yoroxy:closed-tabs' &&
-        ev.key !== 'yoroxy:session') return;
+        ev.key !== 'yoroxy:session' && ev.key !== 'yoroxy:downloads') return;
     notifyListeners();
   });
 
@@ -338,10 +338,12 @@
   var LIST_KEYS = {
     bookmarks: 'yoroxy:bookmarks',
     closedTabs: 'yoroxy:closed-tabs',
-    sessionRestore: 'yoroxy:session'
+    sessionRestore: 'yoroxy:session',
+    downloads: 'yoroxy:downloads'
   };
   var MAX_BOOKMARKS = 200;
   var MAX_CLOSED_TABS = 25;
+  var MAX_DOWNLOADS = 200;
   var MAX_LIST_TITLE = 200;
 
   function storableUrl(url) {
@@ -446,6 +448,29 @@
     writeList('bookmarks', list);
   }
 
+  /* Edits a bookmark's title and address in place. Returns the
+   * edited entry, or null when the new address may not be stored,
+   * another bookmark already holds it, or the feature is off. */
+  function updateBookmark(url, changes) {
+    if (!load().features.bookmarks || !changes) return null;
+    var clean = storableUrl(changes.url);
+    if (!clean) return null;
+    var list = getBookmarks();
+    var at = -1;
+    list.forEach(function (b, i) { if (b.url === url) at = i; });
+    if (at === -1) return null;
+    if (list.some(function (b, i) { return i !== at && b.url === clean; })) {
+      return null;
+    }
+    list[at] = {
+      url: clean,
+      title: cleanTitle(changes.title, clean),
+      at: list[at].at
+    };
+    writeList('bookmarks', list);
+    return list[at];
+  }
+
   function clearBookmarks() {
     Persistence.removeKey(LIST_KEYS.bookmarks);
     notify();
@@ -470,6 +495,90 @@
 
   function clearClosedTabs() {
     Persistence.removeKey(LIST_KEYS.closedTabs);
+    notify();
+  }
+
+  /* ------------------------------------------------------ downloads */
+
+  /*
+   * The download list: one entry per download the shell saw start,
+   * newest first, only while the feature is on. An entry is
+   * { id, filename, url, source, at }: url is the address the
+   * download came from when it is a storable http(s) address (a
+   * blob: / data: download has none - its resource never crosses
+   * to the shell), source is the host of the page that started it,
+   * and at is when it started. The shell cannot see the browser's
+   * own download progress, so no state past "started" is claimed.
+   */
+  var downloadSeq = 0;
+
+  function cleanFilename(filename) {
+    var text = typeof filename === 'string' ? filename : '';
+    text = text.split('').filter(function (ch) {
+      var code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    }).join('').trim().slice(0, 256);
+    return text || 'Download';
+  }
+
+  function cleanDownload(item) {
+    if (!item || typeof item !== 'object') return null;
+    var url = item.url ? storableUrl(item.url) : null;
+    if (item.url && !url) return null;
+    return {
+      id: typeof item.id === 'string' && item.id.length <= 64
+        ? item.id : '',
+      filename: cleanFilename(item.filename),
+      url: url,
+      source: typeof item.source === 'string'
+        ? item.source.slice(0, 256) : '',
+      at: typeof item.at === 'number' && isFinite(item.at) && item.at > 0
+        ? Math.floor(item.at) : 0
+    };
+  }
+
+  function getDownloads() {
+    if (!load().features.downloads) return [];
+    var text = Persistence.readKey(LIST_KEYS.downloads);
+    if (!text || text.length > 1024 * 1024) return [];
+    try {
+      var parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) return [];
+      var out = [];
+      parsed.forEach(function (item) {
+        if (out.length >= MAX_DOWNLOADS) return;
+        var entry = cleanDownload(item);
+        if (entry) out.push(entry);
+      });
+      return out;
+    } catch (err) {
+      return [];
+    }
+  }
+
+  function recordDownload(download) {
+    if (!load().features.downloads || !download) return null;
+    var entry = cleanDownload({
+      id: 'dl-' + Date.now().toString(36) + '-' + (++downloadSeq),
+      filename: download.filename,
+      url: download.url || null,
+      source: download.source || '',
+      at: Date.now()
+    });
+    if (!entry) return null;
+    var list = getDownloads();
+    list.unshift(entry);
+    writeList('downloads', list.slice(0, MAX_DOWNLOADS));
+    return entry;
+  }
+
+  function removeDownload(id) {
+    writeList('downloads',
+      getDownloads().filter(function (d) { return d.id !== id; }));
+  }
+
+  function clearDownloads() {
+    Persistence.removeKey(LIST_KEYS.downloads);
     notify();
   }
 
@@ -539,7 +648,8 @@
       features: {
         bookmarks: !!clean.features.bookmarks,
         closedTabs: !!clean.features.closedTabs,
-        sessionRestore: !!clean.features.sessionRestore
+        sessionRestore: !!clean.features.sessionRestore,
+        downloads: !!clean.features.downloads
       },
       search: {
         defaultEngineId: clean.search.defaultEngineId,
@@ -584,6 +694,7 @@
       settings: settings,
       bookmarks: settings.features.bookmarks ? getBookmarks() : [],
       closedTabs: settings.features.closedTabs ? getClosedTabs() : [],
+      downloads: settings.features.downloads ? getDownloads() : [],
       session: session
         ? { tabs: session.tabs, activeIndex: session.activeIndex, at: session.at }
         : null,
@@ -712,6 +823,25 @@
       permissionsIn - settings.permissions.length);
     var bookmarks = cleanEntryList(data.bookmarks, MAX_BOOKMARKS, 'Bookmarks', errors);
     var closedTabs = cleanEntryList(data.closedTabs, MAX_CLOSED_TABS, 'Closed tabs', errors);
+    var downloads = [];
+    if (data.downloads !== undefined) {
+      if (!Array.isArray(data.downloads)) {
+        errors.push('Downloads must be a list.');
+      } else if (data.downloads.length > MAX_DOWNLOADS) {
+        errors.push('Downloads holds more than ' + MAX_DOWNLOADS + ' entries.');
+      } else {
+        data.downloads.forEach(function (item, i) {
+          var entry = cleanDownload(item);
+          if (!entry) {
+            errors.push('Downloads entry ' + (i + 1) +
+              ' is not in the expected form.');
+            return;
+          }
+          if (!entry.id) entry.id = 'dl-import-' + i;
+          downloads.push(entry);
+        });
+      }
+    }
     var session = null;
     if (data.session !== undefined && data.session !== null) {
       if (typeof data.session !== 'object' || Array.isArray(data.session) ||
@@ -756,6 +886,7 @@
         permissions: settings.permissions.length,
         bookmarks: settings.features.bookmarks ? bookmarks.length : 0,
         closedTabs: settings.features.closedTabs ? closedTabs.length : 0,
+        downloads: settings.features.downloads ? downloads.length : 0,
         sessionTabs: settings.features.sessionRestore && session
           ? session.tabs.length : 0
       },
@@ -765,6 +896,7 @@
         settings: settings,
         bookmarks: settings.features.bookmarks ? bookmarks : [],
         closedTabs: settings.features.closedTabs ? closedTabs : [],
+        downloads: settings.features.downloads ? downloads : [],
         session: settings.features.sessionRestore ? session : null
       }
     };
@@ -779,16 +911,22 @@
     save(settings);
     var lists = [
       ['bookmarks', data.bookmarks],
-      ['closedTabs', data.closedTabs]
+      ['closedTabs', data.closedTabs],
+      ['downloads', data.downloads]
     ];
     lists.forEach(function (pair) {
+      /* A list the snapshot does not name is left as it is: undoing
+       * one list's deletion must not clear another list. */
+      if (pair[1] === undefined) return;
       if (settings.features[pair[0]] && Array.isArray(pair[1]) && pair[1].length) {
         Persistence.writeKey(LIST_KEYS[pair[0]], JSON.stringify(pair[1]));
       } else {
         Persistence.removeKey(LIST_KEYS[pair[0]]);
       }
     });
-    if (settings.features.sessionRestore && data.session &&
+    if (data.session === undefined) {
+      /* not named: left as it is, like the lists above */
+    } else if (settings.features.sessionRestore && data.session &&
         Array.isArray(data.session.tabs) && data.session.tabs.length) {
       Persistence.writeKey(LIST_KEYS.sessionRestore, JSON.stringify({
         tabs: data.session.tabs,
@@ -820,6 +958,7 @@
   function featureCount(feature) {
     if (feature === 'bookmarks') return getBookmarks().length;
     if (feature === 'closedTabs') return getClosedTabs().length;
+    if (feature === 'downloads') return getDownloads().length;
     if (feature === 'sessionRestore') {
       var session = getSession();
       return session ? session.tabs.length : 0;
@@ -854,6 +993,7 @@
     isBookmarked: isBookmarked,
     toggleBookmark: toggleBookmark,
     removeBookmark: removeBookmark,
+    updateBookmark: updateBookmark,
     restoreBookmark: restoreBookmark,
     clearBookmarks: clearBookmarks,
     getClosedTabs: getClosedTabs,
@@ -863,6 +1003,10 @@
     getSession: getSession,
     saveSession: saveSession,
     clearSession: clearSession,
+    getDownloads: getDownloads,
+    recordDownload: recordDownload,
+    removeDownload: removeDownload,
+    clearDownloads: clearDownloads,
     reset: reset,
     getPermissions: getPermissions,
     grantPermissions: grantPermissions,
@@ -878,7 +1022,8 @@
     unreadableSettings: unreadableSettings,
     discardUnreadable: discardUnreadable,
     featureCount: featureCount,
-    limits: { bookmarks: MAX_BOOKMARKS, closedTabs: MAX_CLOSED_TABS },
+    limits: { bookmarks: MAX_BOOKMARKS, closedTabs: MAX_CLOSED_TABS,
+      downloads: MAX_DOWNLOADS },
     onChange: onChange
   };
 })(window);

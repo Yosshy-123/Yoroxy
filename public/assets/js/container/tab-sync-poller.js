@@ -79,10 +79,10 @@
   function identityUrl(href) {
     var loc = Y.url.fromLocation(href);
     if (loc.kind === 'internal') {
-      try {
-        var parsed = new URL(href);
-        return 'yoroxy://' + loc.name + parsed.search + parsed.hash;
-      } catch (err) { /* keep the mapped URL */ }
+      /* loc.url is the mapped address (a Settings sub-page keeps its
+       * path); the raw search of the document is not part of it,
+       * except the error page's, which loc.url already carries. */
+      return loc.url;
     }
     return loc.url;
   }
@@ -148,6 +148,7 @@
       var lightChanged = nameChanged || tab.title !== lightTitle || tab.canGoBack !== lightBack ||
         tab.canGoForward !== lightForward;
       tab.title = lightTitle;
+      if (tab.kind === 'web') tab.history.setTitle(lightTitle);
       tab.canGoBack = lightBack;
       tab.canGoForward = lightForward;
       syncFrameTitle(tab);
@@ -189,7 +190,9 @@
       url = displayUrl(href);
       if (kind === 'internal') {
         internalName = loc.name;
-        title = INTERNAL_TITLES[loc.name] || 'Untitled';
+        title = (loc.name === 'settings' && loc.path &&
+          Y.tabModel.SETTINGS_TITLES[loc.path]) ||
+          INTERNAL_TITLES[loc.name] || 'Untitled';
       } else if (kind === 'blank') {
         title = 'Untitled';
       } else {
@@ -206,6 +209,7 @@
     tab.kind = kind;
     tab.url = url;
     tab.title = title;
+    if (kind === 'web' && !tab.pending) tab.history.setTitle(title);
     tab.internalName = internalName;
     tab.canGoBack = canBack;
     tab.canGoForward = canForward;
@@ -324,7 +328,8 @@
     tab.history.observe(url, {
       type: source === 'load' && type === undefined ? loadType(win) : type,
       sameDocument: sameDocument,
-      key: currentKey(win)
+      key: currentKey(win),
+      title: titleOf(win)
     });
   }
 

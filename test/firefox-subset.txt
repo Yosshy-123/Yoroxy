@@ -15,3 +15,5 @@ security/exposure
 security/ui-isolation
 security/top-isolation
 browser-chrome
+internal-pages
+settings-pages

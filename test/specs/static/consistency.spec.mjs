@@ -455,7 +455,7 @@ describe('consistency', () => {
     );
     const invite = matchOne(
       config, /DISCORD_INVITE_URL: '([^']+)'/, 'DISCORD_INVITE_URL')[1];
-    for (const page of ['public/internal/newtab.html', 'public/internal/settings.html']) {
+    for (const page of ['public/internal/newtab.html', 'public/internal/version.html']) {
       assert.ok(
         read(page).includes(`href="${invite}"`),
         `${page} links the Discord invite in its markup`,

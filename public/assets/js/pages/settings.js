@@ -1,14 +1,17 @@
 /*
- * Settings page (yoroxy://settings): wiring only - events, dialog, hash
- * scrolling. Engine rows are rendered by settings-engine-view.js.
+ * Settings page (yoroxy://settings, with sub-pages
+ * yoroxy://settings/appearance, /search, /content, /shortcuts
+ * and /reset naming the section to open at): appearance, search
+ * engines, the saved-pages switches, site permissions and site
+ * data, share links, keyboard shortcuts, export and import, and
+ * reset. History, bookmarks, downloads and version information
+ * are their own pages. Engine rows are rendered by
+ * settings-engine-view.js; shared page wiring is in
+ * internal-common.js.
  *
- * All changes are saved and applied immediately (through SettingsStore);
- * only adding / editing a custom search engine uses an explicit button.
- * A destructive action either asks first (bulk deletions, turning a
- * feature off, deleting site data, reset, import) or can be undone
- * from the undo bar; bulk actions do both where the data can be put
- * back. Undo entries stack: the bar shows the newest, and Ctrl+Z
- * takes them back newest first.
+ * All changes are saved and applied immediately (through
+ * SettingsStore); only adding / editing a custom search engine
+ * uses an explicit button.
  */
 (function (global) {
   'use strict';
@@ -16,30 +19,21 @@
   var Y = global.Yoroxy;
   var C = Y.config;
   var S = Y.settings;
+  var P = Y.internalPage;
   var View = Y.settingsEngineView;
   var showError = View.showError;
   var setInvalid = View.setInvalid;
+  var $ = P.$;
+  var el = P.el;
+  var plural = P.plural;
+  var copyText = P.copyText;
+  var showStatus = P.showStatus;
+  var openConfirm = P.openConfirm;
+  var showUndo = P.showUndo;
+  var openAddress = P.openAddress;
 
-  function $(id) {
-    return document.getElementById(id);
-  }
-
-  function el(tag, className, text) {
-    var node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text != null) node.textContent = text;
-    return node;
-  }
-
-  function plural(count, one, many) {
-    return count + ' ' + (count === 1 ? one : many);
-  }
-
-  function formatWhen(at) {
-    if (!at) return '';
-    var date = new Date(at);
-    return isNaN(date.getTime()) ? '' : date.toLocaleString();
-  }
+  P.initNav('settings');
+  P.initUndo();
 
   /* "in 12 days (3 Jan 2027)" / "today" for a grant's expiry. */
   function expiryText(expiresAt) {
@@ -50,129 +44,6 @@
     if (days === 1) return 'Expires tomorrow (' + date + ')';
     return 'Expires in ' + days + ' days (' + date + ')';
   }
-
-  /* Copies text; resolves false when the browser refuses, so the
-   * caller can offer the text in a field to copy by hand. */
-  function copyText(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      return navigator.clipboard.writeText(text).then(
-        function () { return true; },
-        function () { return false; });
-    }
-    var field = el('textarea');
-    field.value = text;
-    field.setAttribute('readonly', '');
-    field.className = 'visually-hidden';
-    document.body.appendChild(field);
-    field.select();
-    var copied = false;
-    try { copied = document.execCommand('copy'); } catch (err) { /* below */ }
-    field.remove();
-    return Promise.resolve(copied);
-  }
-
-  function showStatus(node, message) {
-    if (!node) return;
-    node.textContent = message || '';
-    node.hidden = !message;
-  }
-
-  /* ------------------------------------------------- confirmations, undo */
-
-  var dialog = $('reset-dialog');
-  var dialogTitle = $('reset-dialog-title');
-  var dialogText = $('reset-text');
-  var dialogConfirm = dialog.querySelector('button[value="reset"]');
-  var confirmAction = null;
-  var confirmReturnFocus = null;
-
-  /*
-   * One confirmation dialog for every destructive action that asks:
-   * opts = { title, text, confirmLabel, value?, onConfirm }. Cancel
-   * (or Escape) changes nothing and returns focus to the control
-   * that asked.
-   */
-  function openConfirm(opts) {
-    if (dialog.open) return;
-    /* returnValue survives closing: clear it, or dismissing the
-     * dialog (Escape) after an earlier confirmation would read as
-     * another. */
-    dialog.returnValue = '';
-    confirmAction = opts.onConfirm;
-    confirmReturnFocus = document.activeElement;
-    dialogTitle.textContent = opts.title || 'Are you sure?';
-    dialogText.textContent = opts.text;
-    dialogConfirm.textContent = opts.confirmLabel;
-    dialogConfirm.value = opts.value || 'confirm';
-    dialog.showModal();
-    /* The safe choice takes focus first. */
-    dialog.querySelector('button[value="cancel"]').focus();
-  }
-
-  dialog.addEventListener('close', function () {
-    var action = confirmAction;
-    confirmAction = null;
-    if (dialog.returnValue && dialog.returnValue !== 'cancel' && action) {
-      action();
-    } else if (confirmReturnFocus && confirmReturnFocus.focus &&
-        document.contains(confirmReturnFocus)) {
-      confirmReturnFocus.focus();
-    }
-    confirmReturnFocus = null;
-  });
-
-  var undoStack = [];
-
-  function renderUndo() {
-    var bar = $('undo-bar');
-    var top = undoStack[undoStack.length - 1];
-    bar.hidden = !top;
-    if (!top) return;
-    $('undo-text').textContent = top.message +
-      (undoStack.length > 1
-        ? ' (' + (undoStack.length - 1) + ' earlier undo' +
-          (undoStack.length > 2 ? 's' : '') + ' waiting)'
-        : '') + ' Press Ctrl+Z to undo.';
-    $('undo-btn').textContent = 'Undo';
-    $('undo-btn').setAttribute('aria-label', 'Undo: ' + top.message);
-  }
-
-  function showUndo(message, restore) {
-    var entry = { message: message, restore: restore, timer: null };
-    entry.timer = setTimeout(function () {
-      var at = undoStack.indexOf(entry);
-      if (at !== -1) undoStack.splice(at, 1);
-      renderUndo();
-    }, 30000);
-    undoStack.push(entry);
-    renderUndo();
-  }
-
-  function popUndo(restoreIt) {
-    var entry = undoStack.pop();
-    if (!entry) return false;
-    clearTimeout(entry.timer);
-    renderUndo();
-    if (restoreIt && entry.restore) entry.restore();
-    return true;
-  }
-
-  $('undo-btn').addEventListener('click', function () { popUndo(true); });
-  $('undo-close').addEventListener('click', function () { popUndo(false); });
-  document.addEventListener('keydown', function (ev) {
-    if (ev.isComposing || ev.keyCode === 229) return;
-    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.shiftKey) return;
-    if (String(ev.key).toLowerCase() !== 'z') return;
-    /* In a text field Ctrl+Z is the field's own undo. */
-    var target = ev.target;
-    if (target && (target.tagName === 'TEXTAREA' ||
-        target.isContentEditable ||
-        (target.tagName === 'INPUT' && !target.readOnly &&
-          /^(text|search|url|email|password|number|tel|)$/.test(target.type || '')))) {
-      return;
-    }
-    if (popUndo(true)) ev.preventDefault();
-  });
 
   /* ------------------------------------------------------------ appearance */
 
@@ -232,18 +103,6 @@
       btn.addEventListener('click', action);
       noticeEl.appendChild(btn);
     }
-  }
-
-  function openAddress(url, newTab) {
-    if (Y.shellClient && Y.shellClient.submit(url, !!newTab)) return true;
-    if (Y.shellClient && Y.shellClient.inShell()) return false;
-    var target = '/container.html#goto=' + encodeURIComponent(url);
-    if (newTab) {
-      var opened = global.open(target, '_blank', 'noopener');
-      return !!opened;
-    }
-    global.location.href = target;
-    return true;
   }
 
   var engineView = View.create({
@@ -320,8 +179,9 @@
   /*
    * The permanent grants ("Always allow") live in the settings, so they
    * are listed and removed here. The section is built by script: the
-   * grants it shows come from the store, not the page markup. It sits
-   * with the other data sections, before Site settings and data.
+   * grants it shows come from the store, not the page markup. It
+   * sits before Site settings and data, under
+   * yoroxy://settings/content.
    */
   /* Labels for the 30 permission features defined in common/config.js
    * (PERMISSION_FEATURES); ui/permission-dialog.js phrases the same
@@ -638,20 +498,15 @@
   var FEATURE_INPUTS = {
     bookmarks: 'feature-bookmarks',
     closedTabs: 'feature-closed-tabs',
-    sessionRestore: 'feature-session-restore'
+    sessionRestore: 'feature-session-restore',
+    downloads: 'feature-downloads'
   };
-  var FEATURE_NAMES = {
-    bookmarks: 'Bookmarks',
-    closedTabs: 'Restore closed tabs',
-    sessionRestore: 'Session restore'
-  };
-  var FEATURE_SECTIONS = {
-    bookmarks: 'bookmarks',
-    closedTabs: 'closed-tabs',
-    sessionRestore: 'session'
-  };
+  var FEATURE_NAMES = P.FEATURE_NAMES;
 
   function featureDataText(feature, count) {
+    if (feature === 'downloads') {
+      return plural(count, 'download', 'downloads') + ' in the list';
+    }
     if (feature === 'sessionRestore') {
       return count
         ? plural(count, 'tab', 'tabs') + ' in the saved session'
@@ -718,394 +573,6 @@
       : 'Changes apply now but cannot be saved in this browser session.';
     saveStatus.classList.toggle('is-warning', !S.isPersistent());
   }
-
-  /* One saved page: a real link (its address is the href, so it can
-   * be copied or inspected; opening is routed through the shell so
-   * the page opens proxied, in this tab or a new one with a modifier
-   * click), its saved date, and Copy / Delete beside it. */
-  function savedRow(item, opts) {
-    var row = el('div', 'saved-row');
-    var main = el('div', 'saved-main');
-    var link = el('a', 'saved-title', item.title || item.url);
-    link.href = item.url;
-    link.title = (item.title || item.url) + '\n' + item.url;
-    link.setAttribute('aria-label', 'Open ' + (item.title || item.url));
-    link.addEventListener('click', function (ev) {
-      ev.preventDefault();
-      var newTab = ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.button === 1;
-      if (!openAddress(item.url, newTab) && opts.onOpenFailed) {
-        opts.onOpenFailed();
-      }
-    });
-    link.addEventListener('auxclick', function (ev) {
-      if (ev.button !== 1) return;
-      ev.preventDefault();
-      if (!openAddress(item.url, true) && opts.onOpenFailed) {
-        opts.onOpenFailed();
-      }
-    });
-    main.appendChild(link);
-    main.appendChild(el('span', 'saved-url', item.url));
-    var meta = [];
-    if (opts.meta) meta.push(opts.meta);
-    if (item.at) meta.push('Saved ' + formatWhen(item.at));
-    if (meta.length) main.appendChild(el('span', 'saved-meta', meta.join(' · ')));
-    row.appendChild(main);
-    var actions = el('span', 'saved-actions');
-    function actionButton(label, ariaLabel, danger, run) {
-      var btn = el('button',
-        'btn btn-small' + (danger ? ' btn-danger' : ''), label);
-      btn.type = 'button';
-      btn.setAttribute('aria-label', ariaLabel);
-      btn.addEventListener('click', run);
-      actions.appendChild(btn);
-      return btn;
-    }
-    actionButton('Open in new tab',
-      'Open ' + (item.title || item.url) + ' in a new tab', false,
-      function () {
-        if (!openAddress(item.url, true) && opts.onOpenFailed) {
-          opts.onOpenFailed();
-        }
-      });
-    actionButton('Copy', 'Copy address of ' + (item.title || item.url),
-      false, function () {
-        copyText(item.url).then(function (copied) {
-          if (opts.onStatus) {
-            opts.onStatus(copied
-              ? 'Address copied.'
-              : 'Copying was refused. The address is shown in the row.');
-          }
-        });
-      });
-    if (opts.onDelete) {
-      actionButton('Delete', 'Delete ' + (item.title || item.url), true,
-        opts.onDelete);
-    }
-    row.appendChild(actions);
-    return row;
-  }
-
-  /* After a row is deleted, focus lands on the row that took its
-   * place (its Delete button), or the section when none is left. */
-  function focusAfterDelete(listEl, index, sectionId) {
-    var buttons = listEl.querySelectorAll('.saved-actions .btn-danger');
-    var next = buttons[Math.min(index, buttons.length - 1)];
-    if (next) { next.focus(); return; }
-    var links = listEl.querySelectorAll('.saved-title');
-    if (links.length) { links[links.length - 1].focus(); return; }
-    $(sectionId).focus();
-  }
-
-  function renderSavedList(listId, items, opts) {
-    var listEl = $(listId);
-    listEl.textContent = '';
-    if (!items.length) {
-      var empty = el('div', 'saved-empty');
-      empty.appendChild(el('p', 'row-desc', opts.emptyText));
-      if (opts.turnOnFeature) {
-        var turnOn = el('button', 'btn btn-small',
-          'Turn on ' + FEATURE_NAMES[opts.turnOnFeature]);
-        turnOn.type = 'button';
-        turnOn.addEventListener('click', function () {
-          S.setFeature(opts.turnOnFeature, true);
-          showStatus($('feature-status'),
-            FEATURE_NAMES[opts.turnOnFeature] + ' is on.');
-          $(FEATURE_SECTIONS[opts.turnOnFeature]).focus();
-        });
-        empty.appendChild(turnOn);
-      }
-      listEl.appendChild(empty);
-      return;
-    }
-    items.forEach(function (item, index) {
-      listEl.appendChild(savedRow(item, {
-        meta: opts.meta ? opts.meta(item, index) : '',
-        onStatus: opts.onStatus,
-        onOpenFailed: opts.onOpenFailed,
-        onDelete: opts.onDelete
-          ? function () { opts.onDelete(item, index); } : null
-      }));
-    });
-  }
-
-  function savedStatus(sectionId) {
-    return function (message) {
-      var node = $(sectionId + '-status');
-      if (!node) {
-        node = el('p', 'notice');
-        node.id = sectionId + '-status';
-        node.setAttribute('role', 'status');
-        var section = $(sectionId);
-        section.insertBefore(node, section.querySelector('.saved-list'));
-      }
-      showStatus(node, message);
-    };
-  }
-
-  function renderSaved() {
-    var features = S.getFeatures();
-    var bookmarks = features.bookmarks ? S.getBookmarks() : [];
-    $('bookmark-count').textContent = features.bookmarks
-      ? plural(bookmarks.length, 'bookmark', 'bookmarks') + ' of ' +
-        S.limits.bookmarks + ' saved.'
-      : 'Bookmarks are off; nothing is stored.';
-    renderSavedList('bookmark-list', bookmarks, {
-      emptyText: features.bookmarks
-        ? 'No bookmarks yet. Use the star in the toolbar (or Alt+Shift+B) to save a page.'
-        : 'Bookmarks are off. Turn them on to save pages with the star in the toolbar.',
-      turnOnFeature: features.bookmarks ? null : 'bookmarks',
-      onStatus: savedStatus('bookmarks'),
-      onDelete: function (item, index) {
-        S.removeBookmark(item.url);
-        showUndo('Bookmark "' + (item.title || item.url) + '" deleted.',
-          function () { S.restoreBookmark(item, index); });
-        focusAfterDelete($('bookmark-list'), index, 'bookmarks');
-      }
-    });
-
-    var closed = features.closedTabs ? S.getClosedTabs() : [];
-    $('closed-count').textContent = features.closedTabs
-      ? plural(closed.length, 'closed tab', 'closed tabs') + ' of ' +
-        S.limits.closedTabs + ' kept, newest first.'
-      : 'Restoring closed tabs is off; nothing is stored.';
-    renderSavedList('closed-list', closed, {
-      emptyText: features.closedTabs
-        ? 'No closed tabs recorded. Tabs you close from now on appear here.'
-        : 'Restoring closed tabs is off. Turn it on to keep the last ' +
-          S.limits.closedTabs + ' tabs you close.',
-      turnOnFeature: features.closedTabs ? null : 'closedTabs',
-      onStatus: savedStatus('closed-tabs'),
-      onDelete: function (item, index) {
-        var snapshot = S.snapshotData();
-        var kept = S.getClosedTabs().filter(function (t, i) {
-          return i !== index;
-        });
-        S.restoreData({
-          settings: snapshot.settings,
-          bookmarks: snapshot.bookmarks,
-          closedTabs: kept,
-          session: snapshot.session
-        });
-        showUndo('Closed tab "' + (item.title || item.url) + '" deleted.',
-          function () { S.restoreData(snapshot); });
-        focusAfterDelete($('closed-list'), index, 'closed-tabs');
-      }
-    });
-
-    var session = features.sessionRestore ? S.getSession() : null;
-    $('session-count').textContent = !features.sessionRestore
-      ? 'Session restore is off; no session is stored.'
-      : session
-        ? plural(session.tabs.length, 'tab', 'tabs') + ' saved' +
-          (session.at ? ' on ' + formatWhen(session.at) : '') +
-          '. Restoring opens them in new tabs; this Settings tab stays.'
-        : 'No saved session yet. Open web tabs are saved as they change.';
-    renderSavedList('session-list', session ? session.tabs : [], {
-      emptyText: features.sessionRestore
-        ? 'No saved session. It is written as web tabs open, close and navigate.'
-        : 'Session restore is off. Turn it on to save the open web tabs.',
-      turnOnFeature: features.sessionRestore ? null : 'sessionRestore',
-      meta: function (item, index) {
-        return session && index === session.activeIndex
-          ? 'Active when saved' : '';
-      },
-      onStatus: savedStatus('session'),
-      onDelete: function (item, index) {
-        var current = S.getSession();
-        if (!current) return;
-        var snapshot = S.snapshotData();
-        var kept = current.tabs.filter(function (t, i) { return i !== index; });
-        var activeIndex = current.activeIndex;
-        if (index < activeIndex) activeIndex--;
-        if (activeIndex >= kept.length) activeIndex = kept.length - 1;
-        S.restoreData({
-          settings: snapshot.settings,
-          bookmarks: snapshot.bookmarks,
-          closedTabs: snapshot.closedTabs,
-          session: kept.length
-            ? { tabs: kept, activeIndex: Math.max(0, activeIndex),
-                at: current.at }
-            : null
-        });
-        showUndo('Removed "' + (item.title || item.url) +
-          '" from the saved session.', function () {
-          S.restoreData(snapshot);
-        });
-        focusAfterDelete($('session-list'), index, 'session');
-      }
-    });
-    $('bookmark-clear').disabled = !bookmarks.length;
-    $('bookmark-clear').textContent = bookmarks.length
-      ? 'Delete all bookmarks (' + bookmarks.length + ')'
-      : 'Delete all bookmarks';
-    $('closed-clear').disabled = !closed.length;
-    $('closed-clear').textContent = closed.length
-      ? 'Delete all closed tabs (' + closed.length + ')'
-      : 'Delete all closed tabs';
-    $('session-clear').disabled = !session;
-    var restoreBtn = $('session-restore');
-    restoreBtn.disabled = !session;
-    restoreBtn.textContent = session
-      ? 'Restore all ' + plural(session.tabs.length, 'tab', 'tabs')
-      : 'Restore session';
-  }
-
-  function confirmClearAll(opts) {
-    openConfirm({
-      title: opts.title,
-      text: opts.text + ' You can undo this.',
-      confirmLabel: opts.confirmLabel,
-      onConfirm: function () {
-        var snapshot = S.snapshotData();
-        opts.clear();
-        showUndo(opts.doneText, function () { S.restoreData(snapshot); });
-        $(opts.sectionId).focus();
-      }
-    });
-  }
-
-  $('bookmark-clear').addEventListener('click', function () {
-    var count = S.getBookmarks().length;
-    if (!count) return;
-    confirmClearAll({
-      title: 'Delete all bookmarks?',
-      text: 'Delete all ' + plural(count, 'bookmark', 'bookmarks') + '?',
-      confirmLabel: 'Delete all',
-      doneText: 'All bookmarks deleted.',
-      sectionId: 'bookmarks',
-      clear: function () { S.clearBookmarks(); }
-    });
-  });
-  $('closed-clear').addEventListener('click', function () {
-    var count = S.getClosedTabs().length;
-    if (!count) return;
-    confirmClearAll({
-      title: 'Delete all closed tabs?',
-      text: 'Delete the list of ' + plural(count, 'closed tab',
-        'closed tabs') + '? Open tabs are not affected.',
-      confirmLabel: 'Delete all',
-      doneText: 'Closed-tab list deleted.',
-      sectionId: 'closed-tabs',
-      clear: function () { S.clearClosedTabs(); }
-    });
-  });
-  $('session-clear').addEventListener('click', function () {
-    var session = S.getSession();
-    if (!session) return;
-    confirmClearAll({
-      title: 'Delete the saved session?',
-      text: 'Delete the saved session of ' +
-        plural(session.tabs.length, 'tab', 'tabs') +
-        '? Open tabs are not affected, and the session is saved again ' +
-        'as tabs change while session restore is on.',
-      confirmLabel: 'Delete saved session',
-      doneText: 'Saved session deleted.',
-      sectionId: 'session',
-      clear: function () { S.clearSession(); }
-    });
-  });
-  $('session-restore').addEventListener('click', function () {
-    var session = S.getSession();
-    if (!session) return;
-    if (Y.shellClient && Y.shellClient.restoreSession(
-        session.tabs, session.activeIndex)) {
-      showStatus($('session-status'),
-        'Restoring ' + plural(session.tabs.length, 'tab', 'tabs') +
-        ' in new tabs.');
-      return;
-    }
-    showStatus($('session-status'),
-      'Restoring needs the shell. Open Yoroxy from its start page, ' +
-      'then restore the session from Settings there.');
-  });
-
-  /* ----------------------------------------------------------- history */
-
-  var historyFetchAt = 0;
-  var historyLoaded = false;
-  function renderHistory(force) {
-    var now = performance.now();
-    if (!force && now - historyFetchAt < 1000) return;
-    historyFetchAt = now;
-    var list = $('history-list');
-    var status = $('history-status');
-    if (!Y.shellClient || !Y.shellClient.historyList ||
-        !Y.shellClient.inShell()) {
-      list.textContent = '';
-      showStatus(status,
-        'History is available inside the shell, where the open tabs are.');
-      return;
-    }
-    if (force || !historyLoaded) showStatus(status, 'Loading history…');
-    Y.shellClient.historyList().then(function (tabs) {
-      historyLoaded = true;
-      list.textContent = '';
-      if (!Array.isArray(tabs)) {
-        showStatus(status,
-          'History could not be read from the shell. Refresh to try again.');
-        return;
-      }
-      if (!tabs.length) {
-        showStatus(status, 'No open tabs.');
-        return;
-      }
-      var total = tabs.reduce(function (n, tab) {
-        return n + tab.entries.length;
-      }, 0);
-      showStatus(status, plural(tabs.length, 'open tab', 'open tabs') +
-        ', ' + plural(total, 'history entry', 'history entries') +
-        ' shown (most recent 50 per tab).');
-      tabs.forEach(function (tab) {
-        var heading = el('h3', 'history-tab-title',
-          (tab.title || tab.url) + (tab.active ? ' (active tab)' : ''));
-        list.appendChild(heading);
-        if (!tab.entries.length) {
-          list.appendChild(el('p', 'row-desc', 'No history entries.'));
-        }
-        tab.entries.slice().reverse().forEach(function (entry) {
-          var row = el('div', 'saved-row');
-          var main = el('div', 'saved-main');
-          main.appendChild(el('span', 'saved-title',
-            entry.current ? 'Current page' : entry.url));
-          main.appendChild(el('span', 'saved-url', entry.url));
-          if (entry.truncated && !entry.current) {
-            main.appendChild(el('span', 'saved-meta',
-              'Address too long to jump to from here; use Back / ' +
-              'Forward in that tab.'));
-          }
-          row.appendChild(main);
-          var actions = el('span', 'saved-actions');
-          if (!entry.current && !entry.truncated) {
-            var go = el('button', 'btn btn-small', 'Go');
-            go.type = 'button';
-            go.setAttribute('aria-label', 'Go to ' + entry.url +
-              ' in the tab "' + (tab.title || tab.url) + '"');
-            go.addEventListener('click', function () {
-              Y.shellClient.openHistory(tab.id, entry.delta);
-            });
-            actions.appendChild(go);
-          }
-          var copy = el('button', 'btn btn-small', 'Copy');
-          copy.type = 'button';
-          copy.setAttribute('aria-label', 'Copy address ' + entry.url);
-          copy.addEventListener('click', function () {
-            copyText(entry.url).then(function (copied) {
-              showStatus(status, copied
-                ? 'Address copied.'
-                : 'Copying was refused. The address is shown in the row.');
-            });
-          });
-          actions.appendChild(copy);
-          row.appendChild(actions);
-          list.appendChild(row);
-        });
-      });
-    });
-  }
-  $('history-refresh').addEventListener('click', function () {
-    renderHistory(true);
-  });
 
   /* ------------------------------------------------- site and share */
 
@@ -1461,10 +928,14 @@
     link.click();
     link.remove();
     setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+    S.recordDownload({
+      filename: 'yoroxy-export.json', url: null, source: 'Yoroxy'
+    });
     showStatus($('export-status'),
       'Exported settings, ' +
       plural(data.bookmarks.length, 'bookmark', 'bookmarks') + ', ' +
       plural(data.closedTabs.length, 'closed tab', 'closed tabs') +
+      ', ' + plural(data.downloads.length, 'download', 'downloads') +
       (data.session
         ? ', and a saved session of ' +
           plural(data.session.tabs.length, 'tab', 'tabs')
@@ -1510,6 +981,7 @@
             'site permissions') + ', ' +
           plural(counts.bookmarks, 'bookmark', 'bookmarks') + ', ' +
           plural(counts.closedTabs, 'closed tab', 'closed tabs') +
+          ', ' + plural(counts.downloads, 'download', 'downloads') +
           ' and ' + plural(counts.sessionTabs, 'saved session tab',
             'saved session tabs') + '.' +
           (checked.excludedEngines
@@ -1547,7 +1019,9 @@
       plural(settings.permissions.length,
         'saved site permission', 'saved site permissions'),
       plural(S.getBookmarks().length, 'bookmark', 'bookmarks'),
-      plural(S.getClosedTabs().length, 'closed tab', 'closed tabs')
+      plural(S.getClosedTabs().length, 'closed tab', 'closed tabs'),
+      plural(S.getDownloads().length, 'download', 'downloads') +
+        ' in the download list'
     ];
     var session = S.getSession();
     parts.push(session
@@ -1564,7 +1038,6 @@
       title: 'Reset to defaults?',
       text: resetSummaryText(),
       confirmLabel: 'Reset',
-      value: 'reset',
       onConfirm: function () {
         var snapshot = S.snapshotData();
         engineView.stopEditing();
@@ -1592,8 +1065,6 @@
     var settings = S.load();
     renderAppearance(settings);
     renderFeatures(settings);
-    renderSaved();
-    renderHistory(false);
     renderSite();
     renderShare();
     engineView.render(settings);
@@ -1614,33 +1085,76 @@
     addUrl.disabled = atCap;
     addForm.querySelector('button[type="submit"]').disabled = atCap;
     $('add-clear').disabled = atCap;
-    var info = S.storageInfo();
-    $('storage-info').textContent = info.persistent
-      ? 'Settings are saved in this browser, on this site.'
-      : 'Settings are kept in memory for this session only and will ' +
-        'be lost when the shell closes. The browser would not let ' +
-        'this site save them.';
-    $('about-version').textContent = 'Yoroxy ' + C.APP_VERSION;
     $('reset-summary').textContent = resetSummaryText();
     applySettingsSearch();
   }
 
-  function scrollToHash() {
-    var id = hashParams().name;
-    var known = ['appearance', 'search', 'permissions', 'about', 'features',
-      'bookmarks', 'closed-tabs', 'session', 'history', 'site', 'share',
-      'shortcuts', 'reset'];
-    if (known.indexOf(id) === -1) return;
+  /* The section a sub-page address names (?section=content, from
+   * yoroxy://settings/content), or a fragment naming a section.
+   * Fragments that named sections now on their own pages go to
+   * those pages instead. */
+  var SECTION_TARGETS = {
+    appearance: 'appearance',
+    search: 'search',
+    content: 'permissions',
+    shortcuts: 'shortcuts',
+    reset: 'reset'
+  };
+  var LEGACY_HASH_PAGES = {
+    bookmarks: 'bookmarks',
+    history: 'history',
+    about: 'version',
+    'closed-tabs': 'history#closed-tabs',
+    session: 'history#session'
+  };
+
+  function scrollToSection(id) {
     /* Following a link to a section is not a search: a filter left
      * over from searching must not hide the section asked for. */
     clearSettingsSearch();
     renderSite();
     renderShare();
     var target = document.getElementById(id);
-    if (!target || target.hidden) return;
+    if (!target || target.hidden) return false;
     target.scrollIntoView({ block: 'start' });
     target.focus({ preventScroll: true });
+    return true;
   }
+
+  function scrollToHash() {
+    var id = hashParams().name;
+    if (LEGACY_HASH_PAGES[id]) {
+      P.openAddress('yoroxy://' + LEGACY_HASH_PAGES[id], false);
+      return;
+    }
+    var known = ['appearance', 'search', 'permissions', 'features',
+      'site', 'share', 'shortcuts', 'export', 'reset'];
+    if (known.indexOf(id) === -1) return;
+    scrollToSection(id);
+  }
+
+  function openAtSection() {
+    var section = new URLSearchParams(global.location.search)
+      .get('section');
+    if (section && SECTION_TARGETS[section]) {
+      scrollToSection(SECTION_TARGETS[section]);
+      return;
+    }
+    scrollToHash();
+  }
+
+  /* The contents links for sub-pages submit the sub-page address,
+   * so the tab's address names the section, as typing
+   * yoroxy://settings/content does. */
+  document.querySelectorAll('[data-settings-section]')
+    .forEach(function (link) {
+      link.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        P.openInternal('settings',
+          link.getAttribute('data-settings-section'),
+          ev.ctrlKey || ev.metaKey || ev.shiftKey);
+      });
+    });
 
   /* Search settings: sections whose text (or a synonym for it) does
    * not match are hidden until the search is cleared. Site and Share
@@ -1648,16 +1162,12 @@
   var SECTION_KEYWORDS = {
     appearance: 'theme dark light system color colour layout vertical horizontal tabs limit maximum',
     search: 'engine google duckduckgo bing startpage brave yahoo query default',
-    features: 'opt-in save stored bookmarks closed session restore privacy',
-    bookmarks: 'star saved favorites favourites',
-    'closed-tabs': 'reopen restore closed recently',
-    session: 'restore previous tabs startup reopen',
-    history: 'visited pages back forward entries',
-    permissions: 'camera microphone location allow always grant site feature expiry',
-    site: 'data delete cookies storage origin permissions',
+    features: 'opt-in save stored bookmarks closed session downloads restore privacy',
+    permissions: 'camera microphone location allow always grant site feature expiry content',
+    site: 'data delete cookies storage origin permissions content',
     share: 'link copy send invite goto',
     shortcuts: 'keyboard keys alt hotkeys',
-    about: 'version storage export import backup discord community help',
+    export: 'export import backup file download upload',
     reset: 'defaults erase clear delete restore factory'
   };
   var SYNONYMS = {
@@ -1723,9 +1233,8 @@
     searchInput.focus();
   });
 
-  Y.pages.initDiscordLink($('discord-link'));
   S.onChange(render);
   global.addEventListener('hashchange', scrollToHash);
   render();
-  scrollToHash();
+  openAtSection();
 })(window);

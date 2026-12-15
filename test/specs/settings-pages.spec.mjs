@@ -25,6 +25,12 @@ async function openSettings(page) {
   return activeFrame(page);
 }
 
+async function openInternal(page, address) {
+  await typeAddress(page, address);
+  await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
+  return activeFrame(page);
+}
+
 describe('settings and internal pages', () => {
   it('PAGES-T1: theme choice applies to shell and pages; New Tab names the engine and the opt-ins', async () => {
     covers('PAGES-T1', ['FR-SET-10', 'FR-SAVED-PAGES']);
@@ -77,7 +83,7 @@ describe('settings and internal pages', () => {
               { url: `${base}/b`, title: 'B page', at: 2 },
             ]));
           }, fixtureBase);
-          const frame = await openSettings(page);
+          const frame = await openInternal(page, 'yoroxy://bookmarks');
           await frame.waitForSelector('#bookmark-list .saved-row');
           assert.equal(await frame.locator('#bookmark-list .saved-row').count(), 2);
 
@@ -95,27 +101,30 @@ describe('settings and internal pages', () => {
           );
 
           // Turning off asks, naming the count; cancelling keeps all.
-          await frame.click('#feature-bookmarks');
-          await frame.waitForSelector('#reset-dialog[open]');
-          assert.match(await frame.textContent('#reset-text'), /2 saved pages/);
-          await frame.click('#reset-dialog button[value="cancel"]');
-          assert.equal(await frame.isChecked('#feature-bookmarks'), true);
-          assert.equal(await frame.locator('#bookmark-list .saved-row').count(), 2);
+          const settings = await openInternal(page, 'yoroxy://settings');
+          await settings.click('#feature-bookmarks');
+          await settings.waitForSelector('#confirm-dialog[open]');
+          assert.match(await settings.textContent('#confirm-text'), /2 saved pages/);
+          await settings.click('#confirm-dialog button[value="cancel"]');
+          assert.equal(await settings.isChecked('#feature-bookmarks'), true);
 
-          await frame.click('#feature-bookmarks');
-          await frame.waitForSelector('#reset-dialog[open]');
-          await frame.click('#reset-dialog button[value="confirm"]');
-          await frame.waitForFunction(
+          await settings.click('#feature-bookmarks');
+          await settings.waitForSelector('#confirm-dialog[open]');
+          await settings.click('#confirm-dialog button[value="confirm"]');
+          await settings.waitForFunction(
             () => !document.getElementById('feature-bookmarks').checked,
           );
           assert.equal(
             await page.evaluate(() => localStorage.getItem('yoroxy:bookmarks')),
             null,
           );
-          await frame.click('#undo-btn');
-          await frame.waitForFunction(
-            () => document.getElementById('feature-bookmarks').checked &&
-              document.querySelectorAll('#bookmark-list .saved-row').length === 2,
+          await settings.click('#undo-btn');
+          await settings.waitForFunction(
+            () => document.getElementById('feature-bookmarks').checked,
+          );
+          const bookmarks = await openInternal(page, 'yoroxy://bookmarks');
+          await bookmarks.waitForFunction(
+            () => document.querySelectorAll('#bookmark-list .saved-row').length === 2,
           );
         });
       },
@@ -130,9 +139,9 @@ describe('settings and internal pages', () => {
         await withFailureArtifacts('PAGES-T3', page, async () => {
           const frame = await openSettings(page);
           await frame.click('#reset-btn');
-          await frame.waitForSelector('#reset-dialog[open]');
-          assert.match(await frame.textContent('#reset-text'), /custom search engines/);
-          await frame.click('#reset-dialog button[value="reset"]');
+          await frame.waitForSelector('#confirm-dialog[open]');
+          assert.match(await frame.textContent('#confirm-text'), /custom search engines/);
+          await frame.click('#confirm-dialog button[value="confirm"]');
           await frame.waitForFunction(
             () => document.querySelector('input[name="theme"][value="system"]').checked,
           );
@@ -168,9 +177,9 @@ describe('settings and internal pages', () => {
             mimeType: 'application/json',
             buffer: Buffer.from(good),
           });
-          await frame.waitForSelector('#reset-dialog[open]');
-          assert.match(await frame.textContent('#reset-text'), /1 bookmark/);
-          await frame.click('#reset-dialog button[value="confirm"]');
+          await frame.waitForSelector('#confirm-dialog[open]');
+          assert.match(await frame.textContent('#confirm-text'), /1 bookmark/);
+          await frame.click('#confirm-dialog button[value="confirm"]');
           await frame.waitForFunction(
             () => document.querySelector('input[name="theme"][value="light"]').checked,
           );
@@ -199,11 +208,12 @@ describe('settings and internal pages', () => {
           null,
           { timeout: 15000, polling: 100 },
         );
-        await frame.waitForFunction(
+        const history = await openInternal(page, 'yoroxy://history');
+        await history.waitForFunction(
           () => /Restore all 1 tab/.test(document.getElementById('session-restore').textContent),
         );
         const before = (await tabsInfo(page)).length;
-        await frame.click('#session-restore');
+        await history.click('#session-restore');
         await waitForTabCount(page, before + 1);
       });
     });

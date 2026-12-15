@@ -1,5 +1,6 @@
 /*
- * Receives the messages the internal pages (New Tab, Error, Settings) send
+ * Receives the messages the internal pages (New Tab, History,
+ * Bookmarks, Downloads, Settings, Version, Error) send
  * through common/shell-client.js and carries them out.
  *
  * Every message is checked before anything happens; anything that fails a
@@ -16,11 +17,14 @@
  *      (the rules are those of protocol/validators.js).
  *
  *   yoroxy:submit { text, newTab }
- *                              from New Tab, Error (the retry address)
- *                              or Settings (a saved page); text: string,
- *                              at most MAX_BRIDGE_URL characters
+ *                              from New Tab, Error (the retry address),
+ *                              History, Bookmarks, Downloads, Settings
+ *                              or Version (a saved page, a download to
+ *                              fetch again, or another internal page);
+ *                              text: string, at most MAX_BRIDGE_URL
+ *                              characters
  *   yoroxy:restoreSession { tabs, activeIndex }
- *                              only from Settings; the saved session's
+ *                              only from History; the saved session's
  *                              tabs, at most MAX_TABS of them
  *   yoroxy:newTab              only from /internal/error.html
  *   yoroxy:settingsChanged     from any internal page; the shell only re-reads
@@ -28,9 +32,9 @@
  *   yoroxy:suggestions { id, text }
  *                              from New Tab / Settings; answered with a
  *                              'yoroxy:response' naming the id
- *   yoroxy:historyList { id }  from Settings; answered the same way
+ *   yoroxy:historyList { id }  from History; answered the same way
  *   yoroxy:openHistory { tabId, delta }
- *                              from Settings; bring that tab forward and
+ *                              from History; bring that tab forward and
  *                              step it through its history
  *   yoroxy:shortcut { action, index }
  *                              from any internal page; a shell shortcut
@@ -60,13 +64,14 @@
   /* Which message exists, which internal page may send it, and its fields. */
   var ANY_INTERNAL = null;
   var FROM = {
-    'yoroxy:submit': ['newtab', 'error', 'settings'],
-    'yoroxy:restoreSession': 'settings',
+    'yoroxy:submit': ['newtab', 'error', 'settings', 'history',
+      'bookmarks', 'downloads', 'version'],
+    'yoroxy:restoreSession': 'history',
     'yoroxy:newTab': 'error',
     'yoroxy:settingsChanged': ANY_INTERNAL,
     'yoroxy:suggestions': ['newtab', 'settings'],
-    'yoroxy:historyList': 'settings',
-    'yoroxy:openHistory': 'settings',
+    'yoroxy:historyList': 'history',
+    'yoroxy:openHistory': 'history',
     'yoroxy:shortcut': ANY_INTERNAL,
     'yoroxy:back': 'error'
   };
@@ -95,7 +100,7 @@
       {
         action: V.oneOf(['newTab', 'closeActive', 'focusAddress',
           'activateAt', 'back', 'forward', 'reload', 'home',
-          'openHistory', 'openBookmarks', 'bookmarkPage',
+          'openHistory', 'openBookmarks', 'openDownloads', 'bookmarkPage',
           'reopenClosed', 'nextTab', 'prevTab']),
         index: V.nullable(V.int(1, 9))
       },

@@ -1,5 +1,5 @@
 /*
- * Visual regression coverage (V-01..V-06).
+ * Visual regression coverage (V-01..V-07).
  *
  * Two complementary techniques are used:
  *   - Numeric layout assertions (assert-layout.mjs) for specific layout
@@ -48,14 +48,16 @@ describe('visual regression', () => {
     }
   });
 
-  it('V-02: Settings, About section, light and dark', async () => {
+  it('V-02: Version page, light and dark', async () => {
     covers('V-02', ['VISUAL-REGRESSION']);
     for (const scheme of ['light', 'dark']) {
       await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 }, colorScheme: scheme }) }, async (page) => {
         await withFailureArtifacts(`V-02-${scheme}`, page, async () => {
-          await page.click('#settings-btn');
+          await page.click('#address');
+          await page.fill('#address', 'yoroxy://version');
+          await page.press('#address', 'Enter');
           await page.waitForFunction(
-            () => window.Yoroxy.shell.tabs.getActive().internalName === 'settings' && !window.Yoroxy.shell.tabs.getActive().loading
+            () => window.Yoroxy.shell.tabs.getActive().internalName === 'version' && !window.Yoroxy.shell.tabs.getActive().loading
           );
           const frame = await activeFrame(page);
           // Pin the test fonts before scrolling: pinning swaps glyph
@@ -77,10 +79,10 @@ describe('visual regression', () => {
               previousTop !== undefined &&
               scroller.scrollTop === previousTop &&
               scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1 &&
-              document.getElementById('about').getBoundingClientRect().top < window.innerHeight
+              document.getElementById('about-version').getBoundingClientRect().top < window.innerHeight
             );
           });
-          await screenshot(page, `settings-about-${scheme}`);
+          await screenshot(page, `version-${scheme}`);
         });
       });
     }
@@ -202,6 +204,24 @@ describe('visual regression', () => {
           await page.press('#address', 'Enter');
           await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().kind === 'internal' && !window.Yoroxy.shell.tabs.getActive().loading);
           await screenshot(page, name);
+        }
+      });
+    });
+  });
+  it('V-07: History, Bookmarks, and Downloads pages', async () => {
+    covers('V-07', ['VISUAL-REGRESSION']);
+    await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }) }, async (page) => {
+      await withFailureArtifacts('V-07', page, async () => {
+        for (const name of ['history', 'bookmarks', 'downloads']) {
+          await page.click('#address');
+          await page.fill('#address', `yoroxy://${name}`);
+          await page.press('#address', 'Enter');
+          await page.waitForFunction(
+            (n) => window.Yoroxy.shell.tabs.getActive().internalName === n &&
+              !window.Yoroxy.shell.tabs.getActive().loading,
+            name,
+          );
+          await screenshot(page, `${name}-page`);
         }
       });
     });

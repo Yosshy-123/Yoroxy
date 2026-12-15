@@ -28,8 +28,23 @@
 
   var INTERNAL_PAGES = Object.freeze({
     newtab: '/internal/newtab.html',
+    history: '/internal/history.html',
+    bookmarks: '/internal/bookmarks.html',
+    downloads: '/internal/downloads.html',
     settings: '/internal/settings.html',
+    version: '/internal/version.html',
     error: '/internal/error.html'
+  });
+
+  /* The Settings sub-pages, named as a browser names them
+   * (yoroxy://settings/content and kin). The page itself is the one
+   * Settings document; the sub-page names the section it opens at. */
+  var SETTINGS_SECTIONS = Object.freeze({
+    appearance: 'appearance',
+    search: 'search',
+    content: 'content',
+    shortcuts: 'shortcuts',
+    reset: 'reset'
   });
 
   /*
@@ -139,16 +154,30 @@
       var name;
       var search;
       var hash;
+      var path;
       try {
         var iu = new URL(text);
         name = iu.hostname.toLowerCase();
         search = iu.search;
         hash = iu.hash;
+        path = iu.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
       } catch (err) {
         return { kind: 'error', type: 'not-found', name: '' };
       }
-      if (isInternalName(name)) return { kind: 'internal', name: name, search: search, hash: hash };
-      return { kind: 'error', type: 'not-found', name: name };
+      if (isInternalName(name)) {
+        if (!path) {
+          return { kind: 'internal', name: name, search: search, hash: hash };
+        }
+        if (name === 'settings' &&
+            Object.prototype.hasOwnProperty.call(SETTINGS_SECTIONS, path)) {
+          return { kind: 'internal', name: name, path: path,
+            search: search, hash: hash };
+        }
+        return { kind: 'error', type: 'not-found',
+          name: name + '/' + path };
+      }
+      return { kind: 'error', type: 'not-found',
+        name: path ? name + '/' + path : name };
     }
 
     /* 4. about:blank */
@@ -314,7 +343,15 @@
   function internalPath(desc) {
     if (!desc || typeof desc !== 'object') return INTERNAL_PAGES.newtab;
     if (desc.kind === 'internal' && isInternalName(desc.name)) {
-      return INTERNAL_PAGES[desc.name] + (desc.search || '') + (desc.hash || '');
+      var search = desc.search || '';
+      if (desc.name === 'settings' && desc.path &&
+          Object.prototype.hasOwnProperty.call(SETTINGS_SECTIONS, desc.path)) {
+        var params = new URLSearchParams(
+          search.charAt(0) === '?' ? search.slice(1) : search);
+        params.set('section', desc.path);
+        search = '?' + params.toString();
+      }
+      return INTERNAL_PAGES[desc.name] + search + (desc.hash || '');
     }
     if (desc.kind === 'error') {
       var p = new URLSearchParams();
@@ -463,6 +500,21 @@
       var name;
       for (name in INTERNAL_PAGES) {
         if (Object.prototype.hasOwnProperty.call(INTERNAL_PAGES, name) && u.pathname === INTERNAL_PAGES[name]) {
+          var section = name === 'settings'
+            ? u.searchParams.get('section') : null;
+          if (section &&
+              Object.prototype.hasOwnProperty.call(SETTINGS_SECTIONS, section)) {
+            var rest = new URLSearchParams(u.search);
+            rest.delete('section');
+            var restSearch = rest.toString();
+            return {
+              kind: 'internal',
+              name: name,
+              path: section,
+              url: 'yoroxy://settings/' + section +
+                (restSearch ? '?' + restSearch : '') + u.hash
+            };
+          }
           return {
             kind: 'internal',
             name: name,
@@ -533,6 +585,9 @@
   }
 
   Y.url = {
+    INTERNAL_PAGES: INTERNAL_PAGES,
+    SETTINGS_SECTIONS: SETTINGS_SECTIONS,
+    isInternalName: isInternalName,
     abs: abs,
     appOrigin: appOrigin,
     resolve: resolve,

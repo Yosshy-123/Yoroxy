@@ -8,7 +8,18 @@
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
-  var INTERNAL_TITLES = { newtab: 'New Tab', settings: 'Settings', error: 'Error' };
+  var INTERNAL_TITLES = {
+    newtab: 'New Tab', history: 'History', bookmarks: 'Bookmarks',
+    downloads: 'Downloads', settings: 'Settings', version: 'Version',
+    error: 'Error'
+  };
+  /* Settings sub-page titles, by sub-path (yoroxy://settings/content). */
+  var SETTINGS_TITLES = {
+    appearance: 'Appearance - Settings', search: 'Search - Settings',
+    content: 'Site settings - Settings',
+    shortcuts: 'Keyboard shortcuts - Settings',
+    reset: 'Reset - Settings'
+  };
 
   /*
    * opts: { id, iframe, openerId, origin = 'user', name }
@@ -99,5 +110,5 @@
     };
   }
 
-  Y.tabModel = { INTERNAL_TITLES: INTERNAL_TITLES, createTabRecord: createTabRecord };
+  Y.tabModel = { INTERNAL_TITLES: INTERNAL_TITLES, SETTINGS_TITLES: SETTINGS_TITLES, createTabRecord: createTabRecord };
 })(window);

@@ -184,14 +184,14 @@
    * features are opt-in, so the empty state says they exist and
    * where to turn them on instead of showing nothing. */
   var SAVED_LIMIT = 12;
-  function settingsLink(hash, text) {
+  function pageLink(name, hash, text) {
     var link = document.createElement('a');
     link.className = 'saved-settings-link';
-    link.href = '/internal/settings.html' + hash;
+    link.href = '/internal/' + name + '.html' + (hash || '');
     link.textContent = text;
     link.addEventListener('click', function (ev) {
       ev.preventDefault();
-      openInternal('settings', hash, ev.ctrlKey || ev.metaKey || ev.shiftKey);
+      openInternal(name, hash, ev.ctrlKey || ev.metaKey || ev.shiftKey);
     });
     return link;
   }
@@ -203,14 +203,14 @@
     var groups = [];
     if (features.bookmarks) {
       groups.push({
-        label: 'Bookmarks', hash: '#bookmarks',
+        label: 'Bookmarks', page: 'bookmarks', hash: '',
         items: Y.settings.getBookmarks(),
         empty: 'No bookmarks yet. Save a page with the star in the toolbar.'
       });
     }
     if (features.closedTabs) {
       groups.push({
-        label: 'Recently closed', hash: '#closed-tabs',
+        label: 'Recently closed', page: 'history', hash: '#closed-tabs',
         items: Y.settings.getClosedTabs(),
         empty: 'No closed tabs recorded yet.'
       });
@@ -218,7 +218,7 @@
     if (features.sessionRestore) {
       var session = Y.settings.getSession();
       groups.push({
-        label: 'Saved session', hash: '#session',
+        label: 'Saved session', page: 'history', hash: '#session',
         items: session ? session.tabs : [],
         empty: 'No saved session yet. Open web tabs are saved as they change.'
       });
@@ -231,7 +231,7 @@
         'restore are off, so nothing is saved here. Turn any of them ' +
         'on to see saved pages on this page.';
       intro.appendChild(text);
-      intro.appendChild(settingsLink('#features',
+      intro.appendChild(pageLink('settings', '#features',
         'Saved pages settings'));
       host.appendChild(intro);
       return;
@@ -284,8 +284,8 @@
         more.className = 'saved-more';
         more.appendChild(document.createTextNode(
           'Showing ' + SAVED_LIMIT + ' of ' + group.items.length + '. '));
-        more.appendChild(settingsLink(group.hash,
-          'See all in Settings'));
+        more.appendChild(pageLink(group.page, group.hash,
+          'See all'));
         host.appendChild(more);
       }
     });

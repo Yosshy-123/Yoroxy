@@ -141,8 +141,11 @@
      * kind is clipboard-write / fullscreen / fullscreen-exit /
      * download / opaque-navigation-blocked / dialog-suppressed /
      * plaintext-fragment. A download also carries its filename
-     * suggestion as detail, a suppressed dialog its type as
-     * detail; nothing else about the page crosses. The shell derives the tab and the
+     * suggestion as detail and, for a same-origin http(s) link, the
+     * address it downloads from as url (so the download list can
+     * fetch it again); a suppressed dialog its type as detail;
+     * nothing else about the page crosses. A blob: / data:
+     * download's resource and address never cross. The shell derives the tab and the
      * real origin from the opener document, deduplicates repeats and
      * decides how each kind is shown. Without the method the event
      * is simply not reported. */
@@ -963,18 +966,21 @@
       var rawHref = linkHref(link) || '';
       var scheme = schemeOf(rawHref);
       var downloads = false;
+      var downloadUrl = null;
       if (scheme === 'data:' || scheme === 'blob:') {
         downloads = ev.isTrusted;
       } else if (scheme === 'http:' || scheme === 'https:' || !scheme) {
         var url = toAbsolute(rawHref);
         var cur = currentRealUrl();
         downloads = !!url && !!cur && originOf(url) === cur.origin;
+        if (downloads) downloadUrl = url;
       }
       if (!downloads) return;
       var filename = String(getAttr.call(link, 'download') || '').slice(0, 256);
       nativeSetTimeout.call(o, function () {
         if (!ev.defaultPrevented) {
-          notifyShell('download', { detail: filename });
+          notifyShell('download',
+            { detail: filename, url: downloadUrl });
         }
       }, 0);
     }
@@ -4594,6 +4600,7 @@
           else if (ev.code === 'KeyR') { action = 'reload'; key = 'r'; }
           else if (ev.code === 'KeyB') { action = ev.shiftKey ? 'bookmarkPage' : 'openBookmarks'; key = 'b'; }
           else if (ev.code === 'KeyH') { action = 'openHistory'; key = 'h'; }
+          else if (ev.code === 'KeyJ') { action = 'openDownloads'; key = 'j'; }
           else if (ev.code === 'ArrowLeft') action = 'back';
           else if (ev.code === 'ArrowRight') action = 'forward';
           else if (ev.code === 'Home') action = 'home';

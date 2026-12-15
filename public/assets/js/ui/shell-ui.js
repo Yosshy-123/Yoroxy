@@ -123,7 +123,7 @@
    * site (copy the address, bookmark, share link, site settings
    * and data). The panel is part of the layout, like the toasts:
    * the page slot shrinks while it is shown. Saved permissions and
-   * site-data deletion live in Settings (yoroxy://site), which can
+   * site-data deletion live in Settings (yoroxy://settings/content), which can
    * read the stored grants; this document cannot.
    */
   function sitePanelData() {
@@ -246,21 +246,21 @@
       actions.appendChild(panelButton('Copy address', function () {
         /* The container holds the whole address; this document may
          * only hold a truncated form of it. */
-        send('ui:submit', { text: 'yoroxy://copy?tab=' + data.tab.id, newTab: false });
+        send('ui:action', { id: data.tab.id, action: 'copy' });
         hideSitePanel();
       }));
       actions.appendChild(panelButton(
         data.tab.bookmarked ? 'Remove bookmark' : 'Bookmark',
         function () {
-          send('ui:submit', { text: 'yoroxy://bookmark?tab=' + data.tab.id, newTab: false });
+          send('ui:action', { id: data.tab.id, action: 'bookmark' });
           hideSitePanel();
         }));
       actions.appendChild(panelButton('Share link', function () {
-        send('ui:submit', { text: 'yoroxy://share?tab=' + data.tab.id, newTab: false });
+        send('ui:action', { id: data.tab.id, action: 'share' });
         hideSitePanel();
       }));
       actions.appendChild(panelButton('Site settings and data', function () {
-        send('ui:submit', { text: 'yoroxy://site?tab=' + data.tab.id, newTab: false });
+        send('ui:action', { id: data.tab.id, action: 'site' });
         hideSitePanel();
       }));
       panel.appendChild(actions);
@@ -333,7 +333,10 @@
     onReload: function () { send('ui:reload'); },
     onStop: function () { send('ui:stop'); },
     onHome: function () { send('ui:home'); },
-    onSettings: function () { closeDrawer(); send('ui:settings'); },
+    onSettings: function () {
+      closeDrawer();
+      send('ui:internal', { page: 'settings', section: null });
+    },
     onMenu: function () { openMainMenu(); },
     onTabsToggle: function () {
       if (drawerAvailable()) toggleDrawer();
@@ -341,7 +344,7 @@
     },
     onSite: function () { toggleSitePanel(); },
     onBookmark: function () {
-      if (activeId) send('ui:submit', { text: 'yoroxy://bookmark?tab=' + activeId, newTab: false });
+      if (activeId) send('ui:action', { id: activeId, action: 'bookmark' });
     },
     onHistory: function (direction) {
       /* A second press on the same button closes its list. */
@@ -503,16 +506,20 @@
     home: function () { closeDrawer(); send('ui:home'); },
     bookmarkPage: function () {
       if (activeId) {
-        send('ui:submit', { text: 'yoroxy://bookmark?tab=' + activeId, newTab: false });
+        send('ui:action', { id: activeId, action: 'bookmark' });
       }
     },
     openHistory: function () {
       closeDrawer();
-      send('ui:settingsAt', { hash: '#history' });
+      send('ui:internal', { page: 'history', section: null });
     },
     openBookmarks: function () {
       closeDrawer();
-      send('ui:settingsAt', { hash: '#bookmarks' });
+      send('ui:internal', { page: 'bookmarks', section: null });
+    },
+    openDownloads: function () {
+      closeDrawer();
+      send('ui:internal', { page: 'downloads', section: null });
     },
     reopenClosed: function () { closeDrawer(); send('ui:reopenClosed'); },
     nextTab: function () { activateRelative(1); },
@@ -856,9 +863,7 @@
       icon: 'star',
       disabled: !tab || !sitePanelDataFor(tab),
       action: function () {
-        send('ui:submit', {
-          text: 'yoroxy://bookmark?tab=' + tab.id, newTab: false
-        });
+        send('ui:action', { id: tab.id, action: 'bookmark' });
       }
     };
   }
@@ -898,7 +903,7 @@
         icon: 'copy',
         disabled: !sitePanelDataFor(tab),
         action: function () {
-          send('ui:submit', { text: 'yoroxy://copy?tab=' + id, newTab: false });
+          send('ui:action', { id: id, action: 'copy' });
         }
       },
       {
@@ -906,7 +911,7 @@
         icon: 'share',
         disabled: !sitePanelDataFor(tab),
         action: function () {
-          send('ui:submit', { text: 'yoroxy://share?tab=' + id, newTab: false });
+          send('ui:action', { id: id, action: 'share' });
         }
       },
       {
@@ -914,14 +919,14 @@
         icon: 'globe',
         disabled: !sitePanelDataFor(tab),
         action: function () {
-          send('ui:submit', { text: 'yoroxy://site?tab=' + id, newTab: false });
+          send('ui:action', { id: id, action: 'site' });
         }
       },
       {
         label: 'History',
         hint: 'Alt+H',
         icon: 'clock',
-        action: function () { send('ui:settingsAt', { hash: '#history' }); }
+        action: shortcutActions.openHistory
       },
       {
         label: vertical ? 'Move tab up' : 'Move tab left',
@@ -1022,9 +1027,7 @@
         disabled: !web,
         action: function () {
           if (activeId) {
-            send('ui:submit', {
-              text: 'yoroxy://copy?tab=' + activeId, newTab: false
-            });
+            send('ui:action', { id: activeId, action: 'copy' });
           }
         }
       },
@@ -1034,9 +1037,7 @@
         disabled: !web,
         action: function () {
           if (activeId) {
-            send('ui:submit', {
-              text: 'yoroxy://share?tab=' + activeId, newTab: false
-            });
+            send('ui:action', { id: activeId, action: 'share' });
           }
         }
       },
@@ -1046,9 +1047,7 @@
         disabled: !web,
         action: function () {
           if (activeId) {
-            send('ui:submit', {
-              text: 'yoroxy://site?tab=' + activeId, newTab: false
-            });
+            send('ui:action', { id: activeId, action: 'site' });
           }
         }
       },
@@ -1058,19 +1057,26 @@
         label: 'Bookmarks', hint: 'Alt+B', icon: 'star',
         action: shortcutActions.openBookmarks
       },
+      {
+        label: 'Downloads', hint: 'Alt+J', icon: 'download',
+        action: shortcutActions.openDownloads
+      },
       { separator: true },
       {
         label: 'Keyboard shortcuts',
         icon: 'keyboard',
         action: function () {
           closeDrawer();
-          send('ui:settingsAt', { hash: '#shortcuts' });
+          send('ui:internal', { page: 'settings', section: 'shortcuts' });
         }
       },
       {
         label: 'Settings',
         icon: 'settings',
-        action: function () { closeDrawer(); send('ui:settings'); }
+        action: function () {
+          closeDrawer();
+          send('ui:internal', { page: 'settings', section: null });
+        }
       },
       { separator: true },
       {
@@ -1124,11 +1130,18 @@
         label: 'Bookmarks', hint: 'Alt+B', icon: 'star',
         action: shortcutActions.openBookmarks
       },
+      {
+        label: 'Downloads', hint: 'Alt+J', icon: 'download',
+        action: shortcutActions.openDownloads
+      },
       { separator: true },
       {
         label: 'Settings',
         icon: 'settings',
-        action: function () { closeDrawer(); send('ui:settings'); }
+        action: function () {
+          closeDrawer();
+          send('ui:internal', { page: 'settings', section: null });
+        }
       },
       { separator: true },
       {

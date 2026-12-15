@@ -193,16 +193,11 @@
    * repeat the specific one below. The limit event fires synchronously. */
   var suppressLimitToast = false;
 
-  /* Shell actions the interface asks for by submitting an internal
-   * address: yoroxy://bookmark, yoroxy://share and yoroxy://site,
-   * each optionally naming a tab (?tab=tab-N; the submitting tab
-   * otherwise). They act on that tab and navigate nothing, except
-   * share/site, which open a Settings tab showing the link / the
-   * site's settings. Typing the same address does the same thing. */
-  function actionTab(text, tab) {
-    var match = /[?&]tab=(tab-\d{1,9})(?:&|$)/.exec(text);
-    return match ? tabs.find(match[1]) : tab;
-  }
+  /* Actions on a tab that are not navigations, asked for by the
+   * interface as 'ui:action' naming the tab: bookmark it, copy its
+   * address, make a share link, or open its site settings. They
+   * act on that tab and navigate nothing, except share/site, which
+   * open Settings showing the link / the site's settings. */
 
   function webUrlOf(tab) {
     if (!tab || tab.closed || tab.kind !== 'web' || !tab.url) return null;
@@ -214,29 +209,34 @@
     }
   }
 
-  function openSettingsAt(hash) {
-    var existing = tabs.findInternal('settings');
+  /* Opens an internal page, reusing its tab when one is open (the
+   * way a browser keeps one History / Bookmarks / Settings tab).
+   * opts: { section } for a Settings sub-page, { hash } for the
+   * Settings sections addressed by fragment (share / site). */
+  function openInternal(name, opts) {
+    opts = opts || {};
+    var desc = { kind: 'internal', name: name };
+    if (opts.section) desc.path = opts.section;
+    if (opts.hash) desc.hash = opts.hash;
+    var existing = tabs.findInternal(name);
     if (existing) {
       tabs.activate(existing.id);
-      tabs.navigate(existing, { kind: 'internal', name: 'settings', hash: hash });
+      tabs.navigate(existing, desc);
     } else {
-      tabs.createTab({
-        target: { kind: 'internal', name: 'settings', hash: hash },
-        active: true, origin: 'user'
-      });
+      tabs.createTab({ target: desc, active: true, origin: 'user' });
     }
   }
 
-  function shellAction(text, tab) {
-    var match = /^yoroxy:\/\/(bookmark|share|site|copy)(\?[^\s]*)?$/i.exec(text.trim());
-    if (!match) return false;
-    var target = actionTab(text, tab);
+  function openSettingsAt(hash) {
+    openInternal('settings', { hash: hash });
+  }
+
+  function shellAction(action, target) {
     var url = webUrlOf(target);
     if (!url) {
       toast({ message: 'That action needs a web page tab.', kind: 'warning' });
-      return true;
+      return;
     }
-    var action = match[1].toLowerCase();
     if (action === 'bookmark') {
       if (!Y.settings.load().features.bookmarks) {
         toast({
@@ -246,7 +246,7 @@
           timeout: 10000,
           onAction: function () { openSettingsAt('#features'); }
         });
-        return true;
+        return;
       }
       var before = Y.settings.getBookmarks();
       var removedAt = -1;
@@ -286,7 +286,7 @@
             : 'This page could not be bookmarked (the address is too long, or the bookmark limit is reached).'
         });
       }
-      return true;
+      return;
     }
     if (action === 'copy') {
       /* The whole address, however long: the interface only ever
@@ -311,13 +311,13 @@
             'shown in the address bar.'
         });
       }
-      return true;
+      return;
     }
     if (action === 'share') {
       var clean = Y.url.stripCredentials(url);
       if (!clean) {
         toast({ message: 'This page cannot be shared as a link.', kind: 'error' });
-        return true;
+        return;
       }
       if (Y.url.hasCredentials(url)) {
         toast({ kind: 'warning', message: 'The share link leaves out the credentials in this address.' });
@@ -326,19 +326,18 @@
         encodeURIComponent(Y.urlCodec.encode(clean));
       if (link.length > 20000) {
         toast({ message: 'This address is too long to share as a link.', kind: 'error' });
-        return true;
+        return;
       }
       openSettingsAt('#share=' + encodeURIComponent(link));
-      return true;
+      return;
     }
     /* site */
     var origin = new URL(url).origin;
     openSettingsAt('#site=' + encodeURIComponent(origin));
-    return true;
+    return;
   }
 
   function submitText(text, tab, newTab) {
-    if (shellAction(text, tab)) return;
     /* A truncated address (marked with an ellipsis, tab-view.js) is
      * not the whole address: submitting it unchanged must not open
      * the truncated form as if it were the page. */
@@ -398,12 +397,6 @@
   function newTab() {
     var tab = tabs.createTab({ target: { kind: 'internal', name: 'newtab' }, active: true, origin: 'user' });
     if (tab) focusAddress();
-  }
-
-  function openSettings() {
-    var existing = tabs.findInternal('settings');
-    if (existing) tabs.activate(existing.id);
-    else tabs.createTab({ target: { kind: 'internal', name: 'settings' }, active: true, origin: 'user' });
   }
 
   function withActive(fn) {
@@ -577,9 +570,8 @@
         out.length < 15; i += step) {
       out.push({
         label: Y.url.stripPassword(snapshot.urls[i]).slice(0, 300),
-        /* Only the current entry's title is known; the interface
-         * names the others by their host. */
-        title: i === index ? String(tab.title || '').slice(0, 200) : '',
+        title: String((snapshot.titles && snapshot.titles[i]) ||
+          (i === index ? tab.title : '') || '').slice(0, 200),
         delta: i - index,
         current: i === index
       });
@@ -1421,8 +1413,13 @@
     'ui:reload': function () { withActive(tabs.reload); },
     'ui:stop': function () { withActive(tabs.stop); },
     'ui:home': function () { withActive(function (t) { tabs.navigate(t, { kind: 'internal', name: 'newtab' }); }); },
-    'ui:settings': openSettings,
-    'ui:settingsAt': function (m) { openSettingsAt(m.hash); },
+    'ui:internal': function (m) {
+      openInternal(m.page, { section: m.section || undefined });
+    },
+    'ui:action': function (m) {
+      var tab = tabs.find(m.id);
+      if (tab) shellAction(m.action, tab);
+    },
     'ui:reopenClosed': reopenClosed,
     'ui:historyMenu': function (m) {
       sendToUi({
@@ -1727,11 +1724,9 @@
     tabs.getTabs().forEach(function (tab) {
       var snapshot = tab.history.snapshot();
       snapshot.urls.forEach(function (url, i) {
-        /* Only the entry the tab is on carries its current title;
-         * earlier entries are named by their host, not by whatever
-         * page the tab shows now. Choosing one opens that address
-         * in the current tab, which the source wording says. */
-        offer(url, i === snapshot.index ? tab.title : Y.url.hostOf(url),
+        offer(url,
+          (snapshot.titles && snapshot.titles[i]) ||
+            (i === snapshot.index ? tab.title : Y.url.hostOf(url)),
           'Open tab history', 1);
       });
     });
@@ -1768,8 +1763,7 @@
     });
   }
 
-  /* The open tabs and their history entries, for the history list
-   * in Settings. Addresses are shown without passwords and capped;
+  /* The open tabs and their history entries, for the History page. Addresses are shown without passwords and capped;
    * an entry past the cap is marked truncated and cannot be jumped
    * to from the list (the tab's own Back / Forward still can, when
    * the frame's history holds it). */
@@ -1780,6 +1774,8 @@
         var shown = Y.url.stripPassword(url);
         return {
           url: shown.slice(0, 2048),
+          title: String((snapshot.titles && snapshot.titles[i]) || '')
+            .slice(0, 200),
           truncated: shown.length > 2048 || !!snapshot.hashes[i],
           current: i === snapshot.index,
           delta: i - snapshot.index
@@ -1812,7 +1808,8 @@
         if (uiSwapped) return false;
         sendToUi({ type: 'ui:shortcut', action: action, index: index });
         return true;
-      }
+      },
+      openDownloads: function () { openInternal('downloads'); }
     });
     Object.defineProperty(global, '__yoroxyShell', {
       value: shellBridge,
@@ -2016,7 +2013,7 @@
       actionLabel: 'Open Settings',
       timeout: 15000,
       dedupeKey: 'settings-broken',
-      onAction: function () { openSettingsAt('#about'); }
+      onAction: function () { openInternal('settings'); }
     });
   }
 

@@ -1,5 +1,5 @@
 /*
- * The Discord entry points (New Tab footer, Settings > About) always open
+ * The Discord entry points (New Tab footer, Version page) always open
  * in a real browser tab — never inside a Yoroxy shell tab — and carry
  * rel="noopener noreferrer".
  */
@@ -32,18 +32,18 @@ describe('Discord call-to-action', () => {
     });
   });
 
-  it('T-38: the Settings > About link behaves identically, reachable via #about', async () => {
+  it('T-38: the Version page link behaves identically, reachable via yoroxy://version', async () => {
     covers('T-38', ['FR-COM-01', 'FR-COM-04']);
     await withShellTest({ injected: true }, async (page, { context }) => {
       await withFailureArtifacts('T-38', page, async () => {
         await page.click('#address');
-        await page.fill('#address', 'yoroxy://settings#about');
+        await page.fill('#address', 'yoroxy://version');
         await page.press('#address', 'Enter');
         await page.waitForFunction(
-          () => window.Yoroxy.shell.tabs.getActive().internalName === 'settings' && !window.Yoroxy.shell.tabs.getActive().loading
+          () => window.Yoroxy.shell.tabs.getActive().internalName === 'version' && !window.Yoroxy.shell.tabs.getActive().loading
         );
         const frame = await activeFrame(page);
-        await frame.waitForFunction(() => document.getElementById('about').getBoundingClientRect().top < 700);
+        await frame.waitForFunction(() => document.getElementById('about-version').textContent.startsWith('Yoroxy '));
 
         const href = await frame.getAttribute('#discord-link', 'href');
         const rel = await frame.getAttribute('#discord-link', 'rel');

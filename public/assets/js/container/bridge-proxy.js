@@ -144,7 +144,8 @@
 
   /*
    * deps: { tabs, activation?, toast?(options), requestPermission?,
-   *         permissionState?, confirmAction?, shortcut? }
+   *         permissionState?, confirmAction?, shortcut?,
+   *         openDownloads?() }
    *   activation: () => true | false | null  (replaceable for tests)
    *   requestPermission: ({ tab, origin, features, detail, document })
    *     -> Promise<{ allowed: [...], denied: [...] }>
@@ -178,6 +179,8 @@
       ? deps.confirmAction
       : null;
     var shellShortcut = typeof deps.shortcut === 'function' ? deps.shortcut : null;
+    var shellOpenDownloads = typeof deps.openDownloads === 'function'
+      ? deps.openDownloads : null;
     var guard = Y.createPostMessageGuard({ tabs: tabs });
     var makeHandle = Y.createWindowHandleFactory({ tabs: tabs, guard: guard });
     var isValidUrl = Y.windowHandle.isValidUrl;
@@ -719,7 +722,8 @@
     var SHORTCUT_ACTIONS = Object.create(null);
     ['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
       'forward', 'reload', 'home', 'openHistory',
-      'openBookmarks', 'bookmarkPage', 'reopenClosed', 'nextTab', 'prevTab']
+      'openBookmarks', 'openDownloads', 'bookmarkPage', 'reopenClosed',
+      'nextTab', 'prevTab']
       .forEach(function (action) { SHORTCUT_ACTIONS[action] = 1; });
 
     /*
@@ -836,6 +840,42 @@
         if (tab.fragmentNoticeOrigin === origin) return false;
         tab.fragmentNoticeOrigin = origin;
       }
+      /* A download is recorded in the download list while that
+       * feature is on, before the notice rate limit below: the
+       * patch reports only a trusted click on a download link, and
+       * the list itself is capped. The address is kept only when
+       * it is an http(s) address on the opener's own origin - the
+       * form the patch reports - and never with credentials (the
+       * store refuses those). */
+      var downloadRecorded = false;
+      if (req.kind === 'download' && Y.settings &&
+          Y.settings.recordDownload) {
+        var downloadUrl = null;
+        if (typeof req.url === 'string' && req.url.length <= 8192) {
+          try {
+            var parsedDownload = new URL(req.url);
+            if ((parsedDownload.protocol === 'http:' ||
+                parsedDownload.protocol === 'https:') &&
+                parsedDownload.origin === origin) {
+              downloadUrl = parsedDownload.href;
+            }
+          } catch (err) { /* no address kept */ }
+        }
+        var filename = typeof req.detail === 'string' ? req.detail : '';
+        if (!filename && downloadUrl) {
+          /* A download attribute with no name takes the file name
+           * from the address, as the browser does. */
+          try {
+            var base = new URL(downloadUrl).pathname.split('/').pop();
+            filename = decodeURIComponent(base || '');
+          } catch (err) { /* the store names it Download */ }
+        }
+        downloadRecorded = !!Y.settings.recordDownload({
+          filename: filename,
+          url: downloadUrl,
+          source: Y.url.hostOf(origin) || origin
+        });
+      }
       var now = performance.now();
       tab.noticeTimes = (tab.noticeTimes || []).filter(function (at) {
         return now - at < NOTICE_RATE_WINDOW_MS;
@@ -875,7 +915,11 @@
       toast({
         message: message,
         timeout: 6000,
-        dedupeKey: 'notice\n' + tab.id + '\n' + req.kind + '\n' + detail
+        dedupeKey: 'notice\n' + tab.id + '\n' + req.kind + '\n' + detail,
+        actionLabel: downloadRecorded && shellOpenDownloads
+          ? 'View downloads' : undefined,
+        onAction: downloadRecorded && shellOpenDownloads
+          ? function () { shellOpenDownloads(); } : undefined
       });
       return true;
     }

@@ -466,16 +466,19 @@ describe('browser units', () => {
     const S = Y.settings;
 
     // Off by default: nothing is stored, and reads are empty.
-    assert.deepEqual(plain(S.getFeatures()), { bookmarks: false, closedTabs: false, sessionRestore: false });
+    assert.deepEqual(plain(S.getFeatures()), { bookmarks: false, closedTabs: false, sessionRestore: false, downloads: false });
     assert.equal(S.toggleBookmark('https://example.com/', 'Example'), null);
     assert.equal(S.recordClosedTab('https://example.com/', 'Example'), false);
     assert.equal(S.saveSession([{ url: 'https://example.com/', title: 'Example' }], 0), false);
+    assert.equal(S.recordDownload({ filename: 'a.txt', url: 'https://example.com/a.txt', source: 'https://example.com' }), null);
     assert.deepEqual(plain(S.getBookmarks()), []);
+    assert.deepEqual(plain(S.getDownloads()), []);
     assert.equal(S.getSession(), null);
 
     S.setFeature('bookmarks', true);
     S.setFeature('closedTabs', true);
     S.setFeature('sessionRestore', true);
+    S.setFeature('downloads', true);
     assert.equal(S.toggleBookmark('https://example.com/', 'Example'), 'added');
     assert.equal(S.toggleBookmark('https://user:secret@example.com/', 'Creds'), null, 'credentials are never stored');
     assert.equal(S.toggleBookmark('https://example.com/' + 'a'.repeat(9000), 'Long'), null, 'past the stored-URL cap');
@@ -485,6 +488,12 @@ describe('browser units', () => {
     assert.equal(S.getClosedTabs().length, 1);
     assert.equal(S.saveSession([{ url: 'https://example.com/', title: 'Example' }], 0), true);
     assert.equal(S.getSession().tabs.length, 1);
+    assert.ok(S.recordDownload({ filename: 'a.txt', url: 'https://example.com/a.txt', source: 'https://example.com' }));
+    assert.equal(S.recordDownload({ filename: 'b.txt', url: 'https://user:secret@example.com/b.txt', source: 'https://example.com' }), null, 'credentials are never stored');
+    assert.ok(S.recordDownload({ filename: 'c.bin', url: null, source: 'https://example.com' }), 'page-generated downloads record no address');
+    assert.equal(S.getDownloads().length, 2);
+    assert.equal(S.getDownloads()[0].filename, 'c.bin', 'newest first');
+    assert.equal(S.getDownloads()[0].url, null);
 
     // Turning a feature off deletes what it stored.
     S.setFeature('closedTabs', false);

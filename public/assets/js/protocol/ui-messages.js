@@ -197,12 +197,28 @@
     'ui:reload': NONE,
     'ui:stop': NONE,
     'ui:home': NONE,
-    'ui:settings': NONE,
-    /* Open Settings at one of its sections (the main menu and the
-     * history / bookmarks shortcuts); the section is named exactly,
-     * never a free-form hash. */
-    'ui:settingsAt': {
-      hash: V.oneOf(['', '#history', '#bookmarks', '#features', '#shortcuts'])
+    /* Open an internal page (the main menu and the history /
+     * bookmarks / downloads shortcuts), reusing its tab when one is
+     * open. The page and the Settings section are named exactly,
+     * never a free-form address; section is null except for a
+     * Settings sub-page. */
+    'ui:internal': entry(
+      {
+        page: V.oneOf(['history', 'bookmarks', 'downloads', 'settings',
+          'version']),
+        section: V.nullable(V.oneOf(['appearance', 'search', 'content',
+          'shortcuts', 'reset']))
+      },
+      function (msg) {
+        return msg.page === 'settings' || msg.section === null;
+      }
+    ),
+    /* An action on one tab that is not a navigation: bookmark it,
+     * copy its address, make a share link, or open its site
+     * settings. The tab is named by id, never by address. */
+    'ui:action': {
+      id: ID,
+      action: V.oneOf(['bookmark', 'copy', 'share', 'site'])
     },
     'ui:reopenClosed': NONE,
     /* The Back / Forward history list: the interface asks, the
@@ -293,7 +309,8 @@
       {
         action: V.oneOf(['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
           'forward', 'reload', 'home', 'openHistory',
-          'openBookmarks', 'bookmarkPage', 'reopenClosed', 'nextTab', 'prevTab']),
+          'openBookmarks', 'openDownloads', 'bookmarkPage', 'reopenClosed',
+          'nextTab', 'prevTab']),
         index: V.nullable(V.int(1, 9))
       },
       function (msg) {

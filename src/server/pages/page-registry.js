@@ -72,6 +72,10 @@ const PAGE_NEEDS = Object.freeze({
   'internal/newtab.html': { worker: true, framed: true },
   'internal/error.html': { framed: true },
   'internal/settings.html': { framed: true },
+  'internal/history.html': { framed: true },
+  'internal/bookmarks.html': { framed: true },
+  'internal/downloads.html': { framed: true },
+  'internal/version.html': { framed: true },
 });
 
 /*

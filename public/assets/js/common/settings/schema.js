@@ -174,17 +174,19 @@
   }
 
   /* Opt-in features, each off until the user turns it on in
-   * Settings: bookmarks, restoring closed tabs, and restoring the
-   * previous session's tabs. Nothing is stored for a feature that
-   * is off, and turning one off deletes what it stored. */
-  var FEATURES = ['bookmarks', 'closedTabs', 'sessionRestore'];
+   * Settings: bookmarks, restoring closed tabs, restoring the
+   * previous session's tabs, and the download list. Nothing is
+   * stored for a feature that is off, and turning one off deletes
+   * what it stored. */
+  var FEATURES = ['bookmarks', 'closedTabs', 'sessionRestore', 'downloads'];
 
   function defaults() {
     return {
       tabLayout: 'horizontal',
       theme: 'system',
       maxTabs: C.DEFAULT_MAX_TABS,
-      features: { bookmarks: false, closedTabs: false, sessionRestore: false },
+      features: { bookmarks: false, closedTabs: false, sessionRestore: false,
+        downloads: false },
       search: { defaultEngineId: DEFAULT_ENGINE_ID, customEngines: [] },
       permissions: []
     };

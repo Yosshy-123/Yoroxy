@@ -1,5 +1,6 @@
 /*
- * How an internal page (New Tab, Error, Settings) talks to the browser shell
+ * How an internal page (New Tab, History, Bookmarks, Downloads,
+ * Settings, Version, Error) talks to the browser shell
  * that hosts it. Internal pages run in a tab's iframe, so the shell is their
  * parent window; they send it a message and it decides what to do.
  *
@@ -56,13 +57,16 @@
 
   /* Which internal pages may send each message (null: any internal page). */
   var SENDER = {
-    'yoroxy:submit': ['/internal/newtab.html', '/internal/error.html', '/internal/settings.html'],
-    'yoroxy:restoreSession': '/internal/settings.html',
+    'yoroxy:submit': ['/internal/newtab.html', '/internal/error.html',
+      '/internal/settings.html', '/internal/history.html',
+      '/internal/bookmarks.html', '/internal/downloads.html',
+      '/internal/version.html'],
+    'yoroxy:restoreSession': '/internal/history.html',
     'yoroxy:newTab': '/internal/error.html',
     'yoroxy:settingsChanged': null,
     'yoroxy:suggestions': ['/internal/newtab.html', '/internal/settings.html'],
-    'yoroxy:historyList': '/internal/settings.html',
-    'yoroxy:openHistory': '/internal/settings.html',
+    'yoroxy:historyList': '/internal/history.html',
+    'yoroxy:openHistory': '/internal/history.html',
     'yoroxy:shortcut': null,
     'yoroxy:back': '/internal/error.html'
   };
@@ -226,6 +230,7 @@
         else if (ev.code === 'KeyR') action = 'reload';
         else if (ev.code === 'KeyB') action = ev.shiftKey ? 'bookmarkPage' : 'openBookmarks';
         else if (ev.code === 'KeyH') action = 'openHistory';
+        else if (ev.code === 'KeyJ') action = 'openDownloads';
         else if (ev.code === 'ArrowLeft') action = 'back';
         else if (ev.code === 'ArrowRight') action = 'forward';
         else if (ev.code === 'Home') action = 'home';
