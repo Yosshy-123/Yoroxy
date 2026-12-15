@@ -134,7 +134,12 @@
     canGoForward: V.bool,
     address: V.str(C.MAX_BRIDGE_URL),
     bookmarked: V.bool,
-    permissionWaiting: V.int(0, 8)
+    permissionWaiting: V.int(0, 8),
+    pinned: V.bool,
+    muted: V.bool,
+    audible: V.bool,
+    /* the tab's page zoom, exactly one of the shell's levels */
+    zoom: V.oneOf(C.ZOOM_LEVELS)
   }, function (tab) {
     /* An icon sent without its id could not be cached or shown. */
     return tab.favicon === null || tab.faviconId !== null;
@@ -191,7 +196,7 @@
     /* index is a position in the tab list, so its last valid value is
      * MAX_TABS - 1, not MAX_TABS */
     'ui:move': { id: ID, index: V.int(0, C.MAX_TABS - 1) },
-    'ui:context': { id: ID, action: V.oneOf(['reload', 'stop', 'duplicate', 'close', 'closeOthers', 'closeAfter']) },
+    'ui:context': { id: ID, action: V.oneOf(['reload', 'stop', 'duplicate', 'pin', 'unpin', 'mute', 'unmute', 'close', 'closeOthers', 'closeAfter']) },
     'ui:back': NONE,
     'ui:forward': NONE,
     'ui:reload': NONE,
@@ -221,6 +226,32 @@
       action: V.oneOf(['bookmark', 'copy', 'share', 'site'])
     },
     'ui:reopenClosed': NONE,
+    /* Zoom the active tab's page one level in or out, or back to
+     * 100%. The tab is the active one, never named: the menu, the
+     * address-bar zoom button and the shortcuts all act on the
+     * page in front. */
+    'ui:zoom': { action: V.oneOf(['in', 'out', 'reset']) },
+    /* Find in page on the active tab. open shows the bar (the
+     * container seeds the query from the page selection when there
+     * is one, and answers with the query it searched); search runs
+     * as the user types, preserve keeping the current match's
+     * place across a tab switch back to a bar that stayed open;
+     * next / prev step; close clears the highlights and returns
+     * focus to the page, and carries no query. The tab is the
+     * active one, never named. */
+    'ui:find': entry(
+      {
+        action: V.oneOf(['open', 'search', 'next', 'prev', 'close']),
+        query: V.str(C.MAX_FIND_QUERY),
+        preserve: V.bool
+      },
+      function (msg) {
+        if (msg.action === 'close') {
+          return msg.query === '' && msg.preserve === false;
+        }
+        return msg.action === 'search' || msg.preserve === false;
+      }
+    ),
     /* The Back / Forward history list: the interface asks, the
      * container answers with 'ui:historyEntries', and a chosen entry
      * comes back as a step from the current entry. */
@@ -269,6 +300,28 @@
     'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT,
       kind: V.oneOf(['info', 'success', 'warning', 'error']) },
     'ui:focusAddress': NONE,
+    /* The answer to a 'ui:find', and the same report when the page
+     * changes under an open bar (a navigation, a reload, the page
+     * rewriting itself): the tab it belongs to, the query that was
+     * searched (echoed, so a result for older input is never shown
+     * against newer input), the current match and the total, both
+     * within the match cap, capped when the count is a lower
+     * bound, and seeded when the query came from the page
+     * selection on open rather than from the bar. */
+    'ui:findResult': entry(
+      {
+        id: ID,
+        query: V.str(C.MAX_FIND_QUERY),
+        current: V.int(0, C.MAX_FIND_MATCHES),
+        total: V.int(0, C.MAX_FIND_MATCHES),
+        capped: V.bool,
+        seeded: V.bool
+      },
+      function (msg) {
+        return msg.current <= msg.total &&
+          (msg.total > 0 || msg.current === 0);
+      }
+    ),
     /* Entries around the current one for the Back / Forward list,
      * nearest first; the current entry is marked and its step is 0.
      * Labels are addresses without passwords, capped by the
@@ -301,8 +354,8 @@
      * A shell shortcut pressed while focus was inside a tab's page,
      * forwarded by the container so it does exactly what the same
      * shortcut does with focus in the interface (ui/shortcuts.js):
-     * the Alt-based chords listed there and the mouse back / forward
-     * buttons. index is null for every action except activateAt
+     * the Alt-based chords, the Ctrl zoom and find chords and F3
+     * listed there, and the mouse back / forward buttons. index is null for every action except activateAt
      * (Alt+1..9, where 9 means the last tab).
      */
     'ui:shortcut': entry(
@@ -310,7 +363,8 @@
         action: V.oneOf(['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
           'forward', 'reload', 'home', 'openHistory',
           'openBookmarks', 'openDownloads', 'bookmarkPage', 'reopenClosed',
-          'nextTab', 'prevTab']),
+          'nextTab', 'prevTab', 'zoomIn', 'zoomOut', 'zoomReset',
+          'find', 'findNext', 'findPrev']),
         index: V.nullable(V.int(1, 9))
       },
       function (msg) {

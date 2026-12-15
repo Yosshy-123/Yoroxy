@@ -87,7 +87,8 @@
     'yoroxy:submit': { text: V.str(C.MAX_BRIDGE_URL), newTab: V.bool },
     'yoroxy:restoreSession': {
       tabs: V.list(V.obj({
-        url: V.str(C.MAX_STORED_URL), title: V.str(200)
+        url: V.str(C.MAX_STORED_URL), title: V.str(200),
+        pinned: V.optional(V.bool)
       }), C.MAX_TABS),
       activeIndex: V.int(0, C.MAX_TABS - 1)
     },
@@ -101,7 +102,8 @@
         action: V.oneOf(['newTab', 'closeActive', 'focusAddress',
           'activateAt', 'back', 'forward', 'reload', 'home',
           'openHistory', 'openBookmarks', 'openDownloads', 'bookmarkPage',
-          'reopenClosed', 'nextTab', 'prevTab']),
+          'reopenClosed', 'nextTab', 'prevTab', 'zoomIn', 'zoomOut',
+          'zoomReset', 'find', 'findNext', 'findPrev']),
         index: V.nullable(V.int(1, 9))
       },
       function (msg) {

@@ -12,7 +12,14 @@
  *   Alt+R or F5   reload             Alt+Home  home page
  *   Alt+B         bookmarks          Alt+Shift+B  bookmark this page
  *   Alt+H         history            Alt+J   downloads
- *   Escape        close the tab drawer, else stop loading
+ *   Ctrl+Plus / Ctrl+Minus / Ctrl+0  zoom in / out / reset
+ *                                    (Ctrl+= is Plus; a held key repeats)
+ *   Ctrl+F        find in page       Ctrl+G / Ctrl+Shift+G
+ *                                    next / previous match
+ *   F3 / Shift+F3 next / previous match (a held key repeats,
+ *                                    as Ctrl+G does)
+ *   Escape        close the tab drawer, else the find bar,
+ *                 else stop loading
  *   mouse back / forward buttons     history back / forward
  *
  *   Y.installShortcuts({ newTab(), closeActive(), focusAddress(),
@@ -20,15 +27,26 @@
  *                        activateAt(n), back(), forward(), reload(),
  *                        home(), bookmarkPage(), openHistory(),
  *                        openBookmarks(), openDownloads(), reopenClosed(), nextTab(),
- *                        prevTab() })
+ *                        prevTab(), zoomIn(), zoomOut(), zoomReset(),
+ *                        find(), findNext(), findPrev(),
+ *                        closeFind() -> boolean })
  *
  * activateAt(n): n is 1..8 for that position, 9 for the last tab. The
  * same actions arrive from the container as 'ui:shortcut' messages when
  * the shortcut is pressed with focus inside a tab's page
  * (protocol/ui-messages.js); both paths run the same handlers.
- * Held keys do not repeat a shortcut, keys belonging to an IME composition
- * are left to the composition, and no shortcut runs while the context menu
- * or a permission prompt is open (they own the keyboard then).
+ * Held keys do not repeat a shortcut (zoom and find-next /
+ * find-previous excepted: holding Ctrl+Plus steps through the
+ * levels and holding Ctrl+G steps through the matches, as in a
+ * browser), keys belonging to an IME composition are left to the
+ * composition, and no shortcut runs while the context menu or a
+ * permission prompt is open (they own the keyboard then) - zoom
+ * excepted again: it answers no prompt and chooses no menu item,
+ * and the menu's zoom row follows it. The zoom and find chords
+ * are always claimed, so the browser's own zoom and find never
+ * take the whole shell with it; Alt or Meta beside Ctrl is
+ * neither a zoom nor a find chord, and Ctrl+Shift+F is not one
+ * either.
  */
 (function (global) {
   'use strict';
@@ -47,6 +65,37 @@
     return !!(prompt && !prompt.hidden);
   }
 
+  /* The zoom chord an event is, or null: Ctrl with Plus (or =),
+   * Minus, or 0, on the main keys or the numeric pad. The key
+   * itself is read, not its position, so the chord is the one the
+   * key cap names on any layout. */
+  function zoomAction(ev) {
+    if (!ev.ctrlKey || ev.altKey || ev.metaKey) return null;
+    if (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd') {
+      return 'zoomIn';
+    }
+    if (ev.key === '-' || ev.key === '_' || ev.code === 'NumpadSubtract') {
+      return 'zoomOut';
+    }
+    if (ev.key === '0' || ev.code === 'Numpad0') return 'zoomReset';
+    return null;
+  }
+
+  /* The find action an event is, or null: Ctrl+F opens the bar,
+   * Ctrl+G / Ctrl+Shift+G and F3 / Shift+F3 step through the
+   * matches. The key itself is read for the Ctrl chords, not its
+   * position, as with zoom. */
+  function findAction(ev) {
+    if (ev.code === 'F3' && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+      return ev.shiftKey ? 'findPrev' : 'findNext';
+    }
+    if (!ev.ctrlKey || ev.altKey || ev.metaKey) return null;
+    var key = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+    if (key === 'f' && !ev.shiftKey) return 'find';
+    if (key === 'g') return ev.shiftKey ? 'findPrev' : 'findNext';
+    return null;
+  }
+
   function installShortcuts(deps) {
     /* The mouse back / forward buttons navigate the active tab, never
      * this document: their default action would move the interface
@@ -62,7 +111,26 @@
       else deps.forward();
     });
     document.addEventListener('keydown', function (ev) {
-      if (ev.repeat || ev.isComposing || ev.keyCode === 229) return;
+      if (ev.isComposing || ev.keyCode === 229) return;
+      var zoom = zoomAction(ev);
+      if (zoom) {
+        ev.preventDefault();
+        if (deps[zoom]) deps[zoom]();
+        return;
+      }
+      var find = findAction(ev);
+      if (find) {
+        /* Always claimed, even while a menu or a prompt owns the
+         * keyboard and the action itself does not run: the
+         * browser's own find must not take the shell. Opening
+         * does not repeat; stepping does. */
+        ev.preventDefault();
+        if (overlayOpen() || promptOpen()) return;
+        if (find === 'find' && ev.repeat) return;
+        if (deps[find]) deps[find]();
+        return;
+      }
+      if (ev.repeat) return;
       if (overlayOpen()) return;
       if (ev.key === 'Escape') {
         /* While the address bar is being edited, Escape belongs to it
@@ -80,7 +148,8 @@
         var otherField = target && target.id !== 'address' &&
           (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
            target.isContentEditable);
-        if (!editing && !otherField && !deps.closeDrawer()) deps.stopLoading();
+        if (!editing && !otherField && !deps.closeDrawer() &&
+            !(deps.closeFind && deps.closeFind())) deps.stopLoading();
         return;
       }
       /* F5 reloads the tab, not this interface document. */
@@ -124,4 +193,11 @@
   }
 
   Y.installShortcuts = installShortcuts;
+  /* The menu and the permission prompt let a zoom or find chord
+   * through to the handler above instead of claiming it as a
+   * modified key of their own (ui/context-menu.js,
+   * ui/permission-dialog.js): zoom runs, find is claimed and
+   * does not run while they own the keyboard. */
+  Y.zoomShortcutAction = zoomAction;
+  Y.findShortcutAction = findAction;
 })(window);

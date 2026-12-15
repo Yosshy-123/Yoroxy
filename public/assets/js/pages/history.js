@@ -205,7 +205,10 @@
         meta: function (item) {
           if (!session) return '';
           var index = session.tabs.indexOf(item);
-          return index === session.activeIndex ? 'Active when saved' : '';
+          var marks = [];
+          if (item.pinned) marks.push('Pinned');
+          if (index === session.activeIndex) marks.push('Active when saved');
+          return marks.join(' · ');
         },
         onStatus: P.savedStatus('session'),
         onDelete: function (item) {

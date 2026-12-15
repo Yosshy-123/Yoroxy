@@ -330,8 +330,8 @@
   /*
    * Bookmarks, closed tabs and the saved session, each in its own
    * storage value and only while its feature is on. An entry is
-   * { url, title, at } (the session: { tabs: [{ url, title }],
-   * activeIndex, at }). A URL with credentials is never stored, and
+   * { url, title, at } (the session: { tabs: [{ url, title,
+   * pinned }], activeIndex, at }). A URL with credentials is never stored, and
    * neither is one past MAX_STORED_URL: storing either would keep a
    * secret, or a list value too large to save reliably.
    */
@@ -593,7 +593,10 @@
       parsed.tabs.forEach(function (item) {
         if (tabs.length >= C.MAX_TABS || !item) return;
         var url = storableUrl(item.url);
-        if (url) tabs.push({ url: url, title: cleanTitle(item.title, url) });
+        if (url) {
+          tabs.push({ url: url, title: cleanTitle(item.title, url),
+            pinned: !!item.pinned });
+        }
       });
       if (!tabs.length) return null;
       var activeIndex = typeof parsed.activeIndex === 'number'
@@ -615,7 +618,10 @@
     (tabs || []).forEach(function (item) {
       if (clean.length >= C.MAX_TABS || !item) return;
       var url = storableUrl(item.url);
-      if (url) clean.push({ url: url, title: cleanTitle(item.title, url) });
+      if (url) {
+        clean.push({ url: url, title: cleanTitle(item.title, url),
+          pinned: !!item.pinned });
+      }
     });
     if (!clean.length) {
       Persistence.removeKey(LIST_KEYS.sessionRestore);
@@ -858,7 +864,8 @@
               ' has no usable address (http/https, no credentials).');
             return;
           }
-          tabs.push({ url: url, title: cleanTitle(item.title, url) });
+          tabs.push({ url: url, title: cleanTitle(item.title, url),
+            pinned: !!item.pinned });
         });
         if (tabs.length) {
           var activeIndex = typeof data.session.activeIndex === 'number' &&

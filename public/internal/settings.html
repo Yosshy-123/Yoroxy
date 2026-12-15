@@ -247,19 +247,22 @@
       <section id="shortcuts" class="section" tabindex="-1" aria-labelledby="shortcuts-title">
         <h2 id="shortcuts-title">Keyboard shortcuts</h2>
         <p class="row-desc">Ctrl+T and its relatives belong to the
-          browser, so the shell uses Alt-based keys. They work while
+          browser, so the shell uses Alt-based keys, with the zoom
+          and find chords on Ctrl as in a browser. They work while
           focus is in the interface, in a proxied page, and on the
-          internal pages. A page that claims a key with an accesskey
-          keeps it, held keys do not repeat a shortcut, and keys in an
-          IME composition are left to the composition. While a menu is
-          open the menu owns the keyboard and shell shortcuts do not
-          run; while a site-permission prompt is open, only opening,
-          closing and switching tabs run.</p>
+          internal pages. A page that claims a key with an
+          accesskey keeps it, held keys do not repeat a shortcut
+          (zoom and find-next / find-previous excepted), and keys
+          in an IME composition are left to the composition. While
+          a menu is open the menu owns the keyboard and shell
+          shortcuts do not run, zoom excepted; while a
+          site-permission prompt is open, only opening, closing
+          and switching tabs and zoom run.</p>
 
         <h3>Everywhere</h3>
         <dl class="shortcut-list">
           <div><dt><kbd>Alt+T</kbd></dt><dd>New tab</dd></div>
-          <div><dt><kbd>Alt+W</kbd></dt><dd>Close the active tab</dd></div>
+          <div><dt><kbd>Alt+W</kbd></dt><dd>Close the active tab (a pinned tab stays)</dd></div>
           <div><dt><kbd>Alt+Shift+T</kbd></dt><dd>Reopen the last closed tab</dd></div>
           <div><dt><kbd>Alt+L</kbd> / <kbd>Alt+D</kbd></dt><dd>Focus the address bar</dd></div>
           <div><dt><kbd>Alt+1</kbd>–<kbd>Alt+8</kbd>, <kbd>Alt+9</kbd></dt><dd>Tab by position; Alt+9 is the last tab</dd></div>
@@ -272,8 +275,20 @@
           <div><dt><kbd>Alt+H</kbd></dt><dd>History</dd></div>
           <div><dt><kbd>Alt+J</kbd></dt><dd>Downloads</dd></div>
           <div><dt><kbd>Alt+Z</kbd></dt><dd>Use the newest notification action (such as Undo)</dd></div>
+          <div><dt><kbd>Ctrl+Plus</kbd> / <kbd>Ctrl+Minus</kbd></dt><dd>Zoom the page in / out (Ctrl+= is Plus; the level is remembered per site while the shell is open, and the main menu's Zoom row steps it too)</dd></div>
+          <div><dt><kbd>Ctrl+0</kbd></dt><dd>Reset the page zoom to 100%</dd></div>
+          <div><dt><kbd>Ctrl+F</kbd></dt><dd>Find in page (the bar belongs to the tab; selected text seeds it, and the main menu's Find item opens it too)</dd></div>
+          <div><dt><kbd>Ctrl+G</kbd> / <kbd>Ctrl+Shift+G</kbd></dt><dd>Next / previous match</dd></div>
+          <div><dt><kbd>F3</kbd> / <kbd>Shift+F3</kbd></dt><dd>Next / previous match</dd></div>
           <div><dt>Mouse back / forward</dt><dd>Back / forward in the active tab</dd></div>
-          <div><dt><kbd>Escape</kbd></dt><dd>Close the tab drawer or a panel, discard the address draft, or stop loading, in that order. In a proxied page Escape is the page's first (it leaves fullscreen, for example); the shell acts on the press the page does not claim</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Close the tab drawer, the find bar or a panel, discard the address draft, or stop loading, in that order. In a proxied page Escape is the page's first (it leaves fullscreen, for example); the shell acts on the press the page does not claim</dd></div>
+        </dl>
+
+        <h3>Find bar</h3>
+        <dl class="shortcut-list">
+          <div><dt><kbd>Enter</kbd></dt><dd>Next match</dd></div>
+          <div><dt><kbd>Shift+Enter</kbd></dt><dd>Previous match</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Close the find bar and return focus to the page</dd></div>
         </dl>
 
         <h3>Address bar and New Tab search</h3>
@@ -291,10 +306,10 @@
         <dl class="shortcut-list">
           <div><dt><kbd>ArrowLeft</kbd> / <kbd>ArrowRight</kbd></dt><dd>Previous / next tab (ArrowUp / ArrowDown in vertical layout); in the drawer they only move focus until Enter or Space chooses</dd></div>
           <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>First / last tab</dd></div>
-          <div><dt><kbd>Alt+Arrow</kbd></dt><dd>Move the focused tab</dd></div>
-          <div><dt><kbd>Delete</kbd></dt><dd>Close the focused tab</dd></div>
+          <div><dt><kbd>Alt+Arrow</kbd></dt><dd>Move the focused tab (never across the pinned tabs)</dd></div>
+          <div><dt><kbd>Delete</kbd></dt><dd>Close the focused tab (a pinned tab stays)</dd></div>
           <div><dt><kbd>Shift+F10</kbd> / Menu key</dt><dd>Open the focused tab's menu</dd></div>
-          <div><dt>Middle-click</dt><dd>Close a tab; on the empty strip, open a new tab</dd></div>
+          <div><dt>Middle-click</dt><dd>Close a tab (a pinned tab stays); on the empty strip, open a new tab</dd></div>
         </dl>
 
         <h3>Menus and dialogs</h3>
@@ -350,6 +365,6 @@
     </form>
   </dialog>
 
-  <script src="/assets/dist/settings.js?v=2134e5cbffa3"></script>
+  <script src="/assets/dist/settings.js?v=a330b383272d"></script>
 </body>
 </html>

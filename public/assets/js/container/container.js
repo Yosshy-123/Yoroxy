@@ -81,6 +81,23 @@
   var tabs = Y.createTabManager({ content: contentEl, scramjet: scramjet });
   var uiFrame = $('ui');
 
+  /* Find in page (container/tab-find.js): the search runs here,
+   * over the tab's documents directly; the interface holds the
+   * bar and reports the user's side of it ('ui:find'), and every
+   * result goes back as 'ui:findResult', including the ones a
+   * page change under an open bar produces on its own. */
+  var find = Y.tabFind.create({
+    isActive: function (tab) { return tabs.getActive() === tab; },
+    onResult: function (tab, result) { sendFindResult(tab, result); }
+  });
+  function sendFindResult(tab, result) {
+    sendToUi({
+      type: 'ui:findResult', id: tab.id, query: result.query,
+      current: result.current, total: result.total,
+      capped: result.capped, seeded: result.seeded
+    });
+  }
+
   /* ---- to the interface: views of tabs (what the tab bar and toolbar need) ---- */
 
   var baseViewOf = Y.tabView.viewOf;
@@ -418,6 +435,7 @@
       kind: tab.kind,
       internalName: tab.internalName,
       index: tabs.indexOf(tab.id),
+      pinned: !!tab.pinned,
       wasActive: tabs.getActive() === tab,
       history: tab.history.snapshot(),
       truncated: tab.history.truncatedAt(-1)
@@ -469,7 +487,10 @@
         origin: 'user',
         index: Math.min(snap.index, tabs.getTabs().length),
         history: snap.history,
-        title: snap.title
+        title: snap.title,
+        /* A reopened tab keeps its pin; the registry clamps its
+         * position into the pinned region. */
+        pinned: !!snap.pinned
       });
       if (tab) restored++;
     });
@@ -586,15 +607,27 @@
     if (action === 'reload') tabs.reload(tab);
     else if (action === 'stop') tabs.stop(tab);
     else if (action === 'duplicate') tabs.duplicate(id);
+    else if (action === 'pin') tabs.setPinned(id, true);
+    else if (action === 'unpin') tabs.setPinned(id, false);
+    else if (action === 'mute') tabs.setMuted(tab, true);
+    else if (action === 'unmute') tabs.setMuted(tab, false);
+    /* The context menu's Close tab is an explicit close and closes
+     * a pinned tab too; the incidental closes (the close button,
+     * middle-click, Delete, Alt+W) come through 'ui:close' below
+     * and never close a pinned tab. The bulk closes spare pinned
+     * tabs, as a browser's do. */
     else if (action === 'close') closeWithUndo([tab], '1 tab closed.');
     else if (action === 'closeOthers') {
-      var others = tabs.getTabs().filter(function (t) { return t.id !== id; });
+      var others = tabs.getTabs().filter(function (t) {
+        return t.id !== id && !t.pinned;
+      });
       closeWithUndo(others,
         others.length + (others.length === 1 ? ' other tab' : ' other tabs') +
         ' closed.');
       if (tabs.find(id)) tabs.activate(id);
     } else if (action === 'closeAfter') {
-      var after = tabs.getTabs().slice(tabs.indexOf(id) + 1);
+      var after = tabs.getTabs().slice(tabs.indexOf(id) + 1)
+        .filter(function (t) { return !t.pinned; });
       closeWithUndo(after,
         after.length + (after.length === 1 ? ' tab' : ' tabs') + ' closed.');
     }
@@ -1390,6 +1423,9 @@
         });
       }
       Y.tabView.resetFavicons(tabs.getTabs());
+      /* A restored interface starts with no find bar open on any
+       * tab, so no highlights or search state outlive it here. */
+      find.closeAll();
       sendLayout();
       sendTabs('ui:active');
       pumpPermissionQueue();
@@ -1404,7 +1440,10 @@
     'ui:activate': function (m) { if (tabs.find(m.id)) tabs.activate(m.id); },
     'ui:close': function (m) {
       var tab = tabs.find(m.id);
-      if (tab) closeWithUndo([tab], '1 tab closed.');
+      /* A pinned tab has no close button and is not closed by
+       * middle-click, Delete or Alt+W; only the tab menu's Close
+       * tab (contextAction) closes it. */
+      if (tab && !tab.pinned) closeWithUndo([tab], '1 tab closed.');
     },
     'ui:move': function (m) { if (tabs.find(m.id)) tabs.move(m.id, Math.min(m.index, tabs.getTabs().length - 1)); },
     'ui:context': function (m) { contextAction(m.id, m.action); },
@@ -1421,6 +1460,35 @@
       if (tab) shellAction(m.action, tab);
     },
     'ui:reopenClosed': reopenClosed,
+    'ui:zoom': function (m) {
+      withActive(function (t) { tabs.setZoom(t, m.action); });
+    },
+    'ui:find': function (m) {
+      withActive(function (t) {
+        if (m.action === 'close') {
+          find.close(t);
+          focusContent(t);
+          return;
+        }
+        if (m.action === 'open') {
+          /* A selection in the page seeds the bar, as in a
+           * browser; without one the bar's own query stands. */
+          var seed = find.selectionText(t);
+          var query = seed || m.query;
+          sendFindResult(t, find.search(t, query, {
+            scroll: true, seeded: !!seed && seed !== m.query
+          }));
+          return;
+        }
+        if (m.action === 'search') {
+          sendFindResult(t, find.search(t, m.query, {
+            preserve: m.preserve, scroll: !m.preserve
+          }));
+          return;
+        }
+        sendFindResult(t, find.step(t, m.query, m.action === 'prev' ? -1 : 1));
+      });
+    },
     'ui:historyMenu': function (m) {
       sendToUi({
         type: 'ui:historyEntries', direction: m.direction,
@@ -1593,9 +1661,10 @@
   /* ------------------------------------------------------------ tab events */
 
   /* The saved session (only while session restore is on): the web
-   * tabs' addresses and which one is active, written as tabs change
-   * so a shell that goes away leaves the last state behind. URLs
-   * with credentials are left out by the store. */
+   * tabs' addresses, which of them are pinned, and which one is
+   * active, written as tabs change so a shell that goes away
+   * leaves the last state behind. URLs with credentials are left
+   * out by the store. */
   var sessionSaveTimer = null;
   function saveSessionNow() {
     if (!Y.settings.load().features.sessionRestore) return;
@@ -1603,7 +1672,9 @@
     var webTabs = list.filter(function (tab) { return webUrlOf(tab); });
     var active = tabs.getActive();
     Y.settings.saveSession(
-      webTabs.map(function (tab) { return { url: tab.url, title: tab.title }; }),
+      webTabs.map(function (tab) {
+        return { url: tab.url, title: tab.title, pinned: !!tab.pinned };
+      }),
       Math.max(0, webTabs.indexOf(active)));
   }
   function saveSessionSoon() {
@@ -1617,10 +1688,12 @@
 
   tabs.on('tabs', function () {
     invalidateStalePermissions();
+    find.prune(tabs.getTabs());
     sendTabs('ui:tabs');
     saveSessionSoon();
   });
   tabs.on('active', function () {
+    find.setActive(tabs.getActive());
     sendTabs('ui:active');
     saveSessionSoon();
     /* A permission request held for the tab just brought forward can
@@ -1630,6 +1703,9 @@
   tabs.on('update', function (tab) {
     if (tab.closed) return;
     invalidateStalePermissions();
+    /* A navigation or reload under an open find bar re-searches
+     * the new document (container/tab-find.js). */
+    find.refresh(tab);
     if (tab.loadTimeoutNotice) {
       tab.loadTimeoutNotice = false;
       toast({
@@ -1834,7 +1910,7 @@
           if (!clean || clean !== item.url) { skipped++; return; }
           var created = tabs.createTab({
             target: { kind: 'web', url: clean, via: 'url' },
-            active: false, origin: 'user'
+            active: false, origin: 'user', pinned: !!item.pinned
           });
           if (created) opened.push(created);
           else skipped++;
@@ -2087,7 +2163,8 @@
             target: { kind: 'web', url: item.url, via: 'url' },
             active: i === Math.min(session.activeIndex, restored.length - 1),
             origin: 'user',
-            title: item.title
+            title: item.title,
+            pinned: !!item.pinned
           });
         });
         if (tabs.getTabs().length) return;

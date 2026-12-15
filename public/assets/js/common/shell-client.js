@@ -185,7 +185,8 @@
       return post({
         type: 'yoroxy:restoreSession',
         tabs: (tabs || []).map(function (tab) {
-          return { url: String(tab.url), title: String(tab.title || '') };
+          return { url: String(tab.url), title: String(tab.title || ''),
+            pinned: !!tab.pinned };
         }),
         activeIndex: activeIndex || 0
       });
@@ -216,10 +217,40 @@
       });
     };
     global.addEventListener('keydown', function (ev) {
-      if (!ev.isTrusted || ev.repeat || ev.isComposing || ev.keyCode === 229) return;
+      if (!ev.isTrusted || ev.isComposing || ev.keyCode === 229) return;
       var action = null;
       var index = null;
-      if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+      if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
+          (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd' ||
+           ev.key === '-' || ev.key === '_' ||
+           ev.code === 'NumpadSubtract' ||
+           ev.key === '0' || ev.code === 'Numpad0')) {
+        /* Zoom, as ui/shortcuts.js reads it; Alt or Meta beside
+         * Ctrl is not a zoom chord, and a held key repeats. */
+        action = ev.key === '+' || ev.key === '=' ||
+            ev.code === 'NumpadAdd' ? 'zoomIn'
+          : ev.key === '0' || ev.code === 'Numpad0' ? 'zoomReset'
+          : 'zoomOut';
+      } else if (ev.code === 'F3' && !ev.ctrlKey && !ev.altKey &&
+          !ev.metaKey) {
+        /* Find next / previous; a held key repeats. */
+        action = ev.shiftKey ? 'findPrev' : 'findNext';
+      } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
+          typeof ev.key === 'string' &&
+          (ev.key.toLowerCase() === 'f' && !ev.shiftKey ||
+           ev.key.toLowerCase() === 'g')) {
+        /* Find in page and find next / previous, as
+         * ui/shortcuts.js reads them. Opening does not repeat;
+         * stepping does. */
+        if (ev.key.toLowerCase() === 'f') {
+          if (ev.repeat) return;
+          action = 'find';
+        } else {
+          action = ev.shiftKey ? 'findPrev' : 'findNext';
+        }
+      } else if (ev.repeat) {
+        return;
+      } else if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
         action = 'reload';
       } else {
         if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;

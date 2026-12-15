@@ -17,3 +17,5 @@ security/top-isolation
 browser-chrome
 internal-pages
 settings-pages
+tabs-zoom
+tabs-find

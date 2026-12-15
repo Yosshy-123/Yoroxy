@@ -13,6 +13,15 @@
  * close button is pointer-only; see buildTab), as well as Alt+W for the
  * active tab and the context menu's "Close tab".
  *
+ * A pinned tab leads the strip, icon-only, with no close button:
+ * Delete and middle-click do not close it (the context menu's
+ * "Close tab" does), and dragging or Alt+Arrow never moves a tab
+ * across the pinned/unpinned boundary - the container clamps the
+ * same rule, so the two cannot disagree. A tab playing sound, or
+ * muted, carries a speaker button that toggles the site's mute;
+ * the context menu's "Mute site" / "Unmute site" is the keyboard
+ * path to the same action.
+ *
  * The empty strip behaves as a browser's does: double-click or
  * middle-click opens a new tab, right-click offers the strip menu,
  * the wheel scrolls an overflowing horizontal strip, and dropping
@@ -36,7 +45,8 @@
   /*
    * handlers: { onActivate(id), onClose(id), onMove(id, index),
    *             onContext(id, x, y), onNewTab(), onEmptyContext(x, y),
-   *             onDropText(text, tabIdOrNull), isDrawerOpen?() }
+   *             onDropText(text, tabIdOrNull), onToggleMute(id, muted),
+   *             isDrawerOpen?() }
    */
   function createTabBar(listEl, handlers) {
     /* Null-prototype maps: tab ids are arbitrary strings, and a plain {}
@@ -106,6 +116,29 @@
       badge.hidden = true;
       hit.appendChild(badge);
 
+      /* The speaker: shown while the tab is audible or muted.
+       * Like the close button it is a sibling of `hit`, pointer-only
+       * and out of the accessibility tree; the tab's accessible name
+       * states the sound state and the context menu toggles it by
+       * keyboard. */
+      var audio = document.createElement('button');
+      audio.type = 'button';
+      audio.className = 'tab-audio';
+      audio.tabIndex = -1;
+      audio.setAttribute('aria-hidden', 'true');
+      audio.hidden = true;
+      el.appendChild(audio);
+      audio.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        if (handlers.onToggleMute) {
+          handlers.onToggleMute(tab.id, !el.tabMuted);
+        }
+      });
+      audio.addEventListener('mousedown', function (ev) {
+        ev.stopPropagation();
+        ev.preventDefault();
+      });
+
       var close = document.createElement('button');
       close.type = 'button';
       close.className = 'tab-close';
@@ -149,7 +182,8 @@
       el.addEventListener('auxclick', function (ev) {
         if (ev.button === 1) {
           ev.preventDefault();
-          handlers.onClose(tab.id);
+          /* Middle-click does not close a pinned tab. */
+          if (!el.tabPinned) handlers.onClose(tab.id);
         }
       });
       el.addEventListener('mousedown', function (ev) {
@@ -184,6 +218,10 @@
       el.tabBadge = badge;
       el.tabFavicon = fav;
       el.tabClose = close;
+      el.tabAudio = audio;
+      el.tabPinned = false;
+      el.tabMuted = false;
+      el.tabAudioIcon = null;
       el.tabSig = null;
       return el;
     }
@@ -223,7 +261,11 @@
       if (!el) return;
       var hit = el.tabHit;
       var active = tab.id === activeId;
+      el.tabPinned = !!tab.pinned;
+      el.tabMuted = !!tab.muted;
       el.classList.toggle('is-active', active);
+      el.classList.toggle('is-pinned', !!tab.pinned);
+      el.classList.toggle('has-audio', !!tab.muted || !!tab.audible);
       hit.setAttribute('aria-selected', active ? 'true' : 'false');
       hit.tabIndex = active ? 0 : -1;
       var name = tab.title && tab.title.trim() ? tab.title : 'Untitled';
@@ -231,15 +273,20 @@
        * off the visible title: the title is truncated, may be replaced by
        * the loading spinner's tab, and says nothing about loading. */
       var waiting = tab.permissionWaiting || 0;
-      var label = name + (tab.loading ? ' (loading)' : '') +
+      var label = name + (tab.pinned ? ' (pinned)' : '') +
+        (tab.loading ? ' (loading)' : '') +
+        (tab.muted ? ' (muted)' : tab.audible ? ' (playing audio)' : '') +
         (waiting ? ' (' + waiting + ' permission request' +
           (waiting === 1 ? '' : 's') + ' waiting)' : '');
       if (hit.getAttribute('aria-label') !== label) {
         hit.setAttribute('aria-label', label);
       }
       var tip = name + (tab.url && tab.url !== 'yoroxy://newtab' ? '\n' + tab.url : '') +
-        '\nDrag to reorder. Delete closes the focused tab; ' +
-        'Alt+Arrow moves it; right-click for the tab menu.';
+        (tab.pinned
+          ? '\nPinned tab. Drag to reorder among pinned tabs; ' +
+            'right-click for the tab menu.'
+          : '\nDrag to reorder. Delete closes the focused tab; ' +
+            'Alt+Arrow moves it; right-click for the tab menu.');
       if (el.title !== tip) el.title = tip;
       if (el.tabTitle.textContent !== name) el.tabTitle.textContent = name;
       el.tabBadge.hidden = !waiting;
@@ -248,6 +295,18 @@
         ? waiting + ' permission request' + (waiting === 1 ? '' : 's') +
           ' waiting for this tab'
         : '';
+      /* The speaker names the action it takes. */
+      var showAudio = !!tab.muted || !!tab.audible;
+      el.tabAudio.hidden = !showAudio;
+      if (showAudio) {
+        var audioIcon = tab.muted ? 'volume-muted' : 'volume';
+        if (el.tabAudioIcon !== audioIcon) {
+          el.tabAudioIcon = audioIcon;
+          el.tabAudio.innerHTML = Y.icons.svg(audioIcon);
+        }
+        var audioLabel = (tab.muted ? 'Unmute site: ' : 'Mute site: ') + name;
+        if (el.tabAudio.title !== audioLabel) el.tabAudio.title = audioLabel;
+      }
       /* The pointer label names the tab it closes. */
       var closeLabel = 'Close tab: ' + name +
         ' (Delete closes the focused tab)';
@@ -354,7 +413,8 @@
       if (ev.key === 'Delete' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
         ev.preventDefault();
         ev.stopPropagation();
-        handlers.onClose(id);
+        /* Delete does not close a pinned tab. */
+        if (!elements[id].tabPinned) handlers.onClose(id);
         return;
       }
       if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
@@ -378,6 +438,8 @@
         ev.stopPropagation();
         var to = i + delta;
         if (to < 0 || to >= ids.length) return;
+        /* The move never crosses the pinned/unpinned boundary. */
+        if (!!elements[ids[to]].tabPinned !== !!elements[id].tabPinned) return;
         var movedEl = elements[id];
         var ref = delta > 0 ? listEl.children[to].nextSibling : listEl.children[to];
         listEl.insertBefore(movedEl, ref);
@@ -456,6 +518,34 @@
       return el;
     }
 
+    function domIds() {
+      return Array.prototype.map.call(listEl.children, function (c) {
+        return c.getAttribute('data-id');
+      });
+    }
+
+    /* The final index a drop would give the dragged tab, clamped
+     * to its region: a pinned tab lands among the pinned tabs, an
+     * unpinned tab after them, wherever the pointer is. */
+    function clampedDropIndex(to) {
+      var ids = domIds();
+      var pins = 0;
+      while (pins < ids.length && elements[ids[pins]].tabPinned) pins++;
+      var dragged = elements[dragId];
+      var lo = dragged && dragged.tabPinned ? 0 : pins;
+      var hi = dragged && dragged.tabPinned ? pins - 1 : ids.length - 1;
+      return Math.max(lo, Math.min(to, hi));
+    }
+
+    function dropIndexAt(ev, el) {
+      var ids = domIds();
+      var from = ids.indexOf(dragId);
+      var to = ids.indexOf(el.getAttribute('data-id')) +
+        (dropPosition(ev, el) ? 0 : 1);
+      if (from < to) to -= 1;
+      return clampedDropIndex(to);
+    }
+
     listEl.addEventListener('dragover', function (ev) {
       if (!dragId) {
         if (hasDroppedText(ev) && handlers.onDropText) {
@@ -471,7 +561,15 @@
       }
       ev.preventDefault();
       ev.dataTransfer.dropEffect = 'move';
-      markDrop(el, dropPosition(ev, el));
+      /* The indicator shows where the tab would actually land,
+       * clamped at the pinned boundary, and nothing when that is
+       * where it already is. */
+      var ids = domIds();
+      var from = ids.indexOf(dragId);
+      var to = dropIndexAt(ev, el);
+      if (to === from) clearDropMarks();
+      else if (to < from) markDrop(listEl.children[to], true);
+      else markDrop(listEl.children[to], false);
     });
 
     listEl.addEventListener('dragleave', function (ev) {
@@ -556,11 +654,8 @@
       var from = -1;
       if (el) {
         ev.preventDefault();
-        var before = dropPosition(ev, el);
-        var ids = Array.prototype.map.call(listEl.children, function (c) { return c.getAttribute('data-id'); });
-        from = ids.indexOf(moved);
-        to = ids.indexOf(el.getAttribute('data-id')) + (before ? 0 : 1);
-        if (from < to) to -= 1;
+        from = domIds().indexOf(moved);
+        to = dropIndexAt(ev, el);
       }
       endDrag();
       if (from !== -1 && to !== from) handlers.onMove(moved, to);

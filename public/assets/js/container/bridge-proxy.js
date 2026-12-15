@@ -78,10 +78,12 @@
  *                                 -> boolean   a shell shortcut pressed
  *                                              in the opener document (any
  *                                              frame of the active tab);
- *                                              action is newTab /
- *                                              closeActive / focusAddress /
- *                                              activateAt / back / forward,
- *                                              index the digit 1-9 for
+ *                                              action is one of the names
+ *                                              ui/shortcuts.js uses (the
+ *                                              Alt chords, the Ctrl zoom
+ *                                              and find chords, F3, F5,
+ *                                              the mouse buttons), index
+ *                                              the digit 1-9 for
  *                                              activateAt and null for the
  *                                              rest. True when the shell
  *                                              took it.
@@ -723,7 +725,8 @@
     ['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
       'forward', 'reload', 'home', 'openHistory',
       'openBookmarks', 'openDownloads', 'bookmarkPage', 'reopenClosed',
-      'nextTab', 'prevTab']
+      'nextTab', 'prevTab', 'zoomIn', 'zoomOut', 'zoomReset',
+      'find', 'findNext', 'findPrev']
       .forEach(function (action) { SHORTCUT_ACTIONS[action] = 1; });
 
     /*

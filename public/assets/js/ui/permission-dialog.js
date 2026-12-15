@@ -458,6 +458,11 @@
        * container's forwarded-shortcut gate allow; the rest do not,
        * so a shortcut cannot answer or bypass the prompt. */
       if (ev.altKey || ev.ctrlKey || ev.metaKey) {
+        /* Zoom answers no prompt, so it runs while one is open.
+         * A find chord is claimed by the shortcut handler and
+         * does not run, so the browser's own find stays out. */
+        if (Y.zoomShortcutAction && Y.zoomShortcutAction(ev)) return;
+        if (Y.findShortcutAction && Y.findShortcutAction(ev)) return;
         if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey &&
             (/^Digit[1-9]$/.test(ev.code) || ev.code === 'KeyT' ||
              ev.code === 'KeyW' || ev.code === 'PageDown' ||

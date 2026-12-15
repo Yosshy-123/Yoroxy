@@ -23,9 +23,10 @@
  *     are reported to it through the bridge's notify method;
  *   - alert / confirm / prompt name the real site in the message and
  *     are suppressed while the document is hidden;
- *   - shell shortcuts pressed inside the page (the Alt-based chords
- *     of ui/shortcuts.js, F5, and the mouse back / forward buttons)
- *     are forwarded to the shell;
+ *   - shell shortcuts pressed inside the page (the Alt-based chords,
+ *     the Ctrl zoom and find chords and F3 of ui/shortcuts.js, F5,
+ *     and the mouse back / forward buttons) are forwarded to the
+ *     shell;
  *   - window.opener, when the bridge supplies an opener handle, is a
  *     facade exposing postMessage and closed and nothing else;
  *   - Reflect / Object descriptor routes to top / parent / frameElement
@@ -4521,12 +4522,15 @@
      * The shell's shortcuts, pressed with focus inside the page: the
      * Alt-based chords of ui/shortcuts.js (new / close / reopen tab,
      * address bar, tab by position and next / previous, history,
-     * reload, home, bookmarks), F5 for reload, and the mouse back /
-     * forward buttons. Only trusted events are forwarded, so a page
-     * cannot drive the shell by dispatching its own. A key the page
-     * claims with an accesskey is left to the page: Alt+key is the
-     * accesskey chord, and the page's own shortcut wins over the
-     * shell's.
+     * reload, home, bookmarks), the Ctrl zoom chords (Plus or =,
+     * Minus, 0; a held key repeats, as in a browser), the find
+     * chords (Ctrl+F, Ctrl+G / Ctrl+Shift+G and F3 / Shift+F3;
+     * stepping repeats, opening does not), F5 for reload, and the
+     * mouse back / forward buttons. Only trusted
+     * events are forwarded, so a page cannot drive the shell by
+     * dispatching its own. A key the page claims with an accesskey
+     * is left to the page: Alt+key is the accesskey chord, and the
+     * page's own shortcut wins over the shell's.
      *
      * Forwarding goes through the bridge's shortcut method:
      *   shortcut({ opener, action, index }) -> boolean handled
@@ -4583,11 +4587,37 @@
         }
       }
       o.addEventListener('keydown', function (ev) {
-        if (!ev.isTrusted || ev.repeat || ev.isComposing || ev.keyCode === 229) return;
+        if (!ev.isTrusted || ev.isComposing || ev.keyCode === 229) return;
         var action = null;
         var index = null;
         var key = null;
-        if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+        if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
+            (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd' ||
+             ev.key === '-' || ev.key === '_' ||
+             ev.code === 'NumpadSubtract' ||
+             ev.key === '0' || ev.code === 'Numpad0')) {
+          /* Zoom, as ui/shortcuts.js reads it; Alt or Meta beside
+           * Ctrl is not a zoom chord, and a held key repeats. */
+          action = ev.key === '+' || ev.key === '=' ||
+              ev.code === 'NumpadAdd' ? 'zoomIn'
+            : ev.key === '0' || ev.code === 'Numpad0' ? 'zoomReset'
+            : 'zoomOut';
+        } else if (ev.code === 'F3' && !ev.ctrlKey && !ev.altKey &&
+            !ev.metaKey) {
+          action = ev.shiftKey ? 'findPrev' : 'findNext';
+        } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
+            typeof ev.key === 'string' &&
+            (ev.key.toLowerCase() === 'f' && !ev.shiftKey ||
+             ev.key.toLowerCase() === 'g')) {
+          if (ev.key.toLowerCase() === 'f') {
+            if (ev.repeat) return;
+            action = 'find';
+          } else {
+            action = ev.shiftKey ? 'findPrev' : 'findNext';
+          }
+        } else if (ev.repeat) {
+          return;
+        } else if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
           action = 'reload';
         } else {
           if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;

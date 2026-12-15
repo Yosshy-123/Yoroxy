@@ -1,6 +1,6 @@
 /*
- * The browser interface (shell-ui.html): tab bar, toolbar, context menu,
- * toasts, keyboard shortcuts. It runs in a sandboxed iframe with an opaque
+ * The browser interface (shell-ui.html): tab bar, toolbar, find bar,
+ * context menu, toasts, keyboard shortcuts. It runs in a sandboxed iframe with an opaque
  * origin and holds no tabs and no logic about them: it shows the state the
  * container sends (ui-channel.js) and reports what the user does.
  *
@@ -25,6 +25,7 @@
   }
 
   var tabsView = []; // last list of tab views from the container
+  var findBar = null; // created with the toolbar, below
   var activeId = null;
   /* Null-prototype maps: favicon ids are arbitrary strings, and a plain {}
    * would answer lookups like "constructor" with inherited values. */
@@ -79,6 +80,7 @@
         toolbar.renderSuggestions(m.items || [], m.text);
       },
       'ui:historyEntries': showHistoryEntries,
+      'ui:findResult': function (m) { if (findBar) findBar.result(m); },
       'ui:shortcut': runShortcut,
       'ui:permissionRequest': requestPermission,
       'ui:permissionCancel': function (m) { if (permissionPrompt) permissionPrompt.cancel(m.id); }
@@ -278,6 +280,9 @@
       closeDrawer();
     },
     onClose: function (id) { send('ui:close', { id: id }); },
+    onToggleMute: function (id, muted) {
+      send('ui:context', { id: id, action: muted ? 'mute' : 'unmute' });
+    },
     onMove: function (id, index) { send('ui:move', { id: id, index: index }); },
     onContext: function (id, x, y) { openContextMenu(id, x, y); },
     onNewTab: function () { closeDrawer(); send('ui:new'); },
@@ -323,6 +328,7 @@
     bookmark: $('bookmark-btn'),
     suggestions: $('suggestions'),
     clear: $('address-clear'),
+    zoom: $('zoom-btn'),
     draft: $('address-draft'),
     error: $('address-error'),
     warning: $('site-warning'),
@@ -346,6 +352,7 @@
     onBookmark: function () {
       if (activeId) send('ui:action', { id: activeId, action: 'bookmark' });
     },
+    onZoom: function () { openZoomPopup(); },
     onHistory: function (direction) {
       /* A second press on the same button closes its list. */
       if (Y.ui.contextMenuKey() === 'history-' + direction) {
@@ -376,6 +383,33 @@
         return false; // keep the typed text so it can be shortened
       }
       send('ui:submit', { text: trimmed, newTab: !!(opts && opts.newTab) });
+    }
+  });
+
+  /* The find bar (ui/find-bar.js) holds the per-tab bar state;
+   * the container searches. Closing sends the close that clears
+   * the highlights and returns focus to the page. */
+  findBar = Y.createFindBar({
+    bar: $('find-bar'),
+    input: $('find-input'),
+    count: $('find-count'),
+    prev: $('find-prev'),
+    next: $('find-next'),
+    close: $('find-close')
+  }, {
+    onOpen: function (query) {
+      send('ui:find', { action: 'open', query: query, preserve: false });
+    },
+    onSearch: function (query, preserve) {
+      send('ui:find', { action: 'search', query: query, preserve: !!preserve });
+    },
+    onStep: function (delta, query) {
+      send('ui:find', {
+        action: delta < 0 ? 'prev' : 'next', query: query, preserve: false
+      });
+    },
+    onClose: function () {
+      send('ui:find', { action: 'close', query: '', preserve: false });
     }
   });
 
@@ -482,7 +516,12 @@
 
   var shortcutActions = {
     newTab: function () { closeDrawer(); send('ui:new'); },
-    closeActive: function () { if (activeId) send('ui:close', { id: activeId }); },
+    /* Alt+W does not close a pinned tab; the tab menu's Close tab
+     * is the explicit close that does. */
+    closeActive: function () {
+      var tab = activeTab();
+      if (tab && !tab.pinned) send('ui:close', { id: tab.id });
+    },
     focusAddress: function () { closeDrawer(); toolbar.focusAddress(); },
     closeDrawer: closeDrawer,
     stopLoading: function () {
@@ -523,7 +562,20 @@
     },
     reopenClosed: function () { closeDrawer(); send('ui:reopenClosed'); },
     nextTab: function () { activateRelative(1); },
-    prevTab: function () { activateRelative(-1); }
+    prevTab: function () { activateRelative(-1); },
+    /* Zoom does not close the drawer or a menu: it acts on the
+     * page behind them and their zoom row follows. */
+    zoomIn: function () { send('ui:zoom', { action: 'in' }); },
+    zoomOut: function () { send('ui:zoom', { action: 'out' }); },
+    zoomReset: function () { send('ui:zoom', { action: 'reset' }); },
+    /* Find does not close the drawer by itself: the chords do
+     * not run while a menu or the drawer owns the keyboard
+     * (ui/shortcuts.js), and the menu's Find item closes the
+     * menu as every menu item does. */
+    find: function () { if (findBar) findBar.open(); },
+    findNext: function () { if (findBar) findBar.step(1); },
+    findPrev: function () { if (findBar) findBar.step(-1); },
+    closeFind: function () { return !!(findBar && findBar.close()); }
   };
 
   Y.installShortcuts(shortcutActions);
@@ -531,11 +583,13 @@
   function runShortcut(m) {
     var menu = $('ctxmenu');
     var prompt = $('permission-backdrop');
-    if (menu && !menu.hidden) return;
+    var zoom = m.action === 'zoomIn' || m.action === 'zoomOut' ||
+      m.action === 'zoomReset';
+    if (menu && !menu.hidden && !zoom) return;
     /* A permission prompt does not lock the tab bar: switching or
      * opening tabs while it is shown is allowed, and the prompt
      * stays attributed to the tab that asked. */
-    if (prompt && !prompt.hidden &&
+    if (prompt && !prompt.hidden && !zoom &&
         m.action !== 'activateAt' && m.action !== 'newTab' &&
         m.action !== 'closeActive' && m.action !== 'nextTab' &&
         m.action !== 'prevTab') return;
@@ -718,6 +772,12 @@
      * the incoming tab's earlier load outcome. */
     toolbar.setLoading(tab.loading, tab.loadState, !!force);
     toolbar.setBookmarked(tab.bookmarked);
+    toolbar.setZoom(tab.zoom);
+    /* An open menu's zoom row shows the active tab's level, even
+     * when the level moved by a chord or a tab switch. */
+    var levels = C.ZOOM_LEVELS;
+    Y.ui.updateContextZoom(tab.zoom, tab.zoom > levels[0],
+      tab.zoom < levels[levels.length - 1]);
   }
 
   function activeTab() {
@@ -760,6 +820,9 @@
     pruneDrafts();
     activeId = m.activeId;
     syncPanelLabel();
+    if (findBar) {
+      findBar.setActiveTab(activeId, tabsView.map(function (tab) { return tab.id; }));
+    }
     if (contextId && !tabsView.some(function (tab) { return tab.id === contextId; })) {
       Y.ui.hideContextMenu();
     }
@@ -781,7 +844,10 @@
       a.faviconId === b.faviconId && a.favicon === b.favicon &&
       a.loading === b.loading && a.loadState === b.loadState &&
       a.canGoBack === b.canGoBack && a.canGoForward === b.canGoForward &&
-      a.address === b.address && a.bookmarked === b.bookmarked;
+      a.address === b.address && a.bookmarked === b.bookmarked &&
+      a.pinned === b.pinned && a.muted === b.muted &&
+      a.audible === b.audible && a.zoom === b.zoom &&
+      a.permissionWaiting === b.permissionWaiting;
   }
 
   function updateTab(m) {
@@ -800,6 +866,9 @@
     if (activeChanged) swapDraft(m.activeId);
     activeId = m.activeId;
     if (activeChanged) syncPanelLabel();
+    if (findBar) {
+      findBar.setActiveTab(activeId, tabsView.map(function (tab) { return tab.id; }));
+    }
     if (sameTab(previous, tab) && tab.id !== activeId && !activeChanged) return;
     /* An active-tab change touches two tabs' selected state (and the
      * tablist entry point when there is no active tab), so redraw the
@@ -889,14 +958,35 @@
     function move(delta) {
       return function () { send('ui:move', { id: id, index: index + delta }); };
     }
-    var others = tabsView.length - 1;
-    var after = tabsView.length - index - 1;
+    /* The bulk closes spare pinned tabs, so their counts do too. */
+    var others = tabsView.filter(function (t) {
+      return t.id !== id && !t.pinned;
+    }).length;
+    var after = tabsView.slice(index + 1).filter(function (t) {
+      return !t.pinned;
+    }).length;
+    var pins = 0;
+    while (pins < tabsView.length && tabsView[pins].pinned) pins++;
+    var moveLo = tab.pinned ? 0 : pins;
+    var moveHi = tab.pinned ? pins - 1 : tabsView.length - 1;
     contextId = id;
     Y.ui.showContextMenu(x, y, [
       tab.loading
         ? { label: 'Stop loading', hint: isActive ? 'Escape' : undefined, icon: 'close', action: act('stop') }
         : { label: 'Reload', hint: isActive ? 'Alt+R' : undefined, icon: 'reload', action: act('reload') },
       { label: 'Duplicate', icon: 'duplicate', action: act('duplicate') },
+      {
+        label: tab.muted ? 'Unmute site' : 'Mute site',
+        icon: tab.muted ? 'volume' : 'volume-muted',
+        /* Muting needs a site; unmuting is always offered. */
+        disabled: !tab.muted && !sitePanelDataFor(tab),
+        action: act(tab.muted ? 'unmute' : 'mute')
+      },
+      {
+        label: tab.pinned ? 'Unpin tab' : 'Pin tab',
+        icon: 'pin',
+        action: act(tab.pinned ? 'unpin' : 'pin')
+      },
       bookmarkItem(tab, isActive ? 'Alt+Shift+B' : null),
       {
         label: 'Copy address',
@@ -931,31 +1021,33 @@
       {
         label: vertical ? 'Move tab up' : 'Move tab left',
         hint: vertical ? 'Alt+Up' : 'Alt+Left',
-        disabled: index === 0,
+        disabled: index <= moveLo,
         action: move(-1)
       },
       {
         label: vertical ? 'Move tab down' : 'Move tab right',
         hint: vertical ? 'Alt+Down' : 'Alt+Right',
-        disabled: index === tabsView.length - 1,
+        disabled: index >= moveHi,
         action: move(1)
       },
       { separator: true },
       {
         label: 'Close tab',
-        hint: isActive ? 'Alt+W' : 'Delete',
+        /* Alt+W and Delete do not close a pinned tab, so they are
+         * not named as its shortcut. */
+        hint: tab.pinned ? undefined : isActive ? 'Alt+W' : 'Delete',
         icon: 'close',
         action: act('close')
       },
       {
         label: 'Close other tabs (' + others + ')',
-        disabled: tabsView.length < 2,
+        disabled: others < 1,
         action: act('closeOthers')
       },
       {
         label: (vertical ? 'Close tabs below' : 'Close tabs to the right') +
           ' (' + after + ')',
-        disabled: index === tabsView.length - 1,
+        disabled: after < 1,
         action: act('closeAfter')
       }
     ], {
@@ -987,12 +1079,47 @@
       key: key,
       anchorEl: button,
       align: alignRight ? 'right' : 'left',
-      returnFocus: button,
+      returnFocus: (opts && opts.returnFocus) || button,
       onClose: function () { button.setAttribute('aria-expanded', 'false'); }
     };
     if (opts && opts.focusChecked) showOpts.focusChecked = true;
     Y.ui.showContextMenu(alignRight ? r.right : r.left, r.bottom + 4,
       items, showOpts);
+  }
+
+  /* The Zoom row of the main menu and the address-bar zoom
+   * popup: the active tab's level with minus / plus buttons
+   * that step it without closing the menu. */
+  function zoomItem() {
+    var tab = activeTab();
+    var percent = tab ? tab.zoom : 100;
+    var levels = C.ZOOM_LEVELS;
+    return {
+      zoom: {
+        percent: percent,
+        canOut: percent > levels[0],
+        canIn: percent < levels[levels.length - 1],
+        onStep: function (direction) {
+          send('ui:zoom', { action: direction > 0 ? 'in' : 'out' });
+        }
+      }
+    };
+  }
+
+  /* The popup behind the address-bar zoom button: the level, the
+   * step buttons, and the way back to 100%. Focus returns to the
+   * address bar, not the button: at 100% the button is gone. */
+  function openZoomPopup() {
+    if (Y.ui.contextMenuKey() !== 'zoom') hideSitePanel();
+    anchoredMenu($('zoom-btn'), 'zoom', [
+      zoomItem(),
+      { separator: true },
+      {
+        label: 'Reset zoom',
+        hint: 'Ctrl+0',
+        action: function () { send('ui:zoom', { action: 'reset' }); }
+      }
+    ], { returnFocus: $('address') });
   }
 
   function openMainMenu() {
@@ -1014,10 +1141,14 @@
       },
       {
         label: 'Close tab',
-        hint: 'Alt+W',
+        hint: tab && tab.pinned ? undefined : 'Alt+W',
         icon: 'close',
         disabled: !tab,
-        action: shortcutActions.closeActive
+        /* The menu's Close tab is explicit and closes a pinned tab
+         * too, unlike Alt+W. */
+        action: function () {
+          if (activeId) send('ui:context', { id: activeId, action: 'close' });
+        }
       },
       { separator: true },
       bookmarkItem(tab, 'Alt+Shift+B'),
@@ -1063,6 +1194,12 @@
       },
       { separator: true },
       {
+        label: 'Find…', hint: 'Ctrl+F', icon: 'find',
+        action: shortcutActions.find
+      },
+      zoomItem(),
+      { separator: true },
+      {
         label: 'Keyboard shortcuts',
         icon: 'keyboard',
         action: function () {
@@ -1098,6 +1235,9 @@
         ? (hostOf(tab.address) || tab.address) +
           (tab.address.length > 60 ? ' - ' + tab.address : '')
         : 'New Tab page';
+      if (tab.pinned) detail += ' (pinned)';
+      if (tab.muted) detail += ' (muted)';
+      else if (tab.audible) detail += ' (playing audio)';
       if (tab.loading) detail += ' (loading)';
       return {
         label: title,

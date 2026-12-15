@@ -7,7 +7,7 @@
  *
  *   Y.tabView.viewOf(tab) -> { id, url, title, favicon, faviconId, loading,
  *                              canGoBack, canGoForward, address, bookmarked,
- *                              permissionWaiting }
+ *                              permissionWaiting, pinned, muted, audible, zoom }
  *
  * permissionWaiting (requests held for this tab) is likewise filled
  * in by the container, which holds the queue; here it is 0.
@@ -100,7 +100,12 @@
       canGoForward: !!tab.canGoForward,
       address: tab.kind === 'internal' && tab.internalName === 'newtab' ? '' : url,
       bookmarked: false,
-      permissionWaiting: 0
+      permissionWaiting: 0,
+      pinned: !!tab.pinned,
+      muted: !!tab.muted,
+      audible: !!tab.audible,
+      /* exactly a zoom level, whatever the tab record holds */
+      zoom: Y.zoom && Y.zoom.isLevel(tab.zoom) ? tab.zoom : 100
     };
   }
 

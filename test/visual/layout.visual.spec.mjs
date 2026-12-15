@@ -1,5 +1,5 @@
 /*
- * Visual regression coverage (V-01..V-07).
+ * Visual regression coverage (V-01..V-10).
  *
  * Two complementary techniques are used:
  *   - Numeric layout assertions (assert-layout.mjs) for specific layout
@@ -22,7 +22,7 @@ import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { covers } from '../support/traceability.mjs';
 import { assertCentered, assertSymmetricPadding } from '../support/assert-layout.mjs';
 import { assertScreenshotMatches, pinFonts } from '../support/visual.mjs';
-import { activeFrame, withShellTest } from '../support/shell.mjs';
+import { activeFrame, loadFixturePath, withShellTest } from '../support/shell.mjs';
 
 /** Context options that keep screenshots identical across hosts. */
 const stableContext = (options = {}) => ({ ...options, reducedMotion: 'reduce', deviceScaleFactor: 1 });
@@ -225,5 +225,84 @@ describe('visual regression', () => {
         }
       });
     });
+  });
+
+  it('V-08: a pinned tab and a muted tab on the horizontal strip', async () => {
+    covers('V-08', ['VISUAL-REGRESSION', 'FR-TAB-17', 'FR-TAB-18']);
+    await withShellTest(
+      {
+        contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }),
+        loadPath: '/p2',
+      },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('V-08', page, async () => {
+          await page.click('#new-tab-btn');
+          // A second origin (localhost for 127.0.0.1), so muting
+          // its site does not mute the pinned tab's site too.
+          await loadFixturePath(
+            page, fixtureBase.replace('127.0.0.1', 'localhost'), '/p3');
+          await page.click('#new-tab-btn');
+          // Pin the first tab, mute the second site: the strip
+          // shows the icon-only pin and the muted speaker.
+          await page.locator('.tab:nth-child(1)').click({ button: 'right' });
+          await page.click('#ctxmenu button:has-text("Pin tab")');
+          await page.locator('.tab:nth-child(2)').click({ button: 'right' });
+          await page.click('#ctxmenu button:has-text("Mute site")');
+          await page.ui.waitForFunction(() =>
+            document.querySelector('.tab.is-pinned') &&
+            document.querySelector('.tab:nth-child(2) .tab-audio:not([hidden])'));
+          await screenshot(page, 'pinned-and-muted-tabs');
+        });
+      }
+    );
+  });
+  it('V-09: the main menu Zoom row and the address-bar zoom button at 125%', async () => {
+    covers('V-09', ['VISUAL-REGRESSION', 'FR-TAB-19']);
+    await withShellTest(
+      {
+        contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }),
+        loadPath: '/p2',
+      },
+      async (page) => {
+        await withFailureArtifacts('V-09', page, async () => {
+          await page.click('#address');
+          await page.keyboard.press('Control+Equal');
+          await page.keyboard.press('Control+Equal');
+          await page.waitForFunction(
+            () => window.Yoroxy.shell.tabs.getActive().zoom === 125);
+          // Pin the fonts before opening the menu: it is placed
+          // for the width it has when it opens.
+          await pinFonts(page);
+          await page.click('#menu-btn');
+          await page.ui.waitForFunction(() =>
+            document.querySelector('#ctxmenu .ctx-zoom-percent') &&
+            document.querySelector('#ctxmenu .ctx-zoom-percent')
+              .textContent === '125%' &&
+            !document.getElementById('zoom-btn').hidden);
+          await screenshot(page, 'main-menu-zoom');
+        });
+      }
+    );
+  });
+  it('V-10: the find bar at the top right, with a count', async () => {
+    covers('V-10', ['VISUAL-REGRESSION', 'FR-TAB-20']);
+    await withShellTest(
+      {
+        contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }),
+        loadPath: '/find',
+      },
+      async (page) => {
+        await withFailureArtifacts('V-10', page, async () => {
+          await page.click('#address');
+          await page.keyboard.press('Control+f');
+          await page.keyboard.type('needle');
+          await page.ui.waitForFunction(
+            () => document.getElementById('find-count').textContent === '1/6' &&
+              !document.getElementById('find-bar').hidden);
+          await pinFonts(page);
+          await screenshot(page, 'find-bar');
+        });
+      }
+    );
   });
 });

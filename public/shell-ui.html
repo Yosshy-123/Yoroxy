@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy interface</title>
-  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=3cf8e8096506" />
+  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=120bf29ee49a" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -72,6 +72,9 @@
             spellcheck="false"
             enterkeyhint="go"
           />
+          <button id="zoom-btn" class="zoom-btn" type="button" title="Zoom: 100%" aria-label="Zoom: 100%" aria-haspopup="menu" aria-expanded="false" aria-controls="ctxmenu" hidden>
+            <span class="icon" data-icon="zoom-in"></span>
+          </button>
           <span id="address-draft" class="address-draft" hidden>Edited</span>
           <button id="address-clear" class="address-clear" type="button" title="Clear address bar" aria-label="Clear address bar" hidden>
             <span class="icon" data-icon="close"></span>
@@ -89,6 +92,34 @@
         </button>
       </div>
       <div class="loadbar" aria-hidden="true"></div>
+      <div id="find-bar" class="find-bar" role="search" aria-label="Find in page" hidden>
+        <div class="find-box">
+          <input
+            id="find-input"
+            class="find-input"
+            type="text"
+            aria-label="Find in page"
+            aria-keyshortcuts="Control+F"
+            title="Find in page (Ctrl+F; Enter for the next match, Shift+Enter for the previous)"
+            placeholder="Find in page"
+            autocapitalize="off"
+            autocomplete="off"
+            autocorrect="off"
+            spellcheck="false"
+            enterkeyhint="search"
+          />
+          <span id="find-count" class="find-count" role="status" aria-live="polite"></span>
+          <button id="find-prev" class="find-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
+            <span class="icon" data-icon="chevron-up"></span>
+          </button>
+          <button id="find-next" class="find-btn" type="button" title="Next match (Enter)" aria-label="Next match">
+            <span class="icon" data-icon="chevron-down"></span>
+          </button>
+          <button id="find-close" class="find-btn" type="button" title="Close find bar (Escape)" aria-label="Close find bar">
+            <span class="icon" data-icon="close"></span>
+          </button>
+        </div>
+      </div>
       <p id="site-warning" class="site-warning" hidden></p>
       <p id="address-error" class="address-error" role="alert" hidden></p>
       <div id="suggestions" class="suggestions" role="listbox" aria-label="Address suggestions" hidden></div>
@@ -102,6 +133,6 @@
   <div id="drawer-backdrop" class="drawer-backdrop"></div>
   <div id="ctxmenu" class="ctxmenu" role="menu" tabindex="-1" hidden></div>
 
-  <script src="/assets/dist/shell-ui.js?v=5b671389a8dd"></script>
+  <script src="/assets/dist/shell-ui.js?v=d179ca832473"></script>
 </body>
 </html>

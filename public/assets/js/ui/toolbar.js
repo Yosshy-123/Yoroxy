@@ -1,6 +1,7 @@
 /*
  * Toolbar: Back / Forward / Reload(Stop) / Home / address bar /
- * bookmark star / Settings / main menu.
+ * zoom button (shown while the page zoom is not 100%) / bookmark
+ * star / Settings / main menu.
  *
  * The address bar shows the *real* URL of the active tab (decoded from the
  * proxy path) and only overwrites what the user typed when they are not
@@ -16,10 +17,10 @@
   /*
    * els: { back, forward, reload, home, settings, menu?, tabs, form,
    *        input, tabCount, main, site?, bookmark?, suggestions?,
-   *        clear?, draft?, error?, warning?, toolbar? }
+   *        clear?, draft?, error?, warning?, toolbar?, zoom? }
    * handlers: { onBack, onForward, onReload, onStop, onHome, onSettings,
    *             onMenu?, onTabsToggle, onSubmit(text, { newTab }),
-   *             maxLength?, onSite?, onBookmark?,
+   *             maxLength?, onSite?, onBookmark?, onZoom?,
    *             onHistory?(direction), onAddressInput?(text),
    *             onSuggestion?(item) }
    * onSubmit may return false to reject the text (for example when it is too
@@ -73,6 +74,9 @@
     }
     if (els.bookmark && handlers.onBookmark) {
       els.bookmark.addEventListener('click', function () { handlers.onBookmark(); });
+    }
+    if (els.zoom && handlers.onZoom) {
+      els.zoom.addEventListener('click', function () { handlers.onZoom(); });
     }
     /* Right-clicking, long-pressing or Alt+ArrowDown on Back /
      * Forward opens that direction's history list instead of
@@ -603,6 +607,26 @@
       els.bookmark.setAttribute('aria-label', label);
     }
 
+    /* The zoom button stands in the address bar while the page
+     * zoom is not 100%, naming the level; its icon points the way
+     * the level sits from 100%. Pressing it opens the zoom popup
+     * (the shell's, through onZoom). */
+    function setZoom(percent) {
+      if (!els.zoom) return;
+      var shown = percent !== 100;
+      els.zoom.hidden = !shown;
+      if (!shown) return;
+      var label = 'Zoom: ' + percent + '%';
+      els.zoom.setAttribute('aria-label', label);
+      els.zoom.title = label;
+      var icon = percent > 100 ? 'zoom-in' : 'zoom-out';
+      var slot = els.zoom.querySelector('[data-icon]');
+      if (slot && slot.getAttribute('data-icon') !== icon) {
+        slot.setAttribute('data-icon', icon);
+        slot.innerHTML = Y.icons.svg(icon);
+      }
+    }
+
     function setTabCount(n) {
       var text = n > 99 ? '99+' : String(n);
       if (els.tabCount.textContent !== text) els.tabCount.textContent = text;
@@ -641,6 +665,7 @@
       setNav: setNav,
       setLoading: setLoading,
       setBookmarked: setBookmarked,
+      setZoom: setZoom,
       setTabCount: setTabCount,
       focusAddress: focusAddress,
       draft: draft,

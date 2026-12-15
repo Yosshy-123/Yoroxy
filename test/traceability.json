@@ -39,7 +39,23 @@
     },
     {
       "id": "FR-TAB-16",
-      "description": "Shell shortcuts (Alt-based chords and F5) in the interface, proxied pages and internal pages"
+      "description": "Shell shortcuts (Alt-based chords, F5 and the find chords) in the interface, proxied pages and internal pages"
+    },
+    {
+      "id": "FR-TAB-17",
+      "description": "Pinned tabs lead the strip icon-only, resist incidental closes and boundary-crossing moves, and survive reopen and session restore"
+    },
+    {
+      "id": "FR-TAB-18",
+      "description": "Site mute: audible indicator, speaker toggle, media elements (including nested frames and later media) held muted per origin"
+    },
+    {
+      "id": "FR-TAB-19",
+      "description": "Page zoom: Ctrl+Plus/Minus/0 and the menu Zoom row step the Chrome levels per origin and per internal page, held in memory only, with an address-bar zoom button off 100%"
+    },
+    {
+      "id": "FR-TAB-20",
+      "description": "Find in page: Ctrl+F bar per tab, Ctrl+G / F3 stepping, case-insensitive highlighting without rewriting the page DOM, nested frames and open shadow trees searched, hidden and form-field text not, match cap, navigation and page changes re-searched"
     },
     {
       "id": "FR-URL-01",
