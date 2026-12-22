@@ -94,7 +94,7 @@ export const PAGES = [
   {
     html: 'container.html',
     name: 'container',
-    prefetch: ['/shell-ui.html', '/assets/dist/shell-ui.css'],
+    prefetch: ['/assets/dist/shell-ui.css'],
     css: ['assets/css/tokens.css', 'assets/css/container.css'],
     js: [
       'assets/js/common/config.js',

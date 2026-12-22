@@ -518,7 +518,7 @@
           return {
             kind: 'internal',
             name: name,
-            url: 'yoroxy://' + name + (name === 'error' ? u.search : '') + u.hash
+            url: 'yoroxy://' + name + u.hash
           };
         }
       }

@@ -48,8 +48,8 @@ describe('shell interface', () => {
         await page.click('#menu-btn');
         await page.waitForSelector('#ctxmenu:not([hidden])');
         const menuText = await page.textContent('#ctxmenu');
-        for (const label of ['Home', 'Duplicate tab', 'Close tab',
-          'Bookmark this page', 'Share link', 'Site settings and data']) {
+        for (const label of ['New tab', 'Bookmark this page', 'History',
+          'Bookmarks', 'Downloads', 'Settings']) {
           assert.match(menuText, new RegExp(label), label);
         }
         const reopen = page.getByRole('menuitem', { name: /Reopen closed tab/ });
@@ -104,7 +104,7 @@ describe('shell interface', () => {
             null, 'the cycle returns to the typed text');
           assert.equal(await page.isVisible('#address-draft'), true,
             'the draft state is visible');
-          await page.locator('#suggestions .suggestion').first().click();
+          await page.locator('#suggestions .suggestion', { hasText: 'Bookmark' }).first().click();
           await waitForActiveTab(page,
             (t) => t.title === 'Target Home' && !t.loading);
         });

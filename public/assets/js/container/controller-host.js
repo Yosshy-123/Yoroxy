@@ -143,7 +143,15 @@
       signal: abort ? abort.signal : undefined
     }).then(function (res) {
       if (!res.ok) throw new Error('Failed to load ' + path + ': HTTP ' + res.status);
-      return res.arrayBuffer();
+      /* Read only the magic, then cancel: downloading the whole module
+       * here just to check four bytes doubled the transfer, since the
+       * library fetches it again itself. */
+      if (!res.body || !res.body.getReader) return res.arrayBuffer();
+      var reader = res.body.getReader();
+      return reader.read().then(function (chunk) {
+        try { reader.cancel(); } catch (err) { /* already closed */ }
+        return chunk.value || new Uint8Array(0);
+      });
     }).then(function (buf) {
       var head = new Uint8Array(buf.slice(0, 4));
       if (head.length < 4 || head[0] !== 0x00 || head[1] !== 0x61 ||

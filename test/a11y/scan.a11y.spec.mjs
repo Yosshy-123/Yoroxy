@@ -157,7 +157,8 @@ describe('accessibility scan', () => {
           }
           assert.ok(matched, `could not reach ${sel} via Tab from the tab bar within 20 presses`);
           const outline = await page.locator(sel).evaluate((e) => {
-            const s = getComputedStyle(e);
+            // The address input's focus ring is drawn on its pill form.
+            const s = getComputedStyle(e.id === 'address' ? e.closest('form') : e);
             return { outlineStyle: s.outlineStyle, outlineWidth: s.outlineWidth, boxShadow: s.boxShadow };
           });
           const hasVisibleFocus =

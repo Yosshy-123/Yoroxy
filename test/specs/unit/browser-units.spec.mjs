@@ -432,7 +432,7 @@ describe('browser units', () => {
     const item = { url: 'https://example.com/', title: 'Example', source: 'Bookmark' };
     assert.ok(ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: Array(8).fill(item) }), 'eight suggestions');
     assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: Array(9).fill(item) }), 'nine is too many');
-    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, source: 'Search' }] }), 'the source is named');
+    assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, source: 'Bogus' }] }), 'the source is named');
     assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, url: 'u'.repeat(2049) }] }));
     assert.ok(!ok(FROM_CONTAINER, { type: 'ui:suggestions', text: 'ex', items: [{ ...item, title: 't'.repeat(201) }] }));
 

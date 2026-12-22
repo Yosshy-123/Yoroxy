@@ -109,7 +109,7 @@ const MAX_HEADER_SIZE_BYTES = 16 * 1024;
 // pre-compressed (static-routes.js): long enough that a server created
 // and closed at once (tests) never pays for it, short enough to be
 // done before a first web navigation in real use.
-const PREWARM_DELAY_MS = 1_000;
+const PREWARM_DELAY_MS = 0;
 // While close() waits for the HTTP server, idle connections are
 // dropped on this cadence: a request that was in flight when close
 // began finishes into a keep-alive connection that is idle only

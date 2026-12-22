@@ -44,15 +44,12 @@ body {
 
 .card {
   width: 100%;
-  max-width: 880px;
+  max-width: 680px;
   padding: clamp(16px, 3vw, 24px);
   border-radius: calc(var(--radius) + 2px);
 
-  background: var(--color-glass-bg);
-  border: 1px solid var(--color-glass-border);
-  backdrop-filter: blur(16px) saturate(140%);
-
-  box-shadow: var(--shadow-soft);
+  background: transparent;
+  border: 0;
 
   display: flex;
   flex-direction: column;
@@ -63,15 +60,12 @@ body {
     box-shadow var(--dur-base) var(--ease);
 }
 
-.card:focus-within {
-  transform: translateY(-4px);
-  box-shadow: var(--shadow-strong);
-}
+
 
 .card-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
   flex-wrap: wrap;
   gap: 10px;
   width: 100%;
@@ -80,12 +74,13 @@ body {
 .brand {
   margin: 0;
   font-weight: 600;
-  font-size: 1.25rem;
+  font-size: 2.5rem;
+  letter-spacing: -0.02em;
   color: var(--color-accent-strong);
 }
 
 .page-nav {
-  display: flex;
+  display: none;
   flex-wrap: wrap;
   gap: 6px;
 }
@@ -147,7 +142,8 @@ body {
   gap: 12px;
   width: 100%;
 
-  padding: clamp(10px, 2vw, 14px);
+  height: 48px;
+  padding: 0 18px;
   border-radius: 999px;
 
   background: linear-gradient(
@@ -207,7 +203,7 @@ body {
 
   font: inherit;
   /* at least 16px: smaller text makes iOS zoom in on focus */
-  font-size: clamp(16px, 2.5vw, 20px);
+  font-size: 16px;
   color: var(--color-text-primary);
   min-width: 0;
 }
@@ -220,8 +216,8 @@ body {
 
 .page-footer {
   display: flex;
-  justify-content: center;
-  padding-top: clamp(12px, 3vw, 24px);
+  justify-content: flex-end;
+  padding-top: 8px;
 }
 
 /* The card is one column at every width: header, search, then the
@@ -444,3 +440,18 @@ body {
 .saved-more {
   margin: 8px 0 0;
 }
+
+.page-footer .discord-btn {
+  padding: 6px 10px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  box-shadow: none;
+}
+.page-footer .discord-btn:hover {
+  background: var(--color-hover);
+  color: var(--color-text-primary);
+  box-shadow: none;
+}
+.page-footer .discord-btn svg { width: 16px; height: 16px; flex-basis: 16px; }
