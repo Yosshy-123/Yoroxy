@@ -1125,63 +1125,11 @@
   function openMainMenu() {
     if (Y.ui.contextMenuKey() !== 'main') hideSitePanel();
     var tab = activeTab();
-    var web = !!sitePanelDataFor(tab);
     anchoredMenu($('menu-btn'), 'main', [
-      { label: 'Home', hint: 'Alt+Home', icon: 'home', action: shortcutActions.home },
       { label: 'New tab', hint: 'Alt+T', icon: 'plus', action: shortcutActions.newTab },
       reopenItem(),
       { separator: true },
-      {
-        label: 'Duplicate tab',
-        icon: 'duplicate',
-        disabled: !tab,
-        action: function () {
-          if (activeId) send('ui:context', { id: activeId, action: 'duplicate' });
-        }
-      },
-      {
-        label: 'Close tab',
-        hint: tab && tab.pinned ? undefined : 'Alt+W',
-        icon: 'close',
-        disabled: !tab,
-        /* The menu's Close tab is explicit and closes a pinned tab
-         * too, unlike Alt+W. */
-        action: function () {
-          if (activeId) send('ui:context', { id: activeId, action: 'close' });
-        }
-      },
-      { separator: true },
       bookmarkItem(tab, 'Alt+Shift+B'),
-      {
-        label: 'Copy address',
-        icon: 'copy',
-        disabled: !web,
-        action: function () {
-          if (activeId) {
-            send('ui:action', { id: activeId, action: 'copy' });
-          }
-        }
-      },
-      {
-        label: 'Share link',
-        icon: 'share',
-        disabled: !web,
-        action: function () {
-          if (activeId) {
-            send('ui:action', { id: activeId, action: 'share' });
-          }
-        }
-      },
-      {
-        label: 'Site settings and data',
-        icon: 'globe',
-        disabled: !web,
-        action: function () {
-          if (activeId) {
-            send('ui:action', { id: activeId, action: 'site' });
-          }
-        }
-      },
       { separator: true },
       { label: 'History', hint: 'Alt+H', icon: 'clock', action: shortcutActions.openHistory },
       {
@@ -1215,12 +1163,6 @@
           send('ui:internal', { page: 'settings', section: null });
         }
       },
-      { separator: true },
-      {
-        label: 'Tip: right-click a tab, Back, or the empty strip for more',
-        disabled: true,
-        action: function () {}
-      }
     ]);
   }
 
@@ -1283,17 +1225,6 @@
           send('ui:internal', { page: 'settings', section: null });
         }
       },
-      { separator: true },
-      {
-        label: 'Tip: double-click or middle-click the empty strip for a new tab',
-        disabled: true,
-        action: function () {}
-      },
-      {
-        label: 'Tip: drop text or a link on the strip to open it',
-        disabled: true,
-        action: function () {}
-      }
     ], returnFocus ? { returnFocus: returnFocus } : undefined);
   }
 
@@ -1354,7 +1285,8 @@
     frameRequested = false;
     if (!layoutKnown) return;
     var modal = visible($('ctxmenu')) || visible($('drawer-backdrop')) ||
-      visible($('permission-backdrop'));
+      visible($('permission-backdrop')) || visible($('suggestions')) ||
+      visible($('site-panel'));
     var content = rectOf($('content'));
     var key = JSON.stringify([content, modal]);
     if (key === lastReport) return;
@@ -1381,7 +1313,9 @@
       return mutation.attributeName === 'data-drawer-open' ||
         mutation.target === $('ctxmenu') ||
         mutation.target === $('drawer-backdrop') ||
-        mutation.target === $('permission-backdrop');
+        mutation.target === $('permission-backdrop') ||
+        mutation.target === $('suggestions') ||
+        mutation.target === $('site-panel');
     });
     if (modalChange) report();
     else scheduleReport();
@@ -1401,6 +1335,8 @@
     geometryObserver.observe($('permission-backdrop'), { attributes: true, attributeFilter: ['hidden'] });
   }
   geometryObserver.observe($('drawer-backdrop'), { attributes: true, attributeFilter: ['hidden', 'class', 'style'] });
+  geometryObserver.observe($('suggestions'), { attributes: true, attributeFilter: ['hidden'] });
+  geometryObserver.observe($('site-panel'), { attributes: true, attributeFilter: ['hidden'] });
   global.addEventListener('resize', scheduleReport);
   if (global.visualViewport && global.visualViewport.addEventListener) {
     global.visualViewport.addEventListener('resize', scheduleReport);

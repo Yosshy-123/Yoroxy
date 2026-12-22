@@ -1834,9 +1834,37 @@
           a.order - b.order;
       });
     }
-    return out.map(function (c) {
+    var items = out.map(function (c) {
       return { url: c.url, title: c.title, source: c.source };
     });
+    /* A browser's omnibox always answers, even with nothing saved:
+     * the typed text itself as a search (or a visit, when it already
+     * reads as an address), then any Yoroxy page it names. */
+    var typed = String(text || '').trim();
+    var desc = Y.url.resolve(typed, Y.settings.load());
+    if (desc.kind === 'web' && desc.via === 'search') {
+      items.unshift({
+        url: typed.slice(0, 2048),
+        title: ('Search for "' + typed + '"').slice(0, 200),
+        source: 'Search'
+      });
+    } else if (desc.kind === 'web') {
+      items.unshift({
+        url: typed.slice(0, 2048),
+        title: typed.slice(0, 200),
+        source: 'Visit'
+      });
+    }
+    [['Settings', 'yoroxy://settings'], ['History', 'yoroxy://history'],
+      ['Bookmarks', 'yoroxy://bookmarks'],
+      ['Downloads', 'yoroxy://downloads'],
+      ['New Tab', 'yoroxy://newtab']].forEach(function (page) {
+      if (page[0].toLowerCase().indexOf(query) !== -1 ||
+          page[1].indexOf(query) !== -1) {
+        items.push({ url: page[1], title: page[0], source: 'Yoroxy page' });
+      }
+    });
+    return items.slice(0, 8);
   }
 
   /* The open tabs and their history entries, for the History page. Addresses are shown without passwords and capped;

@@ -223,19 +223,7 @@
         empty: 'No saved session yet. Open web tabs are saved as they change.'
       });
     }
-    if (!groups.length) {
-      var intro = document.createElement('div');
-      intro.className = 'saved-intro';
-      var text = document.createElement('p');
-      text.textContent = 'Bookmarks, recently closed tabs and session ' +
-        'restore are off, so nothing is saved here. Turn any of them ' +
-        'on to see saved pages on this page.';
-      intro.appendChild(text);
-      intro.appendChild(pageLink('settings', '#features',
-        'Saved pages settings'));
-      host.appendChild(intro);
-      return;
-    }
+    if (!groups.length) return;
     groups.forEach(function (group) {
       var heading = document.createElement('h2');
       heading.className = 'saved-heading';

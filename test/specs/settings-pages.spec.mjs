@@ -39,7 +39,8 @@ describe('settings and internal pages', () => {
         const newtab = await activeFrame(page);
         await newtab.waitForSelector('#engine-chip');
         assert.match(await newtab.textContent('#engine-chip'), /Search with Startpage/);
-        assert.match(await newtab.textContent('#saved'), /are off/);
+        assert.equal((await newtab.textContent('#saved')).trim(), '',
+          'nothing saved and no opt-in explanation on the New Tab page');
         assert.equal(
           await newtab.evaluate(() => document.documentElement.getAttribute('data-theme')),
           'system',

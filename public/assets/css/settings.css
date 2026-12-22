@@ -6,8 +6,8 @@ body {
   /* 100dvh, not 100%: a percentage would resolve against html's height,
      which is auto, so it would not cover the viewport. */
   min-height: 100dvh;
-  background: linear-gradient(180deg, var(--color-bg-base), var(--color-bg-subtle));
-  font-size: 15px;
+  background: var(--color-bg-base);
+  font-size: 14px;
   line-height: 1.5;
 }
 
@@ -15,7 +15,7 @@ body {
   width: 100%;
   max-width: 680px;
   margin: 0 auto;
-  padding: clamp(20px, 5vw, 48px) clamp(16px, 4vw, 24px) 64px;
+  padding: clamp(16px, 4vw, 32px) clamp(16px, 4vw, 24px) 48px;
 }
 
 .page-header h1 {
@@ -118,11 +118,10 @@ body {
 /* ---- section card ---- */
 
 .section {
-  padding: clamp(16px, 3vw, 24px);
-  border-radius: calc(var(--radius) + 2px);
+  padding: 16px 20px;
+  border-radius: 12px;
   border: 1px solid var(--color-border);
-  background: var(--color-glass-bg);
-  box-shadow: var(--shadow-soft);
+  background: var(--color-bg-elevated);
   scroll-margin-top: 16px;
 }
 

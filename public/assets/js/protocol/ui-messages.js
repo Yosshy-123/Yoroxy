@@ -347,7 +347,7 @@
       items: V.list(V.obj({
         url: V.str(2048),
         title: V.str(200),
-        source: V.oneOf(['Bookmark', 'Open tab history', 'Closed tab'])
+        source: V.oneOf(['Bookmark', 'Open tab history', 'Closed tab', 'Search', 'Visit', 'Yoroxy page'])
       }), 8)
     },
     /*

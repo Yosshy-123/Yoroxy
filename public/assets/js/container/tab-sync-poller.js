@@ -110,6 +110,35 @@
       return false;
     }
 
+    /* A failed proxied load surfaces as the engine's raw plain-text
+     * error ("Internal Service Worker Error: ..."). Replace that one
+     * document, in place, with a plain-language error and a Reload
+     * button; the address and history stay the failed page's. Only a
+     * text/plain document starting with that exact prefix is touched. */
+    try {
+      var doc = win.document;
+      if (doc && doc.contentType === 'text/plain' && tab.swErrorHref !== href &&
+          doc.body && doc.body.textContent.indexOf('Internal Service Worker Error') === 0) {
+        tab.swErrorHref = href;
+        doc.title = 'This site can\'t be reached';
+        doc.body.innerHTML = '';
+        var box = doc.createElement('div');
+        box.setAttribute('style', 'font-family:system-ui,sans-serif;max-width:560px;margin:12vh auto;padding:0 24px;color:#202124');
+        var h = doc.createElement('h1');
+        h.textContent = 'This site can\'t be reached';
+        h.setAttribute('style', 'font-size:24px;font-weight:500');
+        var para = doc.createElement('p');
+        para.textContent = 'The page could not be loaded. Check the address, or reload to try again.';
+        para.setAttribute('style', 'color:#5f6368;line-height:1.6');
+        var btn = doc.createElement('button');
+        btn.textContent = 'Reload';
+        btn.setAttribute('style', 'background:#1a73e8;color:#fff;border:0;border-radius:999px;padding:9px 22px;font-size:14px;cursor:pointer');
+        btn.addEventListener('click', function () { win.location.reload(); });
+        box.appendChild(h); box.appendChild(para); box.appendChild(btn);
+        doc.body.appendChild(box);
+      }
+    } catch (err) { /* ignore */ }
+
     var nameChanged = false;
     try {
       var winName = win.name;

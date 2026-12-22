@@ -91,7 +91,8 @@ describe('address bar resolution', () => {
         await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
         await page.click('#address');
         await page.fill('#address', 'this should be discarded');
-        await page.press('#address', 'Escape');
+        await page.press('#address', 'Escape'); // closes the suggestions
+        await page.press('#address', 'Escape'); // discards the edit
         assert.equal(await page.inputValue('#address'), fixtureBase + '/p2');
         // and the tab itself must not have navigated anywhere
         const tabs = await tabsInfo(page);
