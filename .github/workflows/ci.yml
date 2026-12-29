@@ -231,9 +231,9 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-firefox-${{ env.ImageOS }}-${{ steps.playwright-version.outputs.version }}
-      # The areas whose behaviour differs by engine, as 23 spec files:
+      # The areas whose behaviour differs by engine, as 24 spec files:
       # the launcher and its standalone fallback, window.open handle
-      # modes, tab history (two files), browser-chrome behaviour,
+      # modes, tab history (three files), browser-chrome behaviour,
       # page zoom, find in page, the Discord call to action,
       # settings (appearance, search engines, storage fallback),
       # the settings pages, and the internal pages, the English UI,

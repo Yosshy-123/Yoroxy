@@ -6,8 +6,9 @@
  *              is the launcher's about:blank window
  * OPEN-T1      the window.open() handle: `w.location = url`, `w.location.href = url`
  *              and reading `w.location.href` work in page scripts
- * HIST-T1..T7 stand in tab-history-e2e.spec.mjs (the spec is split
- * across two files so each fits the runner's per-file budget).
+ * HIST-T1..T5 stand in tab-history-e2e.spec.mjs and HIST-T6 and
+ * HIST-T7 in tab-history-e2e-3.spec.mjs (the spec is split across
+ * three files so each fits the runner's per-file budget).
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
