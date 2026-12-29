@@ -444,14 +444,44 @@ export function createServer({
    * entry Node can emit - the ordinary request, checkContinue
    * and checkExpectation (the Expect listeners below) - shares
    * everything up to routing: stream watching, the
-   * finished-response counter, and the drain and upgrade-only
-   * refusals in that order, so none can drift into answering
-   * a request another would have refused first. `serve` is
-   * what answers once those pass.
+   * finished-response counter, and the ending, drain and
+   * upgrade-only refusals in that order, so none can drift
+   * into answering a request another would have refused
+   * first. `serve` is what answers once those pass.
    */
   function handlePlainRequest(req, res, serve) {
     watchStreams(req, res);
     res.on('finish', () => count(`http_response_${Math.floor(res.statusCode / 100)}xx`));
+
+    // A plain request parsed only after the shutdown sweep
+    // ended this socket as idle (endSocketGracefully resumes
+    // it once the FIN has flushed, so work that had arrived
+    // but not yet been parsed is seen at all): the FIN is
+    // already sent, so no answer - not even the drain 503
+    // below - can be written for it. It is read and discarded
+    // instead of destroying the socket: bytes of an earlier
+    // download may still be unread by the client on this same
+    // socket, and a destroy with this request's bytes unread
+    // in the receive buffer would reset the connection over
+    // them. Reading on also lets the peer's own FIN arrive
+    // and close the socket; a peer that holds its side open
+    // instead is destroyed at the ending's deadline, which is
+    // also the bound on how long a body can be discarded
+    // here. Shutdown waits for that peer from here on
+    // (endingWait): the response object Node made for this
+    // request never finishes - nothing can be written for
+    // it - so the socket itself closing is what completes
+    // the ending, and accountRequest counts no response in
+    // flight for it (below). Counted as the drain refusal it
+    // is, without the 503 answer the drain refusal below
+    // writes and without a finished-response count.
+    const endingState = socketState.get(req.socket);
+    if (endingState?.ending) {
+      count('http_drain_refused');
+      endingState.endingWait = true;
+      req.resume();
+      return;
+    }
 
     // This server takes no request bodies: no route reads one,
     // so a request carrying a body (hasRequestBody,
@@ -638,7 +668,22 @@ export function createServer({
     // the in-flight count is left for the cut-off response's
     // own close to settle (the accounting upgrade listener
     // below), so neither is released early or lost.
-    if (state?.responsesInFlight > 0) {
+    //
+    // An upgrade parsed only after the shutdown sweep ended
+    // this socket as idle (endSocketGracefully resumes it
+    // once the FIN has flushed) is refused the same way, for
+    // the same count: the FIN is already sent, so neither a
+    // 101 nor a refusal status can be written, and destroying
+    // is what ends the socket instead of leaving shutdown to
+    // wait for a peer that may never close its side. Unlike
+    // a plain request in the same position, which is read
+    // and discarded to protect an unread download on the
+    // socket (handlePlainRequest), an upgrade pipelined
+    // behind a download is not a shape a browser produces,
+    // and the client retries it on a new connection either
+    // way; that retry, over a connection the destroy may
+    // reset, is the cost.
+    if (state?.ending || state?.responsesInFlight > 0) {
       // Already gone (destroyed before this ran): nothing is
       // refused to anyone, so nothing is counted.
       if (!socket.destroyed) count('wisp_upgrade_rejected_503');
@@ -913,9 +958,15 @@ export function createServer({
     // (closeAfterResponse, handlePlainRequest) is the same:
     // its outstanding bytes are a body nobody reads and
     // whatever was pipelined behind it, and its ending is
-    // already decided. Arming here would count either ending
-    // as an http_header_deadline, which it is not.
-    if (state.upgraded || !incomplete || state.responsesInFlight > 0 ||
+    // already decided. A socket whose ending has begun
+    // (endSocketGracefully) is the same again, whichever
+    // ending it is: the ending's own deadline destroys a peer
+    // that holds its side open, and bytes read after a
+    // shutdown FIN are discarded work, not an incomplete
+    // request being waited on. Arming here would count any
+    // of those endings as an http_header_deadline, which
+    // none of them is.
+    if (state.upgraded || state.ending || !incomplete || state.responsesInFlight > 0 ||
         state.closeAfterResponse ||
         state.plainRequestsEmitted >= MAX_REQUESTS_PER_SOCKET) {
       if (state.headerTimer) clearTimeout(state.headerTimer);
@@ -961,10 +1012,17 @@ export function createServer({
    * (writableLength > 0) is left to finish; the next sweep
    * judges it again. Ending is endSocketGracefully, the same
    * ending a socket at the per-socket request cap or after a
-   * body answer gets: a FIN behind whatever the kernel already
-   * holds, and a destroy only once the ending has flushed and
-   * the peer still holds its side open past the
-   * incomplete-request deadline. A destroy here instead would
+   * body answer gets, with one difference: a socket ended
+   * here with nothing accounted outstanding is read again
+   * once its FIN has flushed (endSocketGracefully), because
+   * work that had arrived but not yet been parsed - an
+   * upgrade, say - is otherwise invisible to every count
+   * above, and a paused, ended socket observes neither that
+   * work nor the peer's FIN, leaving shutdown to wait out
+   * the ending's deadline for a socket that was never idle
+   * at all. What that reading reveals is refused by the
+   * ending guards in the request, upgrade and CONNECT
+   * handlers. A destroy here instead would
    * reset the connection over response bytes that have flushed
    * into the kernel (writableLength 0) but that a slow reader
    * has not read yet, truncating a download that had, by every
@@ -980,13 +1038,18 @@ export function createServer({
    * flight and nothing buffered is idle as far as anything
    * observable says, and is ended like one - leaving it
    * would hold shutdown for a keep-alive timeout over a
-   * socket that may simply be idle. A socket whose ending
-   * has already begun - at the per-socket request cap, after
-   * a body answer, or in an earlier sweep - is left to that
-   * ending: its FIN is queued or sent, the bytes still
-   * accounted against it are excess or an unread body that
-   * will never be served, and only the peer holding its side
-   * open past the ending's deadline keeps it here.
+   * socket that may simply be idle; it is not read again
+   * after its FIN, though - bytes the accounting lost track
+   * of may be excess that will never be served, as at the
+   * request cap, and shutdown waits for its peer or the
+   * ending's deadline instead (endingWait). A socket whose
+   * ending has already begun - at the per-socket request
+   * cap, after a body answer, or in an earlier sweep - is
+   * left to that ending: its FIN is queued or sent, the
+   * bytes still accounted against it are excess or an
+   * unread body that will never be served, and only the
+   * peer holding its side open past the ending's deadline
+   * keeps it here.
    */
   function closeIdleSockets() {
     for (const socket of sockets) {
@@ -1259,7 +1322,10 @@ export function createServer({
       // on carries Connection: close.
       closeAfterResponse: false,
       ending: false, // the graceful ending below has begun, once
-      endingWait: false, // shutdown waits for this ending's peer (unread bytes held)
+      // Shutdown waits for this ending's peer: unread bytes
+      // are held against it, or a plain request parsed after
+      // the FIN is being discarded (handlePlainRequest).
+      endingWait: false,
       endTimer: null, // destroys an ended socket the peer still holds
       upgraded: false, // any upgrade: HTTP accounting ends there
       gatewayTracked: false, // accepted by the gateway; shutdown's sweep excludes only this
@@ -1312,7 +1378,14 @@ export function createServer({
       state.upgradeOnlyTimer.unref();
     }
     const onData = (chunk) => {
-      if (state.upgraded) return;
+      // Once the ending has begun the accounting has nothing
+      // left to judge: a cap or body ending never reads again,
+      // and bytes read after a shutdown FIN are discarded work
+      // for the ending guards, not framing to retain or a
+      // deadline to arm (refreshDeadline). Retaining them
+      // would also hold up to the buffer cap against a socket
+      // that is only waiting for its peer to close.
+      if (state.upgraded || state.ending) return;
       if (!state.unknownBody && !state.accountingLost) {
         state.chunks.push(chunk);
         state.bufferLength += chunk.length;
@@ -1343,22 +1416,16 @@ export function createServer({
   });
   /*
    * Ends a socket whose connection is closing - it reached
-   * the per-socket request cap, or it answered a request
-   * carrying a body nobody reads - once nothing admitted is
-   * still in flight (accountRequest's done, or a dropRequest
-   * with nothing in flight): FIN after
-   * whatever is already queued - the admitted responses, and
-   * any bare 503 Node queued for a dropped request ahead of
-   * the ending. Reading stops first (the cap already paused
-   * its socket; a body socket is paused here), so bytes still
-   * arriving - the rest of an unread body, a request
-   * pipelined behind it in a later chunk - are never parsed
-   * into work this socket has already said it will not do,
-   * exactly as excess past the cap in later chunks is never
-   * parsed. Never an immediate destroy, and not a destroy
-   * as soon as the ending flushes either: the first would cut
-   * the admitted responses still in flight, and the second
-   * would reset the connection over the excess bytes still
+   * the per-socket request cap, it answered a request
+   * carrying a body nobody reads, or the shutdown sweep
+   * judged it idle (closeIdleSockets) - once nothing
+   * admitted is still in flight: FIN after whatever is
+   * already queued - the admitted responses, and any bare
+   * 503 Node queued for a dropped request ahead of the
+   * ending. Never an immediate destroy, and not a destroy
+   * as soon as the ending flushes either: the first would
+   * cut the admitted responses still in flight, and the
+   * second would reset the connection over bytes still
    * unread in the receive buffer, discarding admitted
    * response bytes the client has not read yet - both are
    * the ending cutting a client it already answered.
@@ -1368,17 +1435,56 @@ export function createServer({
    * deadline (the bound reused for the upgrade-only grace),
    * so it cannot hold the socket's budget counts without
    * bound. That destroy is not counted as a header deadline:
-   * nothing incomplete was being waited on.
+   * nothing incomplete was being waited on. The deadline
+   * and upgrade-only timers end with the ending: neither
+   * governs a socket whose ending is already decided, and
+   * either firing would count the ending as something it
+   * is not.
+   *
+   * waitForPeer says whether shutdown waits for that peer
+   * (close below) and whether reading ever resumes, and the
+   * two go together. At the cap and after a body answer it
+   * is true, and reading stops for good (the cap already
+   * paused its socket; a body socket is paused here), so
+   * bytes still arriving - the rest of an unread body,
+   * excess past the cap in a later chunk - are never parsed
+   * into work this socket has already said it will not do.
+   * A sweep ending whose accounting was lost is the same:
+   * the unaccounted bytes may be that same excess. Only a
+   * sweep ending with nothing accounted outstanding passes
+   * false, and that socket is read again once its FIN has
+   * flushed: the sweep's idle judgement cannot see work
+   * that had arrived but not yet been parsed, and with
+   * httpAllowHalfOpen a paused, ended socket observes
+   * neither that work nor the peer's FIN, so shutdown would
+   * wait out the whole ending deadline for a socket that
+   * was never idle - with no other handle holding the
+   * process open, a close() promise still pending when the
+   * event loop emptied. Resuming lets the peer's FIN close
+   * the socket, and lets the ending guards in the request,
+   * upgrade and CONNECT handlers refuse whatever work the
+   * reading reveals; the ending deadline stays as the
+   * backstop for a peer that neither closes nor sends
+   * anything the guards can end. Shutdown does not wait
+   * for such a peer unless the reading reveals a plain
+   * request being discarded (handlePlainRequest raises
+   * endingWait then): a peer that simply holds an idle
+   * socket open cannot hold shutdown either.
    */
   function endSocketGracefully(socket, state, waitForPeer = true) {
     if (state.ending || socket.destroyed) return;
     state.ending = true;
     state.endingWait = waitForPeer;
+    if (state.headerTimer) clearTimeout(state.headerTimer);
+    state.headerTimer = null;
+    if (state.upgradeOnlyTimer) clearTimeout(state.upgradeOnlyTimer);
+    state.upgradeOnlyTimer = null;
     socket.pause();
     socket.end(() => {
       if (socket.destroyed) return;
       state.endTimer = setTimeout(() => socket.destroy(), headerDeadlineMs);
       state.endTimer.unref();
+      if (!waitForPeer) socket.resume();
     });
   }
   // Each emitted request contributes its framing to the
@@ -1395,9 +1501,23 @@ export function createServer({
   // socket is paused and never resumed, so later chunks are
   // not parsed into drops at all, and the finish that drains
   // the last admitted response ends the socket.
+  //
+  // A plain request parsed after the socket's ending began
+  // is accounted for none of this: it is discarded
+  // unanswered (handlePlainRequest), so no response is in
+  // flight to settle, no framing is owed to the accounting,
+  // and counting it against the cap could pause the socket
+  // in the middle of that discard, leaving its bytes unread
+  // for the ending's destroy to reset over an unread
+  // download. Node's own per-socket cap still bounds how
+  // many such requests are ever emitted; past it they are
+  // dropRequests, counted there. This runs before
+  // handlePlainRequest for the Expect entries and after it
+  // for an ordinary request, and the ending mark settles
+  // the count the same way in both orders: never taken.
   function accountRequest(req, res) {
     const state = socketState.get(req.socket);
-    if (!state) return;
+    if (!state || state.ending) return;
     state.responsesInFlight += 1;
     state.plainRequestsEmitted += 1;
     if (state.plainRequestsEmitted === MAX_REQUESTS_PER_SOCKET) {
@@ -1484,7 +1604,12 @@ export function createServer({
    * flight, it is ended here. Either ending may cut bare
    * 503s Node queued behind it - the last admitted response
    * already said Connection: close, so the excess is retried
-   * on a new connection regardless.
+   * on a new connection regardless. The same drop past the
+   * cap can arrive while plain requests parsed after a
+   * shutdown FIN are being discarded (handlePlainRequest):
+   * Node's cap still counts those emissions, its bare 503
+   * cannot be written past the FIN, and the drop is counted
+   * here the same way, with the ending already begun.
    */
   server.on('dropRequest', (_req, socket) => {
     count('http_requests_dropped_cap');
@@ -1579,9 +1704,12 @@ export function createServer({
    * this listener Node destroys the socket with no answer at
    * all. The refusals ahead of the 405 keep the plain path's
    * priority, in its order: a CONNECT pipelined behind a
-   * response still in flight is destroyed with nothing
-   * written, as an upgrade or a malformed request there is (a
-   * bare status would overtake that response), then the drain
+   * response still in flight, or parsed only after the
+   * shutdown sweep ended its socket as idle and the FIN is
+   * already sent (endSocketGracefully), is destroyed with
+   * nothing written, as an upgrade or a malformed request
+   * there is (a bare status would overtake that response,
+   * or cannot be written past the FIN at all), then the drain
    * refusal, then the upgrade-only refusal, then admission
    * itself - the static rate charge, the target, Host and
    * version judgements, and the local-mode gate (static-routes.js
@@ -1621,7 +1749,7 @@ export function createServer({
     socket.on('error', onSocketError);
     const state = socketState.get(socket);
     count('http_connect_refused');
-    if (state?.responsesInFlight > 0) {
+    if (state?.ending || state?.responsesInFlight > 0) {
       socket.destroy();
       return;
     }
@@ -1666,11 +1794,17 @@ export function createServer({
     });
   });
 
+  // A malformed request parsed after the socket's ending
+  // began is destroyed with nothing written, like an
+  // upgrade or CONNECT there: the FIN is already sent, so
+  // the bare 400 cannot be written past it (error-handlers.js
+  // counts it as the client error it is either way).
   installServerErrorHandlers(
     server,
     (socket) => {
       const state = socketState.get(socket);
-      return (state?.responsesInFlight ?? 0) > 0 || state?.closeAfterResponse === true;
+      return (state?.responsesInFlight ?? 0) > 0 ||
+        state?.closeAfterResponse === true || state?.ending === true;
     },
   );
   // A client that half-closes after sending its request (FIN
@@ -1724,13 +1858,21 @@ export function createServer({
    * draining, admitting nothing, until every socket the
    * gateway does not track - plain-HTTP, a refused upgrade
    * still flushing its refusal, one still waiting for the
-   * gateway import - has no response in flight, nothing
-   * unflushed and no ending still open, and the gateway has
-   * finished its graceful close; then server.close()
-   * stops the listener. An ending socket is waited for, not
+   * gateway import - has no response in flight and nothing
+   * unflushed, no ending that waits for its peer is still
+   * open, and the gateway has finished its graceful close;
+   * then server.close() stops the listener. An ending
+   * socket that waits for its peer is waited for, not
    * destroyed: its peer reading the last bytes and closing
    * is what completes it, and a peer that never does is
    * destroyed at the ending's deadline (endSocketGracefully).
+   * An idle ending that waits for nobody does not hold
+   * shutdown for a peer that simply holds its side open;
+   * if reading after its FIN reveals a plain request being
+   * discarded, it starts waiting for that peer then
+   * (handlePlainRequest), unless server.close() has already
+   * been called over it, in which case Node's own wait for
+   * the socket is the same wait.
    * A download that never flushes holds
    * close() only until the response-flush stall deadline cuts
    * it (checkResponseFlush), or the process shutdown budget
@@ -1786,11 +1928,15 @@ export function createServer({
           const state = socketState.get(socket);
           // Gateway-tracked only (closeIdleSockets): a refused
           // upgrade waits here on its writableLength flush. An
-          // ending socket waits here too, until its peer closes
-          // or the ending's deadline destroys it: calling
-          // server.close() over it would destroy it at once,
-          // over bytes the peer may not have read yet
-          // (closeIdleSockets above).
+          // ending socket that waits for its peer waits here
+          // too, until the peer closes or the ending's
+          // deadline destroys it: calling server.close() over
+          // it would destroy it at once, over bytes the peer
+          // may not have read yet (closeIdleSockets above).
+          // An idle ending that waits for nobody is skipped:
+          // server.close() ending it is the FIN it already
+          // sent, and a peer holding its side open past that
+          // cannot hold shutdown.
           if (!state || state.gatewayTracked) continue;
           if (state.ending && state.endingWait) return;
           if (state.ending) continue;

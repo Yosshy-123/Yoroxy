@@ -72,7 +72,7 @@
  * revalidated on every update check, and the hashed import is immutable
  * until the hash in it changes with the file (scripts/build-assets.mjs
  * checks the two agree). */
-importScripts('/scramjet/controller.sw.js?v=9657278d0566');
+importScripts('/scramjet/controller.sw.js?v=5b11489e7170');
 
 const VENDOR_ERROR_PREFIX = 'Internal Service Worker Error: ';
 

@@ -231,17 +231,18 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-firefox-${{ env.ImageOS }}-${{ steps.playwright-version.outputs.version }}
-      # The areas whose behaviour differs by engine, as 21 spec files:
+      # The areas whose behaviour differs by engine, as 23 spec files:
       # the launcher and its standalone fallback, window.open handle
-      # modes, tab history, browser-chrome behaviour, page zoom, find
-      # in page, the Discord call to action, settings
-      # (appearance, search engines, storage fallback), the settings
-      # pages, and the internal pages, the English UI,
-      # address-bar resolution, and the six security specs (CSP, site
-      # permissions, reach paths, exposure, UI isolation, top
-      # isolation). The full suite runs on Chromium above. The spec list is
-      # test/firefox-subset.txt, the same list README.md gives for a
-      # local run, so the two cannot drift apart.
+      # modes, tab history (two files), browser-chrome behaviour,
+      # page zoom, find in page, the Discord call to action,
+      # settings (appearance, search engines, storage fallback),
+      # the settings pages, and the internal pages, the English UI,
+      # address-bar resolution, and the seven security spec files
+      # (CSP, site permissions in two files, reach paths, exposure,
+      # UI isolation, top isolation). The full suite runs on
+      # Chromium above. The spec list is test/firefox-subset.txt,
+      # the same list README.md gives for a local run, so the two
+      # cannot drift apart.
       # YOROXY_TEST_JOBS is set explicitly for the same reason as in the
       # Chromium job, so the two jobs' parallelism does not drift apart
       # when the local default changes.

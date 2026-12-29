@@ -1885,12 +1885,18 @@
     } catch (err) { failures++; }
     /* The origin-private file system: one directory per site
      * origin under the root. A directory counts as one stored
-     * item, as a database or a cache does. An entry named as
-     * this host's origin or a "null@" namespace is that
-     * namespace's whatever its kind: a root file so named is
-     * left by the legacy sweep below for this deletion, and
-     * counting only directories would leave it for good. A
-     * root file named as neither is the legacy sweep's. */
+     * item, as a database or a cache does. A site directory -
+     * named as an origin, percent-encoded or in the legacy
+     * hyphen form - stands or falls by the host being deleted:
+     * another site's directory is left standing by a per-host
+     * or an opaque deletion alike, and a "null@" namespace is
+     * deleted with either. Every other root entry - a root
+     * file, a directory named as no site - belongs to no site
+     * namespace and cannot be attributed to a host, so it is
+     * deleted whole, as the storage buckets below are; a
+     * browser with no legacy file system holds such entries
+     * only here, and leaving them to that sweep would leave
+     * them for good. */
     try {
       if (global.navigator && global.navigator.storage &&
           global.navigator.storage.getDirectory) {
@@ -1905,11 +1911,16 @@
             function step() {
               return iterator.next().then(function (entry) {
                 if (entry.done) return null;
-                if (entry.value &&
-                    (allSites ||
+                if (entry.value) {
+                  var siteDirectory =
+                    entry.value.kind === 'directory' &&
+                    /^(?:https?|wss?)(?:%3A%2F%2F|---)/i
+                      .test(entry.value.name);
+                  if (allSites || !siteDirectory ||
                       opfsDirectoryNamesHost(entry.value.name, host) ||
-                      entry.value.name.indexOf('null%40') === 0)) {
-                  names.push(entry.value.name);
+                      entry.value.name.indexOf('null%40') === 0) {
+                    names.push(entry.value.name);
+                  }
                 }
                 return step();
               });
@@ -1930,12 +1941,13 @@
      * separated by site, and proxied pages no longer reach
      * them: what an earlier version saved there cannot be
      * attributed to this host, so it is deleted whole, as the
-     * legacy cookie database is. The legacy temporary root is
-     * the origin-private file system root itself, so its
-     * listing also names every site's origin-private
-     * directory: those stand or fall by the host deletion
-     * above, never by this sweep, and an entry named as one
-     * is left to it. A browser without the API holds nothing
+     * legacy cookie database is. Only the legacy persistent
+     * root (type 1) is this sweep's: the temporary root is the
+     * origin-private file system root itself, which the sweep
+     * above already empties by the rules there, site
+     * directories and unattributable entries alike, and
+     * sweeping it here too would delete and count the same
+     * entries twice. A browser without the API holds nothing
      * through it, which is not a failure; a listing or
      * deletion that refuses is. */
     if (navigator.storageBuckets) {
@@ -1948,53 +1960,42 @@
       }, function () { failures++; }));
     }
     if (typeof window.webkitRequestFileSystem === 'function') {
-      [0, 1].forEach(function (type) {
-        jobs.push(new Promise(function (resolve) {
-          window.webkitRequestFileSystem(type, 0, function (fs) {
-            var reader = fs.root.createReader();
-            var entries = [];
-            var step = function () {
-              reader.readEntries(function (batch) {
-                if (batch.length) {
-                  entries = entries.concat(
-                    Array.prototype.slice.call(batch));
-                  step();
-                  return;
-                }
-                Promise.all(entries.filter(function (entry) {
-                  /* All sites: the temporary root is the
-                 * origin-private root the sweep above emptied
-                 * whole, so only the persistent root is this
-                 * sweep's. */
-                return allSites ? type !== 0
-                  : type !== 0 || !/^(https?|wss?)%3A%2F%2F/.test(
-                    entry.name) && !/^null%40/.test(entry.name) &&
-                    !/^(https?|wss?)---/.test(entry.name);
-                }).map(function (entry) {
-                  return new Promise(function (done) {
-                    var remove = entry.isDirectory
-                      ? 'removeRecursively' : 'remove';
-                    entry[remove](function () {
-                      items++;
-                      done();
-                    }, function () {
-                      failures++;
-                      done();
-                    });
+      jobs.push(new Promise(function (resolve) {
+        window.webkitRequestFileSystem(1, 0, function (fs) {
+          var reader = fs.root.createReader();
+          var entries = [];
+          var step = function () {
+            reader.readEntries(function (batch) {
+              if (batch.length) {
+                entries = entries.concat(
+                  Array.prototype.slice.call(batch));
+                step();
+                return;
+              }
+              Promise.all(entries.map(function (entry) {
+                return new Promise(function (done) {
+                  var remove = entry.isDirectory
+                    ? 'removeRecursively' : 'remove';
+                  entry[remove](function () {
+                    items++;
+                    done();
+                  }, function () {
+                    failures++;
+                    done();
                   });
-                })).then(resolve);
-              }, function () {
-                failures++;
-                resolve();
-              });
-            };
-            step();
-          }, function () {
-            failures++;
-            resolve();
-          });
-        }));
-      });
+                });
+              })).then(resolve);
+            }, function () {
+              failures++;
+              resolve();
+            });
+          };
+          step();
+        }, function () {
+          failures++;
+          resolve();
+        });
+      }));
     }
     /* Cookies live in the proxy controller's memory; the shell
      * deletes this host's (or every site's) and answers how

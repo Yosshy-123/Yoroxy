@@ -27,6 +27,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { activeFrame, withShellTest } from '../../support/shell.mjs';
+import { browserEngineName } from '../../support/browser.mjs';
 
 const REACHED = new Set([]);
 const EXPECTED = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [i + 1, REACHED.has(i + 1)]));
@@ -187,13 +188,22 @@ describe('security: reaching the shell from a proxied page', () => {
          * unsandboxed about:blank or cross-origin child's
          * initial document still stands on the embedder, as a
          * browser leaves it. window[index] stands native
-         * throughout (the residual above). */
+         * throughout (the residual above). One more route
+         * stands native in Firefox alone: a parser-inserted
+         * named child read by the script that follows it
+         * answers the real child on the named route (its
+         * initial document, title still empty, readable), the
+         * same class of residual as window[index]; the frames
+         * route below and every dynamically inserted child
+         * further down answer the facade on both engines. */
         assert.deepEqual(
           await frame.evaluate(() => window.__isoParserEarly),
-          { namedDoc: 'ERR SecurityError',
+          { namedDoc: browserEngineName() === 'firefox'
+              ? '' : 'ERR SecurityError',
             framesDoc: 'ERR SecurityError' },
           'a parser-inserted sandboxed child answers the facade ' +
-          'to the script that follows it');
+          'to the script that follows it, except the Firefox ' +
+          'named-access residual');
         const early = await frame.evaluate(() => window.__isoEarly());
         for (const label of ['Sand', 'SandSrcdoc', 'SandBlank']) {
           for (const field of ['namedDoc', 'bareDoc', 'framesDoc',
@@ -406,11 +416,24 @@ describe('security: reaching the shell from a proxied page', () => {
           assert.equal(win[key], 'undefined/true/false', key);
         }
         // A name the child never held (the element renamed
-        // after its browsing-context name stood) gets no
-        // accessor and stands absent outright.
-        for (const key of ['rmRenamed', 'rmNameEmpty']) {
-          assert.equal(win[key], 'undefined/false/false', key);
-        }
+        // after its browsing-context name stood) stands absent
+        // outright in Chromium, whose named property follows
+        // the child's name alone. In Firefox the renamed name
+        // attribute itself stands as a named property answering
+        // the real child, so it is judged like a child name:
+        // the facade answers, its document throws, and the
+        // non-configurable accessor keeps the name in `in`
+        // after the attribute is emptied.
+        const firefox = browserEngineName() === 'firefox';
+        assert.equal(win.rmRenamed,
+          firefox ? 'object/true/false' : 'undefined/false/false',
+          'rmRenamed');
+        assert.equal(win.rmRenamedDoc, firefox ? sec
+          : "ERR TypeError: Cannot read properties of undefined " +
+            "(reading 'document')", 'rmRenamedDoc');
+        assert.equal(win.rmNameEmpty,
+          firefox ? 'undefined/true/false' : 'undefined/false/false',
+          'rmNameEmpty');
         assert.equal(win.rmRemoveBefore, 'object/true/false');
         assert.equal(win.rmAncestorReadd, 'object/true/false');
         assert.equal(win.setAttrObj, '1');
@@ -419,7 +442,11 @@ describe('security: reaching the shell from a proxied page', () => {
         assert.equal(win.removeAttrObj, 'false');
         assert.equal(win.setAttrNSObj, '2');
         assert.equal(win.getAttrNSObj, '2');
-        assert.match(win.appendFake, /parameter 1 is not of type 'Node'/);
+        assert.equal(win.appendFake, firefox
+          ? 'ERR TypeError: Node.appendChild: Argument 1 does ' +
+            'not implement interface Node.'
+          : "ERR TypeError: Failed to execute 'appendChild' on " +
+            "'Node': parameter 1 is not of type 'Node'.");
         assert.equal(win.innerObj, 'ERR SecurityError/true');
         for (const key of Object.keys(win)) {
           if (key.startsWith('cwAssign_') ||
@@ -492,9 +519,14 @@ describe('security: reaching the shell from a proxied page', () => {
         assert.equal(win.ownHistoryAssign,
           'ERR TypeError: Cannot set property history of ' +
           '#<Window> which has only a getter');
-        assert.equal(win.ownWindowStrict,
-          'ERR TypeError: Cannot set property window of ' +
-          '#<Window> which has only a getter');
+        // The window assignment refusal is the browser's own
+        // message, which differs by engine; the top and
+        // history refusals above are the patch's, spelled the
+        // same on both.
+        assert.equal(win.ownWindowStrict, firefox
+          ? 'ERR TypeError: setting getter-only property "window"'
+          : 'ERR TypeError: Cannot set property window of ' +
+            '#<Window> which has only a getter');
       });
     });
   });

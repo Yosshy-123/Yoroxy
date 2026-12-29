@@ -59,10 +59,13 @@
  *     counted at all.
  *   http_client_error  a malformed request answered 400 (or 431
  *     for an oversized header block); one pipelined behind a
- *     response still in flight is counted here too but answered
- *     with nothing - its socket is destroyed so the bare status
- *     cannot overtake that response (error-handlers.js). A
- *     connection that simply dropped is not counted.
+ *     response still in flight, or parsed only after the
+ *     shutdown sweep ended its socket and the FIN is already
+ *     sent, is counted here too but answered with nothing -
+ *     its socket is destroyed so the bare status cannot
+ *     overtake that response, or be written past the FIN
+ *     (error-handlers.js, create-server.js). A connection
+ *     that simply dropped is not counted.
  *   wisp_upgrade_rejected_403_local / _403_origin  the two
  *     causes of a gateway 403, counted alongside the
  *     wisp_upgrade_rejected_403 total they sum to: the local
@@ -76,10 +79,12 @@
  *     refusing before the gateway import), and the total
  *     Wisp connection cap. They do not sum to the total: it
  *     also includes an upgrade pipelined behind a response
- *     still in flight, refused by destroying its socket with
- *     nothing written (create-server.js), and an upgrade
- *     whose wait for the gateway import ran out - neither
- *     carries a reason counter. The rest are answered 503.
+ *     still in flight and one parsed only after the shutdown
+ *     sweep ended its socket, both refused by destroying the
+ *     socket with nothing written (create-server.js), and an
+ *     upgrade whose wait for the gateway import ran out -
+ *     none of those carries a reason counter. The rest are
+ *     answered 503.
  *   http_socket_refused_<total|per_client>  a socket destroyed
  *     at connect, with no response, past the upgrade-only bound
  *     (create-server.js). Distinct from
@@ -94,13 +99,19 @@
  *     listening socket was still open for in-flight work
  *     (create-server.js). Distinct from http_drain_refused: a
  *     request on a socket admitted before close, answered 503.
- *   http_drain_refused  a plain request refused 503 because
+ *   http_drain_refused  a plain request refused because
  *     shutdown was draining and its socket had no (or no
- *     remaining) drain admission; the 503 also counts in
- *     http_response_5xx like any finished response. A CONNECT
+ *     remaining) drain admission: answered 503, which also
+ *     counts in http_response_5xx like any finished
+ *     response, or - parsed only after the shutdown sweep
+ *     ended its socket, the FIN already sent - read and
+ *     discarded with no answer and no finished-response
+ *     count (create-server.js handlePlainRequest). A CONNECT
  *     refused by the drain counts here too, but its bare 503
  *     is not a finished response and counts in no
- *     http_response_* class (http_connect_refused below).
+ *     http_response_* class (http_connect_refused below); a
+ *     CONNECT parsed after that FIN is destroyed with
+ *     nothing written and counts only there.
  *   http_response_flush_stall  a plain-HTTP socket destroyed
  *     because its buffered response bytes made no flushing
  *     progress for the stall window (create-server.js
@@ -119,8 +130,10 @@
  *     http_expectation_refused as well), a bare 500 when
  *     admission itself throws, or a socket destroyed
  *     with nothing written because a plain response was still
- *     in flight ahead of it. Never a finished response, so
- *     never in http_response_*.
+ *     in flight ahead of it, or because it was parsed only
+ *     after the shutdown sweep ended its socket and the FIN
+ *     was already sent. Never a finished response, so never
+ *     in http_response_*.
  *   http_expectation_refused  a request whose Expect this
  *     server does not understand, answered 417: in the
  *     ordinary JSON error shape on the plain paths
@@ -143,7 +156,11 @@
  *     finish may cut queued 503s before they reach the
  *     client: this counter records the drops, not 503s
  *     delivered. Excess in later chunks is never parsed (the
- *     socket is paused at the cap) and counts nothing here.
+ *     socket is paused at the cap) and counts nothing here,
+ *     except past the cap while plain requests parsed after
+ *     a shutdown FIN are being discarded: those emissions
+ *     still count against Node's cap, the bare 503 cannot be
+ *     written past the FIN, and the drop counts here.
  *   wisp_upgrade_rejected_429_cap / _429_rate  the two causes
  *     of a gateway 429, counted alongside the
  *     wisp_upgrade_rejected_429 total they sum to: the

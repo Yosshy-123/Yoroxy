@@ -207,7 +207,7 @@
     dialogScroll = dialog.querySelector('.dialog-scroll');
     dialogActions = dialog.querySelector('.actions');
     if (dialogActions) {
-      /* The answer row scrolls past half the dialog; named,
+      /* The answer row is named,
        * as the scrolling text is in the markup, so the Tab
        * stop it becomes while it overflows says what it
        * holds. */

@@ -73,10 +73,14 @@ function launchOptions({ blockExternalNetwork = false, args: extraArgs = [], ...
     /* Fake media devices, so getUserMedia can succeed in tests the way
      * Chromium's fake-device flags let it. The app's own permission
      * prompt is what the tests exercise; the browser-level prompt is
-     * disabled so it cannot interfere. */
+     * disabled so it cannot interfere. Persistent storage is denied
+     * at the browser level (2) for the same reason: Firefox would
+     * otherwise hold navigator.storage.persist() on a browser prompt
+     * no test can answer, hanging the call instead of resolving it. */
     firefoxUserPrefs: {
       'media.navigator.streams.fake': true,
       'media.navigator.permission.disabled': true,
+      'permissions.default.persistent-storage': 2,
     },
   };
   if (blockExternalNetwork) {

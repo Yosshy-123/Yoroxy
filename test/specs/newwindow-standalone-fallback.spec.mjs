@@ -91,57 +91,82 @@ describe('new-window: standalone fallback and internal races', () => {
     await withShellTest({ seed: false }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-76', page, async () => {
         const result = await page.evaluate(
-          ({ url1, url2 }) => {
-            return new Promise((resolve) => {
-              const container = document.createElement('div');
-              document.body.appendChild(container);
-              // A deliberately slow controller start: both navigate()
-              // calls below will race on this same promise, as they do on
-              // the real container-scramjet ensure().
-              const slowEnsure = new Promise((res) => setTimeout(res, 400));
-              const scramjet = {
-                ensure: () => slowEnsure,
-                navigate: (tab, url) =>
-                  slowEnsure.then(() => {
-                    tab.iframe.src = window.Yoroxy.url.abs(
-                      window.Yoroxy.url.proxyPath('/sj/test-controller/test-frame/', url)
-                    );
-                  }),
-                framePrefix: () => '/sj/test-controller/test-frame/',
-                ensureFrame: () => '/sj/test-controller/test-frame/',
-              };
-              const tm = window.Yoroxy.createTabManager({ content: container, scramjet });
-              const tab = tm.createTab({ target: { kind: 'blank' }, active: false, origin: 'user' });
-              tm.navigate(tab, url1);
-              tm.navigate(tab, url2); // supersedes url1 before the controller is ready
-              setTimeout(() => {
-                resolve({
-                  finalUrl: tab.url,
-                  finalKind: tab.kind,
-                  // The frame itself, not only the tab's fields: a
-                  // guard that updated the fields but let the
-                  // earlier navigation land in the frame would
-                  // show the wrong page under the right URL.
-                  iframeSrc: tab.iframe.src,
-                  // proxyPath() is nonce-randomised, so the frame's
-                  // destination is read back by decoding, not by
-                  // comparing against a freshly encoded string.
-                  frameUrl: (() => {
-                    const u = new URL(tab.iframe.src);
-                    return window.Yoroxy.url.decodeProxyPath(u.pathname, u.search, u.hash);
-                  })(),
+          async ({ url1, url2 }) => {
+            const container = document.createElement('div');
+            document.body.appendChild(container);
+            // A deliberately slow controller start: both navigate()
+            // calls below will race on this same promise, as they do on
+            // the real container-scramjet ensure().
+            const slowEnsure = new Promise((res) => setTimeout(res, 400));
+            // The stub records each navigate() call and the proxied
+            // path it computes, and loads nothing: putting a made-up
+            // /sj/ path in the real frame would send the frame to
+            // the server, whose redirect for a navigation no service
+            // worker owns lands it on the sw-failed page and rewrites
+            // the tab's kind and URL - the stub would be testing that
+            // redirect, not the navToken guard.
+            const calls = [];
+            const scramjet = {
+              ensure: () => slowEnsure,
+              navigate: (tab, url) => {
+                calls.push({
+                  url,
+                  path: window.Yoroxy.url.proxyPath(
+                    '/sj/test-controller/test-frame/', url),
                 });
-                tm.destroy();
-                container.remove();
-              }, 900);
-            });
+              },
+              framePrefix: () => '/sj/test-controller/test-frame/',
+              ensureFrame: () => '/sj/test-controller/test-frame/',
+            };
+            const tm = window.Yoroxy.createTabManager({ content: container, scramjet });
+            const tab = tm.createTab({ target: { kind: 'blank' }, active: false, origin: 'user' });
+            tm.navigate(tab, url1);
+            tm.navigate(tab, url2); // supersedes url1 before the controller is ready
+            // Wait for the winning navigation to reach the stub,
+            // however long ensure() took, rather than sleeping a
+            // fixed span past it. A second, superseded call would
+            // land in the same microtask batch as the first (both
+            // continuations queue on slowEnsure), so by the time a
+            // timer poll sees one call it sees every call there is.
+            const deadline = Date.now() + 10000;
+            while (calls.length === 0 && Date.now() < deadline) {
+              await new Promise((res) => setTimeout(res, 10));
+            }
+            const snapshot = {
+              calls: calls.map((call) => ({
+                url: call.url,
+                // proxyPath() is nonce-randomised, so the recorded
+                // destination is read back by decoding, not by
+                // comparing against a freshly encoded string.
+                decoded: (() => {
+                  const u = new URL(call.path, location.href);
+                  return window.Yoroxy.url.decodeProxyPath(
+                    u.pathname, u.search, u.hash);
+                })(),
+              })),
+              finalUrl: tab.url,
+              finalKind: tab.kind,
+              pending: tab.pending,
+              pendingKind: tab.pendingKind,
+            };
+            tm.destroy();
+            container.remove();
+            return snapshot;
           },
           { url1: fixtureBase + '/p2', url2: fixtureBase + '/p3' }
         );
+        assert.equal(result.calls.length, 1,
+          'only the later navigate() reaches the controller');
+        assert.equal(result.calls[0].url, fixtureBase + '/p3',
+          'the later navigate() call must win, not the earlier one');
+        assert.equal(result.calls[0].decoded, fixtureBase + '/p3',
+          'the proxied path the stub computed names the later URL');
         assert.equal(result.finalKind, 'web');
-        assert.equal(result.finalUrl, fixtureBase + '/p3', 'the later navigate() call must win, not the earlier one');
-        assert.equal(result.frameUrl, fixtureBase + '/p3',
-          'the frame shows the later URL, not the superseded one');
+        assert.equal(result.finalUrl, fixtureBase + '/p3',
+          'the tab stands on the later URL, not the earlier one');
+        assert.equal(result.pending, fixtureBase + '/p3',
+          'the pending load is the later URL');
+        assert.equal(result.pendingKind, 'web');
       });
     });
   });

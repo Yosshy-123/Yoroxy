@@ -97,7 +97,8 @@
    *     nativePostMessage, handlePostMessage,
    *     nativeAssign,
    *     nativeReplace, setHash, codecEncode,
-   *     codecDecode, nativeCssSetProperty, nativeCssGetPropertyValue }
+   *     codecDecode, nativeCssSetProperty, nativeCssGetPropertyValue,
+   *     workerTransportToken, workerWrapState }
    * sandboxRestrictions is one token list per sandboxed ancestor frame
    * (the frame element's own sandbox attribute and each sandboxed
    * frame above it, up to the tab's top document), plus the lists
@@ -4175,6 +4176,40 @@
           if (list[i].name) wanted[list[i].name] = true;
         }
       } catch (err) { /* no frames to name */ }
+      /* A frame element's name attribute can stand as a named
+       * property apart from the child's own name: in Firefox,
+       * renaming the attribute of a connected frame makes
+       * window.<new name> answer the real child - its loaded
+       * document and storage readable - where Chromium's
+       * named property follows the child's name alone and the
+       * renamed attribute names nothing. A name attribute
+       * whose browser named value is a window therefore
+       * stands wanted beside the child names, so its accessor
+       * judges that value like any other; where the named
+       * value is the element itself (object and embed answer
+       * the element) or no named property stands, no accessor
+       * is installed and the name keeps the browser's own
+       * presence or absence. */
+      try {
+        var namedProto = windowProperties &&
+          Object.getPrototypeOf(windowProperties);
+        ['iframe', 'frame', 'object', 'embed'].forEach(
+          function (tag) {
+            var els = o.document.getElementsByTagName(tag);
+            for (var i = 0; i < els.length; i++) {
+              var attrName = els[i].getAttribute('name');
+              if (!attrName || wanted[attrName]) continue;
+              var desc = namedProto &&
+                ownDescriptor(namedProto, attrName);
+              if (!desc || !('value' in desc)) continue;
+              try {
+                if (desc.value && desc.value.window === desc.value) {
+                  wanted[attrName] = true;
+                }
+              } catch (err) { /* not a window value */ }
+            }
+          });
+      } catch (err) { /* the child names above stand */ }
       Object.keys(frameAccessors).forEach(function (key) {
         if (!wanted[key]) {
           var desc = windowProperties &&
@@ -5023,27 +5058,52 @@
        * browser judges it: every blob here is held on the proxy
        * origin, so one naming another site would otherwise run
        * that site's script with its cookies. The judged string
-       * itself is handed to the constructor, never the value it
-       * came from: a value answering differently on a second
+       * itself, in the app-origin form below where that applies,
+       * is handed to the constructor, never the value it came
+       * from: a value answering differently on a second
        * conversion would pass the judgement as one address and
        * start the worker from another. */
+      /* The document a worker script is judged against. A frame
+       * hooked in its initial about:blank document can commit to a
+       * real site while boot still names that first document; the
+       * committed proxied address then stands, not the embedder the
+       * frame was hooked under. Only a document with no committed
+       * real address is the about: document boot collected, and it
+       * stands on its embedder: its own address has no origin to
+       * judge against (a srcdoc document's baseURI is
+       * about:srcdoc), so the embedder address is the origin and
+       * the base, as a browser resolves and judges there. A
+       * sandboxed about: document keeps the standing judgement:
+       * its origin is opaque, not its embedder's. */
+      function workerJudgement() {
+        var committed = null;
+        try { committed = decodeProxied(getLocation(o).href); }
+        catch (err) { /* no committed proxied address */ }
+        if (committed && committed.protocol !== 'http:' &&
+            committed.protocol !== 'https:') committed = null;
+        var embedderBase = !committed && boot.aboutDocument &&
+          !sandboxOpaqueDocument() && boot.documentBaseUrl
+          ? boot.documentBaseUrl : null;
+        return {
+          embedderBase: embedderBase,
+          here: committed || (embedderBase
+            ? new URL(embedderBase) : currentRealUrl())
+        };
+      }
       function checkWorkerScript(name, raw) {
         var text = String(raw);
         if (/^data:/i.test(text)) return text;
-        /* An about: document stands on its embedder: its own
-         * address has no origin to judge against (a srcdoc
-         * document's baseURI is about:srcdoc), so the embedder
-         * address boot collected is the origin and the base, as
-         * a browser resolves and judges there. A sandboxed
-         * about: document keeps the standing judgement: its
-         * origin is opaque, not its embedder's. */
-        var embedderBase = boot.aboutDocument &&
-          !sandboxOpaqueDocument() && boot.documentBaseUrl
-          ? boot.documentBaseUrl : null;
-        var here = embedderBase ? new URL(embedderBase)
-          : currentRealUrl();
+        var judgement = workerJudgement();
+        var embedderBase = judgement.embedderBase;
+        var here = judgement.here;
         if (/^blob:/i.test(text)) {
-          if (here && blobEmbeddedOrigin(text) !== here.origin) {
+          var embedded = blobEmbeddedOrigin(text);
+          /* A sandbox-opaque document's own blob names "null",
+           * the opaque origin it stands on, beside the site-named
+           * form the vendor createObjectURL hands it. */
+          var sandboxedNull = sandboxOpaqueDocument() &&
+            embedded === 'null';
+          if (here && embedded !== here.origin && !sandboxedNull) {
             throw new o.DOMException(
               "Failed to construct '" + name + "': Script at '" +
               text + "' cannot be accessed from origin '" +
@@ -5098,18 +5158,76 @@
         }
         return null;
       }
+      /* One slot per constructor for this window, shared by
+       * every install in it through boot (the plugin holds it
+       * weakly by window; the page never sees it). A frame
+       * touched in its initial blank document installs the
+       * patch there, and that install's wrap survives the
+       * navigation under the committed document's own wrap, so
+       * one construction passes through both. The outer wrap
+       * judges and hands the address on; the inner one, seeing
+       * the very address the outer wrap marked in the slot,
+       * passes it through unjudged and without a second relay
+       * instead of judging the handed-on form as a page naming
+       * - which refused a cross-site frame's own blob worker
+       * once the outer wrap had renamed it, and would relay
+       * the transport twice where it did not refuse. The mark
+       * names the exact address and stands only while the
+       * outer construction runs, so a construction page code
+       * starts from a getter during it is judged as its own
+       * unless it names that same already-judged address. */
+      var wrapState = boot.workerWrapState || null;
       function wrap(name, shared) {
         var Original = o[name];
         if (typeof Original !== 'function') return;
+        var slot = wrapState && wrapState[name] &&
+          typeof wrapState[name] === 'object'
+          ? wrapState[name] : null;
         var wrapped = new Proxy(Original, {
           construct: function (target, args, newTarget) {
+            if (slot && slot.passThrough !== null &&
+                args[0] === slot.passThrough) {
+              slot.passThrough = null;
+              return Reflect.construct(target, args, newTarget);
+            }
             var judged = args.slice();
             judged[0] = checkWorkerScript(name, args[0]);
-            var delegated = boot.aboutDocument &&
-              !sandboxOpaqueDocument() && /^blob:/i.test(judged[0])
+            var judgement = workerJudgement();
+            var delegated = judgement.embedderBase &&
+              /^blob:/i.test(judged[0])
               ? embedderWorkerConstructor(name) : null;
-            var worker = Reflect.construct(
-              delegated || target, judged, newTarget);
+            /* A site-named blob stands as the page named it:
+             * the vendor rewrite takes it into proxied form
+             * encoding that same site-named address, and the
+             * controller fetches the blob it names. Renaming
+             * it onto the app origin first encoded an
+             * app-origin blob instead, which the controller
+             * refuses as a fetch from its own origin, so every
+             * blob worker failed to load. The one renaming is
+             * a sandbox-opaque document's "null" form, which
+             * no rewrite takes and no browser loads: it is
+             * named for the site the document stands on, the
+             * pathname - the blob's identity, and with it a
+             * shared worker's instance - standing unchanged,
+             * and the sandbox mark on the rewritten address
+             * carries its opaque namespace as it does for the
+             * site-named form the vendor createObjectURL hands
+             * such a document. The about: delegation above
+             * stands as it was, unconverted. */
+            if (!delegated && !judgement.embedderBase &&
+                judgement.here && sandboxOpaqueDocument() &&
+                /^blob:null\//i.test(judged[0])) {
+              judged[0] = 'blob:' + judgement.here.origin +
+                judged[0].slice('blob:null'.length);
+            }
+            var worker;
+            if (slot && !delegated) slot.passThrough = judged[0];
+            try {
+              worker = Reflect.construct(
+                delegated || target, judged, newTarget);
+            } finally {
+              if (slot) slot.passThrough = null;
+            }
             if (delegated) return worker;
             try {
               var channel = new o.MessageChannel();
@@ -11570,6 +11688,15 @@
     /* The client of each proxied window, for the patch's
      * isSandboxOpaque judgement on a facade's target window. */
     var clientsByWindow = new WeakMap();
+    /* The worker-constructor wrap slot of each proxied window,
+     * shared by every patch install in that window (a frame
+     * touched in its initial blank document installs there and
+     * again in the committed document, and the first install's
+     * wrap stands under the second's): the outer wrap marks
+     * the address it judged in the slot, and the inner wrap
+     * passes that one address through. Held weakly by window
+     * and handed over in boot, so the page cannot reach it. */
+    var workerWrapStates = new WeakMap();
     /* Tab visibility for the patch: the tab frame's is-active
      * class is the shell's mark of the front tab (tab-manager.js
      * moves it on a switch), so the plugin watches it and tells
@@ -11805,12 +11932,39 @@
            * shares the proxy origin, so the native delegation
            * would otherwise grant a nested embed what its page
            * never delegated. allowfullscreen delegates fullscreen
-           * the same way. */
+           * the same way. The tab frame element's own allow list
+           * stands over the tab's top document the same way, and
+           * through it over every frame in the tab: its 'none'
+           * entries are collected below as well, where the walk
+           * up to the top document does not reach. Only those
+           * entries are taken from it - the shell delegates the
+           * rest to the proxied document itself, and no sandbox
+           * restriction is read off the tab frame. */
           var delegationDeniedFeatures = [];
           var denyFeature = function (feature) {
             if (delegationDeniedFeatures.indexOf(feature) === -1) {
               delegationDeniedFeatures.push(feature);
             }
+          };
+          /* One allow list, judged as above: a 'none' entry
+           * denies its feature outright, any other entry is
+           * returned as the delegation it names. */
+          var parseAllow = function (allowValue) {
+            var delegated = Object.create(null);
+            if (allowValue !== null && allowValue !== undefined) {
+              String(allowValue).toLowerCase().split(';')
+                .forEach(function (entry) {
+                  var tokens = entry.trim().split(/\s+/)
+                    .filter(Boolean);
+                  if (!tokens.length) return;
+                  if (tokens.length === 2 && tokens[1] === "'none'") {
+                    denyFeature(tokens[0]);
+                    return;
+                  }
+                  delegated[tokens[0]] = tokens.slice(1);
+                });
+            }
+            return delegated;
           };
           /* The real origin of a proxied window, decoded from its
            * location under this frame's prefix, or null for a
@@ -11847,21 +12001,7 @@
                 sandboxRestrictions.push(String(sandboxValue).toLowerCase()
                   .split(/\s+/).filter(Boolean));
               }
-              var delegated = Object.create(null);
-              var allowValue = frameEl.getAttribute('allow');
-              if (allowValue !== null) {
-                String(allowValue).toLowerCase().split(';')
-                  .forEach(function (entry) {
-                    var tokens = entry.trim().split(/\s+/)
-                      .filter(Boolean);
-                    if (!tokens.length) return;
-                    if (tokens.length === 2 && tokens[1] === "'none'") {
-                      denyFeature(tokens[0]);
-                      return;
-                    }
-                    delegated[tokens[0]] = tokens.slice(1);
-                  });
-              }
+              var delegated = parseAllow(frameEl.getAttribute('allow'));
               if (frameEl.hasAttribute &&
                   frameEl.hasAttribute('allowfullscreen')) {
                 delegated.fullscreen = delegated.fullscreen || [];
@@ -11888,6 +12028,11 @@
               cursor = cursorParent;
             }
           } catch (err) { /* the restrictions collected so far stand */ }
+          try {
+            if (frame.element) {
+              parseAllow(frame.element.getAttribute('allow'));
+            }
+          } catch (err) { /* the tab frame's list stands unread */ }
           /* The restrictions this tab itself was opened under,
            * inherited from the sandboxed document that opened it
            * without allow-popups-to-escape-sandbox (bridge-proxy.js
@@ -12116,6 +12261,17 @@
             workerTransportToken: frame.controller
               ? frame.controller.yoroxyWorkerTransportToken || null
               : null,
+            workerWrapState: (function () {
+              var state = workerWrapStates.get(win);
+              if (!state) {
+                state = {
+                  Worker: { passThrough: null },
+                  SharedWorker: { passThrough: null }
+                };
+                workerWrapStates.set(win, state);
+              }
+              return state;
+            })(),
             registerTabVisibility: function (listener) {
               return registerTabVisibility(frame.element, doc, listener);
             },

@@ -617,9 +617,8 @@ input::placeholder {
   max-width: min(420px, calc(100vw - 32px));
   /* Capped to the viewport with the title and text scrolling inside
    * it and the answer row below the scrolling text, as the
-   * permission prompt stands. The row takes at most half the
-   * dialog and scrolls itself past that, so neither the text
-   * nor the answers can push the other off screen on a low
+   * permission prompt stands, so the text scrolls inside it
+   * instead of pushing the answers off screen on a low
    * screen. */
   max-height: calc(100dvh - 32px);
   padding: 0;

@@ -1297,6 +1297,8 @@ export function handleIsoEmbed(res) {
         ' rmEl.removeAttribute("name");' +
         ' rmEl.setAttribute("name", "rmRenamed");' +
         ' t("rmRenamed", () => gone("rmRenamed"));' +
+        ' t("rmRenamedDoc",' +
+        '  () => window.rmRenamed.document.title);' +
         ' rmEl.name = "";' +
         ' t("rmNameEmpty", () => gone("rmRenamed"));' +
         ' rmHost.remove();' +

@@ -269,6 +269,13 @@ export class ServerStream {
     this.socket.budget_headroom = () => conn.budget_headroom();
     this.socket.on_budget_waiting = () => conn.note_budget_waiting();
     this.socket.on_queue_bytes = (delta) => conn.adjust_queued_bytes(delta);
+    // An established upstream socket erroring is reported here
+    // as well as through the attempt's errored flag (net.js):
+    // during an EOF drain no task is left reading that flag
+    // until the drain finishes, and the pending announcement
+    // must not stay Voluntary over a reset that arrived
+    // while the tail was still draining (note_upstream_error).
+    this.socket.on_error = () => this.note_upstream_error();
     // Simultaneous connection attempts beyond the first spend
     // connecting-budget units (net.js); the stream's own unit,
     // acquired at CONNECT, covers the first.
@@ -408,9 +415,16 @@ export class ServerStream {
     // destination drains to it ahead of FIN (begin_drain), and
     // the voluntary close is announced only once that drain
     // completes, so the announcement never overtakes the tail it
-    // would otherwise have discarded. When the client already
-    // closed the stream there is nothing to announce; this EOF
-    // is simply the read side finishing the drain.
+    // would otherwise have discarded. An error arriving
+    // during that drain - the destination resetting after its
+    // FIN, while the tail is still being written to it -
+    // replaces the pending voluntary reason with NetworkError
+    // (note_upstream_error, and finish_drain_if_done re-judges
+    // the flag before announcing), so the client is told the
+    // stream failed, not that it ended cleanly. When the
+    // client already closed the stream there is nothing to
+    // announce; this EOF is simply the read side finishing
+    // the drain.
     if (this.socket.current_attempt?.errored) {
       await this.close(close_reasons.NetworkError);
       return;
@@ -467,13 +481,17 @@ export class ServerStream {
     // The queue ends drained (begin_drain closed it and every
     // queued chunk above was written to the destination) or
     // discarded by a teardown that already closed the stream.
-    // Only the drained ending sends FIN, after the last write:
-    // socket.end() flushes what is still buffered ahead of it
-    // (net.js). The stream itself is torn down once the read
-    // side has also finished (finish_drain_if_done); until then
-    // it stays registered, holding its budgets and idle deadline.
+    // Only the drained ending sends FIN, after the last write,
+    // and the write side is done only once that ending has
+    // settled: a reset the read side reported as a clean EOF
+    // surfaces as an error on the ending itself (net.js end),
+    // and announcing before it settled would call that
+    // ending Voluntary. The stream itself is torn down once
+    // the read side has also finished (finish_drain_if_done);
+    // until then it stays registered, holding its budgets
+    // and idle deadline.
     if (this.closed) return;
-    this.socket.end();
+    await this.socket.end();
     this.write_done = true;
     await this.finish_drain_if_done();
   }
@@ -519,13 +537,46 @@ export class ServerStream {
     this.begin_drain();
   }
 
+  // The established upstream socket errored (net.js reports
+  // it here). While an EOF drain is still writing the queued
+  // tail to the destination, the pending announcement is the
+  // voluntary reason the clean EOF earned; a reset arriving
+  // in that window means the ending was not clean after all,
+  // so the reason is replaced before it can be announced.
+  // Outside that window this changes nothing: before the EOF
+  // the read task judges the errored flag itself when the
+  // queue closes (tcp_to_ws), a stream the client closed has
+  // no pending announcement to replace, and an error after
+  // the announcement has begun cannot retract a CLOSE packet
+  // already being sent - that last window, between the
+  // drain finishing and the packet flushing, is the cost
+  // that remains, and the client hears Voluntary for a
+  // stream whose destination reset only after both
+  // directions had finished.
+  note_upstream_error() {
+    if (this.pending_close_reason !== null) {
+      this.pending_close_reason = close_reasons.NetworkError;
+    }
+  }
+
   // Tears the stream down once both directions have finished a
   // drain: the queue drained and FIN sent, and the upstream EOF
   // seen. Announcing pending_close_reason here, and only here,
   // is what keeps a clean upstream EOF's CLOSE packet behind
   // the client DATA that was queued when the EOF arrived.
+  // The errored flag is re-judged immediately before that
+  // announcement, not only when the error is reported
+  // (note_upstream_error): an error that landed during the
+  // drain by any path that did not report it still raises
+  // the reason to NetworkError here, and only an error after
+  // this point - the announcement already begun - is beyond
+  // recall, as note_upstream_error says.
   async finish_drain_if_done() {
     if (this.closed || !this.read_done || !this.write_done) return;
+    if (this.pending_close_reason !== null &&
+        this.socket.current_attempt?.errored) {
+      this.pending_close_reason = close_reasons.NetworkError;
+    }
     await this.close(this.pending_close_reason, this.pending_close_reason !== null);
   }
 

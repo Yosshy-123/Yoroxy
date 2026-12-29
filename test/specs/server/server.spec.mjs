@@ -20,6 +20,7 @@ import { assertStable, pollUntil } from '../../support/stable.mjs';
 import { WISP, wispAttempt, wispFetch, closeWs } from '../../support/wisp-client.mjs';
 import { listenLoopback, rawGetText as rawGet } from '../../support/in-process-server.mjs';
 import { createServer } from '../../../src/server/create-server.js';
+import { ServerStream } from '../../../src/server/wisp/server/connection.js';
 import { createWispGateway } from '../../../src/server/wisp-gateway.js';
 import { readConfig } from '../../../src/server/config.js';
 import { resolveLimits } from '../../../src/server/limits.js';
@@ -293,12 +294,23 @@ describe('server: createServer', () => {
       const wsClosed = new Promise((resolve) => attempt.ws.once('close', (code) => resolve(code)));
 
       // A refused upgrade on the same server (a foreign Origin),
-      // sent just before shutdown and never read by this client:
-      // the gateway never tracked it, so whichever side of
-      // close() its refusal lands, shutdown judges it on its
-      // refusal flush, not as a Wisp connection, and it must
-      // not hold close() - the download below is what close()
-      // waits for.
+      // sent just before shutdown and never read by this client.
+      // Written in the connect callback with close() following
+      // in the same turn, it reaches the server unparsed: the
+      // first idle sweep ends its socket as if it were idle,
+      // and only reading again after that FIN reveals the
+      // upgrade, which the ending guard then refuses by
+      // destroying the socket (counted a 503 upgrade refusal,
+      // nothing written - the FIN is already sent). A sweep
+      // that paused and ended it without reading again would
+      // observe neither the upgrade nor the peer's FIN, and
+      // close() would wait out the whole ending deadline
+      // (15 s) for it - with nothing else holding the process
+      // open, past the point where the event loop empties.
+      // The elapsed bound below is what pins that shut: the
+      // download is what close() waits for, and it finishes
+      // in well under the bound once read.
+      resetMetrics();
       const refused = net.connect(port, '127.0.0.1');
       refused.on('error', () => {});
       await new Promise((resolve) => refused.once('connect', () => {
@@ -312,6 +324,7 @@ describe('server: createServer', () => {
       const refusedClosed = new Promise((resolve) => refused.once('close', resolve));
 
       let closeResolved = false;
+      const closeStartedAt = Date.now();
       const closing = app.close().then(() => { closeResolved = true; });
       // Several idle sweeps run while the download is unflushed;
       // none may cut it, and close() must still be waiting.
@@ -334,12 +347,21 @@ describe('server: createServer', () => {
       assert.deepEqual(received.subarray(split + 4), body, 'every byte of the download arrives');
       await closing;
       assert.equal(closeResolved, true, 'close completes once the download has flushed');
+      assert.ok(Date.now() - closeStartedAt < 5000,
+        'close resolves in seconds, not at the 15 s ending deadline of the unparsed upgrade socket');
+      assert.equal(metricsSnapshot().wisp_upgrade_rejected_503, 1,
+        'the upgrade parsed after the shutdown FIN is refused by destroying its socket');
+      assert.equal(metricsSnapshot().http_socket_refused_drain, undefined,
+        'the upgrade socket was admitted before close, not dropped at connect');
       refused.resume();
+      let refusedTimer = null;
       await Promise.race([
         refusedClosed,
-        new Promise((resolve, reject) => setTimeout(
-          () => reject(new Error('the refused upgrade socket outlived shutdown')), 5000)),
-      ]);
+        new Promise((resolve, reject) => {
+          refusedTimer = setTimeout(
+            () => reject(new Error('the refused upgrade socket outlived shutdown')), 5000);
+        }),
+      ]).finally(() => clearTimeout(refusedTimer));
       refused.destroy();
     } finally {
       socket.destroy();
@@ -433,6 +455,176 @@ describe('server: createServer', () => {
     } finally {
       stuckDownload.socket.destroy();
       await stuck.close();
+    }
+  });
+
+  it('SRV-T2b2c: work parsed after a shutdown FIN is refused by kind, and a discarded plain request keeps its download', async (t) => {
+    // Every socket below is admitted and idle when close()
+    // begins, with its next request written in the same turn
+    // close() is called, so the first idle sweep ends each
+    // socket as idle before any of that work is parsed. The
+    // sweep reads again once each FIN has flushed, and what
+    // that reading reveals is refused by kind: an upgrade, a
+    // CONNECT and a malformed request are destroyed with
+    // nothing written (the FIN is already sent), while plain
+    // requests - an ordinary one with a body and one
+    // pipelined behind it on the download socket, and an
+    // Expect one - are read and discarded unanswered, so
+    // the download already flushed into the kernel on that
+    // socket is not reset away over their unread bytes. The
+    // Wisp client's socket is paused so the gateway's
+    // graceful close cannot finish first and let
+    // server.close() end these sockets before the reading
+    // reveals the work; its grace period bounds that wait.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-shutdown-ending-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'index.html'),
+      '<!doctype html><html><head><title>t</title></head><body></body></html>');
+    fs.mkdirSync(path.join(dir, 'assets/dist'), { recursive: true });
+    const body = Buffer.alloc(512 * 1024, 'x');
+    fs.writeFileSync(path.join(dir, 'assets/dist/big.js'), body);
+    const app = createServer({
+      publicDir: dir,
+      testOnly: { disableRateLimit: true, headerDeadlineMs: 10000 },
+    });
+    const port = await listenLoopback(app.server);
+    const host = `127.0.0.1:${port}`;
+    const download = net.connect({ port, host: '127.0.0.1', allowHalfOpen: true });
+    download.on('error', () => {});
+    const downloadChunks = [];
+    let downloadPaused = false;
+    download.on('data', (chunk) => {
+      downloadChunks.push(chunk);
+      if (!downloadPaused) { downloadPaused = true; download.pause(); }
+    });
+    const extras = [];
+    const extra = (options = {}) => {
+      const socket = net.connect({ port, host: '127.0.0.1', ...options });
+      socket.on('error', () => {});
+      extras.push(socket);
+      return socket;
+    };
+    // The malformed request below logs its parse error
+    // (error-handlers.js); that log is not this test's subject.
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    let attempt = null;
+    try {
+      await new Promise((resolve) => download.once('connect', resolve));
+      download.write(`GET /assets/dist/big.js HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
+      // Time for the response to finish and flush into the
+      // kernel while this reader sits paused, as in SRV-T2b2b.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+
+      attempt = await wispAttempt(port);
+      assert.equal(attempt.status, 101);
+      attempt.ws._socket.pause();
+
+      const upgrade = extra();
+      const connect = extra();
+      const expect = extra({ allowHalfOpen: true });
+      const malformed = extra();
+      const expectChunks = [];
+      expect.on('data', (chunk) => expectChunks.push(chunk));
+      const expectEnded = new Promise((resolve) => expect.once('end', resolve));
+      // Every extra socket admitted server-side (the Wisp
+      // socket is gateway-tracked and counts in neither
+      // plain-HTTP gauge), so the sweep below judges them
+      // all as idle sockets, not as drain-time connects.
+      await pollUntil(
+        () => app.gauges().http_sockets_current,
+        (v) => v === 5,
+        { timeoutMs: 10000, message: 'every socket is admitted before close' },
+      );
+
+      resetMetrics();
+      download.write(
+        `POST /two HTTP/1.1\r\nHost: ${host}\r\nContent-Length: 5\r\n\r\nhello` +
+        `GET /three HTTP/1.1\r\nHost: ${host}\r\n\r\n`,
+      );
+      upgrade.write(
+        `GET /wisp/ HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\n` +
+        'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+      );
+      connect.write(`CONNECT example.com:443 HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
+      expect.write(
+        `POST /two HTTP/1.1\r\nHost: ${host}\r\nExpect: 100-continue\r\n` +
+        'Content-Length: 5\r\n\r\nhello',
+      );
+      malformed.write('GARBAGE\r\n\r\n');
+      const closeStartedAt = Date.now();
+      const closing = app.close();
+
+      // Each kind counted as its refusal: the three plain
+      // requests as drain refusals with no answer, the
+      // upgrade as a 503 refusal, the CONNECT under its own
+      // counter, the malformed request as a client error.
+      await pollUntil(
+        () => metricsSnapshot(),
+        (v) => v.http_drain_refused === 3 &&
+          v.wisp_upgrade_rejected_503 === 1 &&
+          v.http_connect_refused === 1 &&
+          v.http_client_error === 1,
+        { timeoutMs: 10000, message: 'every kind of work after the FIN is refused and counted' },
+      );
+
+      // The download arrives whole, then FIN, with no second
+      // response behind it for either discarded request.
+      const received = await new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('the download never completed after shutdown began')),
+          10000,
+        );
+        download.once('end', () => { clearTimeout(timer); resolve(Buffer.concat(downloadChunks)); });
+        download.once('error', (err) => { clearTimeout(timer); reject(err); });
+        download.resume();
+      });
+      const split = received.indexOf('\r\n\r\n');
+      assert.match(received.subarray(0, split).toString(), /^HTTP\/1\.1 200 /);
+      assert.deepEqual(received.subarray(split + 4), body,
+        'every byte of the download arrives, and nothing answers the discarded requests');
+      download.end();
+
+      // The Expect request is discarded the same way: FIN
+      // with no 100 and no final response.
+      let expectTimer = null;
+      await Promise.race([
+        expectEnded,
+        new Promise((resolve, reject) => {
+          expectTimer = setTimeout(
+            () => reject(new Error('the Expect socket never saw FIN')), 10000);
+        }),
+      ]).finally(() => clearTimeout(expectTimer));
+      assert.equal(Buffer.concat(expectChunks).length, 0,
+        'nothing is written for the discarded Expect request');
+      expect.end();
+
+      for (const socket of [upgrade, connect, malformed]) socket.resume();
+      attempt.ws._socket.resume();
+      let closingTimer = null;
+      await Promise.race([
+        closing,
+        new Promise((resolve, reject) => {
+          closingTimer = setTimeout(
+            () => reject(new Error('close held past the ending guards')), 10000);
+        }),
+      ]).finally(() => clearTimeout(closingTimer));
+      assert.ok(Date.now() - closeStartedAt < 5000,
+        'close resolves in seconds once the peers close, not at the ending deadline');
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.http_response_2xx, undefined,
+        'a discarded plain request finishes no response');
+      assert.equal(snapshot.http_response_5xx, undefined,
+        'and is answered no 503 either: the FIN was already sent');
+      assert.equal(snapshot.http_socket_refused_drain, undefined,
+        'no socket was dropped at connect');
+    } finally {
+      console.warn = originalWarn;
+      download.destroy();
+      for (const socket of extras) socket.destroy();
+      if (attempt?.ws) attempt.ws.terminate();
+      await app.close();
     }
   });
 
@@ -650,6 +842,76 @@ describe('server: createServer', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('server: Wisp stream drain ending', () => {
+  it('SEC-T6i2b: an upstream error during the EOF drain replaces Voluntary with NetworkError', async () => {
+    // The race behind SEC-T6i2: the destination half-closes
+    // cleanly while client DATA is still queued for it, so
+    // the voluntary close is pending behind the drain, and
+    // then resets while that tail is still being written.
+    // The announcement must be NetworkError, not the
+    // Voluntary the clean EOF earned - whether the error is
+    // reported to the stream as it lands (net.js on_error)
+    // or only visible on the attempt when the drain
+    // finishes (finish_drain_if_done re-judging it). A
+    // stream the client itself closed in the same window
+    // still gets no announcement at all. The gated send
+    // makes the ordering exact, as in BP-T5.
+    const NETWORK_ERROR = 0x03; // close_reasons.NetworkError (packet.js)
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const runDrain = async ({ reportError, clientCloses = false }) => {
+      const events = [];
+      const conn = {
+        adjust_queued_bytes: () => {},
+        over_byte_budget: () => false,
+        stream_budget: null,
+        last_activity: 0,
+        ws: { drop_unwanted_waiters: () => {} },
+        close_stream: async (stream, reason, sendPacket) => {
+          events.push(`close:${reason}:${sendPacket}`);
+        },
+      };
+      let releaseSend = null;
+      const socket = {
+        current_attempt: { errored: false },
+        recv: async () => null, // upstream EOF at once
+        send: (data) => new Promise((resolve) => {
+          releaseSend = () => { events.push(`sent:${data[0]}`); resolve(true); };
+        }),
+        end: () => { events.push('fin'); },
+        close: () => { events.push('destroy'); },
+      };
+      const stream = new ServerStream(conn, 1, 'example.com', socket);
+      stream.opened = true;
+      for (const byte of [0x61, 0x62, 0x63]) stream.put_data(Buffer.alloc(1024, byte));
+      const wsTask = stream.ws_to_tcp();
+      const tcpTask = stream.tcp_to_ws();
+      await sleep(20);
+      assert.deepEqual(events, [], 'nothing is announced while DATA is still queued');
+      if (clientCloses) stream.client_close();
+      socket.current_attempt.errored = true;
+      if (reportError) socket.on_error();
+      for (let i = 0; i < 3; i++) {
+        releaseSend();
+        await sleep(20);
+      }
+      await Promise.all([wsTask, tcpTask]);
+      return events;
+    };
+    for (const reportError of [true, false]) {
+      assert.deepEqual(
+        await runDrain({ reportError }),
+        ['sent:97', 'sent:98', 'sent:99', 'fin', `close:${NETWORK_ERROR}:true`],
+        `queued DATA drains, then FIN, then NetworkError (reported: ${reportError})`,
+      );
+    }
+    assert.deepEqual(
+      await runDrain({ reportError: true, clientCloses: true }),
+      ['sent:97', 'sent:98', 'sent:99', 'fin', 'close:null:false'],
+      'a client-closed stream gets no announcement, error or not',
+    );
   });
 });
 

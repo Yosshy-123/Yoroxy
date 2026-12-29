@@ -1,0 +1,1892 @@
+/*
+ * Proxied-page behaviour coverage, part 3 of 3 (the spec is
+ * split across three files so each fits the runner's
+ * per-file budget):
+ *   NEW-T39  a pushState while the document loads keeps its
+ *            initial entry: Back lands on it, Forward returns
+ *            with the pushed state, and a pushState followed at
+ *            once by history.back() steps back
+ *   NEW-T40  the address a static import generates carries $io
+ *            codec-encoded, a module worker importing a module
+ *            runs, and two SharedWorker constructions naming one
+ *            worker reach one shared instance, partitioned by
+ *            the top document's origin between an embedded and a
+ *            top-level context
+ *   NEW-T42  a stack trace names the site's own address, keeps
+ *            its message, and names no injected script or frame id;
+ *            a meta / usemap address in protocol-relative form or
+ *            in an open shadow tree stands proxied, and a non-meta
+ *            content attribute stands as written
+ *   NEW-T41  bulk inline-handler markup is rewritten without
+ *            recompiling the rewriter per handler, and the
+ *            handlers still run rewritten
+ *   NEW-T45  bulk DOM writes (innerHTML, href property,
+ *            setAttribute, style url(), textContent, appends)
+ *            keep the page-visible values they wrote, one style
+ *            object per element, and the mutation scans still
+ *            scrub a leaf meta / background and reach an
+ *            embed nested in a container
+ *   NEW-T43  a cross-site frame hooked in its initial blank
+ *            document holds its own site's local/session storage
+ *            and its SameSite=None with Secure cookies (a plain
+ *            cookie write there is refused, as a browser refuses
+ *            it) once committed, never its embedder's, however
+ *            often the embed is repeated, while a same-site
+ *            embed holds the embedder's in full; a frame
+ *            sandboxed without allow-same-origin holds neither
+ *            site's, and an about:blank frame still inherits its
+ *            embedder's; the sandboxed frame's workers share its
+ *            opaque namespace, never the site's or another
+ *            sandboxed frame's, and its network requests (fetch,
+ *            XHR, beacon, EventSource, WebSocket, Cache.add) carry
+ *            no cookies and an Origin of "null" and plant none;
+ *            a pop-up it opens without
+ *            allow-popups-to-escape-sandbox inherits that
+ *            opacity however it is opened, and with the token
+ *            it holds its own site's storage
+ *   NEW-T52  a sandbox-opaque frame's self navigations (link,
+ *            form GET and POST, meta refresh) send no Referer,
+ *            no plain cookie and a cross-site fetch site, its
+ *            _blank opens keep the opaque initiator headers
+ *            with the top-level cookie set, a plain _blank link
+ *            or form carries its Referer, Origin and fetch site
+ *            (noreferrer standing the Referer down alone), a
+ *            worker answers its site's origin or "null" when
+ *            sandboxed, and a converted object/embed iframe's
+ *            src reads back as the real address
+ *   NEW-T53  form and link navigations are judged by the
+ *            initiating document, never the destination
+ *            frame's: a third-party frame's form POST to itself
+ *            or a named sibling sends only the SameSite=None
+ *            set with its own Origin and Referer, its _parent
+ *            submission the full set, a top document's named
+ *            and noreferrer submissions the sets and headers a
+ *            browser sends (an Origin of "null" into the new
+ *            tab a noreferrer form creates, the standing frame
+ *            navigated as it stands otherwise), a
+ *            sandbox-opaque frame's named, self and _parent
+ *            navigations the cross-site sets with an Origin of
+ *            "null", and a srcdoc document stands on its
+ *            embedder for cookies, Origin and Referer
+ *   NEW-T44  the credentials mode the browser put on a request
+ *            decides its cookies on every route (fetch, XHR,
+ *            anonymous elements, redirects: omit and cross-origin
+ *            same-origin carry and plant none, include does);
+ *            dynamic import and import.meta.resolve resolve
+ *            exact, prefix, scope, null and unregistered import-map
+ *            entries; postMessage targetOrigin is judged against
+ *            the recipient's real origin and a sandbox-opaque
+ *            sender's origin is "null"
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
+import {
+  activeFrame,
+  tabsInfo,
+  typeAddress,
+  waitForTabCount,
+  withShellTest,
+} from '../support/shell.mjs';
+import {
+  atUrl,
+  clickBack,
+  clickForward,
+} from '../support/proxy-behaviour.mjs';
+
+describe('proxied-page behaviour', () => {
+  it('NEW-T39: a pushState during load keeps the initial entry', async () => {
+    await withShellTest({}, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T39', page, async () => {
+        // Typed by hand, not loadFixturePath: the address the
+        // load settles on is the pushed route, not the typed one.
+        await typeAddress(page, fixtureBase + '/spa-load-push');
+        await atUrl(page, fixtureBase + '/spa-load-push/route');
+        const frame = await activeFrame(page);
+        assert.equal(await frame.textContent('#marker'), 'kept');
+
+        await clickBack(page);
+        await atUrl(page, fixtureBase + '/spa-load-push');
+        await clickForward(page);
+        await atUrl(page, fixtureBase + '/spa-load-push/route');
+        const after = await activeFrame(page);
+        assert.deepEqual(
+          await after.evaluate(() => window.__popstates),
+          [null, { step: 'route' }],
+          'popstate carries each entry\'s own state');
+
+        // A pushState and a history.back() in the same tick step
+        // back to the entry the push left.
+        await after.evaluate(() => {
+          const script = document.createElement('script');
+          script.textContent =
+            'history.pushState({ n: 1 }, "", "/spa-load-push/next");' +
+            'history.back();';
+          document.body.appendChild(script);
+        });
+        await atUrl(page, fixtureBase + '/spa-load-push/route');
+      });
+    });
+  });
+
+  it('NEW-T40: static imports carry $io encoded and a shared worker is shared', async () => {
+    await withShellTest({ loadPath: '/module-import-page' }, async (page, { fixtureBase, context }) => {
+      await withFailureArtifacts('NEW-T40', page, async () => {
+        const frame = await activeFrame(page);
+        await frame.waitForFunction(() => window.__modVal === 'module-ok',
+          null, { timeout: 15000, polling: 100 });
+        // The specifier standing in the document is the address
+        // the browser requests: its $io is the codec form, never
+        // the plain real origin.
+        const cdp = await context.newCDPSession(page);
+        await cdp.send('DOM.enable');
+        const { root } = await cdp.send('DOM.getDocument',
+          { depth: -1, pierce: true });
+        const dom = JSON.stringify(root);
+        const io = /%24module=module&%24io=([^"&\\]+)/.exec(dom);
+        assert.ok(io, 'a static import specifier stands in the document');
+        assert.ok(io[1].startsWith('%7E') || io[1].startsWith('~'),
+          'the $io value is codec-encoded: ' + io[1]);
+        assert.ok(!dom.includes(
+          '%24io=' + encodeURIComponent(fixtureBase)),
+          'no plain $io origin stands in the document');
+        await cdp.detach();
+
+        await frame.evaluate(() => {
+          const script = document.createElement('script');
+          script.textContent =
+            'window.__mw = null; window.__sharedCounts = [];' +
+            'var w = new Worker("/module-worker.js", { type: "module" });' +
+            'w.onmessage = function (e) { window.__mw = e.data; };' +
+            'w.onerror = function (e) {' +
+            '  window.__mw = { error: String(e.message || e) }; };' +
+            'window.__sharedOpts = { name: "counter1" };' +
+            'function askShared(script, opts) {' +
+            '  return new Promise(function (resolve) {' +
+            '    var sw = new SharedWorker(script, opts);' +
+            '    sw.port.onmessage = function (e) { resolve(e.data); };' +
+            '    sw.port.start();' +
+            '    sw.port.postMessage("hi");' +
+            '  });' +
+            '}' +
+            'askShared("/shared-counter.js", window.__sharedOpts)' +
+            '.then(function (first) {' +
+            '  window.__sharedCounts.push(first);' +
+            '  return askShared("/shared-counter.js",' +
+            '    window.__sharedOpts);' +
+            '}).then(function (second) {' +
+            '  window.__sharedCounts.push(second);' +
+            '  return askShared("/shared-counter.js#frag",' +
+            '    { name: "counter1" });' +
+            '}).then(function (third) {' +
+            '  window.__sharedCounts.push(third);' +
+            '  return askShared("/shared-counter.js",' +
+            '    { name: "counter1", credentials: "include" });' +
+            '}).then(function (fourth) {' +
+            '  window.__sharedCounts.push(fourth);' +
+            '});';
+          document.body.appendChild(script);
+        });
+        await frame.waitForFunction(
+          () => window.__mw && window.__sharedCounts.length === 4,
+          null, { timeout: 15000, polling: 100 });
+        assert.equal(await frame.evaluate(() => window.__mw.value),
+          'module-ok', 'the module worker import ran');
+        assert.deepEqual(
+          await frame.evaluate(() => window.__sharedCounts),
+          [1, 2, 3, 1],
+          'one options object reused, and a fragment variant, ' +
+          'share the worker; other credentials are another');
+        assert.equal(
+          await frame.evaluate(() => window.__sharedOpts.name),
+          'counter1', "the caller's options object is not rewritten");
+
+        /* The top-level partition: the same worker named from
+         * an embedded context and from a top-level context is
+         * two instances, as storage partitioning separates
+         * them, and constructions inside one partition share. */
+        const otherBase = fixtureBase.replace('127.0.0.1', 'localhost');
+        await frame.evaluate(async (other) => {
+          const ifr = document.createElement('iframe');
+          ifr.id = 'partition-frame';
+          ifr.src = other + '/p2';
+          document.body.appendChild(ifr);
+          await new Promise((resolve) => {
+            ifr.onload = resolve;
+            setTimeout(resolve, 10000);
+          });
+        }, otherBase);
+        const askShared = (target) => target.evaluate(() =>
+          new Promise((resolve) => {
+            const sw = new SharedWorker('/shared-counter.js',
+              { name: 'counter-partition' });
+            sw.port.onmessage = (e) => resolve(e.data);
+            sw.port.start();
+            sw.port.postMessage('hi');
+            setTimeout(() => resolve('timeout'), 10000);
+          }));
+        const embedded = page.frames().find((f) =>
+          f !== frame && f.url().includes('/sj/') &&
+          f.url().includes('%24iframe=1'));
+        assert.ok(embedded, 'the embedded frame is there');
+        assert.deepEqual(
+          [await askShared(embedded), await askShared(embedded)],
+          [1, 2], 'the embedded partition shares its worker');
+        await typeAddress(page, otherBase + '/p2', { alt: true });
+        await waitForTabCount(page, 2);
+        await atUrl(page, otherBase + '/p2');
+        const topFrame = await activeFrame(page);
+        assert.deepEqual(
+          [await askShared(topFrame), await askShared(topFrame)],
+          [1, 2],
+          'the top-level partition has its own worker, shared there');
+      });
+    });
+  });
+
+  it('NEW-T42: stacks name the site address and meta/usemap addresses stand proxied', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase, context }) => {
+      await withFailureArtifacts('NEW-T42', page, async () => {
+        const frame = await activeFrame(page);
+        const seen = await frame.evaluate(async (fixture) => {
+          const script = document.createElement('script');
+          script.src = '/boom.js';
+          await new Promise((resolve, reject) => {
+            script.onload = resolve;
+            script.onerror = reject;
+            document.body.appendChild(script);
+          });
+          try { window.__boom(); } catch (e) { window.__stack = e.stack; }
+          const host = document.createElement('div');
+          const shadow = host.attachShadow({ mode: 'open' });
+          shadow.innerHTML =
+            '<meta property="og:image" content="//' +
+            new URL(fixture).host + '/shadow.png">' +
+            '<img usemap="//' + new URL(fixture).host + '/map">';
+          document.body.appendChild(host);
+          const meta = document.createElement('meta');
+          meta.setAttribute('property', 'og:image');
+          meta.setAttribute('content',
+            '//' + new URL(fixture).host + '/og.png');
+          document.head.appendChild(meta);
+          const div = document.createElement('div');
+          div.setAttribute('content', fixture + '/plain-data');
+          document.body.appendChild(div);
+          return new Promise((resolve) => {
+            setTimeout(() => resolve({
+              stack: window.__stack,
+              metaReadBack: meta.getAttribute('content'),
+              divContent: div.getAttribute('content'),
+              divStash: div.getAttribute('scramjet-attr-content'),
+            }), 300);
+          });
+        }, fixtureBase);
+        assert.ok(seen.stack.includes('keepme'),
+          'the message stands: ' + seen.stack);
+        assert.ok(seen.stack.includes(fixtureBase + '/boom.js'),
+          'the stack names the site address: ' + seen.stack);
+        assert.ok(!seen.stack.includes('/sj/'),
+          'no proxied address or frame id in the stack: ' + seen.stack);
+        assert.ok(!seen.stack.includes('scramjet.js'),
+          'no injected script frame in the stack: ' + seen.stack);
+        assert.equal(seen.metaReadBack,
+          '//' + new URL(fixtureBase).host + '/og.png',
+          'the page reads its own meta value back');
+        /* The document as the browser holds it, shadow trees
+         * included: the meta and usemap addresses stand proxied,
+         * no plain protocol-relative address among them. */
+        const cdp = await context.newCDPSession(page);
+        await cdp.send('DOM.enable');
+        const { root } = await cdp.send('DOM.getDocument',
+          { depth: -1, pierce: true });
+        const dom = JSON.stringify(root);
+        for (const plain of ['/og.png', '/shadow.png', '/map']) {
+          assert.ok(!dom.includes(
+            '//' + new URL(fixtureBase).host + plain),
+            'no plain ' + plain + ' stands in the document');
+        }
+        const attrsOf = (node) => Object.fromEntries(
+          (node.attributes || []).reduce((pairs, value, i, all) =>
+            i % 2 === 0 ? [...pairs, [value, all[i + 1]]] : pairs, []));
+        const found = [];
+        const walkDom = (node) => {
+          if (!node || typeof node !== 'object') return;
+          const attrs = attrsOf(node);
+          if (node.nodeName === 'META' && attrs.property === 'og:image') {
+            found.push(['meta content', attrs.content]);
+          }
+          if (node.nodeName === 'IMG' && attrs.usemap) {
+            found.push(['img usemap', attrs.usemap]);
+          }
+          for (const child of node.children || []) walkDom(child);
+          for (const shadow of node.shadowRoots || []) walkDom(shadow);
+          if (node.contentDocument) walkDom(node.contentDocument);
+        };
+        walkDom(root);
+        assert.equal(found.length, 3,
+          'both metas and the usemap img are in the DOM: ' +
+          JSON.stringify(found));
+        for (const [what, value] of found) {
+          assert.ok(value &&
+            !value.includes(new URL(fixtureBase).host),
+            what + ' stands proxied: ' + value);
+        }
+        await cdp.detach();
+        assert.equal(seen.divContent, fixtureBase + '/plain-data',
+          'a non-meta content attribute is page data, left alone');
+        assert.equal(seen.divStash, null,
+          'no stash is written for a non-meta content attribute');
+      });
+    });
+  });
+
+  it('NEW-T41: bulk inline handlers rewrite fast and still run rewritten', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page) => {
+      await withFailureArtifacts('NEW-T41', page, async () => {
+        const frame = await activeFrame(page);
+        await frame.evaluate(() => {
+          const script = document.createElement('script');
+          script.textContent =
+            'window.__handlerMs = null; window.__handlerRuns = 0;' +
+            'var host = document.createElement("div");' +
+            'document.body.appendChild(host);' +
+            'var html = "";' +
+            'for (var i = 0; i < 500; i++) {' +
+            "  html += '<button onclick=\"window.__handlerRuns++;" +
+            'window.__handlerTop = (top === window);' +
+            "void(' + i + ')\">x</button>';" +
+            '}' +
+            'var t0 = performance.now();' +
+            'host.innerHTML = html;' +
+            'window.__handlerMs = performance.now() - t0;' +
+            'host.querySelector("button").click();';
+          document.body.appendChild(script);
+        });
+        await frame.waitForFunction(() => window.__handlerMs !== null,
+          null, { timeout: 15000, polling: 100 });
+        const ms = await frame.evaluate(() => window.__handlerMs);
+        assert.ok(ms < 2000,
+          '500 inline handlers rewrite in ' + Math.round(ms) +
+          'ms, not seconds');
+        assert.equal(await frame.evaluate(() => window.__handlerRuns), 1,
+          'the handler ran');
+        assert.equal(await frame.evaluate(() => window.__handlerTop), true,
+          'the handler\'s top is the page itself, not the shell');
+      });
+    });
+  });
+
+  it('NEW-T45: bulk DOM writes keep their page-visible values', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase, context }) => {
+      await withFailureArtifacts('NEW-T45', page, async () => {
+        const frame = await activeFrame(page);
+        const out = await frame.evaluate(async (fixture) => {
+          const host = document.createElement('div');
+          document.body.appendChild(host);
+          const t0 = performance.now();
+          host.innerHTML = Array.from({ length: 500 },
+            (_, i) => `<a href="/bulk${i}">x</a>`).join('');
+          const inner = host.children.length + ':' +
+            host.children[499].getAttribute('href');
+          for (let i = 0; i < 500; i++) {
+            const a = document.createElement('a');
+            a.href = '/prop' + i;
+            host.appendChild(a);
+          }
+          const prop = host.lastChild.getAttribute('href');
+          for (let i = 0; i < 500; i++) {
+            host.children[i].setAttribute('href', '/attr' + i);
+          }
+          const attr = host.children[499].getAttribute('href');
+          const d = document.createElement('div');
+          d.style.background = `url(${fixture}/bulk-bg.png)`;
+          d.textContent = 'bulk text';
+          host.appendChild(d);
+          const ms = performance.now() - t0;
+          // The mutation scans: a leaf meta and a background
+          // attribute are scrubbed, an embed nested in a
+          // container is reached (its src is taken off and the
+          // load made through the proxy instead).
+          const meta = document.createElement('meta');
+          meta.setAttribute('property', 'og:image');
+          meta.setAttribute('content', fixture + '/bulk-og.png');
+          document.head.appendChild(meta);
+          const td = document.createElement('td');
+          td.setAttribute('background', fixture + '/bulk-td.png');
+          host.appendChild(td);
+          const wrap = document.createElement('div');
+          wrap.innerHTML = `<embed src="${fixture}/bulk-embed.bin">`;
+          host.appendChild(wrap);
+          await new Promise((r) => setTimeout(r, 300));
+          return {
+            ms, inner, prop, attr,
+            bg: d.style.background, text: d.textContent,
+            styleSame: d.style === d.style,
+            metaContent: meta.getAttribute('content'),
+            tdBackground: td.getAttribute('background'),
+            embedSrc: wrap.querySelector('embed')
+              .getAttribute('src'),
+          };
+        }, fixtureBase);
+        assert.ok(out.ms < 5000,
+          'bulk DOM writes in ' + Math.round(out.ms) + 'ms');
+        assert.equal(out.inner, '500:/bulk499');
+        assert.equal(out.prop, '/prop499');
+        assert.equal(out.attr, '/attr499');
+        assert.equal(out.bg, `url("${fixtureBase}/bulk-bg.png")`);
+        assert.equal(out.text, 'bulk text');
+        assert.equal(out.styleSame, true,
+          'one style object per element, as in a browser');
+        assert.equal(out.metaContent, fixtureBase + '/bulk-og.png',
+          'the page reads its own meta content back');
+        assert.equal(out.tdBackground, fixtureBase + '/bulk-td.png',
+          'the page reads its own background back');
+        assert.equal(out.embedSrc, fixtureBase + '/bulk-embed.bin',
+          'the page reads its own embed src back');
+        // The attributes as the browser holds them (CDP, under
+        // the rewriting): no bulk address stands plain in a
+        // load or navigation attribute, the scrubbed meta and
+        // background and the nested embed included.
+        const cdp = await context.newCDPSession(page);
+        await cdp.send('DOM.enable');
+        const { root } = await cdp.send('DOM.getDocument',
+          { depth: -1, pierce: true });
+        const dom = JSON.stringify(root);
+        for (const word of ['bulk-og', 'bulk-td', 'bulk-embed',
+          'bulk-bg', '/bulk499', '/prop499', '/attr499']) {
+          assert.ok(!dom.includes(word),
+            word + ' does not stand plain in the document');
+        }
+        await cdp.detach();
+      });
+    });
+  });
+
+  it('NEW-T43: an embedded cross-site frame holds its own storage, a sandboxed one neither site\'s', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T43', page, async () => {
+        const originB = new URL(fixtureBase).origin;
+        const originC = originB.replace('127.0.0.1', 'localhost');
+        const realRequests = [];
+        page.on('request', (req) => {
+          if (req.url().startsWith(originC) ||
+              req.url().includes(encodeURIComponent(originC)) ||
+              req.url().includes(new URL(originC).host)) {
+            realRequests.push(req.url());
+          }
+        });
+        const frameB = await activeFrame(page);
+        await frameB.evaluate(async () => {
+          localStorage.setItem('k1', 'B');
+          sessionStorage.setItem('s1', 'B');
+          document.cookie = 'c1=B; path=/';
+          await new Promise((resolve, reject) => {
+            const req = indexedDB.open('db1', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('s');
+            req.onsuccess = () => { req.result.close(); resolve(); };
+            req.onerror = () => reject(req.error);
+          });
+        });
+        const readTop = () => frameB.evaluate(() => ({
+          local: localStorage.getItem('k1'),
+          session: sessionStorage.getItem('s1'),
+          cookie: document.cookie,
+        }));
+        /* Embed a frame and touch its contentWindow at once, as a
+         * page script does: the client hooks the frame in its
+         * initial about:blank document, before the real document
+         * commits, which is the ordering that used to leave the
+         * committed cross-site document in the embedder's storage
+         * namespace. */
+        const embed = async (src, sandbox, id = 'storage-embed') => {
+          await frameB.evaluate(({ src, sandbox, id }) => {
+            const el = document.createElement('iframe');
+            el.id = id;
+            if (sandbox) el.setAttribute('sandbox', sandbox);
+            if (src) el.src = src;
+            document.body.appendChild(el);
+            try { void el.contentWindow; void el.contentDocument; }
+            catch { /* the touch is the point, not its answer */ }
+          }, { src, sandbox, id });
+          const child = frameB.childFrames().at(-1);
+          assert.ok(child, 'the embedded frame is there');
+          if (src) {
+            await child.waitForFunction(
+              () => document.title === 'Page 2',
+              null, { timeout: 15000, polling: 100 });
+            assert.ok(child.url().includes('/sj/') &&
+              !child.url().includes(new URL(originC).host),
+              'the frame navigated to the proxied address, ' +
+              'no real address standing: ' + child.url());
+          }
+          return child;
+        };
+        const drop = (id = 'storage-embed') => frameB.evaluate((id) => {
+          document.getElementById(id)?.remove();
+        }, id);
+        const probeChild = (child, label) => child.evaluate(async (label) => {
+          const seen = {
+            local: localStorage.getItem('k1'),
+            session: sessionStorage.getItem('s1'),
+            cookie: document.cookie,
+            databases: (await indexedDB.databases())
+              .map((d) => d.name),
+          };
+          localStorage.setItem('k1', label);
+          sessionStorage.setItem('s1', label);
+          /* As a browser judges a cross-site frame, only the
+           * SameSite=None with Secure cookie is stored and read
+           * back there; the plain (Lax by default) write beside
+           * it is refused, so the exact cookie string the next
+           * embed reads names c1 alone. A sandboxed frame stores
+           * neither. */
+          document.cookie = 'p1=' + label + '; path=/';
+          document.cookie = 'c1=' + label +
+            '; path=/; SameSite=None; Secure';
+          return seen;
+        }, label);
+
+        // Five plain cross-site embeds in a row: each reads the
+        // previous embed's own-site writes, never B's, and B's
+        // entries stand untouched throughout.
+        let previous = null;
+        for (let i = 0; i < 5; i++) {
+          const child = await embed(originC + '/p2', null);
+          assert.deepEqual(await probeChild(child, 'C' + i), {
+            local: previous,
+            session: previous,
+            cookie: previous ? 'c1=' + previous : '',
+            databases: [],
+          }, 'embed ' + i + ' holds C storage, not B');
+          assert.deepEqual(await readTop(),
+            { local: 'B', session: 'B', cookie: 'c1=B' },
+            'embed ' + i + ' left B storage standing');
+          previous = 'C' + i;
+          await drop();
+        }
+
+        // Sandboxed without allow-same-origin, the frame is
+        // opaque for storage and cookies: neither B's nor its
+        // own address site's entries, whichever site it names,
+        // and its writes reach neither.
+        for (const src of [originC + '/p2', originB + '/p2']) {
+          const child = await embed(src, 'allow-scripts');
+          assert.deepEqual(await probeChild(child, 'sandboxed'),
+            { local: null, session: null, cookie: '', databases: [] },
+            'sandboxed ' + src + ' holds neither site\'s storage');
+          assert.deepEqual(await readTop(),
+            { local: 'B', session: 'B', cookie: 'c1=B' },
+            'sandboxed writes left B standing');
+          await drop();
+        }
+        const afterSandbox = await embed(originC + '/p2', null);
+        assert.deepEqual(await probeChild(afterSandbox, previous), {
+          local: previous, session: previous,
+          cookie: 'c1=' + previous, databases: [],
+        }, 'sandboxed writes never reached C storage');
+        await drop();
+
+        // allow-same-origin restores the address site's namespace.
+        const allowed = await embed(originC + '/p2',
+          'allow-scripts allow-same-origin');
+        assert.equal(
+          (await probeChild(allowed, previous)).local, previous,
+          'allow-same-origin holds the address site\'s storage');
+        await drop();
+
+        // An about:blank frame still inherits its embedder's
+        // origin, as it does natively.
+        const blank = await embed(null, null);
+        assert.equal(await blank.evaluate(
+          () => localStorage.getItem('k1')), 'B',
+          'about:blank inherits the embedder\'s storage');
+        await drop();
+
+        // A same-site embed stands in the embedder's namespace
+        // in full: it reads B's entries and a plain cookie it
+        // writes is stored and read back, as a browser does
+        // outside a third-party context.
+        const sameSite = await embed(originB + '/p2', null);
+        const sameSeen = await sameSite.evaluate(() => {
+          const seen = {
+            local: localStorage.getItem('k1'),
+            cookie: document.cookie,
+          };
+          document.cookie = 'same1=1; path=/';
+          seen.after = document.cookie;
+          return seen;
+        });
+        assert.equal(sameSeen.local, 'B',
+          'same-site embed holds the embedder\'s storage');
+        assert.match(sameSeen.cookie, /c1=B/,
+          'same-site embed reads the embedder\'s cookie');
+        assert.match(sameSeen.after, /same1=1/,
+          'same-site embed stores a plain cookie');
+        await drop();
+
+        /* The sandboxed frame's workers and network paths stand
+         * in the same opaque namespace as its document. Seed the
+         * plain C site first: cookies, an IndexedDB value, an
+         * OPFS file and a Cache entry, all written from a plain
+         * C document and read back from its worker as the
+         * control. */
+        const plain = await embed(originC + '/p2', null, 'plain-embed');
+        const workerCode = `
+          const idb = (mode, value) => new Promise((resolve) => {
+            const req = indexedDB.open('db43', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('s');
+            req.onsuccess = () => {
+              const tx = req.result.transaction('s', mode);
+              const store = tx.objectStore('s');
+              const op = mode === 'readwrite'
+                ? store.put(value, 'k') : store.get('k');
+              op.onsuccess = () => resolve(
+                mode === 'readwrite' ? 'put' : (op.result ?? null));
+              op.onerror = () => resolve('err:' + op.error.name);
+            };
+            req.onerror = () => resolve('err:' + req.error.name);
+          });
+          onmessage = async (e) => {
+            const { id, cmd, arg } = e.data;
+            let out;
+            try {
+              if (cmd === 'idb-get') out = await idb('readonly');
+              else if (cmd === 'idb-put') out = await idb('readwrite', arg);
+              else if (cmd === 'opfs-get') {
+                const root = await navigator.storage.getDirectory();
+                const handle = await root.getFileHandle('file43');
+                out = await (await handle.getFile()).text();
+              } else if (cmd === 'cache-put') {
+                const cache = await caches.open('cache43');
+                await cache.put(location.origin + '/cache-entry',
+                  new Response(arg));
+                out = 'put';
+              } else if (cmd === 'cache-entry') {
+                const cache = await caches.open('cache43');
+                const hit = await cache.match(
+                  location.origin + '/cache-entry');
+                out = hit ? await hit.text() : null;
+              } else if (cmd === 'lock') {
+                out = await navigator.locks.request('lock43',
+                  { ifAvailable: true },
+                  async (lock) => lock ? 'got' : 'busy');
+              } else if (cmd === 'bc-post') {
+                new BroadcastChannel('bc43').postMessage(arg);
+                out = 'posted';
+              } else if (cmd === 'fetch-headers') {
+                const res = await fetch('/compat-headers',
+                  { credentials: 'include' });
+                const body = await res.json();
+                out = { status: res.status,
+                  cookie: body.headers.cookie ?? null,
+                  origin: body.headers.origin ?? null };
+              } else out = 'unknown';
+            } catch (err) { out = 'err:' + err.name; }
+            postMessage({ id, out });
+          };
+          postMessage({ id: 0, out: 'ready' });`;
+        const startWorker = async (frame) => {
+          await frame.evaluate((code) => {
+            window.__w43 = new Worker(URL.createObjectURL(
+              new Blob([code], { type: 'text/javascript' })));
+            window.__w43seq = 0;
+            window.__w43pending = new Map();
+            window.__w43.onmessage = (e) => {
+              const resolve = window.__w43pending.get(e.data.id);
+              if (resolve) {
+                window.__w43pending.delete(e.data.id);
+                resolve(e.data.out);
+              }
+            };
+            window.__w43ready = new Promise((resolve) => {
+              window.__w43pending.set(0, resolve);
+            });
+          }, workerCode);
+          await frame.evaluate(() => window.__w43ready);
+        };
+        const askWorker = (frame, cmd, arg) => frame.evaluate(
+          ({ cmd, arg }) => new Promise((resolve) => {
+            const id = ++window.__w43seq;
+            window.__w43pending.set(id, resolve);
+            window.__w43.postMessage({ id, cmd, arg });
+          }), { cmd, arg });
+        const fetchHeaders = (frame) => frame.evaluate(async () => {
+          const res = await fetch('/compat-headers',
+            { credentials: 'include' });
+          const body = await res.json();
+          return { status: res.status,
+            cookie: body.headers.cookie ?? null,
+            origin: body.headers.origin ?? null };
+        });
+        const sharedCount = (frame) => frame.evaluate(() =>
+          new Promise((resolve) => {
+            const worker = new SharedWorker('/shared-counter.js');
+            worker.port.onmessage = (e) => resolve(e.data);
+            worker.port.start();
+            worker.port.postMessage('count');
+          }));
+
+        await plain.evaluate(async () => {
+          await fetch('/compat-set-cookies?label=Cplain');
+          await new Promise((resolve, reject) => {
+            const req = indexedDB.open('db43', 1);
+            req.onupgradeneeded = () =>
+              req.result.createObjectStore('s');
+            req.onsuccess = () => {
+              const tx = req.result.transaction('s', 'readwrite');
+              tx.objectStore('s').put('Cplain', 'k');
+              tx.oncomplete = resolve;
+              tx.onerror = () => reject(tx.error);
+            };
+            req.onerror = () => reject(req.error);
+          });
+          const root = await navigator.storage.getDirectory();
+          const handle = await root.getFileHandle('file43',
+            { create: true });
+          const writable = await handle.createWritable();
+          await writable.write('Cplain');
+          await writable.close();
+          const cache = await caches.open('cache43');
+          await cache.put(location.origin + '/cache-entry',
+            new Response('Cplain'));
+          window.__bc43 = [];
+          new BroadcastChannel('bc43').onmessage = (e) =>
+            window.__bc43.push(e.data);
+        });
+        await startWorker(plain);
+        assert.equal(await askWorker(plain, 'idb-get'), 'Cplain',
+          'plain worker reads the site IndexedDB');
+        const plainHeaders = await fetchHeaders(plain);
+        /* The plain document stands in a third-party context, so
+         * its fetch carries the SameSite=None with Secure set
+         * alone: the Lax and Strict cookies the seeding answer
+         * named were refused there, as a browser refuses them. */
+        assert.match(plainHeaders.cookie ?? '', /c-none=Cplain/,
+          'plain document fetch carries the site cookies');
+        assert.doesNotMatch(plainHeaders.cookie ?? '',
+          /c-default=|c-lax=|c-strict=/,
+          'plain document fetch carries no Lax or Strict cookie');
+        const plainWorkerHeaders =
+          await askWorker(plain, 'fetch-headers');
+        assert.match(plainWorkerHeaders.cookie ?? '',
+          /c-none=Cplain/,
+          'plain worker fetch carries the site cookies');
+        assert.doesNotMatch(plainWorkerHeaders.cookie ?? '',
+          /c-default=|c-lax=|c-strict=/,
+          'plain worker fetch carries no Lax or Strict cookie');
+        assert.equal(plainHeaders.origin, null,
+          'plain same-origin GET fetch carries no Origin, as a browser sends none');
+        assert.equal(await sharedCount(plain), 1);
+        assert.equal(await sharedCount(plain), 2,
+          'plain shared worker is one instance');
+
+        const sand = await embed(originC + '/p2', 'allow-scripts',
+          'sand-embed');
+        const sand2 = await embed(originC + '/p2', 'allow-scripts',
+          'sand2-embed');
+
+        const wsEcho = (frame) => frame.evaluate((url) =>
+          new Promise((resolve) => {
+            const ws = new WebSocket(url);
+            ws.onopen = () => ws.send('ping');
+            ws.onmessage = (e) => { ws.close(); resolve(e.data); };
+            ws.onerror = () => resolve('error');
+          }), originC.replace(/^http/, 'ws') + '/compat-ws');
+        await plain.evaluate(() => fetch('/compat-reset'));
+        assert.equal(await wsEcho(plain), 'echo:ping',
+          'plain WebSocket echoes');
+        assert.equal(await wsEcho(sand), 'echo:ping',
+          'sandboxed WebSocket echoes');
+        const wsState = await plain.evaluate(async () =>
+          (await fetch('/compat-state')).json());
+        assert.match(wsState.wsHandshakes[0]?.cookie ?? '',
+          /c1=C4/,
+          'plain WebSocket handshake carries the site cookies');
+        assert.equal(wsState.wsHandshakes[0]?.origin, originC);
+        assert.equal(wsState.wsHandshakes[1]?.cookie, null,
+          'sandboxed WebSocket handshake carries no cookies');
+        assert.equal(wsState.wsHandshakes[1]?.origin, 'null');
+
+        // Document network paths: no cookies either way, an
+        // Origin of "null", and nothing planted for the site.
+        assert.deepEqual(await fetchHeaders(sand),
+          { status: 200, cookie: null, origin: 'null' },
+          'sandboxed fetch carries no cookies, Origin "null"');
+        assert.deepEqual(await sand.evaluate(() => new Promise(
+          (resolve) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', '/compat-headers');
+            xhr.withCredentials = true;
+            xhr.onload = () => {
+              const body = JSON.parse(xhr.responseText);
+              resolve({ status: xhr.status,
+                cookie: body.headers.cookie ?? null,
+                origin: body.headers.origin ?? null });
+            };
+            xhr.onerror = () => resolve({ status: 0 });
+            xhr.send();
+          })), { status: 200, cookie: null, origin: 'null' },
+          'sandboxed XHR carries no cookies, Origin "null"');
+        await plain.evaluate(() => fetch('/compat-reset'));
+        await sand.evaluate(async () => {
+          navigator.sendBeacon('/compat-echo', 'beacon43');
+          await new Promise((resolve) => {
+            const source = new EventSource('/compat-sse');
+            source.onmessage = () => { source.close(); resolve(); };
+            source.onerror = () => { source.close(); resolve(); };
+          });
+          const cache = await caches.open('cache43');
+          await cache.add('/compat-headers');
+          const stored = await cache.match('/compat-headers');
+          window.__cache43 = stored ? await stored.text() : null;
+          await fetch('/compat-set-cookies?label=sandplant');
+        });
+        const state = await plain.evaluate(async () => {
+          const res = await fetch('/compat-state');
+          return res.json();
+        });
+        assert.equal(state.echoes.at(-1)?.cookie, null,
+          'sandboxed beacon carries no cookies');
+        assert.equal(state.echoes.at(-1)?.origin, 'null');
+        assert.equal(state.sseHits.at(-1)?.cookie, null,
+          'sandboxed EventSource carries no cookies');
+        assert.doesNotMatch(
+          await sand.evaluate(() => window.__cache43) ?? '',
+          /Cplain/, 'sandboxed Cache.add stored a cookieless answer');
+        assert.doesNotMatch((await fetchHeaders(plain)).cookie ?? '',
+          /sandplant/,
+          'sandboxed Set-Cookie planted nothing for the site');
+
+        /* Worker storage: the sandboxed document's worker stands
+         * in the document's namespace - it cannot read the
+         * site's entries, its writes do not reach the site, and
+         * a second sandboxed frame's worker is separate again -
+         * while the document and its own worker share. */
+        await startWorker(sand);
+        assert.equal(await askWorker(sand, 'idb-get'), null,
+          'sandboxed worker cannot read the site IndexedDB');
+        assert.equal(await askWorker(sand, 'opfs-get'),
+          'err:NotFoundError',
+          'sandboxed worker cannot read the site OPFS');
+        await askWorker(plain, 'cache-put', 'Cplain');
+        assert.equal(await askWorker(sand, 'cache-entry'), null,
+          'sandboxed worker cannot read the site Cache entry');
+        assert.equal(await askWorker(plain, 'cache-entry'), 'Cplain',
+          'plain worker reads the site Cache entry');
+        assert.deepEqual(await askWorker(sand, 'fetch-headers'),
+          { status: 200, cookie: null, origin: 'null' },
+          'sandboxed worker fetch carries no cookies');
+        await plain.evaluate(() => {
+          window.__lock43 = new Promise((resolve) => {
+            navigator.locks.request('lock43', () =>
+              new Promise((release) => {
+                window.__lock43release = release;
+                resolve();
+              }));
+          });
+          return window.__lock43;
+        });
+        assert.equal(await askWorker(sand, 'lock'), 'got',
+          'sandboxed worker lock does not contend with the site');
+        await askWorker(sand, 'bc-post', 'from-sand-worker');
+        await sand.evaluate(() => new Promise(
+          (resolve) => setTimeout(resolve, 300)));
+        assert.deepEqual(
+          await plain.evaluate(() => window.__bc43), [],
+          'sandboxed worker BroadcastChannel reaches no site tab');
+        await plain.evaluate(() => window.__lock43release());
+
+        await sand.evaluate(async () => {
+          await new Promise((resolve, reject) => {
+            const req = indexedDB.open('db43', 1);
+            req.onupgradeneeded = () =>
+              req.result.createObjectStore('s');
+            req.onsuccess = () => {
+              const tx = req.result.transaction('s', 'readwrite');
+              tx.objectStore('s').put('SANDDOC', 'k');
+              tx.oncomplete = resolve;
+              tx.onerror = () => reject(tx.error);
+            };
+            req.onerror = () => reject(req.error);
+          });
+          window.__lock43 = new Promise((resolve) => {
+            navigator.locks.request('lock43', () =>
+              new Promise((release) => {
+                window.__lock43release = release;
+                resolve();
+              }));
+          });
+          await window.__lock43;
+        });
+        assert.equal(await askWorker(sand, 'idb-get'), 'SANDDOC',
+          'sandboxed worker shares its document\'s namespace');
+        assert.equal(await askWorker(sand, 'lock'), 'busy',
+          'sandboxed worker lock contends with its document');
+        await sand.evaluate(() => window.__lock43release());
+        assert.equal(await askWorker(plain, 'idb-get'), 'Cplain',
+          'sandboxed writes never reached the site IndexedDB');
+
+        await startWorker(sand2);
+        assert.equal(await askWorker(sand2, 'idb-get'), null,
+          'a second sandboxed frame\'s worker is separate again');
+        assert.equal(await sharedCount(sand), 1,
+          'sandboxed shared worker is its own instance');
+        assert.equal(await sharedCount(sand2), 1,
+          'second sandboxed shared worker is separate again');
+        assert.equal(await sharedCount(plain), 3,
+          'plain shared worker instance stood throughout');
+        assert.deepEqual(await sand.evaluate(() => new Promise(
+          (resolve) => {
+            const worker = new Worker('/module-worker.js',
+              { type: 'module' });
+            worker.onmessage = (e) => resolve(e.data.value);
+            worker.onerror = () => resolve('error');
+          })), 'module-ok',
+          'sandboxed module worker runs with its imports');
+        await drop('sand2-embed');
+        await drop('sand-embed');
+        await drop('plain-embed');
+
+        /* A pop-up a sandboxed frame opens without
+         * allow-popups-to-escape-sandbox inherits the frame's
+         * restrictions, whichever plan opens it (a _blank or
+         * named link, window.open, a blank pop-up navigated
+         * through its handle, a POST form, a blocked pop-up
+         * the user lets through): the new tab's document holds
+         * neither site's storage and its fetch carries no
+         * cookies, Origin "null". With the escape token the
+         * pop-up stands on its own site's storage. */
+        const checkPopup = async (label, escaped) => {
+          await page.waitForFunction(
+            () => {
+              const t = window.Yoroxy.shell.tabs.getActive();
+              return t.kind === 'web' && t.loadState === 'loaded';
+            },
+            null,
+            { timeout: 15000, polling: 100 },
+          );
+          const popup = await activeFrame(page);
+          const seen = await popup.evaluate(() => ({
+            local: localStorage.getItem('k1'),
+            cookie: document.cookie,
+          }));
+          if (escaped) {
+            assert.equal(seen.local, previous,
+              'escaped pop-up holds its own site storage');
+          } else {
+            assert.deepEqual(seen, { local: null, cookie: '' },
+              label + ' pop-up holds neither site storage');
+            assert.deepEqual(await fetchHeaders(popup),
+              { status: 200, cookie: null, origin: 'null' },
+              label + ' pop-up fetch carries no cookies');
+          }
+          await page.evaluate(() => window.Yoroxy.shell.tabs
+            .activate(window.Yoroxy.shell.tabs.getTabs()[0].id));
+        };
+        const popupPlans = [
+          ['allow-scripts allow-popups allow-forms', false],
+          ['allow-scripts allow-popups allow-forms ' +
+            'allow-popups-to-escape-sandbox', true],
+        ];
+        for (const [sandbox, escaped] of popupPlans) {
+          const src = await embed(originC + '/p2', sandbox,
+            'popup-embed');
+          await src.evaluate(() => {
+            document.body.innerHTML =
+              '<a id="pop-link" href="/p2" target="_blank">link</a>' +
+              '<a id="pop-named" href="/p2" target="popnamed">named</a>' +
+              '<button id="pop-open">open</button>' +
+              '<button id="pop-blank">blank</button>' +
+              '<form id="pop-form" method="post" action="/post" ' +
+              'target="_blank"><button id="pop-submit">submit</button></form>';
+            document.getElementById('pop-open')
+              .addEventListener('click',
+                () => window.open('/p2', '_blank'));
+            document.getElementById('pop-blank')
+              .addEventListener('click', () => {
+                const w = window.open('');
+                if (w) w.location.href = '/p2';
+              });
+          });
+          const triggers = escaped
+            ? ['#pop-link']
+            : ['#pop-link', '#pop-named', '#pop-open', '#pop-blank',
+              '#pop-submit'];
+          for (const id of triggers) {
+            const before = (await tabsInfo(page)).length;
+            await src.click(id);
+            await waitForTabCount(page, before + 1);
+            await checkPopup(id, escaped);
+          }
+          if (!escaped) {
+            await src.evaluate(() => {
+              const proto =
+                Object.getPrototypeOf(navigator.userActivation);
+              const original =
+                Object.getOwnPropertyDescriptor(proto, 'isActive');
+              Object.defineProperty(proto, 'isActive',
+                { get: () => false, configurable: true });
+              window.open('/p2', '_blank');
+              Object.defineProperty(proto, 'isActive', original);
+            });
+            await page.waitForSelector('#toasts .toast-action');
+            const before = (await tabsInfo(page)).length;
+            await page.click('#toasts .toast-action');
+            await waitForTabCount(page, before + 1);
+            await checkPopup('blocked-toast', false);
+          }
+          await drop('popup-embed');
+        }
+
+        /* Duplicating or reopening a restricted pop-up tab
+         * keeps its restrictions: neither path upgrades it to
+         * an unrestricted tab, and its favicon fetch - started
+         * by the shell, with no $so mark - carries no cookies
+         * either. */
+        const restrictedTab = await page.evaluate(() => {
+          const t = window.Yoroxy.shell.tabs.getTabs().find((tab) =>
+            Array.isArray(tab.sandboxRestrictions) &&
+            tab.sandboxRestrictions.length);
+          return t ? { id: t.id,
+            restrictions: t.sandboxRestrictions } : null;
+        });
+        assert.ok(restrictedTab, 'a restricted pop-up tab stands');
+        const tabsBeforeDup = (await tabsInfo(page)).length;
+        await page.evaluate((id) =>
+          window.Yoroxy.shell.tabs.duplicate(id), restrictedTab.id);
+        await waitForTabCount(page, tabsBeforeDup + 1);
+        const dupTab = await page.evaluate(() => {
+          const t = window.Yoroxy.shell.tabs.getActive();
+          return { id: t.id, restrictions: t.sandboxRestrictions };
+        });
+        assert.deepEqual(dupTab.restrictions,
+          restrictedTab.restrictions,
+          'the duplicate keeps the sandbox restrictions');
+        await page.waitForFunction(
+          () => window.Yoroxy.shell.tabs.getActive().loadState ===
+            'loaded',
+          null, { timeout: 15000, polling: 100 });
+        const dupFrame = await activeFrame(page);
+        assert.deepEqual(await fetchHeaders(dupFrame),
+          { status: 200, cookie: null, origin: 'null' },
+          'the duplicate fetch carries no cookies');
+        await dupFrame.evaluate(async (C) => {
+          await fetch(C + '/compat-reset',
+            { credentials: 'include' });
+          const link = document.createElement('link');
+          link.rel = 'icon';
+          link.href = C + '/compat-headers?case=favicon-restricted';
+          document.head.append(link);
+        }, originC);
+        await dupFrame.waitForTimeout(1500);
+        const faviconState = await dupFrame.evaluate(async (C) => {
+          const r = await fetch(C + '/compat-state',
+            { credentials: 'include' });
+          return r.json();
+        }, originC);
+        const faviconHit = faviconState.headers.find(
+          (h) => h.path.includes('favicon-restricted'));
+        assert.ok(faviconHit, 'the restricted favicon was fetched');
+        assert.equal(faviconHit.cookie, null,
+          'a restricted tab favicon carries no cookies');
+        await page.locator('.tab.is-active .tab-close').click();
+        await waitForTabCount(page, tabsBeforeDup);
+        await page.keyboard.press('Alt+Shift+T');
+        await waitForTabCount(page, tabsBeforeDup + 1);
+        const reopened = await page.evaluate(() => {
+          const t = window.Yoroxy.shell.tabs.getActive();
+          return t.sandboxRestrictions;
+        });
+        assert.deepEqual(reopened, restrictedTab.restrictions,
+          'the reopened tab keeps the sandbox restrictions');
+
+        assert.deepEqual(realRequests, [],
+          'no request went to the real cross-site address');
+      });
+    });
+  });
+
+  it('NEW-T52: sandbox-opaque and _blank navigation headers follow the browser', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T52', page, async () => {
+        const top = await activeFrame(page);
+        await top.evaluate(async () => {
+          document.cookie = 'c52=1; path=/';
+          await fetch('/compat-reset');
+        });
+        const hit = async (name) => {
+          for (let i = 0; i < 50; i++) {
+            const state = await top.evaluate(async () =>
+              (await fetch('/compat-state')).json());
+            const found = state.headers.find((h) =>
+              h.path.includes('case=' + name));
+            if (found) return found;
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          return null;
+        };
+        const embedSandbox = async () => {
+          await top.evaluate(() => {
+            document.getElementById('sand52')?.remove();
+            const el = document.createElement('iframe');
+            el.id = 'sand52';
+            el.setAttribute('sandbox',
+              'allow-scripts allow-forms allow-popups');
+            el.src = '/p2?secret=t52';
+            document.body.appendChild(el);
+          });
+          const child = top.childFrames().at(-1);
+          await child.waitForFunction(
+            () => document.title === 'Page 2',
+            null, { timeout: 15000, polling: 100 });
+          return child;
+        };
+        const workerOrigin = (frame) => frame.evaluate(() =>
+          new Promise((resolve) => {
+            const worker = new Worker(URL.createObjectURL(new Blob(
+              ['postMessage(self.origin)'],
+              { type: 'text/javascript' })));
+            worker.onmessage = (e) => resolve(e.data);
+            worker.onerror = () => resolve('error');
+          }));
+        assert.equal(await workerOrigin(top), fixtureBase,
+          'a plain worker answers its site origin, not the app origin');
+
+        /* Self navigations from a sandbox-opaque frame: no
+         * Referer naming the frame's own address, no cookies,
+         * a cross-site fetch site, an Origin of "null" on the
+         * POST - as a browser sends them. The form GET and
+         * the meta refresh are planned by the patch itself,
+         * where the mark was once missing. */
+        const selfCases = [
+          ['sand-link', '<a id="go" href="/compat-headers?case=sand-link">x</a>',
+            () => document.getElementById('go').click()],
+          ['sand-form-get',
+            '<form id="go" action="/compat-headers">' +
+            '<input type="hidden" name="case" value="sand-form-get">' +
+            '<button>x</button></form>',
+            () => document.getElementById('go').requestSubmit()],
+          ['sand-form-post',
+            '<form id="go" method="post" ' +
+            'action="/compat-headers?case=sand-form-post">' +
+            '<button>x</button></form>',
+            () => document.getElementById('go').requestSubmit()],
+          ['sand-meta', '<p>x</p>', () => {
+            const meta = document.createElement('meta');
+            meta.httpEquiv = 'refresh';
+            meta.content = '0;url=/compat-headers?case=sand-meta';
+            document.head.appendChild(meta);
+          }],
+        ];
+        for (const [name, html, act] of selfCases) {
+          const child = await embedSandbox();
+          if (name === 'sand-link') {
+            assert.equal(await workerOrigin(child), 'null',
+              'a sandboxed worker answers a null origin');
+          }
+          await child.evaluate((markup) => {
+            document.body.innerHTML = markup;
+          }, html);
+          await child.evaluate(act);
+          const seen = await hit(name);
+          assert.ok(seen, name + ' reached the fixture');
+          assert.equal(seen.referer, null, name + ' sends no Referer');
+          assert.equal(seen.cookie, null, name + ' sends no cookies');
+          assert.equal(seen.secFetchSite, 'cross-site',
+            name + ' stands cross-site');
+          assert.equal(seen.origin,
+            name === 'sand-form-post' ? 'null' : null,
+            name + ' Origin stands as a browser sends it');
+        }
+
+        /* Into a new tab the same opaque document keeps the
+         * opaque initiator headers but carries the top-level
+         * cookie set, as a browser sends it there. */
+        const blankCases = [
+          ['sand-blank-link',
+            '<a id="go" target="_blank" ' +
+            'href="/compat-headers?case=sand-blank-link">x</a>'],
+          ['sand-blank-post',
+            '<form method="post" target="_blank" ' +
+            'action="/compat-headers?case=sand-blank-post">' +
+            '<button id="go">x</button></form>'],
+          ['sand-blank-get',
+            '<form target="_blank" action="/compat-headers">' +
+            '<input type="hidden" name="case" ' +
+            'value="sand-blank-get"><button id="go">x</button></form>'],
+        ];
+        for (const [name, html] of blankCases) {
+          const child = await embedSandbox();
+          await child.evaluate((markup) => {
+            document.body.innerHTML = markup;
+          }, html);
+          await child.click('#go');
+          const seen = await hit(name);
+          assert.ok(seen, name + ' reached the fixture');
+          assert.equal(seen.referer, null, name + ' sends no Referer');
+          assert.match(seen.cookie ?? '', /c52=1/,
+            name + ' carries the top-level cookie set');
+          assert.equal(seen.secFetchSite, 'cross-site',
+            name + ' stands cross-site');
+          assert.equal(seen.origin,
+            name === 'sand-blank-post' ? 'null' : null,
+            name + ' Origin stands as a browser sends it');
+          await page.evaluate(() => window.Yoroxy.shell.tabs
+            .activate(window.Yoroxy.shell.tabs.getTabs()[0].id));
+        }
+
+        /* A plain _blank open carries this page's Referer,
+         * Origin and fetch site, where the shell navigation
+         * once went out as an address-bar one; noreferrer
+         * stands the Referer down alone. */
+        const plainCases = [
+          ['plain-blank-link',
+            '<a id="go52" target="_blank" ' +
+            'href="/compat-headers?case=plain-blank-link">x</a>',
+            fixtureBase + '/p2', null],
+          ['plain-blank-nr',
+            '<a id="go52" target="_blank" rel="noreferrer" ' +
+            'href="/compat-headers?case=plain-blank-nr">x</a>',
+            null, null],
+          ['plain-blank-post',
+            '<form method="post" target="_blank" ' +
+            'action="/compat-headers?case=plain-blank-post">' +
+            '<button id="go52">x</button></form>',
+            fixtureBase + '/p2', fixtureBase],
+          ['plain-blank-get',
+            '<form target="_blank" action="/compat-headers">' +
+            '<input type="hidden" name="case" ' +
+            'value="plain-blank-get"><button id="go52">x</button></form>',
+            fixtureBase + '/p2', null],
+        ];
+        for (const [name, html, referer, origin] of plainCases) {
+          await top.evaluate((markup) => {
+            document.getElementById('plain52')?.remove();
+            const host = document.createElement('div');
+            host.id = 'plain52';
+            host.innerHTML = markup;
+            document.body.appendChild(host);
+          }, html);
+          await top.click('#go52');
+          const seen = await hit(name);
+          assert.ok(seen, name + ' reached the fixture');
+          assert.equal(seen.referer, referer, name + ' Referer');
+          assert.equal(seen.origin, origin, name + ' Origin');
+          assert.equal(seen.secFetchSite, 'same-origin',
+            name + ' stands same-origin');
+          assert.match(seen.cookie ?? '', /c52=1/,
+            name + ' carries the cookie set');
+          await page.evaluate(() => window.Yoroxy.shell.tabs
+            .activate(window.Yoroxy.shell.tabs.getTabs()[0].id));
+        }
+
+        /* A scriptable object/embed stands in a converted
+         * iframe whose src attribute reads back as the real
+         * address, never the app origin or the proxied path. */
+        const converted = await top.evaluate(async () => {
+          const object = document.createElement('object');
+          object.type = 'text/html';
+          object.data = '/p2';
+          const embed = document.createElement('embed');
+          embed.type = 'text/html';
+          embed.src = '/p3';
+          document.body.append(object, embed);
+          await new Promise((r) => setTimeout(r, 500));
+          return [...document.querySelectorAll('iframe')]
+            .map((frame) => frame.getAttribute('src'));
+        });
+        assert.ok(converted.includes(fixtureBase + '/p2'),
+          'the converted object iframe names the real address');
+        assert.ok(converted.includes(fixtureBase + '/p3'),
+          'the converted embed iframe names the real address');
+        assert.ok(converted.every((src) =>
+          !src || !src.includes('/sj/')),
+          'no converted iframe src stands in proxied form');
+      });
+    });
+  });
+
+
+  it('NEW-T53: form navigation cookies and headers are judged by the initiator', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T53', page, async () => {
+        const originA = new URL(fixtureBase).origin;
+        const originB = originA.replace('127.0.0.1', 'localhost');
+        let top = await activeFrame(page);
+        const activateFirst = () => page.evaluate(() =>
+          window.Yoroxy.shell.tabs.activate(
+            window.Yoroxy.shell.tabs.getTabs()[0].id));
+        const reloadTop = async () => {
+          await activateFirst();
+          await typeAddress(page, fixtureBase + '/p2');
+          top = await activeFrame(page);
+          await top.waitForFunction(
+            () => document.title === 'Page 2',
+            null, { timeout: 15000, polling: 100 });
+        };
+        /* One cookie of each SameSite kind on each site, valued
+         * with the site's label, planted by a top-level visit
+         * so every kind stands. */
+        await typeAddress(page, originB + '/compat-set-cookies?label=b');
+        await page.waitForTimeout(700);
+        await typeAddress(page, originA + '/compat-set-cookies?label=a');
+        await page.waitForTimeout(700);
+        await reloadTop();
+        await fetch(fixtureBase + '/compat-reset');
+        const hit = async (name) => {
+          for (let i = 0; i < 60; i++) {
+            const state = await (await fetch(
+              fixtureBase + '/compat-state')).json();
+            const found = state.headers.find((h) =>
+              h.path.includes('case=' + name));
+            if (found) return found;
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          return null;
+        };
+        const expectCookies = (seen, label, present, absent) => {
+          for (const name of present) {
+            assert.match(seen.cookie ?? '',
+              new RegExp(name + '=' + label + '(;|$)'),
+              seen.path + ' carries ' + name);
+          }
+          for (const name of absent) {
+            assert.doesNotMatch(seen.cookie ?? '',
+              new RegExp(name + '='),
+              seen.path + ' carries no ' + name);
+          }
+        };
+        const noneOnly = ['c-default', 'c-lax', 'c-strict',
+          'c-httponly', 'c-secure'];
+        const embed = async ({ src, sandbox, name, srcdoc }) => {
+          await top.evaluate(({ src, sandbox, name, srcdoc }) => {
+            const el = document.createElement('iframe');
+            if (sandbox) el.setAttribute('sandbox', sandbox);
+            if (name) el.name = name;
+            if (srcdoc) el.srcdoc = srcdoc;
+            if (src) el.src = src;
+            document.body.appendChild(el);
+          }, { src, sandbox, name, srcdoc });
+          const child = top.childFrames().at(-1);
+          assert.ok(child, 'the embedded frame is there');
+          await child.waitForFunction(
+            () => document.title.startsWith('Page') ||
+              !!document.getElementById('go'),
+            null, { timeout: 15000, polling: 100 });
+          return child;
+        };
+        const setMarkup = (frame, html) => frame.evaluate((markup) => {
+          document.body.innerHTML = markup;
+        }, html);
+        /* Into the top document beside the frames standing
+         * there, which replacing the body would remove. */
+        const appendMarkup = (html) => top.evaluate((markup) => {
+          const host = document.createElement('div');
+          host.innerHTML = markup;
+          document.body.appendChild(host);
+        }, html);
+        const formPost = (action, target, rel) =>
+          '<form method="post" action="' + action + '"' +
+          (target ? ' target="' + target + '"' : '') +
+          (rel ? ' rel="' + rel + '"' : '') +
+          '><button id="go">x</button></form>';
+
+        /* A third-party frame (B inside A) submitting to the
+         * named sibling standing beside it, then to itself:
+         * only the SameSite=None set crosses, and the Origin
+         * and Referer are the initiating B document's, never
+         * the victim frame's. */
+        await embed({ src: originB + '/p3', name: 'victim53' });
+        let inner = await embed({ src: originB + '/p2' });
+        await setMarkup(inner, formPost(
+          originB + '/compat-headers?case=t53-tp-named', 'victim53'));
+        await inner.click('#go');
+        let seen = await hit('t53-tp-named');
+        assert.ok(seen, 'the named submission reached the fixture');
+        expectCookies(seen, 'b', ['c-none'], noneOnly);
+        assert.equal(seen.origin, originB, 'named Origin is B');
+        assert.equal(seen.referer, originB + '/p2',
+          'named Referer is the initiator, not the victim');
+        assert.equal(seen.secFetchSite, 'same-origin');
+        assert.equal(seen.secFetchDest, 'iframe');
+
+        await setMarkup(inner, formPost(
+          originB + '/compat-headers?case=t53-tp-self', '_self'));
+        await inner.click('#go');
+        seen = await hit('t53-tp-self');
+        assert.ok(seen, 'the self submission reached the fixture');
+        expectCookies(seen, 'b', ['c-none'], noneOnly);
+        assert.equal(seen.origin, originB, 'self Origin is B');
+        assert.equal(seen.referer, originB + '/p2',
+          'self Referer is the initiating document');
+        assert.equal(seen.secFetchDest, 'iframe',
+          'a subframe self POST stands an iframe destination');
+
+        /* The same frame submitting to _parent is a top-level
+         * navigation its own site started: the full set, with
+         * B's Origin and Referer, not the A document it
+         * replaces. */
+        await reloadTop();
+        inner = await embed({ src: originB + '/p2' });
+        await setMarkup(inner, formPost(
+          originB + '/compat-headers?case=t53-tp-parent', '_parent'));
+        await inner.click('#go');
+        seen = await hit('t53-tp-parent');
+        assert.ok(seen, 'the parent submission reached the fixture');
+        expectCookies(seen, 'b',
+          ['c-default', 'c-lax', 'c-strict', 'c-none'], []);
+        assert.equal(seen.origin, originB, 'parent Origin is B');
+        assert.equal(seen.referer, originB + '/p2',
+          'parent Referer is the initiator, not the replaced top');
+        assert.equal(seen.secFetchDest, 'document');
+
+        /* A top A document submitting into the named B frame:
+         * the subframe set, A's Origin, and the origin-only
+         * Referer a cross-origin navigation carries. A
+         * noreferrer form naming that standing frame
+         * navigates it as it stands, Referer included; into
+         * the new tab it creates, the Origin stands "null"
+         * and no Referer is sent. */
+        await reloadTop();
+        await embed({ src: originB + '/p3', name: 'victim53' });
+        await appendMarkup(formPost(
+          originB + '/compat-headers?case=t53-top-named', 'victim53'));
+        await top.click('#go');
+        seen = await hit('t53-top-named');
+        assert.ok(seen, 'the top named submission reached the fixture');
+        expectCookies(seen, 'b', ['c-none'], noneOnly);
+        assert.equal(seen.origin, originA, 'top named Origin is A');
+        assert.equal(seen.referer, originA + '/',
+          'top named Referer is A, not the victim B document');
+        assert.equal(seen.secFetchSite, 'cross-site');
+        assert.equal(seen.secFetchDest, 'iframe');
+
+        await reloadTop();
+        await embed({ src: originB + '/p3', name: 'victim53' });
+        await appendMarkup(formPost(
+          originB + '/compat-headers?case=t53-top-nr-named',
+          'victim53', 'noreferrer'));
+        await top.click('#go');
+        seen = await hit('t53-top-nr-named');
+        assert.ok(seen, 'the noreferrer named submission arrived');
+        expectCookies(seen, 'b', ['c-none'], noneOnly);
+        assert.equal(seen.origin, originA);
+        assert.equal(seen.referer, originA + '/',
+          'a noreferrer form into a standing frame keeps its Referer');
+        assert.equal(seen.secFetchDest, 'iframe',
+          'the standing named frame is navigated, no new tab');
+
+        await reloadTop();
+        await appendMarkup(formPost(
+          originB + '/compat-headers?case=t53-top-nr-blank',
+          '_blank', 'noreferrer'));
+        await top.click('#go');
+        seen = await hit('t53-top-nr-blank');
+        assert.ok(seen, 'the noreferrer blank submission arrived');
+        expectCookies(seen, 'b', ['c-default', 'c-none'],
+          ['c-lax', 'c-strict']);
+        assert.equal(seen.origin, 'null',
+          'a noreferrer form into a new tab sends Origin null');
+        assert.equal(seen.referer, null);
+        assert.equal(seen.secFetchSite, 'cross-site');
+        assert.equal(seen.secFetchDest, 'document');
+
+        /* A sandbox-opaque frame: a named sibling is a new
+         * top-level context (the cross-site top-level set, an
+         * Origin of "null"), its self submission the subframe
+         * set, and with allow-top-navigation its _parent
+         * submission the top-level set again. */
+        await reloadTop();
+        await embed({ src: originA + '/p3', name: 'victim53' });
+        inner = await embed({
+          src: originA + '/p2',
+          sandbox: 'allow-scripts allow-forms allow-popups',
+        });
+        await setMarkup(inner, formPost(
+          originA + '/compat-headers?case=t53-sb-named', 'victim53'));
+        await inner.click('#go');
+        seen = await hit('t53-sb-named');
+        assert.ok(seen, 'the sandbox named submission arrived');
+        expectCookies(seen, 'a', ['c-default', 'c-none'],
+          ['c-lax', 'c-strict']);
+        assert.equal(seen.origin, 'null');
+        assert.equal(seen.referer, null);
+        assert.equal(seen.secFetchSite, 'cross-site');
+        assert.equal(seen.secFetchDest, 'document',
+          'a sandboxed named target is a new context, not the sibling');
+
+        await reloadTop();
+        inner = await embed({
+          src: originA + '/p2',
+          sandbox: 'allow-scripts allow-forms allow-popups',
+        });
+        await setMarkup(inner, formPost(
+          originA + '/compat-headers?case=t53-sb-self', '_self'));
+        await inner.click('#go');
+        seen = await hit('t53-sb-self');
+        assert.ok(seen, 'the sandbox self submission arrived');
+        expectCookies(seen, 'a', ['c-none'], noneOnly);
+        assert.equal(seen.origin, 'null');
+        assert.equal(seen.referer, null);
+        assert.equal(seen.secFetchDest, 'iframe');
+
+        await reloadTop();
+        inner = await embed({
+          src: originA + '/p2',
+          sandbox: 'allow-scripts allow-forms allow-popups ' +
+            'allow-top-navigation',
+        });
+        await setMarkup(inner, formPost(
+          originA + '/compat-headers?case=t53-sb-parent', '_parent'));
+        await inner.click('#go');
+        seen = await hit('t53-sb-parent');
+        assert.ok(seen, 'the sandbox parent submission arrived');
+        expectCookies(seen, 'a', ['c-default', 'c-none'],
+          ['c-lax', 'c-strict']);
+        assert.equal(seen.origin, 'null');
+        assert.equal(seen.referer, null);
+        assert.equal(seen.secFetchDest, 'document');
+
+        /* A srcdoc document stands on its embedder: its self
+         * submission to B carries the subframe set with A's
+         * Origin and Referer, and its _blank link the
+         * top-level Lax set. */
+        await reloadTop();
+        inner = await embed({
+          srcdoc: '<title>Page srcdoc</title>' + formPost(
+            originB + '/compat-headers?case=t53-srcdoc-self', '_self'),
+        });
+        await inner.click('#go');
+        seen = await hit('t53-srcdoc-self');
+        assert.ok(seen, 'the srcdoc self submission arrived');
+        expectCookies(seen, 'b', ['c-none'], noneOnly);
+        assert.equal(seen.origin, originA,
+          'srcdoc Origin is the embedder');
+        assert.equal(seen.referer, originA + '/',
+          'srcdoc Referer is the embedder');
+        assert.equal(seen.secFetchDest, 'iframe');
+
+        await reloadTop();
+        inner = await embed({
+          srcdoc: '<title>Page srcdoc</title>' +
+            '<a id="go" target="_blank" href="' + originB +
+            '/compat-headers?case=t53-srcdoc-blank">x</a>',
+        });
+        await inner.click('#go');
+        seen = await hit('t53-srcdoc-blank');
+        assert.ok(seen, 'the srcdoc blank link arrived');
+        expectCookies(seen, 'b', ['c-default', 'c-lax', 'c-none'],
+          ['c-strict']);
+        assert.equal(seen.referer, originA + '/',
+          'srcdoc blank Referer is the embedder');
+        assert.equal(seen.secFetchSite, 'cross-site');
+        assert.equal(seen.secFetchDest, 'document');
+      });
+    });
+  });
+
+  it('NEW-T44: credentials mode, import-map resolution and postMessage targetOrigin follow the browser', async () => {
+    await withShellTest({ loadPath: '/importmap-probe' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T44', page, async () => {
+        const originA = new URL(fixtureBase).origin;
+        const originB = originA.replace('127.0.0.1', 'localhost');
+        const realRequests = [];
+        page.on('request', (req) => {
+          if (req.url().startsWith(originB) ||
+              req.url().includes(new URL(originB).host)) {
+            realRequests.push(req.url());
+          }
+        });
+        const frame = await activeFrame(page);
+
+        /* Dynamic import and import.meta.resolve read the
+         * page's import map: exact, prefix, scope, null and
+         * unregistered bare entries. */
+        await frame.waitForFunction(
+          () => window.__imReady && window.__scopedReady,
+          null, { timeout: 15000, polling: 100 });
+        const im = await frame.evaluate(async () => {
+          await window.__imReady;
+          await window.__scopedReady;
+          return { im: window.__im, scoped: window.__scoped };
+        });
+        assert.equal(im.im.resolveExact, originA + '/probe-module.js');
+        assert.equal(im.im.resolvePrefix,
+          originA + '/im-lib/probe-module.js');
+        assert.equal(im.im.resolveRelative,
+          originA + '/probe-module.js');
+        assert.equal(im.im.resolveBlocked, 'ERR TypeError');
+        assert.equal(im.im.resolveBare, 'ERR TypeError');
+        assert.equal(im.im.importPrefix, 'module-ok');
+        assert.equal(im.im.importBlocked, 'ERR TypeError');
+        assert.equal(im.im.importBare, 'ERR TypeError');
+        assert.equal(im.scoped.resolveScoped,
+          originA + '/probe-module.js');
+        assert.equal(im.scoped.resolvePrefix,
+          originA + '/im-scoped-lib/probe-module.js');
+        assert.equal(im.scoped.importScoped, 'module-ok');
+        assert.equal(im.scoped.importPrefix, 'module-ok');
+
+        /* Cookies follow the credentials mode on every route:
+         * omit and cross-origin same-origin (anonymous,
+         * withCredentials false) carry and plant none, include
+         * and same-origin same-origin do, redirects included. */
+        const cred = await frame.evaluate(async (B) => {
+          const out = {};
+          const hdr = async (url, init) => {
+            const j = await (await fetch(url, init)).json();
+            return {
+              cookie: j.headers?.cookie || null,
+              sfsa: j.headers?.['sec-fetch-storage-access'] || null,
+            };
+          };
+          const xhr = (url, wc) => new Promise((resolve, reject) => {
+            const x = new XMLHttpRequest();
+            x.open('GET', url);
+            x.withCredentials = wc;
+            x.onload = () => {
+              const j = JSON.parse(x.responseText);
+              resolve({
+                cookie: j.headers?.cookie || null,
+                sfsa: j.headers?.['sec-fetch-storage-access'] || null,
+              });
+            };
+            x.onerror = () => reject(new Error('xhr failed'));
+            x.send();
+          });
+          const load = (tag, attrs) => new Promise((resolve) => {
+            const el = document.createElement(tag);
+            for (const [k, v] of Object.entries(attrs)) el[k] = v;
+            el.onload = () => resolve('load');
+            el.onerror = () => resolve('error');
+            document.body.append(el);
+            setTimeout(() => resolve('timeout'), 3000);
+          });
+          await fetch(B + '/compat-set-cookies?label=seed',
+            { credentials: 'include' });
+          await fetch('/compat-set-cookies?label=seedA',
+            { credentials: 'include' });
+          out.fetchOmitCross = await hdr(
+            B + '/compat-headers?case=fetch-omit',
+            { credentials: 'omit' });
+          out.fetchSameOriginCross = await hdr(
+            B + '/compat-headers?case=fetch-same-origin',
+            { credentials: 'same-origin' });
+          out.fetchIncludeCross = await hdr(
+            B + '/compat-headers?case=fetch-include',
+            { credentials: 'include' });
+          out.fetchOmitSame = await hdr(
+            '/compat-headers?case=fetch-omit-same',
+            { credentials: 'omit' });
+          out.fetchSameOriginSame = await hdr(
+            '/compat-headers?case=fetch-same-origin-same',
+            { credentials: 'same-origin' });
+          out.xhrFalseCross = await xhr(
+            B + '/compat-headers?case=xhr-false', false);
+          out.xhrTrueCross = await xhr(
+            B + '/compat-headers?case=xhr-true', true);
+          out.redirOmit = await hdr(
+            B + '/compat-redirect?to=' +
+              encodeURIComponent('/compat-headers?case=redir-omit'),
+            { credentials: 'omit' });
+          out.redirInclude = await hdr(
+            B + '/compat-redirect?to=' +
+              encodeURIComponent('/compat-headers?case=redir-include'),
+            { credentials: 'include' });
+          out.redirSameOriginCross = await hdr(
+            '/compat-redirect?to=' + encodeURIComponent(
+              B + '/compat-headers?case=redir-cross'),
+            { credentials: 'same-origin' });
+          await load('img', {
+            src: B + '/compat-headers?case=img-anon',
+            crossOrigin: 'anonymous',
+          });
+          await load('img', {
+            src: B + '/compat-headers?case=img-none',
+          });
+          await load('script', {
+            src: B + '/compat-headers?case=script-anon',
+            crossOrigin: 'anonymous',
+          });
+          await load('script', {
+            src: B + '/compat-headers?case=script-none',
+          });
+          /* Planting: omit, withCredentials false and anonymous
+           * store nothing; the seed still stands. */
+          await fetch(B + '/compat-set-cookies?label=omitplant',
+            { credentials: 'omit' });
+          await xhr(B + '/compat-set-cookies?label=xhrplant', false)
+            .catch(() => null);
+          await load('img', {
+            src: B + '/compat-set-cookies?label=anonplant',
+            crossOrigin: 'anonymous',
+          });
+          out.afterPlants = await hdr(
+            B + '/compat-headers?case=after-plants',
+            { credentials: 'include' });
+          await load('img', {
+            src: B + '/compat-set-cookies?label=imgplant',
+          });
+          out.afterImgPlant = await hdr(
+            B + '/compat-headers?case=after-img-plant',
+            { credentials: 'include' });
+          const state = await (await fetch(B + '/compat-state',
+            { credentials: 'include' })).json();
+          out.recorded = {};
+          for (const h of state.headers) {
+            const c = new URL(h.path, B).searchParams.get('case');
+            if (c) out.recorded[c] = h;
+          }
+          return out;
+        }, originB);
+        const hasSeed = (r) => r.cookie && r.cookie.includes('c-none=seed');
+        assert.equal(cred.fetchOmitCross.cookie, null, 'fetch omit');
+        assert.equal(cred.fetchSameOriginCross.cookie, null,
+          'fetch same-origin cross-origin');
+        assert.ok(hasSeed(cred.fetchIncludeCross), 'fetch include');
+        assert.equal(cred.fetchOmitSame.cookie, null,
+          'fetch omit same-origin');
+        assert.ok(cred.fetchSameOriginSame.cookie.includes('c-lax=seedA'),
+          'fetch same-origin same-origin');
+        assert.equal(cred.xhrFalseCross.cookie, null, 'xhr false');
+        assert.ok(hasSeed(cred.xhrTrueCross), 'xhr true');
+        assert.equal(cred.redirOmit.cookie, null, 'redirect omit');
+        assert.ok(hasSeed(cred.redirInclude), 'redirect include');
+        assert.equal(cred.redirSameOriginCross.cookie, null,
+          'redirect same-origin to another origin');
+        assert.equal(cred.recorded['img-anon'].cookie, null,
+          'img anonymous');
+        assert.ok(cred.recorded['img-none'].cookie.includes('c-none=seed'),
+          'img without crossorigin');
+        assert.equal(cred.recorded['script-anon'].cookie, null,
+          'script anonymous');
+        assert.ok(
+          cred.recorded['script-none'].cookie.includes('c-none=seed'),
+          'script without crossorigin');
+        assert.ok(hasSeed(cred.afterPlants),
+          'omit/xhr-false/anonymous planted nothing: ' +
+            cred.afterPlants.cookie);
+        assert.ok(cred.afterImgPlant.cookie.includes('c-none=imgplant'),
+          'img without crossorigin planted');
+        assert.equal(cred.fetchOmitCross.sfsa, null);
+        assert.equal(cred.fetchSameOriginCross.sfsa, null);
+        assert.equal(cred.fetchIncludeCross.sfsa, 'none');
+        assert.equal(cred.recorded['img-anon'].storageAccess, null);
+        assert.equal(cred.recorded['img-none'].storageAccess, 'none');
+
+        /* The patch's own fetches - object/embed loads,
+         * MediaSession artwork, a download, and the shell's
+         * favicon fetch - carry the destination site's cookies
+         * cross-origin, as the page's own loads of the same
+         * addresses would. */
+        await frame.evaluate(async (B) => {
+          await fetch(B + '/compat-reset',
+            { credentials: 'include' });
+          const obj = document.createElement('object');
+          obj.type = 'text/plain';
+          obj.data = B + '/compat-headers?case=object-internal';
+          document.body.append(obj);
+          const emb = document.createElement('embed');
+          emb.type = 'text/plain';
+          emb.src = B + '/compat-headers?case=embed-internal';
+          document.body.append(emb);
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: 'x',
+            artwork: [{ src:
+              B + '/compat-headers?case=artwork-internal' }],
+          });
+          const link = document.createElement('link');
+          link.rel = 'icon';
+          link.href = B + '/compat-headers?case=favicon-internal';
+          document.head.append(link);
+          const a = document.createElement('a');
+          a.href = B + '/compat-headers?case=download-internal';
+          a.download = 'x.json';
+          a.textContent = 'dl';
+          document.body.append(a);
+          a.click();
+        }, originB);
+        await frame.waitForTimeout(2500);
+        const internalState = await frame.evaluate(async (B) => {
+          const r = await fetch(B + '/compat-state',
+            { credentials: 'include' });
+          return r.json();
+        }, originB);
+        for (const label of ['object-internal', 'embed-internal',
+            'artwork-internal', 'favicon-internal',
+            'download-internal']) {
+          const hit = internalState.headers.find(
+            (h) => h.path.includes(label));
+          assert.ok(hit, label + ' was fetched');
+          assert.ok(hit.cookie && hit.cookie.includes('c-none='),
+            label + ' carries the site cookies: ' + hit.cookie);
+        }
+
+        /* postMessage: targetOrigin is judged against the
+         * recipient's real origin, an opaque sender's origin is
+         * "null", and the source identity stands. */
+        /* Sent from the page's own (rewritten) script, as a site
+         * sends it; evaluate code bypasses the rewrite. */
+        await frame.evaluate(
+          ({ A, B }) => window.__sendMsgs(A, B),
+          { A: originA, B: originB });
+        /* The sandboxed frame posts back from its own realm. */
+        let sandFrame = null;
+        for (const f of page.frames()) {
+          try {
+            if (f.url().includes('%24so=2') && await f.evaluate(
+                () => Array.isArray(window.__msgs))) sandFrame = f;
+          } catch { /* not a msg frame */ }
+        }
+        assert.ok(sandFrame, 'the sandboxed msg frame is there');
+        await sandFrame.evaluate(
+          (A) => window.__sendToParent(A), originA);
+        await frame.waitForTimeout(600);
+        const parentMsgs = await frame.evaluate(
+          () => window.__parentMsgs);
+        const parentData = parentMsgs.map((m) => m.data);
+        for (const want of ['to-self-star', 'to-self-slash', 'to-self-A',
+            'from-frame-star', 'from-frame-A']) {
+          assert.ok(parentData.includes(want),
+            want + ' delivered: ' + JSON.stringify(parentMsgs));
+        }
+        for (const unwanted of ['to-self-B', 'from-frame-slash']) {
+          assert.ok(!parentData.includes(unwanted),
+            unwanted + ' not delivered: ' + JSON.stringify(parentMsgs));
+        }
+        assert.equal(
+          parentMsgs.find((m) => m.data === 'from-frame-star').origin,
+          'null', 'a sandbox-opaque sender has origin "null"');
+        assert.equal(
+          parentMsgs.find((m) => m.data === 'to-self-star').origin,
+          originA);
+        const frameMsgs = [];
+        for (const f of page.frames()) {
+          try {
+            const msgs = await f.evaluate(
+              () => Array.isArray(window.__msgs) ? window.__msgs : null);
+            if (msgs) frameMsgs.push(msgs);
+          } catch { /* not a msg frame */ }
+        }
+        const crossMsgs = frameMsgs.find(
+          (ms) => ms.some((m) => m.data === 'to-cross-star'));
+        const sandMsgs = frameMsgs.find(
+          (ms) => ms.some((m) => m.data === 'to-sand-star'));
+        assert.deepEqual(crossMsgs.map((m) => m.data),
+          ['to-cross-star', 'to-cross-B']);
+        assert.ok(crossMsgs.every(
+          (m) => m.origin === originA && m.sourceIsParent),
+          'cross origin and source identity: ' +
+            JSON.stringify(crossMsgs));
+        assert.deepEqual(sandMsgs.map((m) => m.data), ['to-sand-star']);
+
+        /* getAttribute unrewrites, so a src read back in page
+         * script is the real address by design; the DOM
+         * attribute itself is judged by CDP in the round probe,
+         * and no request below left the app origin. */
+        assert.deepEqual(realRequests, [],
+          'no request went to the real cross-site address');
+      });
+    });
+  });
+});

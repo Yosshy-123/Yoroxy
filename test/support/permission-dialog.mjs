@@ -5,6 +5,8 @@
  * for grant choices instead of clicking into the guard. Block answers
  * at once.
  */
+import assert from 'node:assert/strict';
+import { browserEngineName } from './browser.mjs';
 
 const BUTTONS = {
   block: '#permission-block',
@@ -203,3 +205,47 @@ export async function decideChecked(page, choice) {
     throw err;
   }
 }
+
+/*
+ * An API the current engine does not have is an expected absence,
+ * stated per engine, never a silent skip: if an engine gains (or
+ * loses) the API, this fails and the prompted-form check below
+ * starts (or stops) running on purpose, instead of the coverage
+ * changing unnoticed. Returns whether the API is present.
+ */
+export function expectApi(name, present, engines) {
+  assert.equal(
+    present,
+    engines.includes(browserEngineName()),
+    `${name} presence on ${browserEngineName()} (expected on: ${engines.join(', ')})`,
+  );
+  return present;
+}
+
+/* Chromium-only launch flags; on Firefox the fake devices come
+ * from the media.navigator prefs launchBrowser sets instead, and
+ * passing Chromium args there is refused at launch. */
+export const FAKE_MEDIA = browserEngineName() === 'chromium'
+  ? ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream']
+  : [];
+
+/** Starts a getUserMedia call in the frame; outcome lands in window.__perm. */
+export function askMedia(frame, constraintsSource) {
+  return frame.evaluate((src) => {
+    window.__perm = 'pending';
+    window.__constraints = eval(`(${src})`);
+    navigator.mediaDevices.getUserMedia(window.__constraints).then(
+      (stream) => {
+        window.__perm = 'granted:' + stream.getTracks().map((t) => t.kind).sort().join(',');
+        stream.getTracks().forEach((t) => t.stop());
+      },
+      (err) => { window.__perm = err && err.name; },
+    );
+  }, constraintsSource);
+}
+
+export function waitPerm(frame, timeout = 15000) {
+  return frame.waitForFunction(() => window.__perm !== 'pending', null, { timeout, polling: 100 })
+    .then(() => frame.evaluate(() => window.__perm));
+}
+

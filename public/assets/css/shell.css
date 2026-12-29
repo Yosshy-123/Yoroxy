@@ -1293,9 +1293,10 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 ========================= */
 
 .permission-backdrop {
-  /* A size container, so the answer row's cap below is half
-   * the room the backdrop actually has; its own size comes
-   * from the inset, never from the dialog inside it. */
+  /* A size container, so the answer row's cap below is the
+   * room the backdrop actually has, less the text's minimum;
+   * its own size comes from the inset, never from the dialog
+   * inside it. */
   container-type: size;
   position: fixed;
   inset: 0;
@@ -1329,9 +1330,11 @@ html[data-tab-layout="vertical"] .permission-backdrop {
    * title off on a low screen. Capped to the backdrop, the
    * dialog's text scrolls inside it from its title, while the
    * answer row stands below the scrolling text. The row takes
-   * at most half the dialog and scrolls itself past that, so
-   * neither the text nor the answers can push the other off
-   * screen at a high interface zoom or on a low screen. The
+   * at most the backdrop's height less the text's 44px and the
+   * dialog's border, and scrolls itself past that, while the
+   * text shrinks to, but never below, 44px, so neither the
+   * text nor the answers can push the other off screen at a
+   * high interface zoom or on a low screen. The
    * prompt's spacing stops at its 100% size (the min() caps
    * below): zoom enlarges the text, and spacing that grew
    * with it would leave the text no room to stand in. */
@@ -1348,7 +1351,10 @@ html[data-tab-layout="vertical"] .permission-backdrop {
 
 .permission-scroll {
   flex: 1 1 auto;
-  min-height: 0;
+  /* The text gives way to the answers as the dialog shrinks,
+   * down to 44px: below that the question being answered
+   * cannot be read, however reachable its answers are. */
+  min-height: 44px;
   overflow-y: auto;
   padding: min(1.25rem, 20px) min(1.25rem, 20px) 0;
 }
@@ -1389,8 +1395,19 @@ html[data-tab-layout="vertical"] .permission-backdrop {
 }
 
 .permission-actions {
+  /* Not shrinkable: the text above is the part that gives way.
+   * Left shrinkable, the two regions shrink in proportion to
+   * their content, so on a low screen the row was squeezed
+   * below one answer's height (40px for a 44px answer at
+   * 320x300) and the answers stood cut off in a row that
+   * scrolled, while the text kept hundreds of pixels. The cap
+   * alone bounds the row - the backdrop's content height less
+   * the text's 44px minimum and the dialog's two borders - and
+   * the row scrolls itself for whatever past the cap does not
+   * fit, so the text's minimum stands without the row giving
+   * way below it. */
   flex: 0 0 auto;
-  max-height: 50cqh;
+  max-height: calc(100cqh - 44px - .125rem);
   min-height: 0;
   overflow-y: auto;
   display: flex;

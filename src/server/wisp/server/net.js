@@ -425,6 +425,15 @@ export class NodeTCPSocket {
     // connection's O(1) byte-budget total. Applied to every attempt's
     // queue, so bytes received before an attempt wins already count.
     this.on_queue_bytes = null;
+    // Set by the owning stream: the established socket errored.
+    // The attempt's errored flag records it for the read task,
+    // but during an EOF drain that task has already finished
+    // and the stream is only writing its queued tail out; the
+    // report is what lets it replace the pending voluntary
+    // announcement with NetworkError in that window
+    // (connection.js note_upstream_error). Null when no stream
+    // owns the socket yet.
+    this.on_error = null;
     // Set by the owning stream: the gateway's connecting budget.
     // The stream's own unit (acquired when its CONNECT arrived)
     // covers the first attempt; acquire_attempt() spends another
@@ -671,8 +680,9 @@ export class NodeTCPSocket {
       budget_acquired: false,
       // Set when the established socket errors (a reset, a broken
       // pipe): the queue then closes exactly as it does on a
-      // normal EOF, and this flag is how the stream task tells
-      // the two endings apart (connection.js tcp_to_ws).
+      // normal EOF, and this flag is how the stream tells the
+      // two endings apart (connection.js tcp_to_ws, and
+      // finish_drain_if_done for an error during the drain).
       errored: false,
     };
     attempt.promise = new Promise((resolve, reject) => {
@@ -706,6 +716,12 @@ export class NodeTCPSocket {
               "upstream-tcp",
               `tcp stream ended with error - ${error.code || error.name}`,
             );
+            // Only the winning attempt's error is the stream's:
+            // a loser destroyed after another attempt won is
+            // this server's own teardown, not the destination
+            // failing. Reported after the flag is set, so the
+            // stream judges the same state either way.
+            if (this.on_error) this.on_error();
           }
         }
       });
@@ -853,13 +869,42 @@ export class NodeTCPSocket {
 
   // FIN after everything already written: the stream's queued
   // DATA has drained through send() (each write awaited), and
-  // socket.end() flushes anything still buffered ahead of the
-  // FIN, so the destination reads the whole tail and then EOF
+  // ending flushes anything still buffered ahead of the FIN,
+  // so the destination reads the whole tail and then EOF
   // instead of a reset discarding the unread part. The read
-  // side stays open until the destination ends it or the stream
-  // is torn down (close); a socket already gone needs no FIN.
-  end() {
-    if (this.socket && !this.socket.destroyed) this.socket.end();
+  // side stays open until the destination ends it or the
+  // stream is torn down (close); a socket already gone needs
+  // no FIN. Resolves once the ending has flushed or failed,
+  // so the caller judges the stream's ending only after
+  // this has settled.
+  //
+  // The zero-length final write adds no bytes to the stream;
+  // it is what makes a reset the read side reported as a
+  // clean EOF surface as the error it is. A destination
+  // that writes a partial answer and then resets is read
+  // as data then EOF on some runtimes (measured on Node 22:
+  // 'end' with no error, where Node 24 raises ECONNRESET),
+  // and a bare socket.end() over that socket finishes
+  // cleanly too, so nothing would ever tell the stream the
+  // ending was a failure. Ending with an empty write fails
+  // with ECONNRESET on that socket and finishes cleanly on
+  // a destination that merely half-closed, which is the
+  // difference the close announcement is judged on
+  // (connection.js finish_drain_if_done).
+  async end() {
+    const socket = this.socket;
+    if (!socket || socket.destroyed || socket.writableEnded) return;
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      socket.once("close", done);
+      socket.end(Buffer.alloc(0), done);
+    });
   }
 
   close() {

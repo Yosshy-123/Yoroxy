@@ -3,18 +3,18 @@
   "files": {
     "public/scramjet/controller.api.js": "f86964a9eb3d84b20decfea0139c4eb753311d330b1da150b82166d3af55fac5",
     "public/scramjet/controller.inject.js": "91b5fae7d513d48099c4e6285ebaae3762178a38c6104af7766d9251d90c1157",
-    "public/scramjet/controller.sw.js": "9657278d05666ee964a33c9e22599b6ad494491962230c3890a431e9d4e323dc",
+    "public/scramjet/controller.sw.js": "5b11489e7170927634d55388802b0004e792e626e74efe19b3960b498dadcf35",
     "public/scramjet/libcurl.js": "1ff53807c2bba1d3e4d068c4f173e1877e4930ba4cfa6120347fce98c8c1d115",
     "public/scramjet/libcurl.wasm": "6a7d769e903e65d93d0f6103fd4632a11368d3ab1868aa3d0abcef47a117030a",
-    "public/scramjet/scramjet.js": "260593e50442e30090814a8cc8a871616a2051fb005a986224418db6cfc719bb",
+    "public/scramjet/scramjet.js": "de0e10564c46ebfa9591a1d27b666f536288627a6c9023b79fdfe1b4eea41b51",
     "public/scramjet/scramjet.wasm": "eebfdac7435e8f4939c9109e3834fb7f3a67e7c3780f46a3ff61f7a68ddc01cd",
-    "public/scramjet/sw.js": "0bd5e14ba788c39a6361925c92f6bef8f93602c163be6227cb63c82c263e8022",
+    "public/scramjet/sw.js": "cd81e76e8ad9989cc0af506a26f49f65de0aae4337c28ad879f9de157830c105",
     "src/server/wisp/logging.js": "838f7704032282265b8686ad061a3c6ed3277cb9a18bb4a1f43f902df9702dc7",
     "src/server/wisp/packet.js": "3f19334b03e266312aa806c1a2ed3ccc230db420bb022f822af38d1da2a263fa",
-    "src/server/wisp/server/connection.js": "754c933286a4eb4c3dd0967fb6aa0af5dba0b749eeb52150cb75453a6efde338",
+    "src/server/wisp/server/connection.js": "1ce53b68608ebbd3833ddd6404c31f54fe8cd2b19dd0ad0181de18322d12af66",
     "src/server/wisp/server/filter.js": "5ce39b3f435e773406e353316802a1fb65477f12b926aa405709de5ba5a191fa",
     "src/server/wisp/server/http.js": "7d7227a03fb39e8b0d254077ff3b87b540fe52502c25b5326ff561e7c171c839",
-    "src/server/wisp/server/net.js": "2d0de95f0ede5e37adb3bb30c7f139f5bfc126d08cac905a5b120f6c42621216",
+    "src/server/wisp/server/net.js": "386eb6e50adfdb22f934982f8008a57d809366d0d1d9a72e98777a259920c410",
     "src/server/wisp/server/options.js": "918763928ff2105c580b4f52b26a08a89acfc835d466b074343b21f45de2bd79",
     "src/server/wisp/websocket.js": "fb64ca8a7d08b1ef3d04e69c0de85883bd800c29ec12598f79ea3767fbc31089"
   }

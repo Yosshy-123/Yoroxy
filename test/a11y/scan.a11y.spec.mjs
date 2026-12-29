@@ -853,8 +853,8 @@ describe('accessibility scan', () => {
         await page.setViewportSize({ width: 280, height: 240 });
         assertOnScreen(await measure(), 'at 280x240, interface zoom 150%');
         // Past 150% the answers no longer all stand in view at
-        // once: the answer row takes at most half the dialog
-        // and scrolls itself, so every answer stays reachable
+        // once: the answer row is capped below the text's
+        // minimum and scrolls itself, so every answer stays reachable
         // by Tab focus and by scrolling the row, and the text
         // keeps the other half instead of being pushed off.
         const centreHit = (id) => page.ui.evaluate((btnId) => {

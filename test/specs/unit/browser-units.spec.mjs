@@ -4382,6 +4382,23 @@ describe('browser units', () => {
       assert.equal(SJ.rewriteCss(css, context, meta), css,
         'already proxied stands: ' + css);
     }
+    /* CSS function and at-rule names are case-insensitive, so the
+     * uppercase spellings rewrite like the lowercase ones: an
+     * @IMPORT string is not left pointing at the real address,
+     * and an @import URL(...) is not encoded a second time by
+     * the @import pass after the url() pass rewrote it. */
+    for (const css of [
+      '.a{background:URL("https://example.com/a.png")}',
+      '@IMPORT "https://example.com/a.css";',
+      '@import URL("https://example.com/a.css");',
+      '@IMPORT URL("https://example.com/a.css");',
+    ]) {
+      const out = SJ.rewriteCss(css, context, meta);
+      assert.ok(!out.includes('example.com'),
+        'no plain real address in ' + out);
+      assert.equal(SJ.rewriteCss(out, context, meta), out,
+        'rewriting a rewritten sheet changes nothing: ' + out);
+    }
 
     /* The favicon fetch is the shell's own, at the proxied form:
      * the page's fetch is never handed the real address, which is

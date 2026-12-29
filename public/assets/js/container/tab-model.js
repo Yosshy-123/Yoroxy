@@ -196,6 +196,10 @@
       pendingKind: null,
       pendingTitle: null,
       pendingInternal: null,
+      /* origin of the page that asked for the pending navigation,
+       * where one did (tab-navigation.js); the entry its landing
+       * makes records it (tab-sync-poller.js) */
+      pendingInitiatorOrigin: null,
       awaiting: true,
       wantBlank: false,
       loadStarted: 0,
@@ -245,6 +249,13 @@
       /* generation of the latest Back / Forward step; stale native-traversal
        * timers and fallbacks check it before acting */
       traversalToken: 0,
+      /* whether this document's entries traverse natively, as a
+       * landed native step proved (tab-sync-poller.js), and
+       * whether a native step failed to land in it
+       * (tab-traversal.js); a new document resets both
+       * (tab-manager.js) */
+      nativeTraversalWorks: false,
+      nativeTraversalFails: false,
       /* a shell-started navigation that timed out while still pending:
        * { url, targetIndex, replaceToken }, so its late load is
        * recorded as the navigation it was, replacement intent
@@ -325,6 +336,7 @@
     tab.pendingKind = null;
     tab.pendingTitle = null;
     tab.pendingInternal = null;
+    tab.pendingInitiatorOrigin = null;
     tab.pendingBeforeUnload = false;
   }
 

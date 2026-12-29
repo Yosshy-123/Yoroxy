@@ -208,9 +208,9 @@
 
   /* The text scrolls in its own region, named for where a
    * screen reader lands on it; the answer row below it stands
-   * in at most half the dialog and scrolls itself past that,
-   * so a high interface zoom cannot push the answers off
-   * screen. While the text overflows, the scrolling region
+   * in at most the backdrop's height less the text's 44px
+   * minimum and scrolls itself past that, so a high
+   * interface zoom cannot push the answers off screen. While the text overflows, the scrolling region
    * itself is a Tab stop (reflectScrollFocusable), so a
    * keyboard user can land on it and scroll it with the arrow
    * keys before answering; when everything fits it is no stop
@@ -246,7 +246,7 @@
   guardNote.hidden = true;
   scroll.appendChild(guardNote);
   var actions = elWithId('div', null, 'permission-actions');
-  /* The answer row scrolls past half the dialog; named, as
+  /* The answer row scrolls past its cap; named, as
    * the scrolling text is, so the Tab stop it becomes while
    * it overflows (reflectScrollFocusable) says what it holds. */
   actions.setAttribute('role', 'region');
