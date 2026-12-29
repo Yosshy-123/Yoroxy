@@ -45,16 +45,28 @@ export function promptVisible(page) {
  * for them cannot use decide() to tell them apart. A single click is not proof of an answer:
  * a granting click that lands inside the guard interval is dropped by
  * design, and a prompt that replaces the one being answered re-arms the
- * guard under the click. So a granting choice is clicked only once
- * the aria-disabled reflection reads unguarded, however long that
- * takes, up to the deadline. Clicking into a still-guarded reflection
- * cannot be told apart from the guard dropping the click - and if
- * the real guard had in fact lifted while the reflection lagged,
- * such a click would answer for real while looking unanswered here -
- * so no click is attempted while guarded, and a reflection that
- * never lifts is reported at the deadline with the click attempts
- * and the guarded history, rather than forced past. The retry loop
- * keeps answering until an unguarded click lands or the deadline
+ * guard under the click. The guard itself is judged by the clock, not
+ * by its aria-disabled reflection: the interval (750ms,
+ * ACTIVATION_GUARD_MS in common/config.js) runs from when the prompt
+ * was shown, which is before it could first be observed here, while
+ * the reflection is lifted by a timer in the interface document and
+ * can lag far behind the interval when that document's timers are
+ * throttled or starved under parallel load. So a granting choice is
+ * clicked once the reflection reads unguarded, or once the prompt has
+ * been observed for well past the interval (1500ms here) with at
+ * least one feature still checked - by then the real guard has
+ * provably lifted, whatever the reflection still says, and the click
+ * answers for real and counts as the answer. That past-the-interval
+ * click is forced past Playwright's actionability checks, which wait
+ * on the aria-disabled reflection itself. With every feature
+ * unchecked a granting click is dropped however long the prompt has
+ * stood, so that state is waited out (and reported at the deadline
+ * with the click attempts and the guarded history), never forced
+ * past. A click after which the prompt still stands through the
+ * settle poll demonstrably did not answer, so it stops counting:
+ * only a departure inside that poll, or before the next snapshot,
+ * is taken as this click's answer. The retry loop keeps answering
+ * until a click lands and the prompt leaves, or the deadline
  * reports the prompt state.
  */
 export async function decide(page, choice) {
@@ -84,7 +96,8 @@ export async function decide(page, choice) {
   const startedAt = Date.now();
   const deadline = startedAt + 30000;
   let target = null; // text of the prompt being answered
-  let clicked = false; // an unguarded click on the choice has landed
+  let targetSince = 0; // when that prompt was first observed
+  let clicked = false; // a click that could answer has landed
   let clickAttempts = 0;
   // Guarded-state transitions as [ms since decide() started, guarded],
   // so a failure shows whether the guard ever lifted, and when.
@@ -133,14 +146,27 @@ export async function decide(page, choice) {
     }
     if (target === null) {
       target = last.text;
+      targetSince = Date.now();
     } else if (last.text !== target) {
       if (clicked) return; // answered; the next queued prompt is on screen
       throw leftUnanswered('was replaced by another prompt');
     }
-    if (choice === 'block' || !last.guarded) {
+    // Past the guard interval by the clock (see the header note),
+    // with a feature still checked for a granting answer to cover:
+    // the reflection may lag, the real guard cannot still be running.
+    const noneChecked = last.checkboxes.length > 0 &&
+      !last.checkboxes.some(Boolean);
+    const guardLiftedByClock = Date.now() - targetSince > 1500 &&
+      !noneChecked;
+    if (choice === 'block' || !last.guarded || guardLiftedByClock) {
       clickAttempts++;
+      clicked = false;
       try {
-        await page.ui.click(selector, { timeout: 5000 });
+        // A click waits for aria-disabled to lift as part of its
+        // actionability checks, so clicking past a lagging
+        // reflection has to bypass those checks to reach the
+        // button at all.
+        await page.ui.click(selector, { timeout: 5000, force: last.guarded });
         clicked = true;
         lastClickError = null;
       } catch (err) {
@@ -161,6 +187,14 @@ export async function decide(page, choice) {
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      // The prompt still stands after the settle poll: that click
+      // did not answer it, so a later departure is not taken as its
+      // answer. (Snapshots failing through the poll prove nothing
+      // either way, so the click keeps counting then.)
+      if (!lastSnapshotError && last && !last.hidden &&
+          last.text === target) {
+        clicked = false;
       }
     } else {
       await new Promise((resolve) => setTimeout(resolve, 100));

@@ -377,6 +377,19 @@
       }, Math.max(0, remaining));
     }
 
+    /* The timer above is throttled while this document is hidden or
+     * its window is in the background, so it can fire long after the
+     * interval it was armed for: coming back to the shell re-reads
+     * the guard at once, instead of leaving Allow / Always allow
+     * reading unavailable (and the guard note standing) until the
+     * throttled timer wakes. The guard itself is judged by the
+     * clock in decide(), so this only brings the reading in line
+     * with it. */
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) reflectGuard();
+    });
+    global.addEventListener('focus', reflectGuard);
+
     function show(entry) {
       shownAt = performance.now();
       armGuard();
