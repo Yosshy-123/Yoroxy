@@ -1,9 +1,29 @@
 /* Pages that serve tab icons and titles of chosen size and shape. */
 import { RED_PNG, page, send } from '../http-helpers.mjs';
 
+/*
+ * The size a spec may ask for is bounded at twice the largest
+ * request any spec makes (a 4 MiB icon, a 1,000,000-character
+ * title): the bound exists so a mistyped or hostile size cannot
+ * make the fixture allocate without limit (or throw inside
+ * Buffer.alloc / String.repeat and take the fixture down), not
+ * to second-guess the specs - a spec that needs more raises the
+ * bound here deliberately, in the same change.
+ */
+const MAX_ICON_BYTES = 8 * 1024 * 1024;
+const MAX_TITLE_CHARS = 2_000_000;
+
+function sizeParam(params, max) {
+  const raw = params.get('bytes');
+  if (raw === null) return 0;
+  if (!/^\d+$/.test(raw) || Number(raw) > max) return null;
+  return Number(raw);
+}
+
 /* SEC-T8: an icon of exactly `bytes` bytes, with or without a declared length. */
 export function handleIconSized(res, params) {
-  const bytes = Number(params.get('bytes')) || 0;
+  const bytes = sizeParam(params, MAX_ICON_BYTES);
+  if (bytes === null) return send(res, 400, page('Bad size', '<h1>Bad size</h1>'));
   // A real PNG followed by padding (decoders ignore what follows the image), so a
   // browser can still draw it when it is within the limit.
   const body = Buffer.concat([RED_PNG, Buffer.alloc(Math.max(0, bytes - RED_PNG.length))]).subarray(0, bytes);
@@ -30,12 +50,15 @@ export function handleIconSized(res, params) {
 }
 
 export function handleFaviconPage(res, params) {
-  const query = `bytes=${Number(params.get('bytes')) || 0}&mode=${params.get('mode') === 'chunked' ? 'chunked' : 'length'}`;
+  const bytes = sizeParam(params, MAX_ICON_BYTES);
+  if (bytes === null) return send(res, 400, page('Bad size', '<h1>Bad size</h1>'));
+  const query = `bytes=${bytes}&mode=${params.get('mode') === 'chunked' ? 'chunked' : 'length'}`;
   send(res, 200, page('Favicon Page', '<h1>Favicon Page</h1>', `<link rel="icon" href="/icon-sized?${query}">`));
 }
 
 /* TAB-T2: a document.title of `bytes` characters. */
 export function handleTitlePage(res, params) {
-  const bytes = Number(params.get('bytes')) || 0;
+  const bytes = sizeParam(params, MAX_TITLE_CHARS);
+  if (bytes === null) return send(res, 400, page('Bad size', '<h1>Bad size</h1>'));
   send(res, 200, page('Title Page (pending)', `<h1>Title Page</h1><script>document.title = 'T'.repeat(${bytes});</script>`));
 }

@@ -8,12 +8,19 @@
  * (or a human) can confirm the fixture matches this file without reading
  * the source.
  *
- * This file lists the routes and dispatches them; the pages are in
- * http-helpers.mjs and routes/*.mjs.
+ * ROUTES below is the single route table: each entry carries the
+ * handler dispatch calls for its path, so the health list and the
+ * dispatch cannot drift apart (JSON.stringify drops the handler
+ * functions from the health response). A path may state its query
+ * shape ('/search?q='); dispatch matches the pathname before '?'.
+ * The method states the route's method in the health list; dispatch
+ * matches the pathname alone, as it always has, except '/' which
+ * answers GET only. The pages are in http-helpers.mjs and
+ * routes/*.mjs.
  */
 import http from 'node:http';
 import { URL } from 'node:url';
-import { RED_PNG, page, send } from './http-helpers.mjs';
+import { BLUE_PNG, GREEN_PNG, RED_PNG, escapeHtml, page, send } from './http-helpers.mjs';
 import { handleHome, handleSlow } from './routes/home.mjs';
 import {
   handleXssTitle,
@@ -27,6 +34,41 @@ import {
 import { handleIconSized, handleFaviconPage, handleTitlePage } from './routes/icons.mjs';
 import { handleUiAttack } from './routes/ui-attack.mjs';
 import { handleFind, handleFindInner } from './routes/find.mjs';
+import {
+  handleCompatPage,
+  handleCompatHeaders,
+  handleCompatSetCookies,
+  handleCompatState,
+  handleCompatReset,
+  handleCompatSse,
+  handleCompatHoldPage,
+  handleCompatHoldFrame,
+  handleCompatHoldWorkerScript,
+  handleCompatSseHold,
+  handleCompatStreamHold,
+  handleCompatUpload,
+  handleCompatUpgrade,
+  handleCompatUnicodePage,
+  handleCompatUnicodeFile,
+  handleCompatSjisName,
+  handleCompatStarName,
+  handleCompatSjisPage,
+  handleCompatEcho,
+  handleCompatRedirect,
+  handleCompatWorkerScript,
+  handleCompatImportedScript,
+  handleCompatModuleWorkerScript,
+  handleCompatImportedModule,
+  handleCompatSharedWorkerScript,
+  handleCompatSetNoneCookies,
+  handleCompatOpenerPage,
+  handleCompatPopupPage,
+} from './routes/compat.mjs';
+import {
+  handleMediaFile,
+  handleMediaInner,
+  handleMediaProbe,
+} from './routes/media.mjs';
 import {
   handleMetaRefreshDelayed,
   handleFragmentLinks,
@@ -43,131 +85,228 @@ import {
   handleNestedClose,
   handleNestedCloseInner,
   handleSpaPush3,
+  handleKeywordUrls,
+  handleWorkerProbe,
+  handleWorkerProbeScript,
+  handleWorkerProbeSharedScript,
+  handleRefreshHeader,
+  handleRefreshHeaderFrame,
+  handleDynamicMeta,
+  handleDynamicMetaInner,
+  handleSandboxFrame,
+  handleSandboxInner,
+  handleSrcdocSandbox,
+  handleRedirectSpecial,
+  handleClickForms,
+  handleHeavyProbe,
+  handleSpaLoadPush,
+  handleModuleWorkerScript,
+  handleProbeModule,
+  handleSharedCounterScript,
+  handleModuleImportPage,
+  handleImportmapProbe,
+  handleImportmapScopedMain,
+  handleMsgFrame,
+  handleIsoChild,
+  handleIsoEmbed,
 } from './routes/behaviour.mjs';
 
-const PORT = Number(process.env.PORT || 9100);
+// No arguments are defined (the harness spawns this file with
+// none, PORT in the environment); one passed anyway is a usage
+// error, not silently ignored while a server starts.
+const args = process.argv.slice(2);
+if (args.length > 0) {
+  console.error(`usage: node test/fixtures/target-site/server.mjs (got: ${args.join(' ')})`);
+  process.exit(2);
+}
+
+// PORT is operator input (the harness pins a free port through
+// it): decimal digits naming a real port, or unset for the
+// default. Anything else is a usage error here, not a listen()
+// throw naming a NaN or an out-of-range port.
+const rawPort = process.env.PORT;
+if (rawPort !== undefined && rawPort !== '' && (!/^\d+$/.test(rawPort) || Number(rawPort) > 65535)) {
+  console.error(`usage: PORT must be a port number 0-65535 (got: ${rawPort})`);
+  process.exit(2);
+}
+const PORT = rawPort ? Number(rawPort) : 9100;
 
 const ROUTES = [
-  { method: 'GET', path: '/', desc: 'Main page with links/buttons/forms exercising every new-tab/new-window path' },
-  { method: 'GET', path: '/p2', desc: 'Simple page with a window.close() link and a back link' },
-  { method: 'GET', path: '/p3', desc: 'Simple page (named-target destination)' },
-  { method: 'GET', path: '/inner', desc: 'Simple page loaded into a named in-page <iframe name="inner">' },
-  { method: 'GET', path: '/search?q=', desc: 'Echoes the q= query param, for verifying search-engine substitution' },
-  { method: 'POST', path: '/post', desc: 'Echoes the request method + raw body, for verifying real POST delivery' },
-  { method: 'GET', path: '/form-action', desc: 'POST form to /p3 whose submitter overrides the destination with formaction=/post (and a GET form with formmethod=post)' },
-  { method: 'GET', path: '/icon.png', desc: 'A real 1x1 PNG, used as a <link rel=icon> target' },
-  { method: 'GET', path: '/favicon.ico', desc: 'Same PNG, served at the default favicon path' },
-  { method: 'GET', path: '/file.txt', desc: 'Content-Disposition: attachment, for verifying downloads bypass tab handling' },
-  { method: 'GET', path: '/spa', desc: 'Page with a button that calls history.pushState + sets document.title' },
-  { method: 'GET', path: '/slow', desc: 'Delays the response by ?ms= (default 3000) before responding' },
-  { method: 'GET', path: '/xss-title', desc: 'Sets document.title to a literal HTML-tag-shaped string via script' },
-  { method: 'GET', path: '/xss-favicon', desc: 'Page + link whose visible attributes contain HTML-tag-shaped text' },
-  { method: 'GET', path: '/large-favicon.bin', desc: 'Content-Type: text/html served at an icon URL (non-image payload)' },
-  { method: 'GET', path: '/top-probe', desc: 'Inline <script> that probes window.top from a real (Scramjet-rewritten) page script' },
-  { method: 'GET', path: '/reach-probe', desc: 'Inline <script> that tries 13 ways to reach the shell document (SEC-T1)' },
-  { method: 'GET', path: '/csp-probe', desc: 'Script that reaches the shell through window[\'to\'+\'p\'] and tries to run code there (SEC-T2)' },
-  { method: 'GET', path: '/exposure-probe', desc: 'Reads what a page that reached the shell can see of it: namespace and bridge keys (SEC-T3)' },
-  { method: 'GET', path: '/msg-probe', desc: 'Posts forged internal-page messages to the shell from a proxied page (SEC-T11)' },
-  { method: 'GET', path: '/favicon-page?bytes=N&mode=length|chunked', desc: 'Page whose icon is /icon-sized with the same parameters (SEC-T8)' },
-  { method: 'GET', path: '/icon-sized?bytes=N&mode=length|chunked', desc: 'N bytes of a valid image/png (padded), with a Content-Length or chunked without one' },
-  { method: 'GET', path: '/title-page?bytes=N', desc: 'Page whose document.title is N characters long (TAB-T2)' },
-  { method: 'GET', path: '/ui-attack', desc: 'Forges interface <-> container messages from a proxied page (SEC-T10)' },
-  { method: 'GET', path: '/tall', desc: 'A 5000px tall page, to check that the wheel scrolls it (scrolling)' },
-  { method: 'GET', path: '/spa-multi', desc: 'Buttons #one / #two pushState /spa-multi/one|two; #back calls history.back() (history)' },
-  { method: 'GET', path: '/js-redirect', desc: 'location.replace(\'/p3\') as soon as it runs (history: a redirect is not an entry)' },
-  { method: 'GET', path: '/meta-refresh', desc: '<meta http-equiv=refresh content="0;url=/p3"> (history: a redirect is not an entry)' },
-  { method: 'GET', path: '/back-button', desc: 'A button #back that calls history.back() (history: a site\'s own Back button)' },
-  { method: 'GET', path: '/open-handle', desc: 'Buttons that use the window.open() handle: w.location.href = ..., w.location = ..., reading w.location.href' },
-  { method: 'GET', path: '/meta-refresh-delayed', desc: '<meta http-equiv=refresh content="2;url=/p3"> (history: a delayed refresh replaces its entry)' },
-  { method: 'GET', path: '/fragment-links', desc: 'Links to /fragment-target#section, same tab (#frag-other) and target=_blank (#frag-blank)' },
-  { method: 'GET', path: '/fragment-target', desc: 'Tall page with <h2 id="section"> below the fold, the fragment links\' destination' },
-  { method: 'GET', path: '/fragment-anchors', desc: 'Same-page and cross-page anchors to ids with a space, non-ASCII, and a leading ~; buttons set location.hash to the same' },
-  { method: 'GET', path: '/fragment-anchor-target', desc: 'Tall page with space, non-ASCII, and leading-~ anchor ids below the fold' },
-  { method: 'GET', path: '/meta-refresh-fragment', desc: '<meta http-equiv=refresh content="0;url=/fragment-anchor-target?q=1#~AA">' },
-  { method: 'GET', path: '/meta-refresh-fragment-japanese', desc: 'Meta refresh to /fragment-anchor-target with a non-ASCII fragment' },
-  { method: 'GET', path: '/handle-facade', desc: 'Button that opens /p2 and reports the window.open() handle\'s top/parent/self and location.assign realm' },
-  { method: 'GET', path: '/open-parent', desc: 'Button that calls window.open(\'/p3\', \'_parent\') from the top-level page' },
-  { method: 'GET', path: '/svg-link', desc: 'An SVG <a href="/p2" target="_blank"> link' },
-  { method: 'GET', path: '/noopener-link', desc: 'A rel=noopener target=_blank link to /opener-probe' },
-  { method: 'GET', path: '/opener-probe', desc: 'Reports what window.opener is on this page (title + window.__openerProbe)' },
-  { method: 'GET', path: '/nested-close', desc: 'Page with a nested iframe (/nested-close-inner) and a target=_blank link to itself' },
-  { method: 'GET', path: '/nested-close-inner', desc: 'Nested page whose button calls window.close()' },
-  { method: 'GET', path: '/spa-push3', desc: 'Button #push3 calls history.pushState three times in a row (/spa-push3/1, /2, /3)' },
-  { method: 'GET', path: '/find', desc: 'Find-in-page fixture: matches, hidden text, shadow trees, a nested frame, a dynamic match button' },
-  { method: 'GET', path: '/find-inner', desc: 'Nested frame of the find fixture, with a match of its own' },
-  { method: 'GET', path: '/__test/health', desc: 'This route list, as JSON' },
+  { method: 'GET', path: '/', desc: 'Main page with links/buttons/forms exercising every new-tab/new-window path', handler: (req, res) => { if (req.method === 'GET') handleHome(res); else send(res, 404, page('Not found', 'nf')); } },
+  { method: 'GET', path: '/p2', desc: 'Simple page with a window.close() link and a back link', handler: (req, res) => send(res, 200, page('Page 2', '<h1>Page 2</h1><a href="#" onclick="window.close();return false">close</a><a id="back" href="/">home</a>')) },
+  { method: 'GET', path: '/p3', desc: 'Simple page (named-target destination)', handler: (req, res) => send(res, 200, page('Page 3', '<h1>Page 3</h1>')) },
+  { method: 'GET', path: '/inner', desc: 'Simple page loaded into a named in-page <iframe name="inner">', handler: (req, res) => send(res, 200, page('Inner', '<h1>Inner</h1>')) },
+  { method: 'GET', path: '/search?q=', desc: 'Echoes the q= query param, for verifying search-engine substitution', handler: (req, res, url) => {
+      const q = url.searchParams.get('q') || '';
+      send(res, 200, page('Search ' + escapeHtml(q), '<h1>Search</h1><p id="q">' + escapeHtml(q) + '</p>'));
+    } },
+  { method: 'POST', path: '/post', desc: 'Echoes the request method + raw body, for verifying real POST delivery', handler: (req, res) => {
+      // Bytes first, decoded once: a multi-byte UTF-8 character
+      // split across chunks would garble chunk by chunk.
+      // The echo exists for form posts a spec makes (a few
+      // bytes); 1 MiB is far past any of them and bounds what a
+      // stray or hostile body can make the fixture hold. Past
+      // it the request is refused and cut, not buffered whole.
+      const chunks = [];
+      let size = 0;
+      req.on('data', (c) => {
+        if (res.writableEnded) return;
+        size += c.length;
+        if (size > 1024 * 1024) {
+          send(res, 413, page('Too large', '<h1>Too large</h1>'));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on('end', () => {
+        if (res.writableEnded) return;
+        const body = Buffer.concat(chunks).toString('utf8');
+        send(res, 200, page('Post result', `<h1>Post</h1><p id="body">${escapeHtml(body)}</p><p id="method">${escapeHtml(req.method)}</p>`));
+      });
+    } },
+  { method: 'GET', path: '/form-action', desc: 'POST form to /p3 whose submitter overrides the destination with formaction=/post (and a GET form with formmethod=post)', handler: (req, res) => send(res, 200, page('Form action',
+      '<form id="fa" action="/p3" method="post" target="_blank"><input name="a" value="1">' +
+      '<button id="fa-btn" type="submit" formaction="/post">send</button></form>' +
+      '<form id="fm" action="/p3" method="get" target="_blank"><input name="b" value="2">' +
+      '<button id="fm-btn" type="submit" formaction="/post" formmethod="post">send</button></form>')) },
+  { method: 'GET', path: '/icon.png', desc: 'A real 1x1 PNG, used as a <link rel=icon> target', handler: (req, res) => send(res, 200, RED_PNG, { 'content-type': 'image/png' }) },
+  { method: 'GET', path: '/icon-blue.png', desc: 'A real 1x1 blue PNG, told apart from the red icon by a spec', handler: (req, res) => send(res, 200, BLUE_PNG, { 'content-type': 'image/png' }) },
+  { method: 'GET', path: '/icon-green.png', desc: 'A real 1x1 green PNG, told apart from the red and blue icons by a spec', handler: (req, res) => send(res, 200, GREEN_PNG, { 'content-type': 'image/png' }) },
+  { method: 'GET', path: '/favicon.ico', desc: 'Same PNG, served at the default favicon path', handler: (req, res) => send(res, 200, RED_PNG, { 'content-type': 'image/png' }) },
+  { method: 'GET', path: '/file.txt', desc: 'Content-Disposition: attachment, for verifying downloads bypass tab handling', handler: (req, res) => send(res, 200, 'hi', { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename=file.txt' }) },
+  { method: 'GET', path: '/spa', desc: 'Page with a button that calls history.pushState + sets document.title', handler: (req, res) => send(res, 200, page('SPA', "<h1>SPA</h1><button id=\"push\" onclick=\"history.pushState({}, '', '/spa/route2'); document.title='SPA route2'\">push</button>")) },
+  { method: 'GET', path: '/slow', desc: 'Delays the response by ?ms= (default 3000) before responding', handler: (req, res, url) => handleSlow(res, url.searchParams) },
+  { method: 'GET', path: '/xss-title', desc: 'Sets document.title to a literal HTML-tag-shaped string via script', handler: (req, res) => handleXssTitle(res) },
+  { method: 'GET', path: '/xss-favicon', desc: 'Page + link whose visible attributes contain HTML-tag-shaped text', handler: (req, res) => handleXssFavicon(res) },
+  { method: 'GET', path: '/large-favicon.bin', desc: 'Content-Type: text/html served at an icon URL (non-image payload)', handler: (req, res) => send(res, 200, '<html>not an image</html>', { 'content-type': 'text/html' }) },
+  { method: 'GET', path: '/top-probe', desc: 'Inline <script> that probes window.top from a real (Scramjet-rewritten) page script', handler: (req, res) => handleTopProbe(res) },
+  { method: 'GET', path: '/reach-probe', desc: 'Inline <script> that tries 24 ways to reach the shell document (SEC-T1)', handler: (req, res) => handleReachProbe(res) },
+  { method: 'GET', path: '/csp-probe', desc: 'Script that tries the descriptor route to the shell and to run code in the window it reaches (SEC-T2)', handler: (req, res) => handleCspProbe(res) },
+  { method: 'GET', path: '/exposure-probe', desc: 'Reads what shell surface a page can name through the descriptor route (SEC-T3)', handler: (req, res) => handleExposureProbe(res) },
+  { method: 'GET', path: '/msg-probe', desc: 'Posts forged internal-page messages to the shell from a proxied page (SEC-T11)', handler: (req, res) => handleMsgProbe(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/favicon-page?bytes=N&mode=length|chunked', desc: 'Page whose icon is /icon-sized with the same parameters (SEC-T8)', handler: (req, res, url) => handleFaviconPage(res, url.searchParams) },
+  { method: 'GET', path: '/icon-sized?bytes=N&mode=length|chunked', desc: 'N bytes of a valid image/png (padded), with a Content-Length or chunked without one', handler: (req, res, url) => handleIconSized(res, url.searchParams) },
+  { method: 'GET', path: '/title-page?bytes=N', desc: 'Page whose document.title is N characters long (TAB-T2)', handler: (req, res, url) => handleTitlePage(res, url.searchParams) },
+  { method: 'GET', path: '/ui-attack', desc: 'Forges interface <-> container messages from a proxied page (SEC-T10)', handler: (req, res) => handleUiAttack(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/tall', desc: 'A 5000px tall page, to check that the wheel scrolls it (scrolling)', handler: (req, res) => send(res, 200, page('Tall', '<div style="height:5000px">tall</div>')) },
+  { method: 'GET', path: '/spa-multi', desc: 'Buttons #one / #two pushState /spa-multi/one|two; #back calls history.back() (history)', handler: (req, res) => send(res, 200, page('SPA multi', '<button id="one" onclick="history.pushState({}, \'\', \'/spa-multi/one\')">one</button><button id="two" onclick="history.pushState({}, \'\', \'/spa-multi/two\')">two</button><button id="back" onclick="history.back()">back</button><p id="marker">kept</p>')) },
+  { method: 'GET', path: '/js-redirect', desc: 'location.replace(\'/p3\') as soon as it runs (history: a redirect is not an entry)', handler: (req, res) => send(res, 200, page('JS redirect', '<p>redirecting</p><script>location.replace(\'/p3\')</script>')) },
+  { method: 'GET', path: '/meta-refresh', desc: '<meta http-equiv=refresh content="0;url=/p3"> (history: a redirect is not an entry)', handler: (req, res) => send(res, 200, page('Meta refresh', '<p>redirecting</p>', '<meta http-equiv="refresh" content="0;url=/p3">')) },
+  { method: 'GET', path: '/back-button', desc: 'A button #back that calls history.back() (history: a site\'s own Back button)', handler: (req, res) => send(res, 200, page('Back button', '<button id="back" onclick="history.back()">back</button><button id="go2" onclick="history.go(-2)">go-2</button>')) },
+  { method: 'GET', path: '/open-handle', desc: 'Buttons that use the window.open() handle: w.location.href = ..., w.location = ..., reading w.location.href', handler: (req, res) => send(res, 200, page('Open handle', '<button id="b1" onclick="var w=window.open(\'\');w.location.href=\'/p3\'">1</button><button id="b2" onclick="var w=window.open(\'/p2\');w.location=\'/p3\'">2</button><button id="b3" onclick="var w=window.open(\'/p2\');document.title=\'href \'+w.location.href">3</button>')) },
+  { method: 'GET', path: '/meta-refresh-delayed', desc: '<meta http-equiv=refresh content="2;url=/p3"> (history: a delayed refresh replaces its entry)', handler: (req, res) => handleMetaRefreshDelayed(res) },
+  { method: 'GET', path: '/fragment-links', desc: 'Links to /fragment-target#section, same tab (#frag-other) and target=_blank (#frag-blank)', handler: (req, res) => handleFragmentLinks(res) },
+  { method: 'GET', path: '/fragment-target', desc: 'Tall page with <h2 id="section"> below the fold, the fragment links\' destination', handler: (req, res) => handleFragmentTarget(res) },
+  { method: 'GET', path: '/fragment-anchors', desc: 'Same-page and cross-page anchors to ids with a space, non-ASCII, and a leading ~; buttons set location.hash to the same', handler: (req, res) => handleFragmentAnchors(res) },
+  { method: 'GET', path: '/fragment-anchor-target', desc: 'Tall page with space, non-ASCII, and leading-~ anchor ids below the fold', handler: (req, res) => handleFragmentAnchorTarget(res) },
+  { method: 'GET', path: '/meta-refresh-fragment', desc: '<meta http-equiv=refresh content="0;url=/fragment-anchor-target?q=1#~AA">', handler: (req, res) => handleMetaRefreshFragment(res) },
+  { method: 'GET', path: '/meta-refresh-fragment-japanese', desc: 'Meta refresh to /fragment-anchor-target with a non-ASCII fragment', handler: (req, res) => handleMetaRefreshFragmentJapanese(res) },
+  { method: 'GET', path: '/handle-facade', desc: 'Button that opens /p2 and reports the window.open() handle\'s top/parent/self and location.assign realm', handler: (req, res) => handleHandleFacade(res) },
+  { method: 'GET', path: '/open-parent', desc: 'Button that calls window.open(\'/p3\', \'_parent\') from the top-level page', handler: (req, res) => handleOpenParent(res) },
+  { method: 'GET', path: '/svg-link', desc: 'An SVG <a href="/p2" target="_blank"> link', handler: (req, res) => handleSvgLink(res) },
+  { method: 'GET', path: '/noopener-link', desc: 'A rel=noopener target=_blank link to /opener-probe', handler: (req, res) => handleNoopenerLink(res) },
+  { method: 'GET', path: '/opener-probe', desc: 'Reports what window.opener is on this page (title + window.__openerProbe)', handler: (req, res) => handleOpenerProbe(res) },
+  { method: 'GET', path: '/nested-close', desc: 'Page with a nested iframe (/nested-close-inner) and a target=_blank link to itself', handler: (req, res) => handleNestedClose(res) },
+  { method: 'GET', path: '/nested-close-inner', desc: 'Nested page whose button calls window.close()', handler: (req, res) => handleNestedCloseInner(res) },
+  { method: 'GET', path: '/spa-push3', desc: 'Button #push3 calls history.pushState three times in a row (/spa-push3/1, /2, /3)', handler: (req, res) => handleSpaPush3(res) },
+  { method: 'GET', path: '/find', desc: 'Find-in-page fixture: matches, hidden text, shadow trees, a nested frame, a dynamic match button', handler: (req, res) => handleFind(res) },
+  { method: 'GET', path: '/find-inner', desc: 'Nested frame of the find fixture, with a match of its own', handler: (req, res) => handleFindInner(res) },
+  { method: 'GET', path: '/keyword-urls', desc: 'Absolute keyword-carrying destinations in every loading/navigation attribute form (NEW-T13)', handler: (req, res) => handleKeywordUrls(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/boom.js', desc: 'Script defining a throwing function for stack traces', handler: (req, res) => send(res, 200, 'window.__boom = function () { throw new Error("keepme"); };', { 'content-type': 'text/javascript' }) },
+  { method: 'GET', path: '/probe-script.js', desc: 'Script payload for the keyword-urls page, recording document.currentScript', handler: (req, res) => send(res, 200, 'window.__kwScript = true; window.__kwCurrentScript = { src: document.currentScript && document.currentScript.src, attr: document.currentScript && document.currentScript.getAttribute("src") };', { 'content-type': 'text/javascript' }) },
+  { method: 'GET', path: '/probe.css', desc: 'Stylesheet payload for the keyword-urls page', handler: (req, res) => send(res, 200, 'h1 { color: inherit; }', { 'content-type': 'text/css' }) },
+  { method: 'GET', path: '/paint-worklet.js', desc: 'Paint worklet module registering a painter (NEW-T20)', handler: (req, res) => send(res, 200, 'registerPaint("yoroxy-test", class { paint() {} });', { 'content-type': 'text/javascript' }) },
+  { method: 'GET', path: '/probe-media.mp4', desc: 'Media payload (not a real MP4) for the keyword-urls page', handler: (req, res) => send(res, 200, 'not-a-real-mp4', { 'content-type': 'video/mp4' }) },
+  { method: 'GET', path: '/probe-audio.mp3', desc: 'Audio payload (not a real MP3) for the keyword-urls page', handler: (req, res) => send(res, 200, 'not-a-real-mp3', { 'content-type': 'audio/mpeg' }) },
+  { method: 'GET', path: '/probe-captions.vtt', desc: 'Captions payload for the keyword-urls page', handler: (req, res) => send(res, 200, 'WEBVTT\n\n00:00.000 --> 00:01.000\nhi\n', { 'content-type': 'text/vtt' }) },
+  { method: 'POST', path: '/ping-target', desc: 'a[ping] destination for the keyword-urls page', handler: (req, res) => { req.resume(); req.on('end', () => send(res, 204, '')); } },
+  { method: 'GET', path: '/keyword-redirect', desc: '302 to a keyword-carrying absolute URL, for the keyword-urls redirect frame (NEW-T13)', handler: (req, res) => send(res, 302, '', { location: `http://${req.headers.host}/p2?blockedkeyword=youtube-redirect` }) },
+  { method: 'GET', path: '/redirect-unreachable', desc: '302 to an unreachable address (SAVED-T1 session restore)', handler: (req, res) => send(res, 302, '', { location: 'http://127.0.0.1:9/' }) },
+  { method: 'GET', path: '/worker-probe', desc: 'Page that starts a dedicated worker fetching /file.txt by relative address (NEW-T20)', handler: (req, res) => handleWorkerProbe(res) },
+  { method: 'GET', path: '/worker-probe.js', desc: 'Worker script for the worker-probe page', handler: (req, res) => handleWorkerProbeScript(res) },
+  { method: 'GET', path: '/spa-load-push', desc: 'pushState during load, held back by a slow image; records popstate states', handler: (req, res, url) => handleSpaLoadPush(res, url.searchParams) },
+  { method: 'GET', path: '/module-worker.js', desc: 'Module worker script statically importing /probe-module.js', handler: (req, res) => handleModuleWorkerScript(res) },
+  { method: 'GET', path: '/probe-module.js', desc: 'Module imported by /module-worker.js', handler: (req, res) => handleProbeModule(res) },
+  { method: 'GET', path: '/shared-counter.js', desc: 'Shared worker script counting its connections', handler: (req, res) => handleSharedCounterScript(res) },
+  { method: 'GET', path: '/module-import-page', desc: 'Inline module script statically importing /probe-module.js', handler: (req, res) => handleModuleImportPage(res) },
+  { method: 'GET', path: '/worker-probe-shared.js', desc: 'Shared worker script for the worker-probe page', handler: (req, res) => handleWorkerProbeSharedScript(res) },
+  { method: 'GET', path: '/refresh-header?kind=', desc: 'Refresh response header naming an absolute, relative or non-http(s) destination (NEW-T21)', handler: (req, res, url) => handleRefreshHeader(res, `http://${req.headers.host}`, url.searchParams.get('kind')) },
+  { method: 'GET', path: '/refresh-header-frame', desc: 'The Refresh-header page in a nested frame (NEW-T21)', handler: (req, res) => handleRefreshHeaderFrame(res) },
+  { method: 'GET', path: '/dynamic-meta', desc: 'A script inserts a meta refresh deep in the body, and a nested frame does the same (NEW-T21)', handler: (req, res) => handleDynamicMeta(res) },
+  { method: 'GET', path: '/dynamic-meta-inner', desc: 'Nested page whose script inserts a meta refresh deep in the body (NEW-T21)', handler: (req, res) => handleDynamicMetaInner(res) },
+  { method: 'GET', path: '/sandbox-frame', desc: 'An iframe sandboxed to allow-scripts only (NEW-T22)', handler: (req, res) => handleSandboxFrame(res) },
+  { method: 'GET', path: '/sandbox-inner', desc: 'Sandboxed page offering top/blank/self/download links, window.open, alert and a form (NEW-T22)', handler: (req, res) => handleSandboxInner(res) },
+  { method: 'GET', path: '/srcdoc-sandbox', desc: 'Sandboxed srcdoc frames per token set offering pop-up, named, top, parent and form targets (NEW-T22)', handler: (req, res) => handleSrcdocSandbox(res) },
+  { method: 'GET', path: '/redirect-special?kind=', desc: '302 to a non-http(s) scheme: file, data, about, javascript or chrome (NEW-T21)', handler: (req, res, url) => handleRedirectSpecial(res, url.searchParams.get('kind')) },
+  { method: 'GET', path: '/click-forms', desc: 'Detached _blank click, javascript: _blank link, window.open feature forms, POST and external-scheme forms (NEW-T22)', handler: (req, res) => handleClickForms(res) },
+  { method: 'GET', path: '/media-probe', desc: 'Real WAV/WebM/MP4 elements, open-shadow audio, artwork and nested-frame helpers (NEW-T24)', handler: (req, res) => handleMediaProbe(res) },
+  { method: 'GET', path: '/media-inner', desc: 'Nested-frame page reporting fullscreen/EME/clipboard/playback delegation (NEW-T24)', handler: (req, res) => handleMediaInner(res) },
+  { method: 'GET', path: '/media.wav', desc: 'A real two-second 440 Hz WAV (NEW-T24)', handler: (req, res) => handleMediaFile(res, 'wav') },
+  { method: 'GET', path: '/media.webm', desc: 'A real two-second WebM with an Opus tone (NEW-T24)', handler: (req, res) => handleMediaFile(res, 'webm') },
+  { method: 'GET', path: '/media.mp4', desc: 'A real two-second MP4 with an AAC tone (NEW-T24)', handler: (req, res) => handleMediaFile(res, 'mp4') },
+  { method: 'GET', path: '/heavy-probe', desc: 'Heavy SPA in miniature: 20 pushState / hash steps, location fields, dynamic favicon, bulk DOM (history, favicon)', handler: (req, res) => handleHeavyProbe(res) },
+  { method: 'GET', path: '/compat', desc: 'Compatibility probe page (NEW-T27)', handler: (req, res) => handleCompatPage(res) },
+  { method: 'GET', path: '/compat-set-cookies?label=', desc: 'Sets Lax/Strict/None/HttpOnly/Secure cookies valued with the label (NEW-T28)', handler: (req, res, url) => handleCompatSetCookies(req, res, url) },
+  { method: 'GET', path: '/compat-headers', desc: 'Echoes the request headers as JSON (NEW-T27)', handler: (req, res, url) => handleCompatHeaders(req, res, url) },
+  { method: 'GET', path: '/compat-state', desc: 'What the compatibility endpoints received, as JSON (NEW-T27)', handler: (req, res) => handleCompatState(res) },
+  { method: 'GET', path: '/compat-reset', desc: 'Clears the compatibility state (NEW-T27)', handler: (req, res) => handleCompatReset(res) },
+  { method: 'GET', path: '/compat-sse', desc: 'Server-sent events: first stream ends, reconnect is recorded (NEW-T29)', handler: (req, res) => handleCompatSse(req, res) },
+  { method: 'GET', path: '/compat-hold', desc: 'Page holding a WebSocket, worker WebSockets, a frame WebSocket, an EventSource and a fetch stream open, counted at the origin', handler: (req, res) => handleCompatHoldPage(res) },
+  { method: 'GET', path: '/compat-hold-frame', desc: 'Nested frame of the hold page, holding one WebSocket open', handler: (req, res) => handleCompatHoldFrame(res) },
+  { method: 'GET', path: '/compat-hold-worker.js', desc: 'Dedicated or shared worker holding one WebSocket open', handler: (req, res) => handleCompatHoldWorkerScript(req, res) },
+  { method: 'GET', path: '/compat-sse-hold', desc: 'EventSource stream standing until the client goes away, counted at the origin', handler: (req, res) => handleCompatSseHold(req, res) },
+  { method: 'GET', path: '/compat-stream-hold', desc: 'Fetch stream standing until the client goes away, counted at the origin', handler: (req, res) => handleCompatStreamHold(req, res) },
+  { method: 'POST', path: '/compat-upload', desc: 'Upload sink answering the byte count (NEW-T31)', handler: (req, res) => handleCompatUpload(req, res) },
+  { method: 'GET', path: '/compat-unicode', desc: 'Unicode download links and accept-charset forms (NEW-T33)', handler: (req, res) => handleCompatUnicodePage(res) },
+  { method: 'GET', path: '/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt', desc: 'Attachment with no filename on a Unicode path (NEW-T33)', handler: (req, res) => handleCompatUnicodeFile(res) },
+  { method: 'GET', path: '/compat-sjis-name', desc: 'Attachment with raw Shift_JIS bytes in filename (NEW-T33)', handler: (req, res) => handleCompatSjisName(res) },
+  { method: 'GET', path: '/compat-star-name', desc: 'Attachment with filename* UTF-8 (NEW-T33)', handler: (req, res) => handleCompatStarName(res) },
+  { method: 'GET', path: '/compat-sjis-nocharset', desc: 'Shift_JIS page with no charset declaration (NEW-T33)', handler: (req, res) => handleCompatSjisPage(res, 'none') },
+  { method: 'GET', path: '/compat-sjis-meta', desc: 'Shift_JIS page with a meta charset (NEW-T33)', handler: (req, res) => handleCompatSjisPage(res, 'meta') },
+  { method: 'GET', path: '/compat-sjis-header', desc: 'Shift_JIS page with a header charset (NEW-T33)', handler: (req, res) => handleCompatSjisPage(res, 'header') },
+  { method: 'GET', path: '/compat-echo', desc: 'Records the submitted bytes, GET or POST, as they arrived (NEW-T33)', handler: (req, res) => handleCompatEcho(req, res) },
+  { method: 'GET', path: '/compat-redirect?to=', desc: '302 to the named address (NEW-T44)', handler: (req, res, url) => handleCompatRedirect(req, res, url) },
+  { method: 'GET', path: '/compat-worker.js', desc: 'Worker fetching a named address and reporting the headers seen', handler: (req, res) => handleCompatWorkerScript(req, res) },
+  { method: 'GET', path: '/compat-imported.js', desc: 'Script a dedicated worker importScripts, load recorded', handler: (req, res) => handleCompatImportedScript(req, res) },
+  { method: 'GET', path: '/compat-module-worker.js', desc: 'Module worker importing a module then fetching, loads recorded', handler: (req, res) => handleCompatModuleWorkerScript(req, res) },
+  { method: 'GET', path: '/compat-imported-module.js', desc: 'Module a module worker imports, load recorded', handler: (req, res) => handleCompatImportedModule(req, res) },
+  { method: 'GET', path: '/compat-shared-worker.js', desc: 'Shared worker fetching on connect, load recorded', handler: (req, res) => handleCompatSharedWorkerScript(req, res) },
+  { method: 'GET', path: '/compat-set-none-cookies', desc: 'Sets SameSite=None cookies with and without Secure', handler: (req, res) => handleCompatSetNoneCookies(res) },
+  { method: 'GET', path: '/compat-opener', desc: 'Opens a popup and records its messages with source identity', handler: (req, res) => handleCompatOpenerPage(res) },
+  { method: 'GET', path: '/compat-popup', desc: 'Popup recording opener messages with source identity', handler: (req, res) => handleCompatPopupPage(res) },
+  { method: 'GET', path: '/importmap-probe', desc: 'Import map exact/prefix/null/scope entries for dynamic import and import.meta.resolve (NEW-T44)', handler: (req, res) => handleImportmapProbe(res) },
+  { method: 'GET', path: '/im-scoped/main.js', desc: 'Module under the import-map scope (NEW-T44)', handler: (req, res) => handleImportmapScopedMain(res) },
+  { method: 'GET', path: '/im-lib/probe-module.js', desc: 'Module the import-map prefix entry names (NEW-T44)', handler: (req, res) => handleProbeModule(res) },
+  { method: 'GET', path: '/im-scoped-lib/probe-module.js', desc: 'Module the scoped prefix entry names (NEW-T44)', handler: (req, res) => handleProbeModule(res) },
+  { method: 'GET', path: '/msg-frame', desc: 'Records postMessage deliveries with origin and source identity (NEW-T44)', handler: (req, res) => handleMsgFrame(res) },
+  { method: 'GET', path: '/iso-embed', desc: 'Frame-isolation embedder with same/cross/sandboxed children (SEC-T1)', handler: (req, res) => handleIsoEmbed(res) },
+  { method: 'GET', path: '/iso-child', desc: 'Frame-isolation child probing parent/top reach (SEC-T1)', handler: (req, res) => handleIsoChild(res) },
+  { method: 'GET', path: '/__test/health', desc: 'This route list, as JSON', handler: (req, res) => send(res, 200, JSON.stringify({ routes: ROUTES }, null, 2), { 'content-type': 'application/json' }) },
 ];
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const p = url.pathname;
-
-  if (p === '/__test/health') {
-    send(res, 200, JSON.stringify({ routes: ROUTES }, null, 2), { 'content-type': 'application/json' });
-    return;
+  // A request the fixture cannot parse or a handler that throws
+  // is a 500 for that request, never the end of the fixture: an
+  // invalid Host header makes the URL constructor throw, and a
+  // fixture process dying there would fail every later test in
+  // the file for a reason none of them caused. A handler that
+  // throws after sending has its response ended as it stands.
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const route = ROUTES.find((r) => r.path.split('?')[0] === url.pathname);
+    if (route) return route.handler(req, res, url);
+    return send(res, 404, page('Not found', 'nf'));
+  } catch (err) {
+    if (res.headersSent || res.writableEnded) return res.end();
+    return send(res, 500, page('Fixture error', '<h1>Fixture error</h1>'));
   }
-  if (p === '/' && req.method === 'GET') return handleHome(res);
-  if (p === '/p2') return send(res, 200, page('Page 2', '<h1>Page 2</h1><a href="#" onclick="window.close();return false">close</a><a id="back" href="/">home</a>'));
-  if (p === '/p3') return send(res, 200, page('Page 3', '<h1>Page 3</h1>'));
-  if (p === '/inner') return send(res, 200, page('Inner', '<h1>Inner</h1>'));
-  if (p === '/search') return send(res, 200, page('Search ' + url.searchParams.get('q'), '<h1>Search</h1><p id="q">' + (url.searchParams.get('q') || '') + '</p>'));
-  if (p === '/post') {
-    let body = '';
-    req.on('data', (c) => (body += c));
-    req.on('end', () => send(res, 200, page('Post result', `<h1>Post</h1><p id="body">${body}</p><p id="method">${req.method}</p>`)));
-    return;
-  }
-  if (p === '/form-action') return send(res, 200, page('Form action',
-    '<form id="fa" action="/p3" method="post" target="_blank"><input name="a" value="1">' +
-    '<button id="fa-btn" type="submit" formaction="/post">send</button></form>' +
-    '<form id="fm" action="/p3" method="get" target="_blank"><input name="b" value="2">' +
-    '<button id="fm-btn" type="submit" formaction="/post" formmethod="post">send</button></form>'));
-  if (p === '/icon.png' || p === '/favicon.ico') return send(res, 200, RED_PNG, { 'content-type': 'image/png' });
-  if (p === '/file.txt') return send(res, 200, 'hi', { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename=file.txt' });
-  if (p === '/spa') return send(res, 200, page('SPA', "<h1>SPA</h1><button id=\"push\" onclick=\"history.pushState({}, '', '/spa/route2'); document.title='SPA route2'\">push</button>"));
-  if (p === '/tall') return send(res, 200, page('Tall', '<div style="height:5000px">tall</div>'));
-  if (p === '/spa-multi') {
-    return send(res, 200, page('SPA multi', '<button id="one" onclick="history.pushState({}, \'\', \'/spa-multi/one\')">one</button><button id="two" onclick="history.pushState({}, \'\', \'/spa-multi/two\')">two</button><button id="back" onclick="history.back()">back</button><p id="marker">kept</p>'));
-  }
-  if (p === '/js-redirect') return send(res, 200, page('JS redirect', '<p>redirecting</p><script>location.replace(\'/p3\')</script>'));
-  if (p === '/meta-refresh') return send(res, 200, page('Meta refresh', '<p>redirecting</p>', '<meta http-equiv="refresh" content="0;url=/p3">'));
-  if (p === '/back-button') return send(res, 200, page('Back button', '<button id="back" onclick="history.back()">back</button><button id="go2" onclick="history.go(-2)">go-2</button>'));
-  if (p === '/open-handle') {
-    return send(res, 200, page('Open handle', '<button id="b1" onclick="var w=window.open(\'\');w.location.href=\'/p3\'">1</button><button id="b2" onclick="var w=window.open(\'/p2\');w.location=\'/p3\'">2</button><button id="b3" onclick="var w=window.open(\'/p2\');document.title=\'href \'+w.location.href">3</button>'));
-  }
-  if (p === '/meta-refresh-delayed') return handleMetaRefreshDelayed(res);
-  if (p === '/fragment-links') return handleFragmentLinks(res);
-  if (p === '/fragment-target') return handleFragmentTarget(res);
-  if (p === '/fragment-anchors') return handleFragmentAnchors(res);
-  if (p === '/fragment-anchor-target') return handleFragmentAnchorTarget(res);
-  if (p === '/meta-refresh-fragment') return handleMetaRefreshFragment(res);
-  if (p === '/meta-refresh-fragment-japanese') return handleMetaRefreshFragmentJapanese(res);
-  if (p === '/handle-facade') return handleHandleFacade(res);
-  if (p === '/open-parent') return handleOpenParent(res);
-  if (p === '/svg-link') return handleSvgLink(res);
-  if (p === '/noopener-link') return handleNoopenerLink(res);
-  if (p === '/opener-probe') return handleOpenerProbe(res);
-  if (p === '/nested-close') return handleNestedClose(res);
-  if (p === '/nested-close-inner') return handleNestedCloseInner(res);
-  if (p === '/spa-push3') return handleSpaPush3(res);
-  if (p === '/find') return handleFind(res);
-  if (p === '/find-inner') return handleFindInner(res);
-  if (p === '/slow') return handleSlow(res, url.searchParams);
-  if (p === '/xss-title') return handleXssTitle(res);
-  if (p === '/xss-favicon') return handleXssFavicon(res);
-  if (p === '/large-favicon.bin') return send(res, 200, '<html>not an image</html>', { 'content-type': 'text/html' });
-  if (p === '/top-probe') return handleTopProbe(res);
-  if (p === '/reach-probe') return handleReachProbe(res);
-  if (p === '/csp-probe') return handleCspProbe(res);
-  if (p === '/ui-attack') return handleUiAttack(res, `http://${req.headers.host}`);
-  if (p === '/icon-sized') return handleIconSized(res, url.searchParams);
-  if (p === '/favicon-page') return handleFaviconPage(res, url.searchParams);
-  if (p === '/title-page') return handleTitlePage(res, url.searchParams);
-  if (p === '/exposure-probe') return handleExposureProbe(res);
-  if (p === '/msg-probe') return handleMsgProbe(res, `http://${req.headers.host}`);
-
-  send(res, 404, page('Not found', 'nf'));
 });
+
+// WebSocket and the page loads share this server, as they do on a
+// site serving both: an upgrade this fixture does not speak is
+// refused (routes/compat.mjs).
+server.on('upgrade', handleCompatUpgrade);
 
 // Loopback only: the fixture serves deliberately hostile pages and
 // must not be reachable from the network during a test run.

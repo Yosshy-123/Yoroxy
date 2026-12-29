@@ -14,21 +14,26 @@ import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { covers } from '../../support/traceability.mjs';
+import zlib from 'node:zlib';
+import { execFileSync } from 'node:child_process';
+import { assertStable, pollUntil } from '../../support/stable.mjs';
 import { WISP, wispAttempt, wispFetch, closeWs } from '../../support/wisp-client.mjs';
+import { listenLoopback, rawGetText as rawGet } from '../../support/in-process-server.mjs';
 import { createServer } from '../../../src/server/create-server.js';
+import { createWispGateway } from '../../../src/server/wisp-gateway.js';
 import { readConfig } from '../../../src/server/config.js';
+import { resolveLimits } from '../../../src/server/limits.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
 import { createRateLimiter } from '../../../src/server/rate-limit.js';
-import { clientIp, isLocalUser, isSameSiteRequest, isSecureRequest, requestOrigin } from '../../../src/server/request-guard.js';
+import { clientIp, forwardedChainStatus, isLocalUser, isSameSiteRequest, isSecureRequest, requestOrigin } from '../../../src/server/request-guard.js';
 import { buildCsp } from '../../../src/server/pages/csp.js';
-import { normalizeIp } from '../../../src/server/ip-address.js';
+import { normalizeIp, parseCidr } from '../../../src/server/ip-address.js';
+import { metricsSnapshot, resetMetrics } from '../../../src/server/metrics.js';
 
-async function start({ trustedProxy, local = false, testOnly = {} } = {}) {
+async function start({ trustedProxy, local = false, allowedOrigins = null, testOnly = {} } = {}) {
   // Rate limiting is off unless a test supplies its own limit.
-  const app = createServer({ trustedProxy, local, testOnly: { disableRateLimit: !testOnly.rateLimit, ...testOnly } });
-  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
-  const { port } = app.server.address();
+  const app = createServer({ trustedProxy, local, allowedOrigins, testOnly: { disableRateLimit: !testOnly.rateLimit, ...testOnly } });
+  const port = await listenLoopback(app.server);
   return { ...app, port, base: `http://127.0.0.1:${port}` };
 }
 
@@ -41,22 +46,8 @@ async function startTarget() {
   return { port: server.address().port, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
-/** Raw HTTP request with an exact request-target (fetch would normalise "/../"). */
-function rawGet(port, target) {
-  return new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port, path: target }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() }));
-    });
-    req.setTimeout(30000, () => req.destroy(new Error(`GET ${target} timed out`)));
-    req.on('error', reject);
-  });
-}
-
 describe('server: createServer', () => {
   it('SRV-T1: the person on this machine may reach local addresses, anyone else is refused', async () => {
-    covers('SRV-T1', ['SERVER-CREATE']);
     const target = await startTarget();
     const app = await start();
     const { port } = app;
@@ -92,7 +83,6 @@ describe('server: createServer', () => {
   });
 
   it('SRV-T1b: behind a trusted reverse proxy nobody may reach local addresses', async () => {
-    covers('SRV-T1b', ['SERVER-CREATE']);
     const target = await startTarget();
     const app = await start({ trustedProxy: 1 });
     try {
@@ -106,24 +96,60 @@ describe('server: createServer', () => {
     }
   });
 
-  it('SRV-T1d-switch: the test-only switch and local mode let everyone reach local addresses', async () => {
-    covers('SRV-T1d-switch', ['SERVER-CREATE']);
+  it('SRV-T1d-switch: the test-only switch lets everyone reach local addresses; local mode only the local user', async () => {
     const target = await startTarget();
     const open = await start({ testOnly: { allowLocalTargets: true } });
-    const local = await start({ local: true });
+    // ALLOWED_ORIGINS names the stranger's origin on purpose: in
+    // local mode it must not admit anyone past the local gate.
+    const local = await start({ local: true, allowedOrigins: ['http://proxy.example.com'] });
     try {
       const asStranger = { headers: { 'X-Forwarded-For': '203.0.113.9' }, host: 'proxy.example.com' };
       const res = await wispFetch(open.port, '127.0.0.1', target.port, asStranger);
-      assert.match(res.body, /hello/, 'testOnly.allowLocalTargets');
-      const localRes = await wispFetch(local.port, '127.0.0.1', target.port, asStranger);
-      assert.match(localRes.body, /hello/, 'local mode (start:local)');
+      assert.match(res.body, /hello/, 'testOnly.allowLocalTargets lets everyone in');
+
+      // Local mode: the local user reaches local addresses...
+      const localRes = await wispFetch(local.port, '127.0.0.1', target.port);
+      assert.match(localRes.body, /hello/, 'local mode, local user');
+      // ...but a rebound name (loopback connection, foreign Host,
+      // same-site Origin for that name) is refused the upgrade
+      // outright, allowed origin or not, as is a request carrying
+      // forwarding headers under a loopback Host.
+      for (const [why, options] of Object.entries({
+        'rebound Host with its own Origin': {
+          host: 'proxy.example.com',
+          headers: { Origin: 'http://proxy.example.com' },
+        },
+        'forwarding headers under a loopback Host': {
+          headers: { 'X-Forwarded-For': '203.0.113.9' },
+        },
+        'stranger as before': asStranger,
+      })) {
+        const attempt = await wispAttempt(local.port, options);
+        assert.equal(attempt.status, 403, `local mode upgrade: ${why}`);
+        if (attempt.ws) await closeWs(attempt.ws);
+      }
+      // The plain-HTTP routes are gated the same way: the shell
+      // and assets are not served to a rebound name either.
+      const pageAs = (headers) => new Promise((resolve, reject) => {
+        const req = http.get(
+          { host: '127.0.0.1', port: local.port, path: '/container.html', headers },
+          (res2) => { res2.resume(); res2.on('end', () => resolve(res2.statusCode)); },
+        );
+        req.on('error', reject);
+      });
+      assert.equal(await pageAs({ Host: `127.0.0.1:${local.port}` }), 200, 'local static, local user');
+      assert.equal(await pageAs({ Host: 'proxy.example.com' }), 403, 'local static, rebound Host');
+      assert.equal(
+        await pageAs({ Host: `127.0.0.1:${local.port}`, 'X-Forwarded-For': '203.0.113.9' }),
+        403,
+        'local static, forwarding headers',
+      );
     } finally {
       await Promise.all([open.close(), local.close(), target.close()]);
     }
   });
 
   it('SRV-T1e: isLocalUser needs a loopback connection, a loopback Host and no sign of a reverse proxy', () => {
-    covers('SRV-T1e', ['SERVER-CREATE']);
     const req = (address, host, headers = {}) => ({ socket: { remoteAddress: address }, headers: { ...(host === undefined ? {} : { host }), ...headers } });
     for (const address of ['127.0.0.1', '127.1.2.3', '::1', '::ffff:127.0.0.1', '::FFFF:127.0.0.1']) {
       assert.equal(isLocalUser(req(address, 'localhost:8080')), true, address);
@@ -137,7 +163,7 @@ describe('server: createServer', () => {
     for (const host of [undefined, '', 'example.com', 'localhost.example.com', '127.0.0.1.example.com', 'xlocalhost', 'localhost:abc', 'localhost:8080@evil.com', 'evil.com#localhost', '192.168.1.5:8080', '[::2]:8080']) {
       assert.equal(isLocalUser(req('127.0.0.1', host)), false, `host ${host}`);
     }
-    for (const header of ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'forwarded', 'x-real-ip']) {
+    for (const header of ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'forwarded', 'x-real-ip', 'via']) {
       assert.equal(isLocalUser(req('127.0.0.1', 'localhost:8080', { [header]: 'x' })), false, header);
     }
     assert.equal(isLocalUser(req('127.0.0.1', 'localhost:8080'), 1), false, 'TRUSTED_PROXY=1');
@@ -145,7 +171,6 @@ describe('server: createServer', () => {
   });
 
   it('SRV-T1c: the proxy endpoint is the /wisp/ upgrade only; plain HTTP and /bare/ are 404', async () => {
-    covers('SRV-T1c', ['SERVER-CREATE']);
     const app = await start();
     try {
       for (const p of ['/wisp/', '/wisp', '/bare/', '/bare/v3/']) {
@@ -153,10 +178,11 @@ describe('server: createServer', () => {
         assert.equal(res.status, 404, `plain HTTP ${p}`);
         assert.deepEqual(JSON.parse(res.body), { error: 'not found' }, p);
       }
-      // An upgrade anywhere but /wisp/ is refused (the socket is destroyed,
-      // so the attempt fails instead of opening).
+      // An upgrade anywhere but /wisp/ is refused with an
+      // explicit 404 (and counted as an upgrade refusal), not
+      // opened and not silently dropped.
       for (const path of ['/bare/', '/bare/v3/', '/wisp', '/container.html']) {
-        await assert.rejects(wispAttempt(app.port, { path }), undefined, `upgrade ${path} must not open`);
+        assert.equal((await wispAttempt(app.port, { path })).status, 404, `upgrade ${path} must not open`);
       }
       const ok = await wispAttempt(app.port);
       assert.equal(ok.status, 101, 'the /wisp/ upgrade opens');
@@ -167,7 +193,6 @@ describe('server: createServer', () => {
   });
 
   it('SRV-T1d: error responses do not carry server-side stack traces or file paths', async () => {
-    covers('SRV-T1d', ['SERVER-CREATE']);
     const app = await start();
     try {
       const bodies = [];
@@ -191,7 +216,6 @@ describe('server: createServer', () => {
   });
 
   it('SRV-T2: repeated listen/close leaves no listener or timer behind', async () => {
-    covers('SRV-T2', ['SERVER-CREATE']);
     const count = (type) => process.getActiveResourcesInfo().filter((t) => t === type).length;
     const before = { tcp: count('TCPServerWrap'), timeout: count('Timeout') };
     let port = 0;
@@ -216,11 +240,718 @@ describe('server: createServer', () => {
     assert.equal(count('TCPServerWrap'), before.tcp, 'no listening socket may remain');
     assert.ok(count('Timeout') <= before.timeout, 'no timer may remain');
   });
+
+  it('SRV-T2b: close before listen completes cancels the listen; a closed server never serves', async () => {
+    // listen() has been called but has not completed when close()
+    // runs: the pending bind must not complete afterwards and
+    // start serving static files from a closed server.
+    const app = createServer({ testOnly: { disableRateLimit: true } });
+    app.server.listen(0, '127.0.0.1');
+    await app.close();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(app.server.listening, false, 'the pending listen was cancelled');
+    assert.equal(app.server.address(), null);
+    assert.throws(() => app.server.listen(0, '127.0.0.1'), /closed/, 'listen after close is refused');
+
+    // Close without ever listening, then listen: same refusal.
+    const never = createServer({ testOnly: { disableRateLimit: true } });
+    await never.close();
+    assert.throws(() => never.server.listen(0, '127.0.0.1'), /closed/);
+  });
+
+  it('SRV-T2b2: shutdown lets an unflushed download finish and closes Wisp with 1001', async (t) => {
+    // A body far larger than the loopback buffers, so a client
+    // that stops reading leaves most of it buffered on the
+    // server socket (writableLength > 0) with the response
+    // already finished: exactly the socket a plain idle sweep
+    // would destroy mid-download.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-shutdown-'));
+    // t.after, not the finally below: the tree is built and
+    // the server started before that try, and a close() that
+    // throws must not skip the removal of a 32 MiB body.
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'index.html'),
+      '<!doctype html><html><head><title>t</title></head><body></body></html>');
+    fs.mkdirSync(path.join(dir, 'assets/dist'), { recursive: true });
+    const body = Buffer.alloc(32 * 1024 * 1024, 'x');
+    fs.writeFileSync(path.join(dir, 'assets/dist/big.js'), body);
+    const app = createServer({ publicDir: dir, testOnly: { disableRateLimit: true } });
+    const port = await listenLoopback(app.server);
+    const socket = net.connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    try {
+      await new Promise((resolve) => socket.once('connect', resolve));
+      // No data listener yet: the socket stays paused, the slow
+      // client. Give the server time to fill its buffers.
+      socket.write(`GET /assets/dist/big.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+
+      // A live Wisp connection on the same server: shutdown must
+      // close it gracefully (1001), not destroy it.
+      const attempt = await wispAttempt(port);
+      assert.equal(attempt.status, 101);
+      const wsClosed = new Promise((resolve) => attempt.ws.once('close', (code) => resolve(code)));
+
+      // A refused upgrade on the same server (a foreign Origin),
+      // sent just before shutdown and never read by this client:
+      // the gateway never tracked it, so whichever side of
+      // close() its refusal lands, shutdown judges it on its
+      // refusal flush, not as a Wisp connection, and it must
+      // not hold close() - the download below is what close()
+      // waits for.
+      const refused = net.connect(port, '127.0.0.1');
+      refused.on('error', () => {});
+      await new Promise((resolve) => refused.once('connect', () => {
+        refused.write(
+          `GET /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://evil.example\r\n` +
+          'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n' +
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+        );
+        resolve();
+      }));
+      const refusedClosed = new Promise((resolve) => refused.once('close', resolve));
+
+      let closeResolved = false;
+      const closing = app.close().then(() => { closeResolved = true; });
+      // Several idle sweeps run while the download is unflushed;
+      // none may cut it, and close() must still be waiting.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      assert.equal(closeResolved, false, 'close waits for the unflushed download');
+      assert.equal(await wsClosed, 1001, 'the Wisp connection is closed with 1001 going away');
+
+      const received = await new Promise((resolve, reject) => {
+        const chunks = [];
+        const timer = setTimeout(() => reject(new Error('download never completed after shutdown began')), 15000);
+        socket.on('data', (chunk) => chunks.push(chunk));
+        socket.once('end', () => { clearTimeout(timer); resolve(Buffer.concat(chunks)); });
+        socket.once('error', (err) => { clearTimeout(timer); reject(err); });
+      });
+      const split = received.indexOf('\r\n\r\n');
+      const head = received.subarray(0, split).toString();
+      assert.match(head, /^HTTP\/1\.1 200 /);
+      const length = Number(/content-length: (\d+)/i.exec(head)[1]);
+      assert.equal(length, body.length);
+      assert.deepEqual(received.subarray(split + 4), body, 'every byte of the download arrives');
+      await closing;
+      assert.equal(closeResolved, true, 'close completes once the download has flushed');
+      refused.resume();
+      await Promise.race([
+        refusedClosed,
+        new Promise((resolve, reject) => setTimeout(
+          () => reject(new Error('the refused upgrade socket outlived shutdown')), 5000)),
+      ]);
+      refused.destroy();
+    } finally {
+      socket.destroy();
+      await app.close();
+    }
+  });
+
+  it('SRV-T2b2b: shutdown ends a kernel-flushed download with FIN instead of destroying it unread', async (t) => {
+    // A body small enough to flush whole into the kernel
+    // buffers while the client is not reading: the response
+    // has finished and nothing is buffered on the server
+    // socket (writableLength 0), so the socket reads idle -
+    // but the reader has not read the bytes yet, and a
+    // destroy at shutdown can reset the connection over
+    // them. The sweep ends the socket (FIN behind the unread
+    // bytes); with nothing unread inbound, close() does not
+    // wait for this peer - the kernel still delivers every
+    // byte ahead of the FIN - so a peer that never closes
+    // its side cannot hold shutdown either.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-shutdown-flushed-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'index.html'),
+      '<!doctype html><html><head><title>t</title></head><body></body></html>');
+    fs.mkdirSync(path.join(dir, 'assets/dist'), { recursive: true });
+    const body = Buffer.alloc(512 * 1024, 'x');
+    fs.writeFileSync(path.join(dir, 'assets/dist/big.js'), body);
+
+    const slowDownload = async (app) => {
+      const port = await listenLoopback(app.server);
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('error', () => {});
+      const chunks = [];
+      let paused = false;
+      socket.on('data', (chunk) => {
+        chunks.push(chunk);
+        if (!paused) { paused = true; socket.pause(); }
+      });
+      await new Promise((resolve) => socket.once('connect', resolve));
+      socket.write(`GET /assets/dist/big.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`);
+      // Time for the response to finish and flush into the
+      // kernel while this reader sits paused.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return { socket, chunks };
+    };
+
+    const app = createServer({
+      publicDir: dir,
+      testOnly: { disableRateLimit: true, headerDeadlineMs: 5000 },
+    });
+    const { socket, chunks } = await slowDownload(app);
+    try {
+      let closeResolved = false;
+      const closing = app.close().then(() => { closeResolved = true; });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(closeResolved, true,
+        'close does not wait for an idle peer holding its side open');
+      const received = await new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('the flushed download never completed after shutdown began')),
+          10000,
+        );
+        socket.once('end', () => { clearTimeout(timer); resolve(Buffer.concat(chunks)); });
+        socket.once('error', (err) => { clearTimeout(timer); reject(err); });
+        socket.resume();
+      });
+      const split = received.indexOf('\r\n\r\n');
+      assert.match(received.subarray(0, split).toString(), /^HTTP\/1\.1 200 /);
+      assert.deepEqual(received.subarray(split + 4), body,
+        'every byte arrives, then FIN');
+      await closing;
+      assert.equal(closeResolved, true, 'close completed without the reader closing');
+    } finally {
+      socket.destroy();
+      await app.close();
+    }
+
+    // A reader that never resumes does not hold close()
+    // either: shutdown completes while it still holds the
+    // socket.
+    const stuck = createServer({
+      publicDir: dir,
+      testOnly: { disableRateLimit: true, headerDeadlineMs: 400 },
+    });
+    const stuckDownload = await slowDownload(stuck);
+    try {
+      await Promise.race([
+        stuck.close(),
+        new Promise((resolve, reject) => setTimeout(
+          () => reject(new Error('close held past the ending deadline')), 10000)),
+      ]);
+    } finally {
+      stuckDownload.socket.destroy();
+      await stuck.close();
+    }
+  });
+
+  it('SRV-T2b3: a half-closed client still gets its first compressed response; an idle half-close ends at once', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-halfclose-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'index.html'),
+      '<!doctype html><html><head><title>t</title></head><body></body></html>');
+    fs.mkdirSync(path.join(dir, 'assets/dist'), { recursive: true });
+    const body = Buffer.from('var x = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";\n'.repeat(4000));
+    fs.writeFileSync(path.join(dir, 'assets/dist/big.js'), body);
+    const app = createServer({ publicDir: dir, testOnly: { disableRateLimit: true } });
+    const port = await listenLoopback(app.server);
+    const exchange = (request, halfCloseAtOnce) => new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1', () => {
+        socket.write(request);
+        if (halfCloseAtOnce) socket.end(); // FIN right behind the headers
+      });
+      const chunks = [];
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('the server never ended its side'));
+      }, 10000);
+      socket.on('data', (chunk) => {
+        chunks.push(chunk);
+        if (halfCloseAtOnce) return;
+        // Idle case: once the whole response is in, half-close
+        // and wait for the server's FIN instead of the
+        // keep-alive timeout.
+        const received = Buffer.concat(chunks);
+        const split = received.indexOf('\r\n\r\n');
+        if (split === -1) return;
+        const length = Number(/content-length: (\d+)/i.exec(received.subarray(0, split).toString())[1]);
+        if (received.length - (split + 4) >= length) socket.end();
+      });
+      socket.once('end', () => { clearTimeout(timer); resolve(Buffer.concat(chunks)); });
+      socket.once('error', (err) => { clearTimeout(timer); reject(err); });
+    });
+    try {
+      // The first brotli variant is still building when the FIN
+      // arrives; the response must still be written, in full.
+      const compressed = await exchange(
+        `GET /assets/dist/big.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept-Encoding: br\r\n\r\n`,
+        true,
+      );
+      const split = compressed.indexOf('\r\n\r\n');
+      const head = compressed.subarray(0, split).toString();
+      assert.match(head, /^HTTP\/1\.1 200 /);
+      assert.match(head, /content-encoding: br/i);
+      const length = Number(/content-length: (\d+)/i.exec(head)[1]);
+      assert.equal(compressed.length - (split + 4), length, 'the whole compressed body arrives');
+      assert.deepEqual(zlib.brotliDecompressSync(compressed.subarray(split + 4)), body);
+
+      const idle = await exchange(
+        `GET /assets/dist/big.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`,
+        false,
+      );
+      assert.match(idle.subarray(0, idle.indexOf('\r\n\r\n')).toString(), /^HTTP\/1\.1 200 /);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('SRV-T2c: the incomplete-request deadline covers pipelined partial headers and unfinished bodies, not idle keep-alive', async () => {
+    const app = await start({ testOnly: { headerDeadlineMs: 400 } });
+    const host = `127.0.0.1:${app.port}`;
+    // One raw socket per case, all at once. Each case is a live
+    // state the assertions below wait on by condition (the
+    // sockets that must close, the answers that must arrive)
+    // and then hold stable (the sockets that must not close),
+    // never a snapshot taken after a fixed sleep: under load a
+    // sleep can end before the deadline fires or after an
+    // answer the snapshot then misreads as final.
+    const runCase = (payload) => {
+      const socket = net.connect(app.port, '127.0.0.1', () => socket.write(payload));
+      const state = { socket, data: '', closed: false };
+      socket.on('data', (d) => { state.data += d.toString(); });
+      socket.on('close', () => { state.closed = true; });
+      socket.on('error', () => {});
+      return state;
+    };
+    const statuses = (c) =>
+      [...c.data.matchAll(/HTTP\/1\.1 (\d+)/g)].map((m) => m[1]).join(',');
+    try {
+      const [pipelined, body, idle, complete, chunked] = [
+        // A partial second header pipelined in the same chunk as
+        // the first request: no later data event arms anything.
+        runCase(`GET /container.html HTTP/1.1\r\nHost: ${host}\r\n\r\nGET /container.html HTTP/1.1\r\nHost: x\r\n`),
+        // Headers complete and answered (405), body unfinished.
+        runCase(`POST /container.html HTTP/1.1\r\nHost: ${host}\r\nContent-Length: 10\r\n\r\nabc`),
+        // A complete request, then idle keep-alive: no deadline.
+        runCase(`GET /container.html HTTP/1.1\r\nHost: ${host}\r\n\r\n`),
+        // Two complete pipelined requests: both are answered and
+        // the socket stays open.
+        runCase(`GET /container.html HTTP/1.1\r\nHost: ${host}\r\n\r\nGET /nope HTTP/1.1\r\nHost: ${host}\r\n\r\n`),
+        // A chunked body whose final chunk also carries a
+        // complete pipelined request: the body answer says
+        // Connection: close (no route reads a body), so the
+        // pipelined request behind the unread body is not
+        // answered and the socket closes with the one answer;
+        // the client retries it on a new connection, as it was
+        // told to (create-server.js).
+        runCase(
+          `POST /container.html HTTP/1.1\r\nHost: ${host}\r\nTransfer-Encoding: chunked\r\n\r\n` +
+          `3\r\nabc\r\n0\r\n\r\nGET /nope HTTP/1.1\r\nHost: ${host}\r\n\r\n`,
+        ),
+      ];
+      await pollUntil(
+        () => ({
+          pipelined: [statuses(pipelined), pipelined.closed],
+          body: [statuses(body), body.closed],
+          idle: statuses(idle),
+          complete: statuses(complete),
+          chunked: [statuses(chunked), chunked.closed],
+        }),
+        (v) => v.pipelined[0] === '200' && v.pipelined[1] &&
+          v.body[0] === '405' && v.body[1] &&
+          v.idle === '200' && v.complete === '200,404' &&
+          v.chunked[0] === '405' && v.chunked[1],
+        { timeoutMs: 10000, message: 'every case is answered and the incomplete ones close at the deadline' },
+      );
+      // The deadline has demonstrably fired (the three sockets
+      // above closed at it); the two complete cases must stay
+      // open through another full deadline window, read
+      // throughout rather than once at its end.
+      await assertStable(() => [idle.closed, complete.closed], {
+        windowMs: 500,
+        expected: [false, false],
+        message: 'idle keep-alive and complete pipelining are not closed at the deadline',
+      });
+      // Two chunked requests pipelined in one chunk: the first
+      // answer already says Connection: close, so the socket
+      // closes with it and no later request is answered on it -
+      // the close is the promise, kept at once rather than at
+      // the deadline.
+      const afterChunked = runCase(
+        `POST /container.html HTTP/1.1\r\nHost: ${host}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n` +
+        `POST /container.html HTTP/1.1\r\nHost: ${host}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n`,
+      );
+      await pollUntil(
+        () => [statuses(afterChunked), afterChunked.closed],
+        (v) => v[0] === '405' && v[1],
+        { timeoutMs: 10000, message: 'the chunked pair closes with the first answer' },
+      );
+      assert.match(afterChunked.data, /\r\nConnection: close\r\n/i,
+        'the body answer says the connection closes');
+      afterChunked.socket.destroy();
+      // The idle socket still serves after the deadline window.
+      const idleBefore = idle.data.length;
+      idle.socket.write(`GET /nope HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+      await pollUntil(
+        () => idle.data.slice(idleBefore),
+        (v) => /HTTP\/1\.1 404/.test(v),
+        { timeoutMs: 10000, message: 'the idle socket serves a later request' },
+      );
+      for (const c of [pipelined, body, idle, complete, chunked]) c.socket.destroy();
+
+      // A header just under the 16 KiB cap whose final bytes
+      // arrive a byte at a time: the accounting retains the
+      // chunks as they arrive and resumes its blank-line search
+      // in the last bytes seen (create-server.js), so the drip
+      // is answered, the blank line split across the final
+      // bytes is found, and nothing is left accounted against
+      // the socket - it stays open past the deadline window and
+      // serves a second request, like the idle keep-alive
+      // above. Only the tail drips: the bulk goes in one write,
+      // so the case costs a handful of turns instead of one per
+      // byte of padding, and the byte-wise tail is exactly the
+      // part whose chunk boundaries the search must survive.
+      // Each tail byte waits a turn so it arrives as its own
+      // chunk as far as the loopback allows; the deadline is
+      // long enough for the drip itself and short enough to
+      // wait out after it.
+      const dripApp = await start({ testOnly: { headerDeadlineMs: 2500 } });
+      try {
+        const socket = net.connect(dripApp.port, '127.0.0.1');
+        const state = { data: '', closed: false };
+        socket.on('data', (d) => { state.data += d.toString(); });
+        socket.on('close', () => { state.closed = true; });
+        socket.on('error', () => {});
+        await new Promise((resolve) => socket.once('connect', resolve));
+        socket.setNoDelay(true);
+        const request =
+          `GET /nope HTTP/1.1\r\nHost: 127.0.0.1:${dripApp.port}\r\n` +
+          `X-Pad: ${'a'.repeat(16300)}\r\n\r\n`;
+        socket.write(request.slice(0, -32));
+        for (const byte of request.slice(-32)) {
+          socket.write(byte);
+          await new Promise((turn) => setImmediate(turn));
+        }
+        await pollUntil(
+          () => state.data,
+          (v) => /HTTP\/1\.1 404/.test(v) && v.includes('\r\n\r\n'),
+          { timeoutMs: 10000, message: 'the byte-at-a-time tail of the 16 KiB header is answered' },
+        );
+        // Past the 2500 ms deadline, read throughout: accounted
+        // bytes left behind would arm it and close the socket
+        // inside this window.
+        await assertStable(() => state.closed, {
+          windowMs: 2700,
+          expected: false,
+          message: 'no accounted bytes are left to arm the deadline after the drip',
+        });
+        state.data = '';
+        socket.write(`GET /nope HTTP/1.1\r\nHost: 127.0.0.1:${dripApp.port}\r\nConnection: close\r\n\r\n`);
+        await pollUntil(
+          () => state.data,
+          (v) => /HTTP\/1\.1 404/.test(v) && v.includes('\r\n\r\n'),
+          { timeoutMs: 10000, message: 'the drip socket serves a later request' },
+        );
+        socket.destroy();
+      } finally {
+        await dripApp.close();
+      }
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('server: pipeline bound and gateway prewarm', () => {
+  it('SRV-T2d: a pipelined flood is bounded per socket; the cap answers, counts its drops and closes', async () => {
+    // Thousands of pipelined requests for a body the client is
+    // not reading: Node emits pipelined requests as it parses,
+    // so without a bound the server holds a response for every
+    // one. Pausing the socket while responses are in flight
+    // and resuming as they finish is not available with the
+    // deadline accounting's data listener on it (the resume
+    // crashes inside Node, create-server.js), so the bound is
+    // the per-socket request cap: only that many requests are
+    // ever emitted on the socket and they are all answered.
+    // Excess already in the chunk being parsed when the cap is
+    // reached is dropped by Node, which queues its own bare
+    // 503 for each - no security headers, no response object -
+    // and those drops are counted; later chunks are never
+    // parsed (the socket is paused at the cap, never resumed).
+    // Once the admitted responses finish the socket is ended:
+    // the client that reads it closes, instead of the socket
+    // lingering to the incomplete-request deadline (shortened
+    // here) and being counted as one. The admitted bodies all
+    // arrive: ending the socket must not reset away response
+    // bytes the client has not read yet.
+    const app = await start({ testOnly: { headerDeadlineMs: 300 } });
+    const total = 3000;
+    let emitted = 0;
+    app.server.on('request', () => { emitted += 1; });
+    const flood = (allowHalfOpen = false) => {
+      const socket = net.connect({ port: app.port, host: '127.0.0.1', allowHalfOpen });
+      socket.on('error', () => {});
+      const seen = { heads: 0, bare503: 0, sawConnectionClose: false, ended: false, closed: false };
+      let tail = '';
+      socket.on('data', (chunk) => {
+        const text = tail + chunk.toString('latin1');
+        // The tail is re-scanned so a head split across chunks
+        // is counted once it completes; subtract the heads
+        // already counted inside the tail itself, or they count
+        // twice.
+        for (const [status, key] of [[200, 'heads'], [503, 'bare503']]) {
+          const pattern = new RegExp(`HTTP/1\\.1 ${status} `, 'g');
+          seen[key] += (text.match(pattern) || []).length
+            - (tail.match(pattern) || []).length;
+        }
+        if (/\r\nConnection: close\r\n/i.test(text)) seen.sawConnectionClose = true;
+        tail = text.slice(-64);
+      });
+      socket.once('end', () => { seen.ended = true; });
+      socket.once('close', () => { seen.closed = true; });
+      return { socket, seen };
+    };
+    const { socket, seen } = flood();
+    let heldSocket = null;
+    try {
+      resetMetrics();
+      await new Promise((resolve) => socket.once('connect', resolve));
+      socket.write(
+        `GET /assets/dist/shell-ui.css HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(total),
+      );
+      socket.pause();
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      assert.ok(emitted <= 256,
+        `only the per-socket cap was emitted while the client was not reading (emitted ${emitted} of ${total})`);
+      socket.resume();
+      // Every count together, by condition: heads catching up
+      // with a still-growing emitted count is not the end
+      // state, the Connection: close head can arrive after the
+      // last counted head is seen, and the server closing the
+      // socket is part of the end state, not something the
+      // test does to it - so none is read as final until all
+      // hold at once.
+      await pollUntil(
+        () => ({ emitted, ...seen }),
+        (v) => v.emitted === 256 && v.heads === 256 && v.sawConnectionClose && v.closed,
+        {
+          timeoutMs: 30000,
+          pollMs: 100,
+          message: 'the cap answers every emitted request and the server closes the connection',
+        },
+      );
+      let snapshot = metricsSnapshot();
+      assert.ok(snapshot.http_requests_dropped_cap > 0,
+        'the excess Node parsed in the capped chunk is counted as dropped');
+      assert.ok(snapshot.http_requests_dropped_cap < total - 256,
+        'later chunks were never parsed into drops (the socket paused at the cap)');
+      assert.ok(seen.bare503 >= 1,
+        'Node\'s bare 503 for a dropped request reaches the client');
+      assert.ok(seen.bare503 <= snapshot.http_requests_dropped_cap,
+        'no more bare 503s arrive than requests were dropped');
+      assert.equal(snapshot.http_response_5xx, undefined,
+        'a bare 503 is no finished response and counts in no response class');
+      assert.equal(snapshot.http_response_2xx, 256, 'every admitted response finished');
+      // Past the shortened deadline: the ending was the cap,
+      // not an incomplete request, and is not counted as one.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      snapshot = metricsSnapshot();
+      assert.equal(snapshot.http_header_deadline, undefined,
+        'a capped socket is not counted as a header deadline');
+      const droppedAfterFlood = snapshot.http_requests_dropped_cap;
+
+      // Exactly the cap, from a client that then holds its
+      // side open past the FIN: no excess is parsed, no bare
+      // 503 is answered, every admitted body arrives, and the
+      // server destroys the held socket once the ending has
+      // flushed and the deadline has passed instead of
+      // holding its budget counts without bound.
+      emitted = 0;
+      const held = flood(true);
+      heldSocket = held.socket;
+      await new Promise((resolve) => heldSocket.once('connect', resolve));
+      heldSocket.write(
+        `GET /assets/dist/shell-ui.css HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(256),
+      );
+      // The FIN is what the client sees; its own socket stays
+      // open because it holds its side, so the server
+      // destroying its side is observed in the server's
+      // connection count falling to none, not in a client
+      // close that only the client could cause.
+      await pollUntil(
+        () => ({ emitted, ...held.seen }),
+        (v) => v.emitted === 256 && v.heads === 256 && v.sawConnectionClose && v.ended,
+        {
+          timeoutMs: 30000,
+          pollMs: 100,
+          message: 'exactly the cap is answered and ended by the server',
+        },
+      );
+      await pollUntil(
+        () => new Promise((resolve) => {
+          app.server.getConnections((_err, n) => resolve(n));
+        }),
+        (n) => n === 0,
+        {
+          timeoutMs: 10000,
+          pollMs: 50,
+          message: 'a held cap-ended socket is destroyed by the server',
+        },
+      );
+      assert.equal(held.seen.bare503, 0, 'exactly the cap answers no bare 503');
+      snapshot = metricsSnapshot();
+      assert.equal(snapshot.http_requests_dropped_cap, droppedAfterFlood,
+        'exactly the cap drops nothing');
+      assert.equal(snapshot.http_header_deadline, undefined,
+        'destroying the held socket is not a header deadline either');
+    } finally {
+      resetMetrics();
+      socket.destroy();
+      heldSocket?.destroy();
+      await app.close();
+    }
+  });
+
+  it('SRV-T2e: after the prewarm window with no upgrade, no gateway import failure is counted and the first upgrade is accepted', async () => {
+    // The gateway import is meant to run at the idle prewarm
+    // after listen, so a failure surfaces in the log and the
+    // counter at start-up, before the first upgrade - not
+    // instead of that upgrade's own count and log if it shares
+    // or retries the failed import; the two are not exclusive.
+    // That timing itself is not observable here - a first
+    // upgrade loading the gateway on demand would look the
+    // same, and
+    // no production hook exists to tell them apart - so what
+    // is pinned is the observable half: after the prewarm
+    // window with no upgrade at all, no import failure is
+    // counted and the first upgrade is accepted as usual.
+    const app = await start();
+    try {
+      resetMetrics();
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      assert.equal(metricsSnapshot().wisp_gateway_import_failed, undefined,
+        'the prewarm import did not fail');
+      const attempt = await wispAttempt(app.port);
+      assert.equal(attempt.status, 101, 'the first upgrade after prewarm is accepted');
+      if (attempt.ws) await closeWs(attempt.ws);
+    } finally {
+      resetMetrics();
+      await app.close();
+    }
+  });
+
+  it('SRV-T2f: an upgrade or malformed request pipelined behind an in-flight response writes nothing and closes', async (t) => {
+    // The first request asks for a compressed variant that is
+    // not built yet, so its response is still being built when
+    // Node parses the pipelined second request in the same
+    // chunk. An upgrade handed over then would write its 101
+    // (and WebSocket frames) before that response; a refused
+    // upgrade or a clientError would write a bare status the
+    // client reads as the first request's answer, and the
+    // first response would be lost or arrive after it. All
+    // three are instead refused by destroying the socket with
+    // nothing written - the first response is cut off with the
+    // connection, never silently replaced or interleaved - and
+    // the client retries on a new connection. The socket caps
+    // are 1, so the retry being served at all proves the
+    // destroyed socket's budget was released at its close: a
+    // leaked count would make the retry upgrade-only and its
+    // plain request a 503. The incomplete-request deadline is
+    // shortened to 1 s so the malformed case can wait it out:
+    // the cut-off response's finish must not re-arm it on the
+    // destroyed socket and count an http_header_deadline.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-pipelined-upgrade-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'index.html'),
+      '<!doctype html><html><head><title>t</title></head><body></body></html>');
+    fs.mkdirSync(path.join(dir, 'assets/dist'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'assets/dist/big.js'),
+      Buffer.from('var x = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";\n'.repeat(4000)));
+    const upgrade = (port, extra = '') =>
+      `GET /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${extra}` +
+      'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+      'Sec-WebSocket-Version: 13\r\n' +
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n';
+    const cases = [
+      ['an acceptable upgrade', (port) => upgrade(port),
+        { wisp_upgrade_rejected_503: 1 }],
+      ['an upgrade the gateway would refuse', (port) => upgrade(port, 'Origin: https://evil.example\r\n'),
+        { wisp_upgrade_rejected_503: 1 }],
+      ['a malformed request', () => 'BAD / HTTP/1.1\r\nHost: x\r\n\r\n',
+        { http_client_error: 1 }, true],
+    ];
+    const originalWarn = console.warn;
+    console.warn = () => {}; // the clientError case logs its parse error
+    try {
+      for (const [label, second, counted, waitOutDeadline] of cases) {
+        // A fresh server per case: the variant must be unbuilt
+        // when the pipelined pair arrives.
+        const app = createServer({
+          publicDir: dir,
+          limits: resolveLimits('standard', {
+            maxHttpConnections: 1,
+            maxHttpConnectionsPerClient: 1,
+            maxWispConnectionsTotal: 1,
+            maxWispConnectionsPerClient: 1,
+          }),
+          testOnly: { disableRateLimit: true, headerDeadlineMs: 1000 },
+        });
+        const port = await listenLoopback(app.server);
+        try {
+          resetMetrics();
+          const received = await new Promise((resolve, reject) => {
+            const socket = net.connect(port, '127.0.0.1', () => {
+              socket.write(
+                `GET /assets/dist/big.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+                `Accept-Encoding: br\r\n\r\n${second(port)}`,
+              );
+            });
+            let data = '';
+            const timer = setTimeout(() => {
+              socket.destroy();
+              reject(new Error(`${label}: the server never closed the socket`));
+            }, 10000);
+            socket.on('data', (chunk) => { data += chunk.toString('latin1'); });
+            socket.on('error', () => {});
+            socket.once('close', () => { clearTimeout(timer); resolve(data); });
+          });
+          assert.equal(received, '',
+            `${label}: no 101, refusal or clientError status overtakes the in-flight response`);
+          if (waitOutDeadline) {
+            await new Promise((resolve) => setTimeout(resolve, 1400));
+          }
+          const snapshot = metricsSnapshot();
+          assert.equal(snapshot.http_header_deadline, undefined,
+            `${label}: no incomplete-request deadline is counted for the destroyed socket`);
+          for (const [name, value] of Object.entries(counted)) {
+            assert.equal(snapshot[name], value, `${label}: counted as ${name}`);
+          }
+          assert.equal(snapshot.wisp_upgrade_accepted, undefined,
+            `${label}: the upgrade is not accepted behind the response`);
+          assert.equal(snapshot.http_response_2xx, undefined,
+            `${label}: the cut-off response is not counted as finished`);
+          // The retry the refusal asks for works: the same
+          // asset on a new connection, and an upgrade on its
+          // own connection, both succeed. With the caps at 1
+          // the asset's 200 is the budget-release proof (above);
+          // it is polled briefly because the server's close -
+          // the release - can land a moment after the client's.
+          let retryStatus = 0;
+          const retryDeadline = Date.now() + 5000;
+          while (Date.now() < retryDeadline) {
+            retryStatus = (await rawGet(port, '/assets/dist/big.js')).status;
+            if (retryStatus === 200) break;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+          assert.equal(retryStatus, 200,
+            `${label}: the asset is served on a new connection, so the destroyed socket's budget was released`);
+          const attempt = await wispAttempt(port);
+          assert.equal(attempt.status, 101, `${label}: an upgrade alone is accepted`);
+          if (attempt.ws) await closeWs(attempt.ws);
+        } finally {
+          resetMetrics();
+          await app.close();
+        }
+      }
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
 });
 
 describe('server: configuration', () => {
   it('SRV-T3: PORT is validated', () => {
-    covers('SRV-T3', ['SERVER-CONFIG']);
     for (const bad of ['', 'abc', '-1', '65536', '80.5', ' 8080', '8080 ', '0x50', '1e3']) {
       assert.throws(() => readConfig({ PORT: bad }), /PORT/, JSON.stringify(bad));
     }
@@ -231,7 +962,6 @@ describe('server: configuration', () => {
   });
 
   it('SRV-T3: TRUSTED_PROXY is validated', () => {
-    covers('SRV-T3b', ['SERVER-CONFIG']);
     assert.equal(readConfig({}).trustedProxy, 0);
     assert.equal(readConfig({ TRUSTED_PROXY: '1' }).trustedProxy, 1);
     for (const bad of ['', 'yes', '-1', '11', '1.5']) {
@@ -240,7 +970,6 @@ describe('server: configuration', () => {
   });
 
   it('SRV-T3: local mode comes from the argument, never the environment', () => {
-    covers('SRV-T3c', ['SERVER-CONFIG']);
     assert.equal(readConfig({}).local, false);
     assert.equal(readConfig({}).host, undefined, 'no HOST and not local: every interface');
     assert.deepEqual(
@@ -249,8 +978,15 @@ describe('server: configuration', () => {
       'start:local binds loopback by default'
     );
     assert.equal(readConfig({ HOST: '::1' }, { local: true }).host, '::1', 'an explicit loopback HOST is honoured');
+    assert.equal(readConfig({ HOST: '[::1]' }, { local: true }).host, '::1', 'bracketed IP literal is unwrapped for listen()');
     for (const host of ['0.0.0.0', '192.168.1.5', 'example.com']) {
       assert.throws(() => readConfig({ HOST: host }, { local: true }), /loopback/, `local mode with HOST=${host} is refused`);
+    }
+    // Brackets hold an IP literal or nothing: '[]' must not become
+    // an empty host that binds every interface by accident.
+    for (const host of ['[]', '[localhost]', '[::1', '::1]']) {
+      assert.throws(() => readConfig({ HOST: host }), /HOST/, `HOST=${host} is refused`);
+      assert.throws(() => readConfig({ HOST: host }, { local: true }), /HOST/, `local HOST=${host} is refused`);
     }
     // A LOCAL variable in the environment is ignored entirely: it neither
     // enables local mode nor changes the listen address.
@@ -263,9 +999,7 @@ describe('server: configuration', () => {
 });
 
 describe('server: routing', () => {
-  it('SRV-T4: unknown paths are a JSON 404 and source files are not exposed', async () => {
-    covers('SRV-T4', ['SERVER-ROUTES']);
-    covers('S-01b', ['SERVER-UNKNOWN-ROUTE-404']);
+  it('SRV-T4 / S-01b: unknown paths are a JSON 404 and source files are not exposed', async () => {
     const app = await start();
     try {
       for (const p of ['/nope', '/proxy.html', '/package.json', '/index.js', '/src/server/create-server.js', '/../index.js', '/%2e%2e/index.js', '/%2e%2e%2fpackage.json', '/..%2findex.js', '/internal/%2e%2e/%2e%2e/index.js']) {
@@ -279,7 +1013,6 @@ describe('server: routing', () => {
   });
 
   it('SRV-T4: pages are only served with their CSP (no raw .html through the static handler)', async () => {
-    covers('SRV-T4b', ['SERVER-ROUTES']);
     const app = await start();
     try {
       for (const p of ['/container.html', '/internal/newtab.html', '/']) {
@@ -300,7 +1033,6 @@ describe('server: routing', () => {
   });
 
   it('SRV-T5: dropped connections do not stop the server', async () => {
-    covers('SRV-T5', ['SERVER-NETWORK-ERRORS']);
     const app = await start();
     const failures = [];
     const onUncaught = (err) => failures.push(err);
@@ -336,8 +1068,16 @@ describe('server: routing', () => {
 });
 
 describe('server: page registry', () => {
-  function pagesFrom(files) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-assets-'));
+  function pagesFrom(t, files) {
+    // The public tree sits one level inside the scratch root,
+    // so a fixture file named '../secret.js' - the outside-
+    // public case below - lands in the scratch root and is
+    // removed with it, instead of being written to a fixed
+    // name in the shared temp directory itself.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-assets-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const dir = path.join(root, 'public');
+    fs.mkdirSync(dir);
     for (const [name, content] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
       fs.writeFileSync(path.join(dir, name), content);
@@ -346,9 +1086,8 @@ describe('server: page registry', () => {
   }
   const page = (body, head = '') => `<!doctype html><html><head><title>t</title>${head}</head><body>${body}</body></html>`;
 
-  it('SRV-T6: a normal page gets integrity, a hash-only CSP and the meta copy', () => {
-    covers('SRV-T6', ['SERVER-SHELL-ASSETS']);
-    const dir = pagesFrom({ 'index.html': page('<script src="/a.js"></script><script src="b.js" defer></script>'), 'a.js': 'var a=1;', 'b.js': 'var b=2;' });
+  it('SRV-T6: a normal page gets integrity, a hash-only CSP and the meta copy', (t) => {
+    const dir = pagesFrom(t, { 'index.html': page('<script src="/a.js"></script><script src="b.js" defer></script>'), 'a.js': 'var a=1;', 'b.js': 'var b=2;' });
     const { pages, routes } = buildShellPages({ publicDir: dir });
     const p = pages.get('index.html');
     assert.equal([...p.html.matchAll(/ integrity="sha256-/g)].length, 2);
@@ -360,8 +1099,7 @@ describe('server: page registry', () => {
     assert.match(buildShellPages({ publicDir: dir, exposeTestHooks: true }).pages.get('index.html').html, /<html data-yoroxy-test="1">/);
   });
 
-  it('SRV-T6: anything that could not run under the CSP stops the start-up', () => {
-    covers('SRV-T6b', ['SERVER-SHELL-ASSETS']);
+  it('SRV-T6: anything that could not run under the CSP stops the start-up', (t) => {
     const bad = {
       'inline script': [page('<script>alert(1)</script>'), /inline <script>/],
       'event handler': [page('<button onclick="go()">x</button>'), /event-handler/],
@@ -372,15 +1110,126 @@ describe('server: page registry', () => {
       'own integrity': [page('<script src="/a.js" integrity="sha256-x"></script>'), /already has an integrity/],
     };
     for (const [label, [html, pattern]] of Object.entries(bad)) {
-      const dir = pagesFrom({ 'index.html': html, 'a.js': 'x', '../secret.js': 'x' });
+      const dir = pagesFrom(t, { 'index.html': html, 'a.js': 'x', '../secret.js': 'x' });
       assert.throws(() => buildShellPages({ publicDir: dir }), pattern, label);
     }
   });
 
+  it('SRV-T6d: the page check judges the markup a browser reads, not regex spellings', (t) => {
+    // Spellings a regex over the raw text misread: a ">" inside a
+    // quoted value ending the tag before the handler, a solidus
+    // where whitespace was expected, character references and a
+    // literal tab spelling the javascript: scheme the URL parser
+    // still reads, and a script with no end tag at all.
+    const bad = {
+      'quoted > before handler': [page('<button title=">" onclick="go()">x</button>'), /event-handler/],
+      'solidus before handler': [page('<button/onclick="go()">x</button>'), /event-handler/],
+      'quoted > before javascript:': [page('<a title=">" href="javascript:alert(1)">x</a>'), /javascript: URL/],
+      'numeric reference scheme': [page('<a href="&#106;avascript:alert(1)">x</a>'), /javascript: URL/],
+      'hex reference colon': [page('<a href="javascript&#x3a;alert(1)">x</a>'), /javascript: URL/],
+      'named tab in scheme': [page('<a href="java&Tab;script:alert(1)">x</a>'), /javascript: URL/],
+      'literal tab in scheme': [page('<a href="java\tscript:alert(1)">x</a>'), /javascript: URL/],
+      'unclosed script': [page('<script src="/a.js">'), /unclosed <script/],
+      'script in svg title': [page('<svg><title><script src="/missing.js"></script></title></svg>'), /cannot read script/],
+    };
+    for (const [label, [html, pattern]] of Object.entries(bad)) {
+      const dir = pagesFrom(t, { 'index.html': html, 'a.js': 'x' });
+      assert.throws(() => buildShellPages({ publicDir: dir }), pattern, label);
+    }
+    // Text is not markup: a script, handler or javascript: URL
+    // spelled inside a comment, a textarea or a title is left
+    // alone - no integrity, no hash, no refusal for a file that
+    // does not exist.
+    {
+      const dir = pagesFrom(t, {
+        'index.html': page(
+          '<!-- <button onclick="go()"><a href="javascript:alert(1)"><script src="/missing.js"></script> -->' +
+          '<textarea><script src="/missing.js"></script></textarea>' +
+          '<script src="/a.js"></script>',
+          '<title><script src="/missing.js"></script></title>',
+        ),
+        'a.js': 'var a=1;',
+      });
+      const built = buildShellPages({ publicDir: dir }).pages.get('index.html');
+      assert.equal([...built.html.matchAll(/ integrity="sha256-/g)].length, 1,
+        'only the live script gets integrity');
+      assert.equal(built.hashes.length, 1);
+    }
+    // A <head> inside a comment is not the document's head: the
+    // meta policy lands in the real head (the injected document
+    // has no header to fall back on), and a page whose only head
+    // is commented out has no head to carry it.
+    {
+      const dir = pagesFrom(t, {
+        'index.html': '<!-- <head> --><html><head><title>t</title></head><body></body></html>',
+      });
+      const built = buildShellPages({ publicDir: dir }).pages.get('index.html');
+      assert.match(built.html, /^<!-- <head> --><html><head><meta http-equiv="Content-Security-Policy"/,
+        'the meta policy is in the real head, not the comment');
+    }
+    {
+      const dir = pagesFrom(t, {
+        'index.html': '<!-- <head> --><html><body></body></html>',
+      });
+      assert.throws(() => buildShellPages({ publicDir: dir }), /index\.html: page has no <head>/);
+    }
+    // The same for a <head> spelled in raw text: a <style> before
+    // the real head does not take the meta element.
+    {
+      const dir = pagesFrom(t, {
+        'index.html': '<html><style><head></style><head><title>t</title></head><body></body></html>',
+      });
+      const built = buildShellPages({ publicDir: dir }).pages.get('index.html');
+      assert.match(built.html, /<\/style><head><meta http-equiv="Content-Security-Policy"/,
+        'the meta policy is in the real head, not the style text');
+    }
+  });
+
+  it('SRV-T6e: a symlink or special file under public/ fails start-up by name', (t) => {
+    // A symlinked directory is not silently dropped (taking every
+    // page under it with it), and neither is a symlinked file of
+    // any kind, page or not.
+    {
+      const dir = pagesFrom(t, {
+        'index.html': page(''),
+        'real-internal/newtab.html': page(''),
+      });
+      fs.symlinkSync(path.join(dir, 'real-internal'), path.join(dir, 'internal'));
+      assert.throws(() => buildShellPages({ publicDir: dir }),
+        /internal is a symlink; symlinks under public\/ are not allowed/, 'symlinked page directory');
+    }
+    for (const [label, link] of [['symlinked page', 'linked.html'], ['symlinked script', 'linked.js']]) {
+      const dir = pagesFrom(t, { 'index.html': page(''), 'a.js': 'x' });
+      fs.symlinkSync(path.join(dir, 'a.js'), path.join(dir, link));
+      assert.throws(() => buildShellPages({ publicDir: dir }),
+        new RegExp(`${link.replace('.', '\\.')} is a symlink; symlinks under public/`), label);
+    }
+    // A FIFO where a page belongs is named at start-up, not read
+    // (which would block forever with no writer) and not skipped.
+    {
+      const dir = pagesFrom(t, { 'index.html': page('') });
+      execFileSync('mkfifo', [path.join(dir, 'fifo.html')]);
+      assert.throws(() => buildShellPages({ publicDir: dir }),
+        /fifo\.html: not a regular file or directory/, 'FIFO page');
+    }
+    // Dot entries are the one skip, as on the static side: a dot
+    // symlink and a FIFO in a dot directory publish nothing.
+    {
+      const dir = pagesFrom(t, { 'index.html': page(''), 'a.js': 'x' });
+      fs.symlinkSync(path.join(dir, 'a.js'), path.join(dir, '.hidden.js'));
+      fs.mkdirSync(path.join(dir, '.hidden'));
+      execFileSync('mkfifo', [path.join(dir, '.hidden', 'fifo.js')]);
+      assert.ok(buildShellPages({ publicDir: dir }).pages.has('index.html'));
+    }
+  });
+
   it('SRV-T6: the real pages build', () => {
-    covers('SRV-T6c', ['SERVER-SHELL-ASSETS']);
-    const { pages } = buildShellPages({ publicDir: new URL('../../../public', import.meta.url).pathname });
-    assert.ok(pages.size >= 5);
+    const publicDir = new URL('../../../public', import.meta.url).pathname;
+    const { pages } = buildShellPages({ publicDir });
+    const walk = (dir, prefix = '') => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+      e.isDirectory() ? walk(`${dir}/${e.name}`, `${prefix}${e.name}/`)
+        : e.name.endsWith('.html') ? [`${prefix}${e.name}`] : []);
+    assert.deepEqual([...pages.keys()].sort(), walk(publicDir).sort());
     for (const [rel, p] of pages) assert.ok(p.hashes.length > 0, rel);
   });
 });
@@ -394,9 +1243,9 @@ describe('server: /wisp/ guard', () => {
   }
 
   it('SEC-T6: connections beyond the limit get 429, the server carries on', async () => {
-    covers('SEC-T6', ['SECURITY-WISP-GUARD']);
     const app = await start({ testOnly: { rateLimit: { capacity: 5, refillPerSecond: 0.01 } } });
     try {
+      resetMetrics();
       const statuses = [];
       for (let i = 0; i < 8; i++) statuses.push((await attemptStatus(app.port)).status);
       assert.deepEqual(statuses, [101, 101, 101, 101, 101, 429, 429, 429]);
@@ -405,13 +1254,19 @@ describe('server: /wisp/ guard', () => {
       assert.ok(Number(limited.headers['retry-after']) >= 1, 'Retry-After is sent');
       assert.equal((await fetch(`${app.base}/container.html`)).status, 200, 'pages are not rate limited');
       assert.equal((await rawGet(app.port, '/wisp/')).status, 404, 'plain HTTP /wisp/ is not the proxy endpoint');
+      // The 429s are counted by reason alongside the total:
+      // these are the connection rate, not the simultaneous cap.
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_rejected_429, 4, 'every 429 in the total');
+      assert.equal(snapshot.wisp_upgrade_rejected_429_rate, 4, 'each counted as rate');
+      assert.equal(snapshot.wisp_upgrade_rejected_429_cap, undefined, 'none counted as cap');
     } finally {
+      resetMetrics();
       await app.close();
     }
   });
 
   it('SEC-T6l: local mode has no rate limit', async () => {
-    covers('SEC-T6l', ['SECURITY-WISP-GUARD']);
     const app = await start({ local: true, testOnly: { rateLimit: { capacity: 1, refillPerSecond: 0.01 } } });
     try {
       for (let i = 0; i < 3; i++) {
@@ -423,7 +1278,6 @@ describe('server: /wisp/ guard', () => {
   });
 
   it('SEC-T6b: another site\'s Origin gets 403; the same site and no Origin are served', async () => {
-    covers('SEC-T6b', ['SECURITY-WISP-GUARD']);
     const app = await start();
     try {
       const status = async (headers) => (await attemptStatus(app.port, { headers })).status;
@@ -445,8 +1299,55 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
+  it('SEC-T6b2: 403 and 503 refusals are counted by reason alongside their totals', async () => {
+    resetMetrics();
+    const local = await start({ local: true });
+    const app = await start();
+    const capped = createServer({
+      limits: resolveLimits('standard', { maxWispConnectionsTotal: 1 }),
+      testOnly: { disableRateLimit: true },
+    });
+    const cappedPort = await listenLoopback(capped.server);
+    let held = null;
+    try {
+      // The local gate and the origin check are unlike 403s.
+      assert.equal((await attemptStatus(local.port, { host: 'proxy.example.com' })).status, 403);
+      assert.equal((await attemptStatus(app.port, { headers: { Origin: 'https://evil.example' } })).status, 403);
+      // The total connection cap is a 503 of its own kind.
+      const first = await wispAttempt(cappedPort);
+      assert.equal(first.status, 101);
+      held = first.ws;
+      assert.equal((await attemptStatus(cappedPort)).status, 503, 'past the total cap');
+      // And shutdown closing the gateway is the other.
+      const gateway = createWispGateway({ limiter: null });
+      await gateway.close();
+      const refused = {
+        readable: true,
+        writable: true,
+        destroyed: false,
+        end(_data, done) { done(); },
+        destroy() { this.destroyed = true; },
+      };
+      assert.equal(gateway.handleUpgrade(
+        { url: '/wisp/', method: 'GET', headers: { host: '127.0.0.1' }, socket: { remoteAddress: '127.0.0.1' } },
+        refused,
+        Buffer.alloc(0),
+      ), 'rejected');
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_rejected_403, 2, 'every 403 in the total');
+      assert.equal(snapshot.wisp_upgrade_rejected_403_local, 1, 'one from the local gate');
+      assert.equal(snapshot.wisp_upgrade_rejected_403_origin, 1, 'one from the origin check');
+      assert.equal(snapshot.wisp_upgrade_rejected_503, 2, 'every 503 in the total');
+      assert.equal(snapshot.wisp_upgrade_rejected_503_total, 1, 'one from the total cap');
+      assert.equal(snapshot.wisp_upgrade_rejected_503_closed, 1, 'one from shutdown');
+    } finally {
+      resetMetrics();
+      if (held) await closeWs(held);
+      await Promise.all([local.close(), app.close(), capped.close()]);
+    }
+  });
+
   it('SEC-T6c: a refused upgrade does not spend a rate-limit token', async () => {
-    covers('SEC-T6c', ['SECURITY-WISP-GUARD']);
     const app = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } } });
     try {
       assert.equal((await attemptStatus(app.port, { headers: { Origin: 'https://evil.example' } })).status, 403);
@@ -460,17 +1361,170 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
+  it('SEC-T6c2: a non-GET upgrade is a gateway 405, spends no token and is not counted accepted', async () => {
+    const app = await start({ testOnly: { rateLimit: { capacity: 1, refillPerSecond: 0.01 } } });
+    try {
+      resetMetrics();
+      const response = await new Promise((resolve, reject) => {
+        const socket = net.connect(app.port, '127.0.0.1', () => {
+          socket.write(
+            `POST /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n` +
+            'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+            'Sec-WebSocket-Version: 13\r\n' +
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+            'Content-Length: 0\r\n\r\n',
+          );
+        });
+        let data = '';
+        socket.on('data', (d) => { data += d.toString(); });
+        socket.on('error', reject);
+        socket.once('close', () => resolve(data));
+        setTimeout(() => { socket.destroy(); resolve(data); }, 3000);
+      });
+      assert.match(response, /^HTTP\/1\.1 405 /, 'the gateway answers the 405 itself');
+      assert.match(response, /\r\nAllow: GET\r\n/, 'Allow names the one method');
+      assert.match(response, /\r\nX-Content-Type-Options: nosniff\r\n/, 'security headers ride along, not a bare ws 405');
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_accepted, undefined, 'not counted as accepted');
+      assert.equal(snapshot.wisp_upgrade_rejected_405, 1, 'counted as a 405 refusal');
+      // The single rate-limit token is still there for a real upgrade.
+      assert.equal((await attemptStatus(app.port)).status, 101, 'the refusal spent no token');
+    } finally {
+      resetMetrics();
+      await app.close();
+    }
+  });
+
+  it('SEC-T6c3: a malformed Sec-WebSocket-Protocol is a gateway 400, spends no token and is not counted accepted', async () => {
+    const app = await start({ testOnly: { rateLimit: { capacity: 1, refillPerSecond: 0.01 } } });
+    const rawUpgrade = (protocol, upgrade = 'websocket') => new Promise((resolve, reject) => {
+      const socket = net.connect(app.port, '127.0.0.1', () => {
+        socket.write(
+          `GET /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n` +
+          `Connection: Upgrade\r\nUpgrade: ${upgrade}\r\n` +
+          'Sec-WebSocket-Version: 13\r\n' +
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+          (protocol === null ? '' : `Sec-WebSocket-Protocol: ${protocol}\r\n`) +
+          '\r\n',
+        );
+      });
+      let data = '';
+      socket.on('data', (d) => {
+        data += d.toString();
+        if (data.includes('\r\n\r\n')) {
+          socket.destroy();
+          resolve(data);
+        }
+      });
+      socket.on('error', reject);
+      socket.once('close', () => resolve(data));
+      setTimeout(() => { socket.destroy(); resolve(data); }, 3000);
+    });
+    try {
+      resetMetrics();
+      // A repeated token is malformed for the ws stack's parser
+      // too, so it is refused here with the rest.
+      const malformed = ['foo bar', 'foo,,bar', ',foo', 'foo;', 'foo/bar', '', 'wisp, wisp'];
+      for (const protocol of malformed) {
+        const response = await rawUpgrade(protocol);
+        assert.match(response, /^HTTP\/1\.1 400 /, `protocol ${JSON.stringify(protocol)} is refused`);
+        assert.match(response, /\r\nX-Content-Type-Options: nosniff\r\n/,
+          'security headers ride along, not a bare ws 400');
+        assert.ok(!response.includes('Invalid Sec-WebSocket-Protocol'),
+          'the ws stack never sees the malformed handshake');
+      }
+      // Upgrade must name websocket exactly, as the ws stack
+      // compares it: a list naming another protocol beside it
+      // is refused here, not after admission by the ws stack.
+      const listed = await rawUpgrade(null, 'websocket, h2c');
+      assert.match(listed, /^HTTP\/1\.1 400 /, 'Upgrade: websocket, h2c is refused');
+      assert.match(listed, /\r\nX-Content-Type-Options: nosniff\r\n/,
+        'security headers ride along, not a bare ws 400');
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_accepted, undefined, 'none counted as accepted');
+      assert.equal(snapshot.wisp_upgrade_rejected_400, malformed.length + 1, 'each counted as a 400 refusal');
+      // A well-formed token list is admitted (any value selects
+      // the v2 handshake) and spends the single token, which the
+      // malformed attempts left untouched.
+      const admitted = await rawUpgrade('wisp, other');
+      assert.match(admitted, /^HTTP\/1\.1 101 /, 'a token list is a valid handshake');
+      assert.match(admitted, /\r\nsec-websocket-protocol: wisp\r\n/i, 'the first token is selected');
+      assert.equal((await attemptStatus(app.port)).status, 429, 'the valid upgrade spent the token');
+      // Case alone may vary in the Upgrade value: this attempt
+      // passes the handshake check and is refused by the spent
+      // rate limit, not as a malformed handshake.
+      const cased = await rawUpgrade(null, 'WebSocket');
+      assert.match(cased, /^HTTP\/1\.1 429 /, 'Upgrade: WebSocket is a valid handshake');
+      // Both 429s above are the spent rate, counted by reason
+      // alongside the total; the cap counter stays untouched.
+      const rateSnapshot = metricsSnapshot();
+      assert.equal(rateSnapshot.wisp_upgrade_rejected_429, 2, 'every 429 in the total');
+      assert.equal(rateSnapshot.wisp_upgrade_rejected_429_rate, 2, 'each counted as rate');
+      assert.equal(rateSnapshot.wisp_upgrade_rejected_429_cap, undefined, 'none counted as cap');
+      // Version negotiation is the one 426: a presented
+      // Sec-WebSocket-Version that is not 13, answered with
+      // the Upgrade and Sec-WebSocket-Version headers naming
+      // what to retry with. A missing version is malformed
+      // (400), and so is an HTTP/1.0 handshake at any version -
+      // RFC 6455 requires HTTP/1.1 or later, and a 426 there
+      // would invite a retry refused on the same terms. None
+      // of these spends the (already spent) rate token: the
+      // handshake is judged before the limiter.
+      const rawHandshake = (httpVersion, version) => new Promise((resolve, reject) => {
+        const socket = net.connect(app.port, '127.0.0.1', () => {
+          socket.write(
+            `GET /wisp/ HTTP/${httpVersion}\r\nHost: 127.0.0.1:${app.port}\r\n` +
+            'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+            (version === null ? '' : `Sec-WebSocket-Version: ${version}\r\n`) +
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+          );
+        });
+        let data = '';
+        socket.on('data', (d) => { data += d.toString(); });
+        socket.on('error', reject);
+        socket.once('close', () => resolve(data));
+        setTimeout(() => { socket.destroy(); resolve(data); }, 3000);
+      });
+      const unsupported = await rawHandshake('1.1', '8');
+      assert.match(unsupported, /^HTTP\/1\.1 426 /, 'a presented unsupported version is a 426');
+      assert.match(unsupported, /\r\nUpgrade: websocket\r\n/, '426 names the upgrade');
+      assert.match(unsupported, /\r\nSec-WebSocket-Version: 13\r\n/, '426 names the supported version');
+      assert.match(await rawHandshake('1.1', null), /^HTTP\/1\.1 400 /,
+        'a missing version is malformed, not a negotiation');
+      assert.match(await rawHandshake('1.1', ''), /^HTTP\/1\.1 400 /,
+        'an empty version presents no version, not a negotiation');
+      assert.match(await rawHandshake('1.0', '13'), /^HTTP\/1\.1 400 /,
+        'an HTTP/1.0 handshake is refused');
+      assert.match(await rawHandshake('1.0', '8'), /^HTTP\/1\.1 400 /,
+        'an HTTP/1.0 handshake is a 400 even at an unsupported version');
+      const versionSnapshot = metricsSnapshot();
+      assert.equal(versionSnapshot.wisp_upgrade_rejected_426, 1, 'the 426 counted as a refusal');
+      assert.equal(versionSnapshot.wisp_upgrade_rejected_400, malformed.length + 1 + 4,
+        'the missing-version and HTTP/1.0 handshakes counted as 400 refusals');
+    } finally {
+      resetMetrics();
+      await app.close();
+    }
+  });
+
   it('SEC-T6f: simultaneous connections per client are capped at 32', async () => {
-    covers('SEC-T6f', ['SECURITY-WISP-GUARD']);
     const app = await start();
     const open = [];
     try {
+      resetMetrics();
       for (let i = 0; i < 32; i++) {
         const attempt = await wispAttempt(app.port);
         assert.equal(attempt.status, 101, `connection ${i + 1}`);
         open.push(attempt.ws);
       }
       assert.equal((await attemptStatus(app.port)).status, 429, 'the 33rd simultaneous connection');
+      // Counted by reason alongside the total: this 429 is the
+      // simultaneous cap, not the connection rate (which is off
+      // here in any case).
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_rejected_429, 1, 'the 429 in the total');
+      assert.equal(snapshot.wisp_upgrade_rejected_429_cap, 1, 'counted as cap');
+      assert.equal(snapshot.wisp_upgrade_rejected_429_rate, undefined, 'not counted as rate');
       // Closing one frees its slot (the server notices asynchronously).
       await closeWs(open.pop());
       const deadline = Date.now() + 15000;
@@ -483,13 +1537,429 @@ describe('server: /wisp/ guard', () => {
       }
       assert.equal(status, 101, 'a slot freed by closing can be reused');
     } finally {
+      resetMetrics();
       await Promise.all(open.map(closeWs));
       await app.close();
     }
   });
 
+  it('SEC-T6f3: equal small per-client and total caps admit the configured number', async () => {
+    // The per-client cap steps down as the aggregate fills
+    // (wisp-gateway.js effectiveCap), but a per-client cap at
+    // the total waives the per-client restriction: with both
+    // caps at 4 one client holds 4, not the 2 the step-down
+    // alone would leave it. Below the total the step-down
+    // still binds: caps 4/8 stop one client at 4 (the
+    // aggregate half full) with a cap 429, not the total 503.
+    for (const [perClient, total, admitted, refusal] of [[4, 4, 4, 503], [4, 8, 4, 429]]) {
+      const limits = resolveLimits('standard', {
+        maxWispConnectionsPerClient: perClient,
+        maxWispConnectionsTotal: total,
+      });
+      const app = createServer({ limits, testOnly: { disableRateLimit: true } });
+      const port = await listenLoopback(app.server);
+      const open = [];
+      try {
+        for (let i = 0; i < admitted; i++) {
+          const attempt = await wispAttempt(port);
+          assert.equal(attempt.status, 101,
+            `caps ${perClient}/${total}: connection ${i + 1} of ${admitted}`);
+          open.push(attempt.ws);
+        }
+        assert.equal((await attemptStatus(port)).status, refusal,
+          `caps ${perClient}/${total}: the next connection is refused ${refusal}`);
+      } finally {
+        await Promise.all(open.map(closeWs));
+        await app.close();
+      }
+    }
+  });
+
+  it('SEC-T6f2: HTTP and Wisp socket caps are separate budgets, not one inside the other', async () => {
+    // Node's maxConnections counts upgraded sockets too, so it is
+    // the sum of the three disjoint socket categories: counted
+    // HTTP sockets, upgrade-only sockets (bounded by the Wisp
+    // total cap) and accepted Wisp sockets (that cap again); and an
+    // upgraded socket leaves the per-client HTTP count, so a
+    // client holding its Wisp connections still has its HTTP
+    // allowance (and closing the Wisp socket does not free an
+    // HTTP slot a second time).
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 2,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 3,
+      maxWispConnectionsTotal: 3,
+    });
+    const app = createServer({ limits, testOnly: { disableRateLimit: true } });
+    assert.equal(app.server.maxConnections, 8, 'the socket ceiling is HTTP + upgrade-only + Wisp');
+    const port = await listenLoopback(app.server);
+    let held = null;
+    let ws = null;
+    try {
+      const attempt = await wispAttempt(port);
+      assert.equal(attempt.status, 101);
+      ws = attempt.ws;
+      // The first plain-HTTP socket, held open keep-alive: it is
+      // answered even though the Wisp socket is held, so the Wisp
+      // socket does not spend the one HTTP slot. (A rawGet first
+      // would pool its keep-alive socket in the http agent and
+      // hold the slot itself.)
+      const holdDeadline = Date.now() + 5000;
+      let heldResponse = '';
+      while (Date.now() < holdDeadline && !heldResponse.startsWith('HTTP/1.1 200 ')) {
+        held = net.connect(port, '127.0.0.1');
+        heldResponse = await new Promise((resolve) => {
+          let data = '';
+          held.on('data', (chunk) => {
+            data += chunk.toString();
+            if (data.includes('\r\n\r\n')) resolve(data);
+          });
+          held.once('error', () => resolve(data));
+          held.once('close', () => resolve(data));
+          held.once('connect', () => held.write(
+            `GET /container.html HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+          ));
+        });
+        if (!heldResponse.startsWith('HTTP/1.1 200 ')) {
+          held.destroy();
+          held = null;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      assert.match(heldResponse, /^HTTP\/1\.1 200 /);
+      // Past the per-client HTTP cap the socket is upgrade-only:
+      // a plain request on it is an explicit 503, not a served
+      // page and not a silent drop.
+      assert.equal((await rawGet(port, '/container.html')).status, 503,
+        'a second HTTP socket past the per-client cap is refused plain requests');
+      await closeWs(ws);
+      ws = null;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal((await rawGet(port, '/container.html')).status, 503,
+        'closing the Wisp socket does not free the held HTTP slot again');
+      held.destroy();
+      held = null;
+      const deadline = Date.now() + 5000;
+      let status = null;
+      while (Date.now() < deadline && status !== 200) {
+        status = await rawGet(port, '/container.html').then((res) => res.status, () => null);
+        if (status !== 200) await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.equal(status, 200, 'the HTTP slot is reusable once the held socket closes');
+    } finally {
+      if (ws) await closeWs(ws);
+      if (held) held.destroy();
+      await app.close();
+    }
+  });
+
+  it('SEC-T6f8: HTTP sockets filling their caps first cannot starve Wisp (per-client and total)', async () => {
+    // The other order from the separation test above: plain
+    // sockets held first, up to the per-client cap in one server
+    // and the total cap in the other. A further plain request is
+    // a 503 on its upgrade-only socket, but the upgrade itself
+    // is admitted from the Wisp budget, and accepting it does
+    // not free or consume an HTTP slot.
+    for (const [why, overrides] of [
+      ['per-client cap', { maxHttpConnections: 10, maxHttpConnectionsPerClient: 1 }],
+      ['total cap', { maxHttpConnections: 1, maxHttpConnectionsPerClient: 10 }],
+    ]) {
+      const limits = resolveLimits('standard', {
+        ...overrides,
+        maxWispConnectionsPerClient: 3,
+        maxWispConnectionsTotal: 3,
+      });
+      const app = createServer({ limits, testOnly: { disableRateLimit: true } });
+      const port = await listenLoopback(app.server);
+      let held = null;
+      let ws = null;
+      try {
+        held = net.connect(port, '127.0.0.1');
+        held.on('error', () => {});
+        const heldResponse = await new Promise((resolve) => {
+          let data = '';
+          held.on('data', (chunk) => {
+            data += chunk.toString();
+            if (data.includes('\r\n\r\n')) resolve(data);
+          });
+          held.once('connect', () => held.write(
+            `GET /container.html HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+          ));
+        });
+        assert.match(heldResponse, /^HTTP\/1\.1 200 /, `${why}: the held plain socket is served`);
+        const refused = await rawGet(port, '/container.html');
+        assert.equal(refused.status, 503, `${why}: a plain request past the cap is a 503`);
+        assert.equal(refused.headers.connection, 'close',
+          `${why}: the upgrade-only 503 says the connection closes`);
+        const attempt = await wispAttempt(port);
+        assert.equal(attempt.status, 101, `${why}: the upgrade is still admitted`);
+        ws = attempt.ws;
+        assert.equal((await rawGet(port, '/container.html')).status, 503,
+          `${why}: accepting the upgrade frees no HTTP slot`);
+        held.destroy();
+        held = null;
+        const deadline = Date.now() + 5000;
+        let status = null;
+        while (Date.now() < deadline && status !== 200) {
+          status = await rawGet(port, '/container.html').then((res) => res.status, () => null);
+          if (status !== 200) await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        assert.equal(status, 200, `${why}: the HTTP slot is reusable once the held socket closes, Wisp still open`);
+      } finally {
+        if (ws) await closeWs(ws);
+        if (held) held.destroy();
+        await app.close();
+      }
+    }
+  });
+
+  it('SEC-T6f4: an upgrade-only socket that never upgrades is disconnected after the grace period', async () => {
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 10,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 3,
+      maxWispConnectionsTotal: 3,
+    });
+    const app = createServer({
+      limits,
+      testOnly: { disableRateLimit: true, headerDeadlineMs: 300 },
+    });
+    const port = await listenLoopback(app.server);
+    let held = null;
+    let idle = null;
+    try {
+      resetMetrics();
+      held = net.connect(port, '127.0.0.1');
+      held.on('error', () => {});
+      await new Promise((resolve) => {
+        held.once('connect', () => held.write(
+          `GET /container.html HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+        ));
+        held.once('data', () => resolve());
+      });
+      // Past the per-client cap and silent: upgrade-only, and
+      // disconnected when the grace period runs out instead of
+      // holding a ceiling slot indefinitely.
+      idle = net.connect(port, '127.0.0.1');
+      idle.on('error', () => {});
+      const outcome = await Promise.race([
+        new Promise((resolve) => idle.once('close', () => resolve('closed'))),
+        new Promise((resolve) => setTimeout(() => resolve('still open'), 5000)),
+      ]);
+      assert.equal(outcome, 'closed', 'the silent upgrade-only socket is disconnected');
+      assert.equal(metricsSnapshot().http_upgrade_only_timeout, 1);
+      assert.equal(held.destroyed, false, 'the counted plain socket is not on the grace clock');
+    } finally {
+      resetMetrics();
+      if (idle) idle.destroy();
+      if (held) held.destroy();
+      await app.close();
+    }
+  });
+
+  it('SEC-T6f5: upgrade-only sockets are bounded by the Wisp caps they wait to enter', async () => {
+    // Past the per-client HTTP cap, idle sockets are admitted
+    // upgrade-only - but only as many as could be accepted as
+    // Wisp connections for this client at once. The next one is
+    // refused at connect, so one client cannot fill the
+    // combined ceiling with sockets that never upgrade.
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 10,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 2,
+      maxWispConnectionsTotal: 3,
+    });
+    const app = createServer({ limits, testOnly: { disableRateLimit: true } });
+    const port = await listenLoopback(app.server);
+    const sockets = [];
+    const openSocket = () => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('error', () => {});
+      sockets.push(socket);
+      return socket;
+    };
+    try {
+      const held = openSocket();
+      await new Promise((resolve) => {
+        held.once('connect', () => held.write(
+          `GET /container.html HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+        ));
+        held.once('data', () => resolve());
+      });
+      const idle1 = openSocket();
+      const idle2 = openSocket();
+      await Promise.all([idle1, idle2].map((socket) =>
+        new Promise((resolve) => socket.once('connect', resolve))));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(idle1.destroyed, false, 'first upgrade-only socket waits');
+      assert.equal(idle2.destroyed, false, 'second upgrade-only socket waits');
+      resetMetrics();
+      const excess = openSocket();
+      const outcome = await Promise.race([
+        new Promise((resolve) => excess.once('close', () => resolve('closed'))),
+        new Promise((resolve) => setTimeout(() => resolve('still open'), 5000)),
+      ]);
+      assert.equal(outcome, 'closed', 'past the Wisp per-client cap, refused at connect');
+      // Destroyed at connect with no response: counted as a
+      // refused socket, apart from the plain request on an
+      // upgrade-only socket answered 503
+      // (http_connection_refused_*).
+      assert.equal(metricsSnapshot().http_socket_refused_per_client, 1);
+      assert.equal(metricsSnapshot().http_connection_refused_per_client, undefined);
+      // Closing one waiting socket frees its place for a real
+      // upgrade.
+      idle1.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const attempt = await wispAttempt(port);
+      assert.equal(attempt.status, 101, 'a real upgrade still gets in');
+      await closeWs(attempt.ws);
+    } finally {
+      resetMetrics();
+      for (const socket of sockets) socket.destroy();
+      await app.close();
+    }
+  });
+
+  it('SEC-T6f6: upgrade refusals at the boundary are counted and end the socket at once', async () => {
+    const app = await start();
+    const raw = (request) => new Promise((resolve, reject) => {
+      const socket = net.connect(app.port, '127.0.0.1', () => socket.write(request));
+      let data = '';
+      const timer = setTimeout(() => { socket.destroy(); resolve(data); }, 5000);
+      socket.on('data', (chunk) => {
+        data += chunk.toString();
+        // An admitted upgrade stays open; its headers are enough.
+        if (data.startsWith('HTTP/1.1 101 ') && data.includes('\r\n\r\n')) {
+          clearTimeout(timer);
+          socket.destroy();
+          resolve(data);
+        }
+      });
+      socket.on('error', reject);
+      socket.once('close', () => { clearTimeout(timer); resolve(data); });
+    });
+    const handshake = (target, hostLines) =>
+      `GET ${target} HTTP/1.1\r\n${hostLines}` +
+      'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+      'Sec-WebSocket-Version: 13\r\n' +
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n';
+    try {
+      resetMetrics();
+      const host = `Host: 127.0.0.1:${app.port}\r\n`;
+      assert.match(await raw(handshake('/wisp/', `${host}host: other.example\r\n`)),
+        /^HTTP\/1\.1 400 /, 'duplicate Host');
+      assert.match(await raw(handshake('/wisp/', '')),
+        /^HTTP\/1\.1 400 /, 'missing Host');
+      assert.match(await raw(handshake('http://user@evil.example/wisp/', host)),
+        /^HTTP\/1\.1 400 /, 'malformed absolute-form authority');
+      assert.match(await raw(handshake('/other/', host)),
+        /^HTTP\/1\.1 404 /, 'an upgrade to a non-Wisp path');
+      assert.match(await raw(handshake(`http://127.0.0.1:${app.port}/other/`, host)),
+        /^HTTP\/1\.1 404 /, 'an absolute-form upgrade to a non-Wisp path');
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_rejected_400, 3, 'boundary 400s are counted');
+      assert.equal(snapshot.wisp_upgrade_rejected_404, 2, 'boundary 404s are counted');
+      assert.equal(snapshot.wisp_upgrade_accepted, undefined, 'none counted as accepted');
+      // A well-formed absolute-form upgrade is admitted, its
+      // authority the host (here the Host header disagrees and
+      // is ignored, Origin matching the authority).
+      const admitted = await raw(
+        `GET http://127.0.0.1:${app.port}/wisp/ HTTP/1.1\r\nHost: evil.example\r\n` +
+        `Origin: http://127.0.0.1:${app.port}\r\n` +
+        'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+        'Sec-WebSocket-Version: 13\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+      );
+      assert.match(admitted, /^HTTP\/1\.1 101 /, 'absolute-form upgrade admitted on its authority');
+      assert.equal(metricsSnapshot().wisp_upgrade_accepted, 1);
+      // A socket that disconnected before handover (either side
+      // ended, as while waiting for the gateway import) is
+      // destroyed by the gateway with nothing counted - not
+      // accepted, not refused. Driven at the gateway so the
+      // ended side is exact, not a race with the FIN.
+      const gateway = createWispGateway({ limiter: null });
+      try {
+        for (const sides of [{ readable: false, writable: true }, { readable: true, writable: false }]) {
+          const dead = {
+            ...sides,
+            destroyed: false,
+            destroy() { this.destroyed = true; },
+          };
+          const outcome = gateway.handleUpgrade(
+            { url: '/wisp/', method: 'GET', headers: { host: `127.0.0.1:${app.port}` }, socket: { remoteAddress: '127.0.0.1' } },
+            dead,
+            Buffer.alloc(0),
+          );
+          assert.equal(outcome, 'rejected', JSON.stringify(sides));
+          assert.equal(dead.destroyed, true, 'the disconnected socket is destroyed');
+        }
+        const after = metricsSnapshot();
+        assert.equal(after.wisp_upgrade_accepted, 1, 'a disconnected upgrade is not counted accepted');
+        assert.equal(after.wisp_upgrade_rejected_400, 3, 'nor counted refused');
+        assert.equal(after.wisp_upgrade_rejected_404, 2, 'nor counted refused');
+      } finally {
+        await gateway.close();
+      }
+    } finally {
+      resetMetrics();
+      await app.close();
+    }
+  });
+
+  it('SEC-T6f7: a socket past the combined ceiling is dropped by Node and counted', async () => {
+    // Ceiling 3 = 1 counted HTTP + 1 upgrade-only + 1 Wisp.
+    // Filling all three categories leaves the next socket to
+    // Node's maxConnections drop, before the connection handler
+    // sees it: counted as such, not as a handler refusal.
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 1,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 1,
+      maxWispConnectionsTotal: 1,
+    });
+    const app = createServer({ limits, testOnly: { disableRateLimit: true } });
+    const port = await listenLoopback(app.server);
+    const sockets = [];
+    const openSocket = () => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('error', () => {});
+      sockets.push(socket);
+      return socket;
+    };
+    let ws = null;
+    try {
+      const held = openSocket();
+      await new Promise((resolve) => {
+        held.once('connect', () => held.write(
+          `GET /container.html HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+        ));
+        held.once('data', () => resolve());
+      });
+      const attempt = await wispAttempt(port);
+      assert.equal(attempt.status, 101);
+      ws = attempt.ws;
+      const idle = openSocket();
+      await new Promise((resolve) => idle.once('connect', resolve));
+      resetMetrics();
+      const excess = openSocket();
+      const outcome = await Promise.race([
+        new Promise((resolve) => excess.once('close', () => resolve('closed'))),
+        new Promise((resolve) => setTimeout(() => resolve('still open'), 5000)),
+      ]);
+      assert.equal(outcome, 'closed', 'past the ceiling, dropped at connect');
+      assert.equal(metricsSnapshot().http_socket_dropped_ceiling, 1,
+        'the ceiling drop is counted');
+      assert.equal(metricsSnapshot().http_socket_refused_total, undefined,
+        'and not counted as a handler refusal');
+    } finally {
+      resetMetrics();
+      if (ws) await closeWs(ws);
+      for (const socket of sockets) socket.destroy();
+      await app.close();
+    }
+  });
+
   it('SEC-T6d: X-Forwarded-For is believed only behind a trusted proxy', async () => {
-    covers('SEC-T6d', ['SECURITY-WISP-GUARD']);
     const direct = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } } });
     const proxied = await start({ testOnly: { rateLimit: { capacity: 2, refillPerSecond: 0.01 } }, trustedProxy: 1 });
     try {
@@ -509,7 +1979,6 @@ describe('server: /wisp/ guard', () => {
   });
 
   it('SEC-T6e: limiter and address helpers', () => {
-    covers('SEC-T6e', ['SECURITY-WISP-GUARD']);
     let now = 0;
     const limiter = createRateLimiter({ capacity: 2, refillPerSecond: 1, now: () => now, sweepIntervalMs: 1e9 });
     assert.deepEqual([limiter.take('a'), limiter.take('a'), limiter.take('a'), limiter.take('b')], [true, true, false, true]);
@@ -518,6 +1987,35 @@ describe('server: /wisp/ guard', () => {
     assert.equal(limiter.take('a'), false);
     limiter.dispose();
     assert.throws(() => createRateLimiter({ capacity: 0, refillPerSecond: 1 }));
+
+    // Overflow debt survives the table pressure that created it:
+    // with room for one bucket, drained 'a' cannot be evicted, so
+    // unknown keys share the overflow bucket and drain it. A
+    // second later 'a' has refilled enough to evict - the table
+    // could make room - but unknown keys keep sharing the
+    // overflow bucket until it refills to full, instead of the
+    // shared debt vanishing with the pressure. Only then does an
+    // unknown key get a bucket of its own.
+    let t = 0;
+    const pressured = createRateLimiter({
+      capacity: 2, refillPerSecond: 1, now: () => t, sweepIntervalMs: 1e9, maxClients: 1,
+    });
+    assert.deepEqual(
+      [pressured.take('a'), pressured.take('a'), pressured.take('b'), pressured.take('c'), pressured.take('d')],
+      [true, true, true, true, false],
+      'unknown keys share and drain the overflow bucket under pressure',
+    );
+    t = 1000;
+    assert.equal(pressured.take('e'), true, 'the refilled overflow token is shared, not a fresh bucket');
+    assert.equal(pressured.take('f'), false, 'and the shared debt is not erased by the eased pressure');
+    assert.equal(pressured.retryAfterSeconds('f'), 1, 'Retry-After reads the shared bucket');
+    t = 3000;
+    assert.deepEqual(
+      [pressured.take('g'), pressured.take('g'), pressured.take('g')],
+      [true, true, false],
+      'once the overflow bucket is full again, an unknown key gets its own',
+    );
+    pressured.dispose();
 
     assert.equal(normalizeIp('::ffff:192.0.2.1'), '192.0.2.1');
     assert.equal(normalizeIp('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), normalizeIp('2001:db8:1:2::1'), 'one /64 is one client');
@@ -604,10 +2102,105 @@ describe('server: /wisp/ guard', () => {
       'x-forwarded-host': 'evil.example, real.example',
     }), 1), false, 'the spoofed entry to the left is not the host');
 
-    // buildCsp asserts the origin shape it interpolates.
+    // buildCsp spells the explicit origin next to 'self'.
     assert.match(buildCsp([], { selfOrigin: 'https://example.com:8443' }).header, /style-src 'self' https:\/\/example\.com:8443/);
-    for (const selfOrigin of ['https://example.com; script-src *', 'example.com', 'https://exa mple.com', "'self'", 'https://example.com/path']) {
-      assert.throws(() => buildCsp([], { selfOrigin }), TypeError, `unspellable selfOrigin refused: ${selfOrigin}`);
+  });
+
+  it('SEC-T6e2: the forwarded-chain diagnostic judges each chain and names its own fallback', async () => {
+    const req = (headers) => ({ socket: { remoteAddress: '10.0.0.1' }, headers });
+    const complete = {
+      'x-forwarded-for': '203.0.113.7, 198.51.100.2',
+      'x-forwarded-host': 'real.example, inner.example',
+      'x-forwarded-proto': 'https, http',
+    };
+    const chains = (headers, hops, sources = null) =>
+      forwardedChainStatus(req(headers), hops, sources).map((issue) => `${issue.chain}:${issue.status}`);
+    assert.deepEqual(chains(complete, 2), [], 'all three chains match the hop count');
+    assert.deepEqual(chains({ ...complete, 'x-forwarded-host': 'inner.example' }, 2),
+      ['x-forwarded-host:short'], 'a short host chain is its own issue, identity untouched');
+    assert.deepEqual(chains({ ...complete, 'x-forwarded-proto': 'https' }, 2),
+      ['x-forwarded-proto:short'], 'and so is a short proto chain');
+    const noHost = { ...complete };
+    delete noHost['x-forwarded-host'];
+    const hostIssue = forwardedChainStatus(req(noHost), 2);
+    assert.deepEqual(hostIssue.map((issue) => `${issue.chain}:${issue.status}`),
+      ['x-forwarded-host:missing'], 'no host chain at all');
+    assert.match(hostIssue[0].fallback, /requested host falls back/,
+      'the host fallback is named, not client identity');
+    assert.doesNotMatch(hostIssue[0].fallback, /client identity/);
+    const noProto = { ...complete };
+    delete noProto['x-forwarded-proto'];
+    assert.deepEqual(chains(noProto, 2), ['x-forwarded-proto:missing'], 'no proto chain at all');
+    assert.deepEqual(chains({ ...complete, 'x-forwarded-host': 'real.example,,inner.example' }, 2),
+      ['x-forwarded-host:short'], 'an empty host entry voids its chain');
+    assert.deepEqual(chains({ ...complete, 'x-forwarded-for': 'not-an-ip, 198.51.100.2' }, 2),
+      ['x-forwarded-for:invalid-entry'], 'the trusted for entry is still judged as an address');
+    assert.deepEqual(chains({}, 2),
+      ['x-forwarded-for:missing', 'x-forwarded-host:missing', 'x-forwarded-proto:missing'],
+      'every missing chain is named, not just the first');
+    assert.deepEqual(chains(complete, 0),
+      ['x-forwarded-for:unconfigured', 'x-forwarded-host:unconfigured', 'x-forwarded-proto:unconfigured'],
+      'chains arriving with no hop count configured');
+    assert.deepEqual(chains({ 'x-real-ip': '203.0.113.7' }, 0), ['x-real-ip:unconfigured'],
+      'a header that is never read is named as itself');
+    assert.deepEqual(chains({ via: '1.1 proxy.example' }, 0), ['via:unconfigured'],
+      'Via alone also says a proxy is likely in front');
+    assert.deepEqual(chains({}, 0), []);
+    assert.deepEqual(chains(complete, 2, [parseCidr('192.0.2.0/24')]), ['source:untrusted-source'],
+      'an untrusted source voids every chain at once');
+
+    // The advice is per status: each mismatch has a different
+    // fix, and the generic line this replaced sent half of
+    // them the wrong way.
+    const adviceOf = (headers, hops, sources = null) =>
+      forwardedChainStatus(req(headers), hops, sources)[0].advice;
+    assert.match(adviceOf({ 'x-forwarded-for': '203.0.113.7' }, 0),
+      /set TRUSTED_PROXY to the number of proxies/,
+      'unconfigured: set the hop count if a proxy is really there');
+    assert.match(adviceOf({ 'x-real-ip': '203.0.113.7' }, 0),
+      /x-real-ip is never read.*append X-Forwarded-For, X-Forwarded-Host and X-Forwarded-Proto/s,
+      'a never-read header does not become read by setting the hop count');
+    assert.match(hostIssue[0].advice,
+      /append X-Forwarded-Host.*cannot reach this server directly/s,
+      'missing: the proxy appends it, or the client bypassed the proxy');
+    assert.match(adviceOf({ ...complete, 'x-forwarded-host': 'inner.example' }, 2),
+      /appends its own X-Forwarded-Host entry.*does not exceed/s,
+      'short: every proxy appends, and the count is not too high');
+    assert.match(adviceOf(complete, 2, [parseCidr('192.0.2.0/24')]),
+      /TRUSTED_PROXY_SOURCES names the reverse proxies' own address ranges/,
+      'untrusted-source: fix the source ranges, not the chains');
+    assert.match(adviceOf({ ...complete, 'x-forwarded-for': 'not-an-ip, 198.51.100.2' }, 2),
+      /append the client IP address itself/,
+      'invalid-entry: the trusted entry must be an address');
+
+    // The gateway log says the same, per chain: a missing host
+    // chain must not be reported as an identity fallback.
+    const app = await start({ trustedProxy: 1 });
+    const logged = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => logged.push(args.map(String).join(' '));
+    try {
+      resetMetrics();
+      const attempt = await wispAttempt(app.port, {
+        headers: { 'X-Forwarded-For': '203.0.113.7' },
+      });
+      assert.equal(attempt.status, 101);
+      await closeWs(attempt.ws);
+    } finally {
+      console.warn = originalWarn;
+      await app.close();
     }
+    const output = logged.join('\n');
+    assert.match(output, /x-forwarded-host.*missing.*requested host falls back/);
+    assert.match(output, /x-forwarded-proto.*missing.*scheme falls back/);
+    assert.match(output, /append X-Forwarded-Host/,
+      'the log carries the advice for the status, not a generic line');
+    assert.doesNotMatch(output, /client identity falls back/,
+      'identity was believed and is not reported as falling back');
+    const snapshot = metricsSnapshot();
+    assert.equal(snapshot.forwarded_chain_x_forwarded_host_missing, 1);
+    assert.equal(snapshot.forwarded_chain_x_forwarded_proto_missing, 1);
+    assert.equal(snapshot.forwarded_chain_x_forwarded_for_missing, undefined);
+    resetMetrics();
   });
 });

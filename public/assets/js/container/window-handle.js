@@ -14,7 +14,8 @@
  * window, document or element of the shell or of the tab).
  *
  *   Y.windowHandle.isValidUrl(url)
- *   Y.createWindowHandleFactory({ tabs, guard }) -> make(tab, openerTab, requestedUrl) -> handle
+ *   Y.windowHandle.createFactory({ tabs, guard })
+ *     -> make(tab, openerTab, requestedUrl, openerWin) -> handle
  */
 (function (global) {
   'use strict';
@@ -38,9 +39,13 @@
     var tabs = deps.tabs;
     var guard = deps.guard;
 
-    function make(tab, openerTab, requestedUrl, opts) {
-      if (opts && opts.reused) guard.markUnlearnable(tab);
-      if (requestedUrl) guard.trustOrigin(tab, requestedUrl);
+    function make(tab, openerTab, requestedUrl, openerWin) {
+      /* The caller has already started the shell load for
+       * requestedUrl (a fresh tab's, or a reused named tab's
+       * navigation): naming it now binds the guard's redirect
+       * learning to that load's landing, and to nothing the tab
+       * held before or is taken to later. */
+      if (requestedUrl) guard.trustOrigin(tab, requestedUrl, openerTab);
 
       /* Relative URLs resolve against where the tab is now, as they
        * would for a real Window; the opener's current URL is the base
@@ -56,34 +61,63 @@
         }
       }
 
+      /* The load is started first and named to the guard second,
+       * so the guard binds its redirect learning to this load's
+       * landing identity (postmessage-guard.js). The opener itself
+       * chose the destination either way. */
+      /* The origin of the document holding this handle, decoded
+       * from its proxied location, so a navigation it asks for
+       * carries cookies as a browser carries them for one that
+       * document started. The opener tab's top origin stands
+       * where the holding document cannot be read. */
+      function initiatorOrigin() {
+        try {
+          var here = new URL(openerWin.location.href);
+          if (here.origin === Y.url.appOrigin()) {
+            var decoded = Y.url.decodeProxyPath(here.pathname, '', '');
+            if (decoded) {
+              var u = new URL(decoded);
+              if (u.protocol === 'http:' || u.protocol === 'https:') {
+                return u.origin;
+              }
+            }
+          }
+        } catch (err) { /* the opener tab's origin stands below */ }
+        try {
+          return openerTab && /^https?:/i.test(openerTab.url)
+            ? new URL(openerTab.url).origin : null;
+        } catch (err) {
+          return null;
+        }
+      }
+
+      function targetOf(abs) {
+        var initiator = initiatorOrigin();
+        return initiator
+          ? { kind: 'web', url: abs, via: 'url', initiatorOrigin: initiator }
+          : abs;
+      }
+
       function go(value) {
         var abs = resolve(value);
         if (!abs || tab.closed) return;
-        guard.trustOrigin(tab, abs); // the opener itself chose this destination
-        tabs.navigate(tab, abs);
+        tabs.navigate(tab, targetOf(abs));
+        guard.trustOrigin(tab, abs, openerTab);
       }
 
-      /* location.replace(): the load replaces the tab's current history
-       * entry. Routing through tabs.navigate() would record a push (the
-       * shell started it), so navigate the frame directly under its own
-       * prefix and mark the next load as a replacement, the same way a
-       * meta refresh does. */
+      /* location.replace(): the load replaces the tab's current
+       * history entry. It goes through the shell like go() - with
+       * the replacement asked of the shell navigation itself - so
+       * its landing carries the same shell-load identity, and
+       * Stop, superseding and the address bar treat it as the
+       * load it is. The price over assigning the frame directly
+       * is the shell navigation's own path (the controller queue,
+       * the pending destination showing while it loads). */
       function replace(value) {
         var abs = resolve(value);
         if (!abs || tab.closed) return;
-        guard.trustOrigin(tab, abs);
-        var prefix = tabs.framePrefix(tab);
-        var win = Y.tabRegistry.frameWindow(tab);
-        if (!prefix || !win || abs === 'about:blank') {
-          tabs.navigate(tab, abs);
-          return;
-        }
-        tabs.replaceNext(tab);
-        try {
-          win.location.assign(Y.url.proxyPath(prefix, abs));
-        } catch (err) {
-          tabs.navigate(tab, abs);
-        }
+        tabs.navigate(tab, targetOf(abs), { replace: true });
+        guard.trustOrigin(tab, abs, openerTab);
       }
 
       function currentUrl() {
@@ -148,7 +182,8 @@
              * postMessage does; the patch converts it to the page realm.
              * Anything else is a bug worth seeing. */
             if (err && err.name === 'DataCloneError') throw err;
-            console.warn('[Yoroxy] postMessage to a window handle failed', err);
+            console.warn('[Yoroxy] postMessage to a window handle failed: ' +
+              (err && err.name || 'Error'));
           }
         }
       };
@@ -162,11 +197,33 @@
            * the name for a tab that no longer exists. */
           if (tab.closed) return;
           tabs.rename(tab, String(value).slice(0, C.MAX_WINDOW_NAME));
+          /* The page reads its own window.name, and a form target
+           * naming it finds the frame by it: both follow the
+           * claim, as they do when the page renames itself. */
+          try {
+            tab.iframe.contentWindow.name = tab.name || '';
+          } catch (err) { /* the next document reads the claim */ }
+          tab.lastWindowName = tab.name || '';
         }
       });
       Object.defineProperty(handle, 'length', { get: function () { return 0; } });
       Object.defineProperty(handle, 'frames', { get: function () { return handle; } });
       Object.defineProperty(handle, 'opener', { get: function () { return null; } });
+      /* Internal, for the page-realm facade's closures alone: the
+       * tab's real window, its id and the origin of the document
+       * in it now, so the facade can answer the vendor postMessage
+       * judge with the recipient's real origin and stand as the
+       * same object a message from the tab names as its source.
+       * The handle itself never reaches the page. */
+      Object.defineProperty(handle, '__yoroxyWindow', {
+        get: function () { return Y.tabRegistry.frameWindow(tab); }
+      });
+      Object.defineProperty(handle, '__yoroxyTabId', {
+        get: function () { return tab.id; }
+      });
+      Object.defineProperty(handle, '__yoroxyReceiverOrigin', {
+        get: function () { return guard.receiverOrigin(tab); }
+      });
       ['top', 'parent', 'self', 'window'].forEach(function (key) {
         Object.defineProperty(handle, key, { get: function () { return handle; } });
       });
@@ -176,6 +233,7 @@
     return make;
   }
 
-  Y.windowHandle = { isValidUrl: isValidUrl };
-  Y.createWindowHandleFactory = createWindowHandleFactory;
+  Y.windowHandle = {
+    isValidUrl: isValidUrl, createFactory: createWindowHandleFactory
+  };
 })(window);

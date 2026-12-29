@@ -2,70 +2,135 @@
  * Orchestrates the whole suite:
  *   1. Runs every *.spec.mjs under specs/, visual/, a11y/ via node:test's
  *      programmatic API. Each spec file runs in its own worker process
- *      (node:test's file isolation), and each worker starts its own app +
- *      fixture server pair through ensureServers() on free ports, so files
- *      can run in parallel without sharing server state.
+ *      (node:test's file isolation), and a file that needs servers
+ *      starts its own app + fixture server pair through
+ *      ensureServers() on free ports, so files can run in parallel
+ *      without sharing server state.
  *   2. Prints human-readable ('spec') output, and writes a JUnit XML
  *      report to reports/junit.xml for CI.
- *   3. Runs the traceability cross-check and prints/writes its report.
- *   4. Exits non-zero if any test failed, was skipped, or was marked
- *      todo (a skipped suite counts too: its tests never run), OR any
- *      requirement in traceability.json ended up with zero coverage.
- *      Report files name spec files by their path relative to the
- *      repository root. The failures/ and visual-diffs/ artifact
- *      directories are emptied at the start, so what is in them after
- *      a run belongs to that run.
+ *   3. Exits non-zero if any test failed, was skipped, or was marked
+ *      todo (a skipped suite counts too: its tests never run), or a
+ *      spec file exited without completing its tests. Report files
+ *      name spec files by their path relative to the repository
+ *      root. The failures/ and visual-diffs/ artifact directories
+ *      are emptied and the summary and JUnit reports are removed at
+ *      the start, so what is in them after a run belongs to that
+ *      run (a run that dies before writing a report leaves none,
+ *      rather than a stale one).
+ *      Those reports are shared by every run in this checkout, so
+ *      one run at a time holds reports/.run-all.lock (its pid) from
+ *      the start: a second run refuses at once instead of emptying
+ *      the first run's reports under it. A lock whose pid is dead
+ *      (a killed run) is dropped and the run proceeds; a lock that
+ *      names no pid is left for a person to remove, since nothing
+ *      here can tell a starting run from a leftover.
  *
  * Parallelism: YOROXY_TEST_JOBS caps how many spec files run at once
- * (default: min(2, available parallelism) — each worker drives a
+ * (default: min(2, available parallelism) — most workers drive a
  * browser, and a development machine is shared with everything else on
  * it, so the local default stays conservative; CI sets 4 explicitly in
  * both browser jobs, where the runner is dedicated to the job.
- * 1 restores the fully serial run). A file that proves flaky under parallelism can be pinned to the
- * serial tail instead of slowing the whole suite: list a path substring
- * in SERIAL_FILES below, or pass YOROXY_TEST_SERIAL_FILES as a
- * comma-separated list of substrings. Serial files run after the
- * parallel batch, one at a time, each still with its own server pair.
+ * 1 restores the fully serial run). A pinned test port
+ * (YOROXY_TEST_APP_PORT / YOROXY_TEST_FIXTURE_PORT) cannot be shared
+ * by parallel workers, so a run whose parallel batch holds more
+ * than one spec file refuses to start with either set; pin the
+ * ports only for a serial run. A file that proves flaky under parallelism can be pinned to the
+ * serial tail instead of slowing the whole suite: pass
+ * YOROXY_TEST_SERIAL_FILES as a comma-separated list of path
+ * substrings. Serial files run after the
+ * parallel batch, one at a time.
+ * A substring matching no spec file at all (judged against every
+ * spec file, not only the ones a filter selected) refuses to
+ * start: a misspelled pin would otherwise silently lose the
+ * serial placement it was meant to force.
  *
- * Usage: node test/run-all.mjs [substring ...]  (keep files matching any)
+ * Usage: node test/run-all.mjs [substring ...]  (keep files whose
+ * repository-relative path contains any of the substrings; a
+ * substring matching no spec file refuses to start, as a serial
+ * pin does: a misspelled filter would otherwise silently run a
+ * narrower set than the one asked for)
  */
 import { run } from 'node:test';
 import { spec as SpecReporter } from 'node:test/reporters';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resetCoverageLog } from './support/traceability.mjs';
-
-/*
- * Spec files pinned to the serial tail because they flake under parallel
- * load (path substrings). Keep this list evidence-based: a file belongs
- * here only after it has actually failed under parallelism while passing
- * serially.
- */
-const SERIAL_FILES = [];
-
-function xmlEscape(s) {
-  return String(s).replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
-}
-
-function toJUnitXml(summary) {
-  const total = summary.pass + summary.fail;
-  const cases = summary.cases
-    .map((c) => {
-      const time = (c.durationMs / 1000).toFixed(3);
-      if (c.ok) {
-        return `    <testcase name="${xmlEscape(c.name)}" classname="${xmlEscape(c.file || '')}" time="${time}"/>`;
-      }
-      return `    <testcase name="${xmlEscape(c.name)}" classname="${xmlEscape(c.file || '')}" time="${time}">\n      <failure message="${xmlEscape(c.error)}"/>\n    </testcase>`;
-    })
-    .join('\n');
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="yoroxy-e2e" tests="${total}" failures="${summary.fail}">\n${cases}\n</testsuite>\n`;
-}
+import { createSummary, recordEvent, toJUnitXml } from './support/run-report.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.dirname(here);
 const filters = process.argv.slice(2);
+
+/*
+ * The exclusive lock above, taken before anything reads or empties
+ * the reports: created with wx so two runs starting together
+ * cannot both hold it, and released on exit (every exit path
+ * below, a refusal included, goes through process.exit or the
+ * end of the module). Only a lock still naming this pid is
+ * removed, so a lock deleted by hand and retaken by another run
+ * is not removed from under that run. SIGKILL leaves the lock
+ * behind; the next run drops it by the dead-pid check.
+ */
+const lockPath = path.join(here, 'reports', '.run-all.lock');
+fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+for (;;) {
+  try {
+    fs.writeFileSync(lockPath, `${process.pid}\n`, { flag: 'wx' });
+    break;
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+  }
+  let holder;
+  try {
+    holder = fs.readFileSync(lockPath, 'utf8').trim();
+  } catch (err) {
+    if (err.code === 'ENOENT') continue; // the holder finished meanwhile
+    throw err;
+  }
+  const pid = /^\d+$/.test(holder) && Number(holder) > 0 ? Number(holder) : NaN;
+  // A lock naming this pid predates this run (a pid-reuse
+  // leftover): this process has not written one yet.
+  let alive = Number.isInteger(pid) && pid !== process.pid;
+  if (alive) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      alive = err.code !== 'ESRCH';
+    }
+  }
+  if (alive) {
+    console.error(
+      `Another test/run-all.mjs run (pid ${pid}) is already running in this checkout; ` +
+      'concurrent runs share test/reports/ and would overwrite each other\'s reports. ' +
+      'Wait for it to finish, then retry. (If that pid is not a test run, the lock is a ' +
+      'leftover whose pid was reused: delete test/reports/.run-all.lock and retry.)'
+    );
+    process.exit(1);
+  }
+  if (!Number.isInteger(pid)) {
+    console.error(
+      `test/reports/.run-all.lock exists but names no pid, so it cannot be told from a run ` +
+      'that is just starting. If no test/run-all.mjs run is in progress in this checkout, ' +
+      'delete that file and retry.'
+    );
+    process.exit(1);
+  }
+  // The holder is dead: drop its lock and retry the wx create,
+  // which arbitrates if another run drops and retakes it first.
+  fs.rmSync(lockPath, { force: true });
+}
+process.on('exit', () => {
+  try {
+    if (fs.readFileSync(lockPath, 'utf8').trim() === String(process.pid)) {
+      fs.rmSync(lockPath, { force: true });
+    }
+  } catch { /* already gone: nothing to release */ }
+});
+
+/** Spec file path relative to the repository root, forward slashes. */
+const relativeFile = (file) =>
+  file ? path.relative(repoRoot, file).split(path.sep).join('/') : file;
 
 function walk(dir) {
   const out = [];
@@ -77,9 +142,26 @@ function walk(dir) {
   return out;
 }
 
-const files = [...walk(path.join(here, 'specs')), ...walk(path.join(here, 'visual')), ...walk(path.join(here, 'a11y'))]
-  .filter((f) => filters.length === 0 || filters.some((x) => f.includes(x)))
+// Filters match the repository-relative path, never the absolute
+// one: a substring of the checkout's own location must not select
+// every spec file.
+const allFiles = [...walk(path.join(here, 'specs')), ...walk(path.join(here, 'visual')), ...walk(path.join(here, 'a11y'))]
   .sort();
+// Every filter substring must match some spec file, as every
+// serial pin must below: one that matches none can only be a
+// misspelling, and ignoring it would run a narrower set than
+// the one asked for without saying so.
+const unmatchedFilters = filters
+  .filter((x) => !allFiles.some((f) => relativeFile(f).includes(x)));
+if (unmatchedFilters.length > 0) {
+  console.error(
+    `Filter substring(s) match no spec file: ${unmatchedFilters.map((x) => JSON.stringify(x)).join(', ')}. ` +
+    'Fix the spelling, or drop the substring.'
+  );
+  process.exit(1);
+}
+const files = allFiles
+  .filter((f) => filters.length === 0 || filters.some((x) => relativeFile(f).includes(x)));
 
 if (files.length === 0) {
   console.error(`No spec files matched filter ${JSON.stringify(filters)}.`);
@@ -89,7 +171,9 @@ if (files.length === 0) {
 function parseJobs() {
   const raw = process.env.YOROXY_TEST_JOBS;
   if (raw === undefined || raw === '') return Math.max(1, Math.min(2, os.availableParallelism()));
-  const jobs = Number(raw);
+  // Decimal digits only, as the production configuration reads its
+  // numbers: Number() alone would also accept '0x4' or ' 4 '.
+  const jobs = /^\d+$/.test(raw) ? Number(raw) : NaN;
   if (!Number.isInteger(jobs) || jobs < 1) {
     throw new Error(`YOROXY_TEST_JOBS must be a positive integer, got ${JSON.stringify(raw)}`);
   }
@@ -98,29 +182,46 @@ function parseJobs() {
 
 const jobs = parseJobs();
 const serialSubstrings = [
-  ...SERIAL_FILES,
   ...(process.env.YOROXY_TEST_SERIAL_FILES || '').split(',').map((s) => s.trim()).filter(Boolean),
 ];
-const isSerial = (file) => serialSubstrings.some((s) => file.includes(s));
+// Judged against every spec file, not the filtered selection: a
+// pin for a file this run's filter excludes is not a typo, but a
+// substring no spec file contains can only be one.
+const unmatchedSerial = serialSubstrings
+  .filter((s) => !allFiles.some((f) => relativeFile(f).includes(s)));
+if (unmatchedSerial.length > 0) {
+  console.error(
+    `YOROXY_TEST_SERIAL_FILES substring(s) match no spec file: ${unmatchedSerial.map((s) => JSON.stringify(s)).join(', ')}. ` +
+    'Fix the spelling, or unset the variable.'
+  );
+  process.exit(1);
+}
+const isSerial = (file) => serialSubstrings.some((s) => relativeFile(file).includes(s));
 const parallelFiles = jobs > 1 ? files.filter((f) => !isSerial(f)) : [];
 const serialFiles = jobs > 1 ? files.filter(isSerial) : files;
 
+const pinnedPorts = ['YOROXY_TEST_APP_PORT', 'YOROXY_TEST_FIXTURE_PORT']
+  .filter((name) => process.env[name]);
+if (pinnedPorts.length > 0 && parallelFiles.length > 1) {
+  console.error(
+    `${pinnedPorts.join(' and ')} pinned, but ${parallelFiles.length} spec files would run in parallel ` +
+    'and every worker would bind the same port. Unset the pinned port(s), or run serially ' +
+    '(YOROXY_TEST_JOBS=1).'
+  );
+  process.exit(1);
+}
+
 console.log(`Running ${files.length} spec file(s) with up to ${jobs} in parallel` +
   (serialFiles.length > 0 && jobs > 1 ? ` (${serialFiles.length} pinned serial)` : '') + ':');
-for (const f of files) console.log(`  - ${path.relative(here, f)}${isSerial(f) && jobs > 1 ? ' (serial)' : ''}`);
+for (const f of files) console.log(`  - ${relativeFile(f)}${isSerial(f) && jobs > 1 ? ' (serial)' : ''}`);
 console.log('');
 
-fs.mkdirSync(path.join(here, 'reports'), { recursive: true });
 for (const dir of ['failures', 'visual-diffs']) {
   fs.rmSync(path.join(here, 'reports', dir), { recursive: true, force: true });
 }
-resetCoverageLog();
-
-/** Spec file path as reports name it: relative to the repository root. */
-const repoRoot = path.dirname(here);
-const relativeFile = (file) =>
-  file ? path.relative(repoRoot, file).split(path.sep).join('/') : file;
-
+for (const report of ['summary.json', 'junit.xml']) {
+  fs.rmSync(path.join(here, 'reports', report), { force: true });
+}
 /*
  * No shared servers are started here: each worker process starts its own
  * app + fixture pair via ensureServers() (free ports, stopped when the
@@ -132,37 +233,19 @@ const relativeFile = (file) =>
 // API shape changes between Node versions, and so we can emit a plain
 // JUnit XML file for CI without depending on node:test's own JUnit
 // reporter transform (which would require consuming the stream twice).
-const summary = { pass: 0, fail: 0, skipped: 0, todo: 0, failures: [], cases: [] };
+const summary = createSummary();
 
 async function runBatch(batchFiles, concurrency) {
   if (batchFiles.length === 0) return;
   const stream = run({ files: batchFiles, concurrency, timeout: 120_000 });
-  stream.on('test:pass', (evt) => {
-    // A skipped or todo test (or suite, whose tests then never run)
-    // arrives as a pass carrying evt.skip / evt.todo; it is a failure
-    // here, so coverage cannot silently shrink.
-    if (evt.skip || evt.todo) {
-      const kind = evt.skip ? 'skipped' : 'todo';
-      summary[kind]++;
-      summary.fail++;
-      const error = `${kind} ${evt.details?.type === 'suite' ? 'suite' : 'test'}: skipped and todo tests fail the run`;
-      summary.failures.push({ name: evt.name, file: relativeFile(evt.file), error });
-      summary.cases.push({ name: evt.name, file: relativeFile(evt.file), ok: false, error, durationMs: evt.details?.duration_ms ?? 0 });
-      return;
-    }
-    if (evt.details?.type !== 'test') return; // ignore describe()/suite-level pass events
-    summary.pass++;
-    summary.cases.push({ name: evt.name, file: relativeFile(evt.file), ok: true, durationMs: evt.details?.duration_ms ?? 0 });
-  });
-  stream.on('test:fail', (evt) => {
-    if (evt.details?.type !== 'test') return; // ignore describe()/suite-level fail events
-    summary.fail++;
-    const error = evt.details?.error?.message || String(evt.details?.error || 'unknown error');
-    summary.failures.push({ name: evt.name, file: relativeFile(evt.file), error });
-    summary.cases.push({ name: evt.name, file: relativeFile(evt.file), ok: false, error, durationMs: evt.details?.duration_ms ?? 0 });
-  });
+  stream.on('test:pass', (evt) => recordEvent(summary, 'pass', evt, relativeFile));
+  stream.on('test:fail', (evt) => recordEvent(summary, 'fail', evt, relativeFile));
   for await (const chunk of stream.compose(new SpecReporter())) {
-    process.stdout.write(chunk);
+    // Wait for the pipe to drain: the process.exit at the end would
+    // otherwise truncate reporter output still buffered for a pipe.
+    if (!process.stdout.write(chunk)) {
+      await new Promise((resolve) => process.stdout.once('drain', resolve));
+    }
   }
 }
 
@@ -180,15 +263,4 @@ if (summary.fail > 0) {
   for (const f of summary.failures) console.log(`  - [${f.file}] ${f.name}: ${f.error}`);
 }
 
-// --- traceability cross-check -------------------------------------------
-let traceabilityFailed = false;
-try {
-  execFileSync(process.execPath, [path.join(here, 'support', 'traceability-report.mjs')], {
-    stdio: 'inherit',
-    env: { ...process.env, ...(filters.length > 0 ? { YOROXY_TRACEABILITY_STATIC_ONLY: '1' } : {}) },
-  });
-} catch (err) {
-  traceabilityFailed = true;
-}
-
-process.exit(testsFailed || traceabilityFailed ? 1 : 0);
+process.exit(testsFailed ? 1 : 0);

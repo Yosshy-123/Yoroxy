@@ -10,6 +10,13 @@
   var C = Y.config;
   var Schema = Y.settingsSchema;
 
+  /* The store refuses a save over an unreadable stored settings
+   * value the user has not confirmed replacing (store.js save):
+   * the change is reported as not saved, with the way out. */
+  var UNREADABLE = 'Saved settings could not be read, so this ' +
+    'change was not saved. Copy or discard the unreadable value ' +
+    'from the warning banner first.';
+
   function create(store) {
     function allEngines(settings) {
       return Schema.BUILTIN_ENGINES.concat(settings.search.customEngines.map(function (e) {
@@ -65,8 +72,11 @@
       if (!v.ok) return { ok: false, errors: v.errors };
       var engine = { id: newCustomId(s), name: v.name, template: v.template };
       s.search.customEngines.push(engine);
-      store.save(s);
-      return { ok: true, engine: engine };
+      var saved = store.save(s);
+      if (saved === null) {
+        return { ok: false, errors: { general: UNREADABLE } };
+      }
+      return { ok: true, engine: engine, persisted: saved.persisted };
     }
 
     function updateEngine(id, input) {
@@ -78,8 +88,11 @@
       if (!v.ok) return { ok: false, errors: v.errors };
       target.name = v.name;
       target.template = v.template;
-      store.save(s);
-      return { ok: true, engine: target };
+      var saved = store.save(s);
+      if (saved === null) {
+        return { ok: false, errors: { general: UNREADABLE } };
+      }
+      return { ok: true, engine: target, persisted: saved.persisted };
     }
 
     function deleteEngine(id) {
@@ -89,23 +102,32 @@
       if (s.search.customEngines.length === before) return { ok: false, resetDefault: false };
       var resetDefault = s.search.defaultEngineId === id;
       if (resetDefault) s.search.defaultEngineId = Schema.DEFAULT_ENGINE_ID;
-      store.save(s);
-      return { ok: true, resetDefault: resetDefault };
+      var saved = store.save(s);
+      if (saved === null) return { ok: false, resetDefault: false };
+      return { ok: true, resetDefault: resetDefault,
+        persisted: saved.persisted };
     }
 
     /* Puts back a deleted custom engine exactly as it was, id
-     * included (the undo of a deletion in Settings). */
-    function restoreEngine(engine, makeDefault) {
+     * and place included (the undo of a deletion in Settings):
+     * at its old index among the custom engines, clamped to the
+     * list as it stands now. Without an index it goes last. */
+    function restoreEngine(engine, makeDefault, index) {
       if (!engine || typeof engine.id !== 'string') return false;
       var s = store.load();
       if (Schema.engineExists(s, engine.id)) return false;
       if (s.search.customEngines.length >= C.MAX_CUSTOM_ENGINES) return false;
       var v = validateEngine(engine, s, null);
       if (!v.ok) return false;
-      s.search.customEngines.push({ id: engine.id, name: v.name, template: v.template });
+      var at = typeof index === 'number' && isFinite(index)
+        ? Math.max(0, Math.min(Math.floor(index),
+            s.search.customEngines.length))
+        : s.search.customEngines.length;
+      s.search.customEngines.splice(at, 0,
+        { id: engine.id, name: v.name, template: v.template });
       if (makeDefault) s.search.defaultEngineId = engine.id;
-      store.save(s);
-      return true;
+      var saved = store.save(s);
+      return !!saved && saved.persisted;
     }
 
     /* Moves a custom engine one place among the custom engines. */
@@ -118,16 +140,16 @@
       if (at === -1 || to < 0 || to >= list.length) return false;
       var moved = list.splice(at, 1)[0];
       list.splice(to, 0, moved);
-      store.save(s);
-      return true;
+      var saved = store.save(s);
+      return !!saved && saved.persisted;
     }
 
     function setDefaultEngine(id) {
       var s = store.load();
       if (!Schema.engineExists(s, id)) return false;
       s.search.defaultEngineId = id;
-      store.save(s);
-      return true;
+      var saved = store.save(s);
+      return !!saved && saved.persisted;
     }
 
     return {

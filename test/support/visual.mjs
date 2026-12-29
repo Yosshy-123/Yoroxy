@@ -12,15 +12,31 @@
  * identical layout still renders a scattering of edge pixels
  * differently. 1% absorbs that scattering; it is not headroom for a
  * layout change, and the numeric layout assertions cover the specific
- * invariants a 1%-of-pixels check is too coarse to see.
+ * invariants a 1%-of-pixels check is too coarse to see. The two
+ * allowances multiply: pixelmatch's per-pixel threshold (0.15, looser
+ * than its 0.1 default) decides which pixels count as differing at
+ * all, and the 1% allowance then bounds how many such pixels there
+ * may be. Neither number is measured against a corpus of known-good and
+ * known-broken screenshots; both are design choices, kept as they
+ * are until a measured diff distribution says otherwise - lowering
+ * either on intuition alone would trade layout sensitivity for
+ * cross-platform flakes at an unknown rate.
  *
  * Every screenshot must match a committed baseline under
- * test/visual/baselines/<name>.png within `maxDiffRatio` of pixels.
- * A missing baseline, a size change, or a larger difference
+ * test/visual/baselines/<name>.png within 1% of pixels.
+ * The name must already be in slug form (lower-case letters, digits
+ * and hyphens): two different names that slugify to the same file
+ * ('new tab' and 'new-tab') would otherwise share one baseline and
+ * silently compare against each other's screenshot. A missing
+ * baseline, a size change, or a larger difference
  * fails the check and writes the actual screenshot (plus a diff image,
  * when one can be computed) under test/reports/visual-diffs/ for
  * inspection. A baseline no spec names fails too, so a screenshot and
- * its baseline are removed together.
+ * its baseline are removed together; that orphan check runs on
+ * every screenshot, not only the first in the process, so a
+ * baseline orphaned after an earlier screenshot in the same run
+ * (or a first screenshot that never reached the check) is still
+ * reported.
  *
  * Baselines are only written when YOROXY_UPDATE_BASELINES=1 is set in the
  * environment: that run saves each screenshot as its baseline and passes.
@@ -50,6 +66,11 @@ function fontFaceCss() {
     face('YoroxyTestSans', 'dejavu-sans.woff2', 400),
     face('YoroxyTestSans', 'dejavu-sans-bold.woff2', 700),
     face('YoroxyTestMono', 'dejavu-sans-mono.woff2', 400),
+    // No bold mono subset is bundled; the regular face is declared
+    // at 700 as well, so bold mono text renders with these glyphs
+    // instead of a host font or a platform's synthetic bold, either
+    // of which would vary by machine.
+    face('YoroxyTestMono', 'dejavu-sans-mono.woff2', 700),
     `:root { --font-ui: 'YoroxyTestSans', sans-serif; --font-mono: 'YoroxyTestMono', monospace; }`,
     `body, input, button, select, textarea { font-family: var(--font-ui); }`,
   ].join('\n');
@@ -59,12 +80,14 @@ let cachedFontCss = null;
 
 /*
  * The frames whose text a screenshot actually shows: the container (the
- * main frame), the interface document, and the visible internal pages.
- * The controller-host is internal but hidden, so it is not one of them.
+ * main frame), the interface document, the visible internal pages, and
+ * any other frame with a visible box in the viewport (the active tab's
+ * proxied page, say). The controller-host is internal but hidden, so
+ * it is not one of them, and neither is a hidden tab's frame.
  * Pinning must succeed in these frames - a screenshot taken with host
- * fonts in the shell would compare against the baseline for the wrong
- * reason - while any other frame (a proxied page, a detached or
- * cross-origin embed) is best-effort.
+ * fonts in a visible frame would compare against the baseline for the
+ * wrong reason - while any other frame (a detached or cross-origin
+ * embed with no visible box) is best-effort.
  */
 function isShellFrame(page, frame) {
   if (frame === page.mainFrame()) return true;
@@ -78,44 +101,69 @@ function isShellFrame(page, frame) {
   return pathname.includes('/internal/') && !pathname.endsWith('/internal/controller-host.html');
 }
 
+async function isVisibleFrame(page, frame) {
+  if (frame === page.mainFrame()) return true;
+  try {
+    const box = await (await frame.frameElement()).boundingBox();
+    return box !== null && box.width > 0 && box.height > 0;
+  } catch {
+    return false; // detached, or no element to measure
+  }
+}
+
 /**
  * Injects the pinned fonts into every frame of the page and waits until
  * they are loaded, so the screenshot that follows renders the same glyphs
- * on every host. Failure in a shell frame (see isShellFrame) throws,
- * including a font that injects but does not load; failure in any other
- * frame is skipped, as those frames carry no shell text.
+ * on every host. Failure in a frame whose text the screenshot shows
+ * (see isShellFrame / isVisibleFrame) throws, including a font that
+ * injects but does not load; failure in any other frame is skipped.
+ * Frames that appear while pinning are pinned too, until the frame
+ * set stops growing; a frame that navigates after pinning carries a
+ * new document without the fonts, which the settled pages the visual
+ * spec screenshots do not do between pinning and the shot.
  */
 export async function pinFonts(page) {
   cachedFontCss ??= fontFaceCss();
-  for (const frame of page.frames()) {
-    const required = isShellFrame(page, frame);
-    try {
-      await frame.addStyleTag({ content: cachedFontCss });
-      const loaded = await Promise.race([
-        frame.evaluate(async () => {
-          const faces = await Promise.all([
-            document.fonts.load('16px YoroxyTestSans'),
-            document.fonts.load('bold 16px YoroxyTestSans'),
-            document.fonts.load('16px YoroxyTestMono'),
-          ]);
-          await document.fonts.ready;
-          return faces.map((matches) => matches.length);
-        }),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('pinned fonts did not load within 15s')), 15000)
-        ),
-      ]);
-      if (loaded.some((count) => count === 0)) {
-        throw new Error('a pinned test font did not load');
+  const pinned = new Set();
+  for (;;) {
+    const fresh = page.frames().filter((frame) => !pinned.has(frame));
+    if (fresh.length === 0) return;
+    for (const frame of fresh) {
+      pinned.add(frame);
+      const required = isShellFrame(page, frame) || await isVisibleFrame(page, frame);
+      let timer;
+      try {
+        await frame.addStyleTag({ content: cachedFontCss });
+        const loaded = await Promise.race([
+          frame.evaluate(async () => {
+            const faces = await Promise.all([
+              document.fonts.load('16px YoroxyTestSans'),
+              document.fonts.load('bold 16px YoroxyTestSans'),
+              document.fonts.load('16px YoroxyTestMono'),
+              document.fonts.load('bold 16px YoroxyTestMono'),
+            ]);
+            await document.fonts.ready;
+            return faces.map((matches) => matches.length);
+          }),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('pinned fonts did not load within 15s')), 15000);
+          }),
+        ]);
+        if (loaded.some((count) => count === 0)) {
+          throw new Error('a pinned test font did not load');
+        }
+      } catch (err) {
+        if (required) {
+          throw new Error(
+            `pinFonts failed in visible frame ${frame.url() || '(no URL)'}: ${err.message}. ` +
+              'The screenshot would render with host fonts, so it is not taken.',
+            { cause: err }
+          );
+        }
+        /* frame went away or cannot be evaluated: nothing to pin there */
+      } finally {
+        clearTimeout(timer);
       }
-    } catch (err) {
-      if (required) {
-        throw new Error(
-          `pinFonts failed in shell frame ${frame.url() || '(no URL)'}: ${err.message}. ` +
-            'The screenshot would render with host fonts, so it is not taken.'
-        );
-      }
-      /* frame went away or cannot be evaluated: nothing to pin there */
     }
   }
 }
@@ -131,9 +179,15 @@ const updateHint =
  * template literals, whose interpolations match any suffix/prefix the
  * loop produces (`newtab-horizontal-${scheme}`). A baseline whose name
  * appears in none of them is reported as an orphan.
+ *
+ * The limit of that reading: a name built at runtime (concatenation,
+ * a variable, a helper in a support module) is invisible here, so a
+ * baseline used only that way reads as an orphan; and a name that
+ * appears as an unrelated literal, or matches a template pattern by
+ * coincidence, counts as used even if no screenshot takes it. The
+ * check catches the ordinary case - a screenshot and its baseline
+ * removed together, or not - not every way a name can be produced.
  */
-let orphanCheckDone = false;
-
 function specFilesUsingVisual(dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -225,20 +279,25 @@ function writeActual(safeName, buffer) {
   return actualPath;
 }
 
+const MAX_DIFF_RATIO = 0.01;
+
 /**
- * compareScreenshot(page, 'newtab-horizontal-light', { maxDiffRatio: 0.01 })
+ * compareScreenshot(page, 'newtab-horizontal-light')
  *
  * Returns { updated, diffRatio }: `updated` is true only in
  * YOROXY_UPDATE_BASELINES=1 mode, where the screenshot was saved as the
  * baseline instead of compared. Throws on a missing baseline or a size
  * change outside that mode.
  */
-async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}) {
-  if (!orphanCheckDone) {
-    assertNoOrphanBaselines();
-    orphanCheckDone = true;
-  }
+async function compareScreenshot(page, name) {
   const safeName = slug(name);
+  if (!safeName || safeName !== name) {
+    throw new Error(
+      `Screenshot name ${JSON.stringify(name)} is not in slug form (${JSON.stringify(safeName)}); ` +
+        'names that slugify alike would share one baseline file'
+    );
+  }
+  assertNoOrphanBaselines();
   const baselinePath = path.join(baselineDir, `${safeName}.png`);
   await pinFonts(page);
   const buffer = await page.screenshot();
@@ -272,7 +331,7 @@ async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}) {
   const diffPixels = pixelmatch(actual.data, expected.data, diff.data, width, height, { threshold: 0.15 });
   const diffRatio = diffPixels / (width * height);
 
-  if (diffRatio > maxDiffRatio) {
+  if (diffRatio > MAX_DIFF_RATIO) {
     writeActual(safeName, buffer);
     fs.writeFileSync(path.join(diffDir, `${safeName}.diff.png`), PNG.sync.write(diff));
   }
@@ -280,14 +339,13 @@ async function compareScreenshot(page, name, { maxDiffRatio = 0.01 } = {}) {
   return { updated: false, diffRatio };
 }
 
-/** Asserts a screenshot matches its baseline within `maxDiffRatio`. */
-export async function assertScreenshotMatches(page, name, opts = {}) {
-  const { updated, diffRatio } = await compareScreenshot(page, name, opts);
+/** Asserts a screenshot matches its baseline within 1% of pixels. */
+export async function assertScreenshotMatches(page, name) {
+  const { updated, diffRatio } = await compareScreenshot(page, name);
   if (updated) return; // recaptured under YOROXY_UPDATE_BASELINES=1; reviewed before committing
-  const max = opts.maxDiffRatio ?? 0.01;
   assert.ok(
-    diffRatio <= max,
+    diffRatio <= MAX_DIFF_RATIO,
     `screenshot "${name}" differs from its baseline by ${(diffRatio * 100).toFixed(2)}% ` +
-      `(max ${(max * 100).toFixed(2)}%). See test/reports/visual-diffs/${name}.diff.png. ${updateHint}`
+      `(max ${(MAX_DIFF_RATIO * 100).toFixed(2)}%). See test/reports/visual-diffs/${name}.diff.png. ${updateHint}`
   );
 }

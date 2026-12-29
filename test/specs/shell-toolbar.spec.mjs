@@ -6,8 +6,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
+  contextMenuOpen,
+  dispatchPointer,
   tabsInfo,
   typeAddress,
   activeFrame,
@@ -15,10 +16,10 @@ import {
   loadFixturePath,
   withShellTest,
 } from '../support/shell.mjs';
+import { pollUntil } from '../support/stable.mjs';
 
 describe('shell toolbar', () => {
   it('T-01: boots with exactly one New Tab, address bar empty', async () => {
-    covers('T-01', ['FR-INT-01']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-01', page, async () => {
         const tabs = await tabsInfo(page);
@@ -31,7 +32,6 @@ describe('shell toolbar', () => {
   });
 
   it('T-02: navigating shows the real decoded URL, not the proxy path', async () => {
-    covers('T-02', ['FR-URL-01']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-02', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
@@ -46,21 +46,20 @@ describe('shell toolbar', () => {
   });
 
   it('T-06: back / forward / reload / stop-while-loading', async () => {
-    covers('T-06', ['FR-URL-05', 'FR-URL-06']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-06', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
         let frame = await activeFrame(page);
         await frame.click('#self');
-        await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Page 2' && t.loadState !== 'loading');
 
         assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'false', 'back should be enabled');
         await page.click('#back-btn');
-        await waitForActiveTab(page, (t) => t.title === 'Target Home' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Target Home' && t.loadState !== 'loading');
 
         assert.equal(await page.getAttribute('#forward-btn', 'aria-disabled'), 'false', 'forward should be enabled');
         await page.click('#forward-btn');
-        await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Page 2' && t.loadState !== 'loading');
 
         // Reload should actually reload (an in-page marker should be lost).
         frame = await activeFrame(page);
@@ -68,7 +67,7 @@ describe('shell toolbar', () => {
         await page.click('#reload-btn');
         // Wait on the marker itself: loading is already false before the
         // reload starts, so it cannot tell the two documents apart.
-        await frame.waitForFunction(() => window.__marker === undefined, null, { timeout: 15000 });
+        await frame.waitForFunction(() => window.__marker === undefined, null, { timeout: 15000, polling: 100 });
         frame = await activeFrame(page);
         assert.equal(await frame.evaluate(() => window.__marker), undefined);
       });
@@ -76,7 +75,6 @@ describe('shell toolbar', () => {
   });
 
   it('T-06b: back / forward also work in the launcher-style injected popup window', async () => {
-    covers('T-06b', ['FR-URL-05', 'FR-URL-06']);
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-06b', page, async () => {
         assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'true', 'nothing to go back to yet');
@@ -84,42 +82,40 @@ describe('shell toolbar', () => {
         assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'false', 'back to the New Tab');
         const frame = await activeFrame(page);
         await frame.click('#self');
-        await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Page 2' && t.loadState !== 'loading');
 
         await page.click('#back-btn');
-        await waitForActiveTab(page, (t) => t.title === 'Target Home' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Target Home' && t.loadState !== 'loading');
         assert.equal(await page.getAttribute('#forward-btn', 'aria-disabled'), 'false', 'forward should be enabled');
         await page.click('#forward-btn');
-        await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Page 2' && t.loadState !== 'loading');
 
         await page.click('#back-btn');
-        await waitForActiveTab(page, (t) => t.title === 'Target Home' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Target Home' && t.loadState !== 'loading');
         await page.click('#back-btn');
-        await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
+        await waitForActiveTab(page, (t) => t.internalName === 'newtab' && t.loadState !== 'loading');
         assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'true', 'start of history');
       });
     });
   });
 
   it('T-06c: following a link back to an earlier page is a new entry, not a back step', async () => {
-    covers('T-06c', ['FR-URL-05']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-06c', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
         await (await activeFrame(page)).click('#self');
-        await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Page 2' && t.loadState !== 'loading');
         await (await activeFrame(page)).click('#back');
-        await waitForActiveTab(page, (t) => t.title === 'Target Home' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Target Home' && t.loadState !== 'loading');
         assert.equal(await page.getAttribute('#forward-btn', 'aria-disabled'), 'true', 'no forward entry after a new navigation');
 
         await page.click('#back-btn');
-        await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Page 2' && t.loadState !== 'loading');
       });
     });
   });
 
   it('T-06d: in-page navigations (pushState, replaceState, hash link) are recorded as history', async () => {
-    covers('T-06d', ['FR-URL-05', 'FR-URL-06']);
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-06d', page, async () => {
         const url = async () => (await page.evaluate(() => window.Yoroxy.shell.tabs.getActive().url)).replace(fixtureBase, '');
@@ -132,22 +128,21 @@ describe('shell toolbar', () => {
         await (await activeFrame(page)).evaluate(() => history.replaceState(null, '', '/spa/replaced'));
         await waitForActiveTab(page, (t) => t.url.endsWith('/spa/replaced'));
         await page.click('#back-btn');
-        await waitForActiveTab(page, (t) => t.url.endsWith('/spa') && !t.loading);
+        await waitForActiveTab(page, (t) => t.url.endsWith('/spa') && t.loadState !== 'loading');
         assert.equal(await url(), '/spa', 'replaceState rewrote the entry instead of adding one');
         await page.click('#forward-btn');
-        await waitForActiveTab(page, (t) => t.url.endsWith('/spa/replaced') && !t.loading);
+        await waitForActiveTab(page, (t) => t.url.endsWith('/spa/replaced') && t.loadState !== 'loading');
 
         await loadFixturePath(page, fixtureBase, '/');
         await (await activeFrame(page)).click('#hash');
         await waitForActiveTab(page, (t) => t.url.endsWith('/#sec'));
         await page.click('#back-btn');
-        await waitForActiveTab(page, (t) => t.url.endsWith('/') && !t.url.includes('#') && !t.loading);
+        await waitForActiveTab(page, (t) => t.url.endsWith('/') && !t.url.includes('#') && t.loadState !== 'loading');
       });
     });
   });
 
   it('T-07: "+" opens a new tab, appended and focused', async () => {
-    covers('T-07', ['FR-TAB-02']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-07', page, async () => {
         const before = (await tabsInfo(page)).length;
@@ -162,27 +157,26 @@ describe('shell toolbar', () => {
   });
 
   it('T-63: Stop cancels an in-flight slow load', async () => {
-    covers('T-63', ['FR-URL-06']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-63', page, async () => {
         await typeAddress(page, fixtureBase + '/slow?ms=8000');
-        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().loading === true);
+        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().loadState === 'loading', null, { polling: 100 });
         // Reload button should now read/behave as Stop. The label is
         // interface state, a message behind the container state above,
         // so it is waited on rather than read at once.
         await page.ui.waitForFunction(
           () => document.getElementById('reload-btn').getAttribute('aria-label') === 'Stop',
           null,
-          { timeout: 15000 }
+          { timeout: 15000, polling: 100 }
         );
         await page.click('#reload-btn');
-        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().loading === false, null, {
-          timeout: 15000,
+        await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().loadState !== 'loading', null, {
+          timeout: 15000, polling: 100,
         });
         await page.ui.waitForFunction(
           () => document.getElementById('reload-btn').getAttribute('aria-label') === 'Reload',
           null,
-          { timeout: 15000 }
+          { timeout: 15000, polling: 100 }
         );
         // The slow page's content must never have arrived.
         const frame = await activeFrame(page);
@@ -192,13 +186,64 @@ describe('shell toolbar', () => {
     });
   });
 
+  it('LP-T2: a Back long press opens the history list only while the pressing pointer stays', async () => {
+    await withShellTest({}, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('LP-T2', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const frame = await activeFrame(page);
+        await frame.click('#self');
+        await waitForActiveTab(page,
+          (t) => t.title === 'Page 2' && t.loadState !== 'loading');
+        // A pen that leaves Back while pressed does not open the
+        // list when the long-press time runs out.
+        await dispatchPointer(page, '#back-btn', 'pointerdown',
+          { pointerId: 1, pointerType: 'pen' });
+        await dispatchPointer(page, '#back-btn', 'pointerleave',
+          { pointerId: 1, pointerType: 'pen' });
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        assert.equal(await contextMenuOpen(page), false,
+          'a pen that left Back opens no history list');
+        // A second pointer neither restarts the press nor cancels
+        // it by releasing or leaving: the list opens on the first
+        // pointer's hold, and not at once.
+        await dispatchPointer(page, '#back-btn', 'pointerdown',
+          { pointerId: 2 });
+        await dispatchPointer(page, '#back-btn', 'pointerdown',
+          { pointerId: 3 });
+        await dispatchPointer(page, '#back-btn', 'pointerup',
+          { pointerId: 3 });
+        await dispatchPointer(page, '#back-btn', 'pointerleave',
+          { pointerId: 3 });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        assert.equal(await contextMenuOpen(page), false,
+          'the history list does not open on a short hold');
+        await pollUntil(() => contextMenuOpen(page), (open) => open,
+          { timeoutMs: 5000,
+            message: 'the long press opens the history list' });
+        /* The release and the click it produces, in one task as
+         * the browser delivers them: the suppression flag is
+         * cleared after that click, not before it. */
+        await page.ui.evaluate(() => {
+          const btn = document.getElementById('back-btn');
+          const r = btn.getBoundingClientRect();
+          btn.dispatchEvent(new PointerEvent('pointerup', {
+            bubbles: true, pointerId: 2, pointerType: 'touch',
+            button: 0, clientX: r.left + 5, clientY: r.top + 5,
+          }));
+          btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        });
+        assert.equal((await tabsInfo(page))[0].url, `${fixtureBase}/p2`,
+          'releasing a long press does not also step back');
+      });
+    });
+  });
+
   it('T-64: Alt+Enter from the address bar opens the result in a new tab', async () => {
-    covers('T-64', ['FR-URL-08']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-64', page, async () => {
         const before = (await tabsInfo(page)).length;
         await typeAddress(page, fixtureBase + '/p2', { alt: true });
-        await page.waitForFunction((n) => window.Yoroxy.shell.tabs.getTabs().length === n + 1, before);
+        await page.waitForFunction((n) => window.Yoroxy.shell.tabs.getTabs().length === n + 1, before, { polling: 100 });
         const tabs = await tabsInfo(page);
         assert.equal(tabs.length, before + 1);
         assert.ok(tabs[tabs.length - 1].active, 'the new tab should be active');

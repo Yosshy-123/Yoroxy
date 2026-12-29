@@ -1,18 +1,35 @@
 /*
- * Favicon handling for a tab. The icon is fetched from inside the tab's own
- * frame, so the request goes through the proxy like any other subresource;
- * no third-party favicon service is ever contacted. Of the icons a page
+ * Favicon handling for a tab. The icon is fetched by the shell itself, at
+ * the proxied form of its address under the tab frame's prefix, so the
+ * request goes through the proxy like any other subresource and the real
+ * address is never handed to the page's fetch - a non-HTML document
+ * (text, JSON, an image, XML) carries no inject to hook that fetch, and a
+ * page may have replaced it. No third-party favicon service is ever
+ * contacted. Of the icons a page
  * declares, the smallest sufficient one within the 64 KiB cap is chosen
  * (collectCandidates), with the next candidate tried when one definitely
  * fails.
  *
- * `onChange(tab)` is called whenever tab.favicon changes.
+ * `onChange(tab)` is called whenever tab.favicon changes. The tab
+ * manager calls updateFavicon when the document's icon links change
+ * after load (a script adding or switching its icon), not only at
+ * load and its one retry.
+ * `framePrefixFor(tab)` answers the tab frame's proxied-URL prefix
+ * (container-scramjet.js holds it per tab), or null when no controller
+ * can take the fetch; it is asked again on every attempt, so a prefix
+ * from a controller that has since been replaced is never reused.
+ * `fetchProxied(path, signal)` fetches that proxied form from a
+ * document the service worker controls (the controller host): the
+ * shell document itself is not one in the launcher's about:blank
+ * window, where its own fetch of a proxied address is answered by
+ * the server, not the worker, and no icon ever lands. Without it
+ * the shell's own fetch is used.
  *
  * A fetch in flight belongs to the icon source it started for. Anything that
  * makes that source stale - the tab leaving the web, a different icon, an
  * icon that needs no fetch - aborts it and advances tab.faviconToken, so a
  * late response can never overwrite the current icon. A fetch that does not
- * finish within FETCH_TIMEOUT_MS (response, body and decoding included) is
+ * finish within FAVICON_FETCH_TIMEOUT_MS (response, body and decoding included) is
  * aborted and counts as a failed attempt, so a hanging icon server cannot
  * pin the tab's icon state.
  */
@@ -24,7 +41,7 @@
 
   var RETRY_DELAY_MS = 1500;
   var MAX_ATTEMPTS = 2; // per icon source: the first fetch and one retry
-  var FETCH_TIMEOUT_MS = 10000;
+  var FAVICON_FETCH_TIMEOUT_MS = 10000;
   /* Candidates considered per page, and link elements scanned for
    * them: a page can declare any number, and only the best few are
    * ever worth fetching. */
@@ -94,11 +111,11 @@
   }
 
   /* One pending retry at most, however often it is asked for. */
-  function scheduleRetry(tab, onChange) {
+  function scheduleRetry(tab, onChange, framePrefixFor, fetchProxied) {
     clearRetry(tab);
     tab.faviconRetryTimer = setTimeout(function () {
       tab.faviconRetryTimer = null;
-      if (!tab.closed) updateFavicon(tab, onChange);
+      if (!tab.closed) updateFavicon(tab, onChange, framePrefixFor, fetchProxied);
     }, RETRY_DELAY_MS);
   }
 
@@ -211,7 +228,11 @@
         var link = links[i];
         try {
           var href = link.href;
-          if (href) declared = true;
+          /* Declared only by a candidate that can actually be
+           * used: an unusable href (a script URL, an over-cap
+           * data: URL) must not suppress the /favicon.ico
+           * fallback. */
+          if (href && usableCandidate(href)) declared = true;
           var rel = (link.getAttribute('rel') || '').toLowerCase().split(/\s+/);
           var appleTouch = rel.indexOf('apple-touch-icon') !== -1 ||
             rel.indexOf('apple-touch-icon-precomposed') !== -1;
@@ -258,7 +279,7 @@
       x === y.slice(0, C.MAX_BRIDGE_URL);
   }
 
-  function updateFavicon(tab, onChange) {
+  function updateFavicon(tab, onChange, framePrefixFor, fetchProxied) {
     if (tab.closed) {
       cancelFavicon(tab);
       return;
@@ -292,7 +313,7 @@
      * does not decode included, clears it, exactly as a non-web tab
      * does.
      */
-    var loc = Y.url ? Y.url.fromLocation(href) : null;
+    var loc = Y.url.fromLocation(href);
     if (!loc || loc.kind !== 'web' || loc.undecodable ||
         !(sameDocumentUrl(loc.url, tab.url) ||
           sameDocumentUrl(loc.url, tab.pending))) {
@@ -344,35 +365,76 @@
       setFavicon(tab, iconUrl, onChange);
       return;
     }
-    if (typeof win.fetch !== 'function') {
-      invalidate(tab);
-      tab.faviconSource = null;
-      setFavicon(tab, null, onChange);
-      return;
-    }
     tab.faviconSource = iconUrl;
+    /* The icon showing belongs to the previous source - a link
+     * since removed or replaced, the previous page: it comes down
+     * now, to the default, rather than standing for this page
+     * until the new fetch settles (or fails, or hangs). */
+    setFavicon(tab, null, onChange);
     if (tab.faviconAttemptSource !== iconUrl) {
       tab.faviconAttemptSource = iconUrl;
       tab.faviconAttempts = 0;
     }
     tab.faviconAttempts = (tab.faviconAttempts || 0) + 1;
 
+    /* The shell fetches the proxied form itself: the real address
+     * never reaches the page's fetch, hooked or not, replaced or
+     * not, and a document with no inject (text, JSON, an image,
+     * XML) is covered the same way. Without a frame prefix there
+     * is no proxied form to fetch, so the attempt fails like a
+     * failed fetch - retried within the attempt bound, then the
+     * next candidate - and the real address is not fetched
+     * directly as a fallback. */
+    var prefix;
+    try {
+      prefix = framePrefixFor ? framePrefixFor(tab) : null;
+    } catch (err) { prefix = null; }
+    if (!prefix || typeof global.fetch !== 'function') {
+      invalidate(tab);
+      tab.faviconSource = null;
+      setFavicon(tab, null, onChange);
+      if (tab.faviconAttempts < MAX_ATTEMPTS) {
+        scheduleRetry(tab, onChange, framePrefixFor, fetchProxied);
+      } else {
+        if (tab.faviconFailed) tab.faviconFailed[iconUrl] = true;
+        updateFavicon(tab, onChange, framePrefixFor, fetchProxied);
+      }
+      return;
+    }
+
     invalidate(tab); // abort the previous source's fetch, if any
     var token = tab.faviconToken;
     var controller = null;
     try {
-      var AbortCtor = win.AbortController || global.AbortController;
-      if (AbortCtor) controller = new AbortCtor();
+      if (global.AbortController) controller = new global.AbortController();
     } catch (err) { /* fetch without a signal; the token still guards */ }
     tab.faviconAbort = controller;
 
     var fetched;
     try {
-      fetched = controller ? win.fetch(iconUrl, { signal: controller.signal }) : win.fetch(iconUrl);
+      var proxied = Y.url.proxyPath(prefix, iconUrl);
+      /* The icon fetch carries the site's cookies, as the page's
+       * own <img> load of it would - except for a tab standing
+       * under a sandbox list without allow-same-origin: that
+       * document is opaque and its loads carry no cookies, and
+       * this shell-started fetch has no $so mark to judge it by,
+       * so the tab's restrictions judge it here. */
+      var opaqueTab = Array.isArray(tab.sandboxRestrictions) &&
+        tab.sandboxRestrictions.some(function (list) {
+          return Array.isArray(list) &&
+            list.indexOf('allow-same-origin') === -1;
+        });
+      var credentials = opaqueTab ? null : 'include';
+      fetched = fetchProxied
+        ? fetchProxied(proxied, controller ? controller.signal : null,
+            credentials)
+        : global.fetch(proxied, {
+            signal: controller ? controller.signal : undefined,
+            credentials: credentials || undefined
+          });
+      if (!fetched) throw new Error('no controller host to fetch the icon');
     } catch (err) {
-      /* A signal from another realm can be refused; the token guard alone
-       * still keeps a stale response from landing. */
-      try { fetched = win.fetch(iconUrl); } catch (err2) { fetched = Promise.reject(err2); }
+      fetched = Promise.reject(err);
     }
     /* Set when the timeout below fires. Aborting does not stop every stage
      * (a fetch that refused the signal, the body read, the data: URL
@@ -388,7 +450,7 @@
     function failCandidate() {
       if (tab.faviconFailed) tab.faviconFailed[iconUrl] = true;
       if (tab.faviconSource === iconUrl) tab.faviconSource = null;
-      updateFavicon(tab, onChange);
+      updateFavicon(tab, onChange, framePrefixFor, fetchProxied);
     }
     var operation = Promise.resolve(fetched).then(function (res) {
       if (!res.ok) {
@@ -424,7 +486,7 @@
           try { controller.abort(); } catch (err) { /* ignore */ }
         }
         reject(new Error('favicon timed out'));
-      }, FETCH_TIMEOUT_MS);
+      }, FAVICON_FETCH_TIMEOUT_MS);
     });
     Promise.race([operation, timedOut]).catch(function (err) {
       if (tab.closed || token !== tab.faviconToken) return;
@@ -438,7 +500,7 @@
       if (tab.faviconAttempts < MAX_ATTEMPTS) {
         setFavicon(tab, null, onChange);
         if (tab.faviconSource === iconUrl) tab.faviconSource = null;
-        scheduleRetry(tab, onChange);
+        scheduleRetry(tab, onChange, framePrefixFor, fetchProxied);
       } else {
         failCandidate();
       }
@@ -452,11 +514,11 @@
    * or change their <link rel="icon"> from JavaScript after the load event,
    * so the first lookup can miss it. Do not "deduplicate" the second call.
    */
-  function updateFaviconWithRetry(tab, onChange) {
+  function updateFaviconWithRetry(tab, onChange, framePrefixFor, fetchProxied) {
     if (tab.closed) return;
-    updateFavicon(tab, onChange);
-    if (!tab.closed) scheduleRetry(tab, onChange);
+    updateFavicon(tab, onChange, framePrefixFor, fetchProxied);
+    if (!tab.closed) scheduleRetry(tab, onChange, framePrefixFor, fetchProxied);
   }
 
-  Y.tabFavicon = { updateFaviconWithRetry: updateFaviconWithRetry, cancelFavicon: cancelFavicon };
+  Y.tabFavicon = { updateFavicon: updateFavicon, updateFaviconWithRetry: updateFaviconWithRetry, cancelFavicon: cancelFavicon };
 })(window);

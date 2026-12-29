@@ -5,7 +5,268 @@
  * a snapshot is safe to log whole. There is no HTTP endpoint for
  * them: usage volume is the operator's business, and a public
  * endpoint would hand it to anyone. start.js logs a snapshot on
- * an interval when METRICS_LOG_INTERVAL_SECONDS asks for it.
+ * an interval when METRICS_LOG_INTERVAL_SECONDS asks for it,
+ * and final snapshots when shutdown begins and when its drain
+ * completes, so counters that move during the drain are logged
+ * as well as the totals a forced exit would otherwise keep.
+ * Counters are cumulative since process start: a snapshot does
+ * not reset them, so a rate is the difference between two
+ * snapshots. A counter absent from a snapshot has not been
+ * touched yet and reads as 0 - the snapshot holds only the
+ * counters touched so far, never a zero-filled table.
+ *
+ * A logged snapshot also carries current-value gauges, named
+ * *_current, which are not counters: they say how much is live
+ * at the snapshot moment, they are present in every logged
+ * snapshot (0 included, unlike an untouched counter), and the
+ * difference between two snapshots is a change in level, not a
+ * count of events. Without them the counters alone cannot say
+ * whether the process is near a cap now - only how often caps
+ * have refused since start. The gauges are read from the
+ * server and gateway at snapshot time (create-server.js
+ * gauges(), wisp-gateway.js gauges()) and merged in by
+ * metricsSnapshot(gauges) below; they are not stored here,
+ * because the live values already have owners and a second
+ * copy kept in step by hand would drift from them.
+ *   wisp_connections_current  Wisp connections the gateway
+ *     tracks now, against maxWispConnectionsTotal.
+ *   wisp_streams_current / wisp_streams_connecting_current
+ *     streams holding the aggregate stream budget, and
+ *     connecting-budget units in use (a stream in its
+ *     connecting phase, plus one per further simultaneous
+ *     attempt), against streamLimitGlobal and
+ *     connectingLimitGlobal (limits.js).
+ *   wisp_queued_bytes_current  queued bytes counted against
+ *     the overall byte budget now, unfinished messages still
+ *     arriving included (the pause threshold, not every
+ *     buffered byte in the process).
+ *   http_sockets_current / http_upgrade_only_sockets_current
+ *     counted plain-HTTP sockets and upgrade-only sockets now
+ *     (create-server.js): with wisp_connections_current, the
+ *     three disjoint socket categories the combined ceiling
+ *     sums, so their total is the live socket count the
+ *     ceiling bounds. A refused upgrade still flushing counts
+ *     in whichever of the first two it was admitted as, until
+ *     it closes.
+ *
+ * Counter meanings that are easy to misread:
+ *   http_response_<class>xx  a plain-HTTP response that finished,
+ *     counted once at its finish event by status class - 304s,
+ *     error bodies and upgrade-only 503s included. Upgrade
+ *     refusals and clientError answers are not responses in this
+ *     sense (wisp_upgrade_rejected_* and http_client_error count
+ *     those), and a response cut off before it finished is not
+ *     counted at all.
+ *   http_client_error  a malformed request answered 400 (or 431
+ *     for an oversized header block); one pipelined behind a
+ *     response still in flight is counted here too but answered
+ *     with nothing - its socket is destroyed so the bare status
+ *     cannot overtake that response (error-handlers.js). A
+ *     connection that simply dropped is not counted.
+ *   wisp_upgrade_rejected_403_local / _403_origin  the two
+ *     causes of a gateway 403, counted alongside the
+ *     wisp_upgrade_rejected_403 total they sum to: the local
+ *     gate refusing a non-local user in local mode, and the
+ *     same-site / ALLOWED_ORIGINS check refusing another
+ *     site's page (wisp-gateway.js).
+ *   wisp_upgrade_rejected_503_closed / _503_total  two causes
+ *     of a 503, counted alongside the
+ *     wisp_upgrade_rejected_503 total: shutdown had begun
+ *     (the gateway's own closed refusal, and create-server.js
+ *     refusing before the gateway import), and the total
+ *     Wisp connection cap. They do not sum to the total: it
+ *     also includes an upgrade pipelined behind a response
+ *     still in flight, refused by destroying its socket with
+ *     nothing written (create-server.js), and an upgrade
+ *     whose wait for the gateway import ran out - neither
+ *     carries a reason counter. The rest are answered 503.
+ *   http_socket_refused_<total|per_client>  a socket destroyed
+ *     at connect, with no response, past the upgrade-only bound
+ *     (create-server.js). Distinct from
+ *     http_connection_refused_<total|per_client>: a plain
+ *     request on an admitted upgrade-only socket, answered 503.
+ *   http_socket_dropped_ceiling  a socket Node dropped at
+ *     connect, with no response, past the combined maxConnections
+ *     ceiling, before the connection handler saw it
+ *     (create-server.js). Counted only; no address is recorded.
+ *   http_socket_refused_drain  a socket destroyed at connect,
+ *     with no response, because shutdown was draining and the
+ *     listening socket was still open for in-flight work
+ *     (create-server.js). Distinct from http_drain_refused: a
+ *     request on a socket admitted before close, answered 503.
+ *   http_drain_refused  a plain request refused 503 because
+ *     shutdown was draining and its socket had no (or no
+ *     remaining) drain admission; the 503 also counts in
+ *     http_response_5xx like any finished response. A CONNECT
+ *     refused by the drain counts here too, but its bare 503
+ *     is not a finished response and counts in no
+ *     http_response_* class (http_connect_refused below).
+ *   http_response_flush_stall  a plain-HTTP socket destroyed
+ *     because its buffered response bytes made no flushing
+ *     progress for the stall window (create-server.js
+ *     checkResponseFlush): the reader stopped draining. A slow
+ *     reader that keeps progressing is never counted here, and
+ *     the cut response counts in no http_response_* class.
+ *   http_connect_refused  a CONNECT request refused by the
+ *     connect listener (create-server.js), whatever answered
+ *     it: the ordinary bare 405, a drain or upgrade-only bare
+ *     503 (counted in http_drain_refused /
+ *     http_connection_refused_* as well), an admission refusal
+ *     in the bare shape - a rate 429, a target or Host 400, an
+ *     unsupported-version 505, a local-mode 403, counted in http_rate_refused /
+ *     http_local_refused as well where the plain path counts
+ *     those - an unknown Expect's bare 417 (counted in
+ *     http_expectation_refused as well), a bare 500 when
+ *     admission itself throws, or a socket destroyed
+ *     with nothing written because a plain response was still
+ *     in flight ahead of it. Never a finished response, so
+ *     never in http_response_*.
+ *   http_expectation_refused  a request whose Expect this
+ *     server does not understand, answered 417: in the
+ *     ordinary JSON error shape on the plain paths
+ *     (create-server.js servePlainRequest, whichever entry
+ *     Node emitted it through), bare on a CONNECT (counted in
+ *     http_connect_refused as well). The plain 417 also counts
+ *     in http_response_4xx when it finishes; a refusal ahead
+ *     of either - a drain or upgrade-only 503, a rate 429, a
+ *     target or Host 400, an unsupported-version 505, a
+ *     local-mode 403 - counts there
+ *     instead and not here. An upgrade's 417 is
+ *     wisp_upgrade_rejected_417, not this counter.
+ *   http_requests_dropped_cap  a complete plain request past
+ *     the per-socket request cap that Node parsed and dropped
+ *     (create-server.js dropRequest), counted once per such
+ *     request. Node queues its own bare 503 for each - no
+ *     security headers, no JSON body - but there is no
+ *     response object, so none counts in http_response_5xx,
+ *     and the socket's ending once the admitted responses
+ *     finish may cut queued 503s before they reach the
+ *     client: this counter records the drops, not 503s
+ *     delivered. Excess in later chunks is never parsed (the
+ *     socket is paused at the cap) and counts nothing here.
+ *   wisp_upgrade_rejected_429_cap / _429_rate  the two causes
+ *     of a gateway 429, counted alongside the
+ *     wisp_upgrade_rejected_429 total they sum to: the
+ *     per-client simultaneous-connection cap (effectiveCap,
+ *     wisp-gateway.js), and the per-client connection rate.
+ *     A malformed handshake refused 400 (or 426 for a
+ *     presented unsupported Sec-WebSocket-Version, or 417 for
+ *     an Expect this server does not understand on an
+ *     otherwise well-formed handshake, counted in
+ *     wisp_upgrade_rejected_417, or 505 for an HTTP version
+ *     this server does not speak, counted in
+ *     wisp_upgrade_rejected_505) spends no rate budget and
+ *     counts in neither.
+ *   compression_gate_refused / compression_failed  a compressed
+ *     variant build the process-wide gate refused under load,
+ *     versus one zlib failed to build (static-routes.js). They
+ *     are counted apart because the first is load working as
+ *     designed (identity fallback, retry later) and the second
+ *     is a failure to investigate. Counted once per build
+ *     attempt, however many requests coalesced onto it, and a
+ *     prewarm build refused by the gate counts too.
+ *   wisp_handshake_failed  a v2 Wisp handshake that did not
+ *     complete, whoever ended it (connection.js setup): the
+ *     client's malformed Info packet or silence, its socket
+ *     going away, or this server closing the connection during
+ *     the handshake - shutdown's 1001, a server-initiated drop.
+ *     The upgrade itself had already counted as accepted at the
+ *     gateway. Not exclusive with the counter that names the
+ *     ending: an oversized or malformed frame during the
+ *     handshake counts here and in wisp_transport_close, a
+ *     drop for the inbound-queue, control-buffer or
+ *     invalid-packet limit here and in that limit's counter.
+ *   wisp_upgrade_rejected_500  an upgrade refused with a bare
+ *     500 because the gateway import failed before the gateway
+ *     was reached, so nothing had been written on its socket
+ *     yet (create-server.js). A throw from the gateway's own
+ *     handleUpgrade is not counted here and writes nothing:
+ *     it may come after the 101 was sent, so its socket is
+ *     only destroyed (error-handlers.js handleUpgradeError).
+ *   wisp_gateway_import_failed  the idle-time gateway import
+ *     after listen failed (create-server.js prewarm). Not
+ *     exclusive with wisp_upgrade_rejected_500: an upgrade
+ *     still connected when that in-flight import fails counts
+ *     its own 500 refusal for the same failure, and a later
+ *     first upgrade retries the uncached import and counts its
+ *     500 refusal on top of this start-up count if the retry
+ *     fails too. One broken gateway can therefore count in
+ *     both, more than once in the second. An upgrade that
+ *     disconnected while waiting for the import counts no 500
+ *     refusal of its own: there was nobody left to refuse
+ *     (create-server.js).
+ *   wisp_transport_close  a WebSocket error event - the
+ *     receiver rejecting an oversized (maxPayload) or malformed
+ *     frame, or a sender failure - on a connection this server
+ *     had not already closed, and not an ignorable network
+ *     error (websocket.js). A drop this server decided itself
+ *     (control-buffer, inbound-queue, pong-deadline, invalid
+ *     packets, idle) counts under its own counter instead, and
+ *     the error echoing it counts nothing here. A frame that
+ *     ends a v2 handshake this way also counts
+ *     wisp_handshake_failed (above), as does a server-initiated
+ *     drop during one under its own counter: the handshake
+ *     counter is not exclusive with any of them.
+ *   wisp_control_buffer_close  outstanding control frames past
+ *     their cap, pong replies included: a pong reply crossing
+ *     a cap other control frames filled counts here, not
+ *     separately.
+ *   stream_throttled_close / stream_idle_close  one stream
+ *     closed by this server's own queue/budget limit
+ *     (ConnThrottled) or idle timeout (TransferTimeout),
+ *     counted but not logged (connection.js). An upstream
+ *     reset or a stream task error counts in neither.
+ *   stream_opened  a Wisp stream whose TCP connection was
+ *     established and still registered when establishment was
+ *     counted. A stream still registered when its DNS or
+ *     connect fails is stream_failed instead; a destination
+ *     refused by the filter after lookup, while the stream is
+ *     still registered, is stream_refused_destination. The
+ *     three are disjoint, but they do not exhaust an admitted
+ *     CONNECT: one the client closes while it is resolving or
+ *     connecting (or before establishment is counted) is
+ *     counted in none of them.
+ *   stream_refused_budget  a CONNECT refused ConnThrottled by
+ *     the gateway's aggregate stream budget (connection.js
+ *     create_stream), with its three caps mixed in the one
+ *     counter: the global stream limit, the per-client stream
+ *     cap (stepped down as the global fills), and the
+ *     per-client-per-host cap are not distinguished, so a rise
+ *     here does not say which cap bound. The connecting budget
+ *     is the separate stream_refused_connecting_budget, and a
+ *     per-connection stream limit is stream_refused_limit.
+ *   dns_lookup  one per resolver attempt started (net.js
+ *     lookup_ip): the caller that starts a lookup counts it,
+ *     callers joining the same in-flight lookup count nothing,
+ *     and a literal IP address and a cache hit count nothing.
+ *     It is counted before the attempt, so an attempt that
+ *     then fails - the resolver's failure, a timeout, or the
+ *     lookup queue refusing it before the resolver ran -
+ *     counts here and in dns_lookup_failure (or
+ *     dns_lookup_refused_local for the local failures).
+ *   dns_cache_hit  one per lookup_ip call served from an
+ *     unexpired cached success, per caller: joining an
+ *     in-flight lookup is not a hit, a literal IP is not a
+ *     hit, and a cached failure served the same way is
+ *     dns_cache_hit_failure instead.
+ *   byte_rate_pause  one per chunk, in either direction,
+ *     whose per-client byte-rate wait was positive
+ *     (connection.js tcp_to_ws / ws_to_tcp), counted before
+ *     the wait: a chunk whose stream closes during the wait
+ *     still counts, and a transfer of many chunks counts many
+ *     times. Upstream chunks discarded after a client CLOSE
+ *     count here too: they wait out the same rate. It is not
+ *     a duration, a byte count, or a per-connection count.
+ *   bytes_discarded_after_client_close  upstream bytes read
+ *     after the client closed the stream and discarded
+ *     instead of sent, while its queued DATA drains to the
+ *     destination (connection.js tcp_to_ws), including a
+ *     chunk dropped at handover because the CLOSE arrived
+ *     during its byte-rate wait. Counted apart from
+ *     bytes_to_client, which counts delivered bytes only:
+ *     these bytes were pulled from the destination at the
+ *     client's request and charged to its byte rate, but
+ *     never reached the client.
  */
 
 const counters = new Map(); // name -> number
@@ -14,9 +275,19 @@ export function count(name, amount = 1) {
   counters.set(name, (counters.get(name) || 0) + amount);
 }
 
-/** A plain-object copy of every counter touched so far. */
-export function metricsSnapshot() {
-  return Object.fromEntries([...counters.entries()].sort(([a], [b]) => a.localeCompare(b)));
+/*
+ * A plain-object copy of every counter touched so far, with
+ * the current-value gauges the caller read (above) merged in
+ * when given: one object for the log line, sorted by name so
+ * two snapshots diff cleanly. Gauges win a name collision -
+ * there is none, counters never carry the _current suffix -
+ * and resetMetrics below does not touch them, not owning them.
+ */
+export function metricsSnapshot(gauges = {}) {
+  return Object.fromEntries(
+    [...counters.entries(), ...Object.entries(gauges)]
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
 }
 
 /** Test support: counters are process-wide and otherwise only grow. */

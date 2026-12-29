@@ -1,6 +1,9 @@
 # Dependency updates arrive as pull requests, so every bump runs the
 # full CI suite before it lands. The weekly schedule matches the
-# weekly CI run that audits the tree as it stands.
+# weekly CI run that audits the npm dependency tree as it stands.
+# The vendored Scramjet / controller / libcurl and Wisp files are
+# not proposed here; they are updated manually (see
+# vendor/scramjet/UPSTREAM.md).
 version: 2
 updates:
   - package-ecosystem: npm
@@ -9,8 +12,23 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    # eslint and @eslint/js are grouped so that, when both have
+    # updates, they arrive in one pull request: the recommended
+    # rule set comes from @eslint/js, so a paired bump is reviewed
+    # together. The group does not hold back an update to only one
+    # of them; that update is proposed on its own.
+    groups:
+      eslint:
+        patterns:
+          - eslint
+          - '@eslint/js'
   # The workflow actions are pinned by commit SHA in ci.yml;
-  # Dependabot updates the SHA and its version comment together.
+  # Dependabot updates the SHA and its version comment together,
+  # in every use of the action. Nothing else in the repository
+  # records the pair, so a bump pull request needs no accompanying
+  # edit to pass CI: whether the new SHA is the release the
+  # comment names, and whether the bump is wanted, is judged
+  # from that pull request's diff before merging.
   - package-ecosystem: github-actions
     directory: /
     schedule:

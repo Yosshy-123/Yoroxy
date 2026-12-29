@@ -1,6 +1,7 @@
 /*
- * Tab data model: the initial shape of a tab record and the titles used for
- * internal pages. Pure data, no DOM work and no side effects. Every field a
+ * Tab data model: the initial shape of a tab record, the titles used for
+ * internal pages, and the tab frame's Permissions-Policy inventory.
+ * Pure data, no DOM work and no side effects. Every field a
  * tab ever carries is declared here (none is added implicitly later).
  */
 (function (global) {
@@ -22,7 +23,123 @@
   };
 
   /*
-   * opts: { id, iframe, openerId, origin = 'user', name, pinned }
+   * The tab frame's Permissions-Policy delegation. A proxied page is a
+   * same-origin document, so every feature whose default delegation is
+   * 'self' would be available to it unless denied here; and the injected
+   * shell document carries no Permissions-Policy header for the frame to
+   * inherit, so the delegation is spelled out on the frame itself, on
+   * both shell routes. On the direct route the container document's
+   * Permissions-Policy header (src/server/security-headers.js) must
+   * allow the same features for 'self', or the frame could not be
+   * delegated them.
+   *
+   * Every powerful feature the Scramjet patch intercepts and asks the
+   * shell about (config.js PERMISSION_FEATURES) is
+   * delegated to this origin ('self': the proxied document's origin),
+   * because the browser would otherwise refuse it before the page could
+   * ask; whether a given site may actually use one is decided per
+   * request by the shell's permission prompt (the patch intercepts the
+   * APIs and asks through the bridge; see container.js), and the
+   * browser's own prompt or picker may still follow. Six of the
+   * intercepted features have no Permissions-Policy name -
+   * notifications, credential-management, device-motion,
+   * device-orientation, persistent-storage and device-enumeration -
+   * so they are not written here at all and are controlled by the
+   * patch's prompt alone. Fullscreen, clipboard-write,
+   * picture-in-picture, autoplay and web-share are ordinary page
+   * behaviour and are delegated without a prompt (the browser's own
+   * gesture, share-sheet and autoplay rules still apply).
+   * media-playback-while-not-visible is delegated the same way: a
+   * background tab is a hidden frame here, so denying it stopped
+   * the tab's media and it did not resume on return. The price is
+   * that media in a hidden nested frame of a page also keeps
+   * playing, as it does in an ordinary browser tab; the shell's
+   * own hidden documents still deny it.
+   * Everything else named here - the sensor readings, topics, ads
+   * and similar features, which have no intercepted
+   * request API to prompt on - is denied outright, spelled out feature
+   * by feature. Deferred fetch is denied for a stronger reason:
+   * the browser sends it itself, outside the service worker, so a
+   * proxied page's fetchLater would go to the real URL directly;
+   * no prompt could route it through the proxy. The client-hint
+   * features (ch-*) are denied the same way: a site gets no
+   * delegated hint headers, at the cost of the responsive-image
+   * and user-agent hints a site could otherwise ask for (the user
+   * agent string itself is unchanged). Cross-origin isolation is
+   * denied too: a proxied document carries no COOP/COEP of its
+   * own, so it cannot become cross-origin isolated either way,
+   * and the denial only keeps that state from being delegated
+   * into. The local-network features are denied so a page cannot
+   * reach the visitor's own network around the proxy. A feature
+   * left unnamed keeps its default delegation, which for a
+   * same-origin document is 'self', so the inventory below is
+   * spelled out rather than assumed, and the same inventory is
+   * denied on the shell's own hidden documents
+   * (container-scramjet.js, container.html) and in the
+   * Permissions-Policy header (security-headers.js).
+   */
+  var TAB_ALLOW_ENTRIES = [
+    "accelerometer 'none'", "ambient-light-sensor 'none'",
+    "aria-notify 'none'", "attribution-reporting 'none'",
+    "autoplay 'self'", "battery 'none'", "bluetooth 'self'",
+    "browsing-topics 'none'", "camera 'self'",
+    "captured-surface-control 'none'", "ch-device-memory 'none'",
+    "ch-downlink 'none'", "ch-dpr 'none'", "ch-ect 'none'",
+    "ch-prefers-color-scheme 'none'",
+    "ch-prefers-reduced-motion 'none'",
+    "ch-prefers-reduced-transparency 'none'", "ch-rtt 'none'",
+    "ch-save-data 'none'", "ch-ua 'none'", "ch-ua-arch 'none'",
+    "ch-ua-bitness 'none'", "ch-ua-form-factors 'none'",
+    "ch-ua-full-version 'none'", "ch-ua-full-version-list 'none'",
+    "ch-ua-high-entropy-values 'none'", "ch-ua-mobile 'none'",
+    "ch-ua-model 'none'", "ch-ua-platform 'none'",
+    "ch-ua-platform-version 'none'", "ch-ua-wow64 'none'",
+    "ch-viewport-height 'none'", "ch-viewport-width 'none'",
+    "ch-width 'none'", "clipboard-read 'self'",
+    "clipboard-write 'self'", "compute-pressure 'none'",
+    "cross-origin-isolated 'none'", "deferred-fetch 'none'",
+    "deferred-fetch-minimal 'none'",
+    "digital-credentials-create 'none'",
+    "digital-credentials-get 'none'", "display-capture 'self'",
+    "document-domain 'none'", "encrypted-media 'self'",
+    "focus-without-user-activation 'none'", "fullscreen 'self'",
+    "gamepad 'self'", "geolocation 'self'", "gyroscope 'none'",
+    "hid 'self'", "identity-credentials-get 'self'",
+    "idle-detection 'self'", "interest-cohort 'none'",
+    "join-ad-interest-group 'none'", "keyboard-map 'none'",
+    "language-detector 'none'", "language-model 'none'",
+    "local-fonts 'self'", "local-network 'none'",
+    "local-network-access 'none'", "loopback-network 'none'",
+    "magnetometer 'none'",
+    "media-playback-while-not-visible 'self'",
+    "microphone 'self'", "midi 'self'", "navigation-override 'none'",
+    "on-device-speech-recognition 'none'", "otp-credentials 'self'",
+    "payment 'self'", "picture-in-picture 'self'",
+    "private-state-token-issuance 'none'",
+    "private-state-token-redemption 'none'",
+    "publickey-credentials-create 'self'",
+    "publickey-credentials-get 'self'", "run-ad-auction 'none'",
+    "screen-wake-lock 'self'", "serial 'self'",
+    "shared-autofill 'none'", "shared-storage 'none'",
+    "shared-storage-select-url 'none'", "speaker-selection 'self'",
+    "storage-access 'self'", "summarizer 'none'", "sync-xhr 'none'",
+    "translator 'none'", "unload 'none'", "usb 'self'",
+    "vertical-scroll 'none'", "web-app-installation 'none'",
+    "web-share 'self'", "window-management 'self'",
+    "xr-spatial-tracking 'self'"
+  ];
+  var TAB_ALLOW = TAB_ALLOW_ENTRIES.join('; ');
+  /* The inventory's feature names alone, for the shell's own hidden
+   * documents to deny every one of them (container-scramjet.js
+   * DENY_ALLOW). The inventory stands here, with the tab record,
+   * because both readers load after this file in the container
+   * bundle and neither may depend on the other. */
+  var TAB_POLICY_FEATURES = Object.freeze(TAB_ALLOW_ENTRIES.map(
+    function (entry) { return entry.split(' ')[0]; }));
+
+  /*
+   * opts: { id, iframe, openerId, origin = 'user', name, pinned,
+   *         sandboxRestrictions }
    * `iframe` is stored as given; creating it is the caller's job.
    */
   function createTabRecord(opts) {
@@ -33,7 +150,6 @@
       url: 'about:blank',
       title: 'Loading…',
       favicon: null,
-      loading: false,
       /* idle | loading | loaded | stopped | failed: how the last
        * load ended, for the interface's announcement */
       loadState: 'idle',
@@ -47,21 +163,35 @@
        * page) and whether its media is playing sound (tab-audio.js) */
       muted: false,
       audible: false,
+      audibleUnknown: false,
       /* the page zoom in percent (tab-manager.js holds the level
        * per site and per internal page; this is the derived state
        * for the tab's current page, one of config.js ZOOM_LEVELS) */
       zoom: 100,
       origin: opts.origin || 'user',
       name: opts.name || null,
+      /* the sandbox token lists this tab inherited from the
+       * sandboxed document that opened it without
+       * allow-popups-to-escape-sandbox (bridge-proxy.js), or
+       * null: they stand over every document the tab shows,
+       * as an auxiliary context's sandboxing flags do
+       * (scramjet-patch.js boot) */
+      sandboxRestrictions: opts.sandboxRestrictions || null,
       /* opener group the window name resolves in (tab-registry.js);
        * null until the registry insert or the bridge assigns one */
       groupId: null,
+      /* when this tab claimed its current window name, in the
+       * registry's claim order (tab-registry.js promotion) */
+      nameClaimSeq: 0,
       iframe: opts.iframe,
       history: Y.tabHistory.create(),
       canGoBack: false,
       canGoForward: false,
       navigationEvents: false,
-      replaceNext: false,
+      /* when the page said its next load replaces it (meta refresh,
+       * location.replace), on the monotonic clock; 0 for none. The
+       * mark expires with the loading timeout (tab-manager.js) */
+      replaceNextAt: 0,
       pending: null,
       pendingKind: null,
       pendingTitle: null,
@@ -72,6 +202,13 @@
       navToken: 0,
       /* token of the navigation that actually started loading, if any */
       navStartedToken: -1,
+      /* token of the shell navigation that replaces the current
+       * history entry when it lands (a window handle's
+       * location.replace, routed through the shell so its landing
+       * carries the shell load's identity); 0 for none. Judged by
+       * equality with the landing load's token, so a superseded
+       * mark can never attach to a later load. */
+      replaceNavToken: 0,
       faviconSource: null,
       /* the icon candidate set the source was chosen from, and the
        * candidates in it that definitely failed (tab-favicon.js) */
@@ -85,8 +222,6 @@
       faviconAttempts: 0,
       popupTimes: [],
       closed: false,
-      /* document the load listeners were last attached to (identity guard) */
-      listenedDocument: null,
       /* last favicon value sent to the interface, and its short id;
        * faviconSent is undefined when the next view must send the icon again */
       faviconSent: null,
@@ -101,14 +236,19 @@
        * initial iframe name, and a POST form's temporary window.name
        * and its restoration (bridge-proxy.js noteTempWindowName) */
       lastWindowName: null,
+      /* a POST form's temporary window.name set is armed
+       * (bridge-proxy.js noteTempWindowName): the next set is
+       * adopted without renaming the tab */
+      tempWindowNameArmed: false,
       /* serialises async web navigations; see tab-manager navCtx */
       webNavChain: null,
       /* generation of the latest Back / Forward step; stale native-traversal
        * timers and fallbacks check it before acting */
       traversalToken: 0,
       /* a shell-started navigation that timed out while still pending:
-       * { url, targetIndex }, so its late load is recorded as the
-       * navigation it was; null otherwise */
+       * { url, targetIndex, replaceToken }, so its late load is
+       * recorded as the navigation it was, replacement intent
+       * included while its token stands; null otherwise */
       lateLoad: null,
       /* the fragment step the shell just recorded itself, { url, at }: the
        * navigation event / poll reporting the same step must not record it
@@ -119,9 +259,74 @@
       loadTimeoutNotice: false,
       /* when page notices (clipboard, fullscreen, download) were
        * last shown for this tab, for rate limiting */
-      noticeTimes: []
+      noticeTimes: [],
+      /* when navigation downloads were last recorded and announced
+       * for this tab, and the last one noted { url, at } on the
+       * monotonic clock (bridge-proxy.js noteNavigationDownload) */
+      downloadNoteTimes: [],
+      lastNavigationDownload: null,
+      /* origin the plaintext-fragment warning was last shown for
+       * (bridge-proxy.js notify); once per tab and site */
+      fragmentNoticeOrigin: null,
+      /* the tab's top document has a beforeunload handler, as the
+       * patch reported it (bridge-proxy.js noteBeforeUnload): closing
+       * the tab asks first, and a navigation away from it may be
+       * cancelled by the page */
+      beforeUnload: false,
+      /* the document that reported that handler, so a report made
+       * while it was still parsing survives its own load event */
+      beforeUnloadDoc: null,
+      /* the pending navigation left a document with a beforeunload
+       * handler, so it may have been cancelled and the old page may
+       * still be the one showing */
+      pendingBeforeUnload: false,
+      /* the load that timed out had left such a document */
+      loadTimeoutBeforeUnload: false,
+      /* the document whose load the shell has recorded in the
+       * tab's history (tab-sync-poller.js), and the document a
+       * pushState during its load already recorded entries for,
+       * so its load event records nothing a second time */
+      recordedDoc: null,
+      loadPushDoc: null,
+      /* the load in flight is a reload of the current entry, so a
+       * pushState during it adds to that entry instead of first
+       * recording a new one */
+      reloadLoad: false,
+      /* the entry a load in flight lands on with its state
+       * restored (a step across documents, a duplicate, a
+       * reopen): { url, state }, read by the patch as the
+       * document starts and by the load landing as a backstop;
+       * null otherwise */
+      restoreEntry: null,
+      /* the shell is writing an entry's state back into the
+       * document itself (tab-manager.js onLoad): the patch's
+       * report of that replaceState is the shell's own and
+       * records nothing */
+      suppressHistoryNote: false,
+      /* the document a pending load has committed as
+       * (tab-sync-poller.js recordCommittedLoad), so a step
+       * inside it can tell that load from a later one still on
+       * its way; null otherwise */
+      committedLoadDoc: null,
+      /* a traversal the page itself started is being taken
+       * (history.back / forward / go through the bridge): an
+       * in-place move for it waits a task, as a native
+       * traversal lands after the call returns, so a
+       * pushState / replaceState in the same tick is still
+       * made from the entry being left */
+      pageTraversalCall: false
     };
   }
 
-  Y.tabModel = { INTERNAL_TITLES: INTERNAL_TITLES, SETTINGS_TITLES: SETTINGS_TITLES, createTabRecord: createTabRecord };
+  /* The pending navigation's fields, cleared together wherever a
+   * load settles, stops or times out. */
+  function clearPending(tab) {
+    tab.pending = null;
+    tab.pendingKind = null;
+    tab.pendingTitle = null;
+    tab.pendingInternal = null;
+    tab.pendingBeforeUnload = false;
+  }
+
+  Y.tabModel = { INTERNAL_TITLES: INTERNAL_TITLES, SETTINGS_TITLES: SETTINGS_TITLES, createTabRecord: createTabRecord, clearPending: clearPending, TAB_ALLOW: TAB_ALLOW, TAB_POLICY_FEATURES: TAB_POLICY_FEATURES };
 })(window);

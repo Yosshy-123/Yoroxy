@@ -13,9 +13,10 @@
   'use strict';
 
   var Y = global.Yoroxy;
-  var C = Y.config;
   var FRAME_URL = '/container.html';
-  var FETCH_TIMEOUT_MS = 10000;
+  var FRAME_FETCH_TIMEOUT_MS = 10000;
+  /* Where the original tab is sent once the shell has opened. */
+  var CLOAK_REDIRECT_URL = 'https://www.google.com';
   /*
    * How long fetched frame HTML may be reused for a retry. It names the
    * current asset bundles, so an old copy would open an old shell (or one
@@ -38,44 +39,89 @@
     if (text) message.textContent = text;
   }
 
-  /* A share link's destination, named before the shell opens so the
-   * person following it can see where they are going. The encoded
-   * form is decoded with the same codec that wrote it; a plain
-   * address is shown as written. Any password is left out. */
-  function showDestination() {
-    var node = doc.getElementById('destination');
-    if (!node) return;
-    var goto = null;
+  /*
+   * A share link carries its destination in the URL codec's form
+   * (#goto=~..., common/url-codec.js); that is the only form read
+   * here or handed to the shell. A plain address in ?goto= or
+   * #goto= is not accepted: no link this app generates carries
+   * one, and accepting it would keep a real address sitting in
+   * this page's query or fragment - and forward it to the shell
+   * window - for as long as the link circulates. A plain value is
+   * removed from this page's own address at once, so it does not
+   * stay in the address bar or this history entry while the
+   * launcher waits (a blocked pop-up, say); the query form has
+   * already reached the server before this script runs, which
+   * removing it here cannot undo.
+   */
+  function isEncodedGoto(value) {
+    return !!value && value.charAt(0) === '~';
+  }
+
+  function stripPlainGoto() {
     try {
-      goto = new URLSearchParams(global.location.search).get('goto');
+      var u = new URL(global.location.href);
+      var changed = false;
+      if (u.searchParams.has('goto') &&
+          !isEncodedGoto(u.searchParams.get('goto'))) {
+        u.searchParams.delete('goto');
+        changed = true;
+      }
+      if (u.hash.length > 1) {
+        var hash = new URLSearchParams(u.hash.slice(1));
+        if (hash.has('goto') && !isEncodedGoto(hash.get('goto'))) {
+          hash.delete('goto');
+          var rest = hash.toString();
+          u.hash = rest ? '#' + rest : '';
+          changed = true;
+        }
+      }
+      if (changed) global.history.replaceState(null, '', u.href);
+    } catch (err) { /* the value stays; it is still not read */ }
+  }
+  stripPlainGoto();
+
+  /* The encoded destination a share link carries, from the query
+   * or the fragment, or null. Read afresh each time: a retry after
+   * a blocked pop-up re-reads this page's address. */
+  function encodedGoto() {
+    try {
+      var goto = new URLSearchParams(global.location.search).get('goto');
       if (!goto && global.location.hash.length > 1) {
         goto = new URLSearchParams(global.location.hash.slice(1)).get('goto');
       }
-    } catch (err) { /* no destination to name */ }
+      return isEncodedGoto(goto) ? goto : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  /* A share link's destination, named before the shell opens so the
+   * person following it can see where they are going. The encoded
+   * form is decoded with the same codec that wrote it. Any
+   * password is left out. */
+  function showDestination() {
+    var node = doc.getElementById('destination');
+    if (!node) return;
+    var goto = encodedGoto();
     if (!goto) return;
     var destination = '';
-    var candidates = [goto];
     try {
-      if (Y.urlCodec) candidates.unshift(Y.urlCodec.decode(goto));
-    } catch (err) { /* the plain form below */ }
-    for (var i = 0; i < candidates.length && !destination; i++) {
-      try {
-        var parsed = new URL(candidates[i]);
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          parsed.password = '';
-          destination = parsed.href;
-        }
-      } catch (err) { /* next candidate */ }
-    }
-    node.textContent = destination
-      ? 'This link opens ' + destination + ' in Yoroxy.'
-      : 'This link carries a destination Yoroxy will open.';
-    node.hidden = false;
+      var parsed = new URL(Y.urlCodec.decode(goto));
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        parsed.password = '';
+        destination = parsed.href;
+      }
+    } catch (err) { /* no destination to name */ }
+    node.textContent = destination;
+    node.hidden = !destination;
   }
   showDestination();
 
   function showNotice(text) {
+    /* This notice only ever reports the blocked pop-up. */
     notice.textContent = text;
+    notice.classList.add('is-error');
+    notice.setAttribute('role', 'alert');
     notice.hidden = false;
   }
 
@@ -86,19 +132,13 @@
    * behind as a blank page.
    */
   /* A share link names its destination in this page's fragment
-   * (#goto=..., the address in encoded form) or query. It is handed
-   * to the shell window in its fragment, where the container reads
-   * and then removes it; the written document keeps that URL. */
+   * (#goto=..., the address in encoded form) or query. The encoded
+   * form is handed to the shell window in its fragment, where the
+   * container reads and then removes it; the written document
+   * keeps that URL. */
   function gotoFragment() {
-    try {
-      var goto = new URLSearchParams(global.location.search).get('goto');
-      if (!goto && global.location.hash.length > 1) {
-        goto = new URLSearchParams(global.location.hash.slice(1)).get('goto');
-      }
-      return goto ? '#goto=' + encodeURIComponent(goto) : '';
-    } catch (err) {
-      return '';
-    }
+    var goto = encodedGoto();
+    return goto ? '#goto=' + encodeURIComponent(goto) : '';
   }
 
   function openNewShellTab(frameHtml) {
@@ -131,7 +171,7 @@
       }
       return true;
     } catch (err) {
-      console.error('openNewShellTab error', err);
+      console.error('openNewShellTab failed: ' + (err && err.name || 'Error'));
       if (tab) {
         try { tab.close(); } catch (closeErr) { /* nothing more to do */ }
       }
@@ -140,7 +180,7 @@
   }
 
   function cloakOriginalTab() {
-    /* The redirect target is a config constant, checked before it is
+    /* The redirect target is a constant above, checked before it is
      * used: only an https URL without credentials is ever navigated
      * to, so a damaged or substituted value cannot send the original
      * tab somewhere else (a javascript: or data: URL, say). An
@@ -148,7 +188,7 @@
      * already opened either way. */
     var target = null;
     try {
-      var parsed = new URL(C.CLOAK_REDIRECT_URL);
+      var parsed = new URL(CLOAK_REDIRECT_URL);
       if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
         target = parsed.href;
       }
@@ -196,7 +236,8 @@
   }
 
   function handleLoadFailure(err) {
-    console.error('Failed to load ' + FRAME_URL, err);
+    console.error('Failed to load the shell frame: ' +
+        (err && err.name || 'Error'));
     setProgress(false,
       'Yoroxy could not be loaded. Use the button to try again.');
     showButton(function () {
@@ -207,23 +248,21 @@
   }
 
   var starting = false;
-  var startGeneration = 0;
 
   function start() {
     if (starting) return;
     starting = true;
     setProgress(true, 'Opening Yoroxy…');
-    var generation = ++startGeneration;
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
     var timer = setTimeout(function () {
       if (controller) controller.abort();
-    }, FETCH_TIMEOUT_MS);
+    }, FRAME_FETCH_TIMEOUT_MS);
     var fetchOpts = { cache: 'no-store' };
     if (controller) fetchOpts.signal = controller.signal;
     /* The deadline is a race as well as an abort, so a fetch that never
      * settles (or a browser without AbortController) cannot hold the
      * launcher in its starting state for good. A fetch that settles after
-     * its deadline, or after a retry superseded it, opens nothing. */
+     * its deadline opens nothing: the race has already rejected. */
     var fetched = global.fetch(FRAME_URL, fetchOpts)
       .then(function (res) {
         if (!res.ok) throw new Error('fetch failed: ' + res.status);
@@ -232,10 +271,9 @@
     Promise.race([
       fetched,
       new Promise(function (_resolve, reject) {
-        setTimeout(function () { reject(new Error('fetch timed out')); }, FETCH_TIMEOUT_MS);
+        setTimeout(function () { reject(new Error('fetch timed out')); }, FRAME_FETCH_TIMEOUT_MS);
       })
     ]).then(function (html) {
-      if (generation !== startGeneration) return;
       setProgress(true, 'Opening the Yoroxy tab…');
       /* The reuse age runs from when the HTML arrived, not from when the
        * fetch started: time spent fetching is not time the copy has been
@@ -244,11 +282,10 @@
       if (openNewShellTab(html)) cloakOriginalTab();
       else handlePopupBlocked(html, fetchedAt);
     }).catch(function (err) {
-      if (generation !== startGeneration) return;
       handleLoadFailure(err);
     }).then(function () {
       clearTimeout(timer);
-      if (generation === startGeneration) starting = false;
+      starting = false;
     });
   }
 

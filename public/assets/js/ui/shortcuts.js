@@ -12,29 +12,47 @@
  *   Alt+R or F5   reload             Alt+Home  home page
  *   Alt+B         bookmarks          Alt+Shift+B  bookmark this page
  *   Alt+H         history            Alt+J   downloads
- *   Ctrl+Plus / Ctrl+Minus / Ctrl+0  zoom in / out / reset
+ *   Alt+Z         the newest toast's action (ui/toast.js owns the
+ *                 chord in the interface; forwarded from a tab's
+ *                 page it arrives as the toastAction handler)
+ *   Ctrl+Plus / Ctrl+Minus / Ctrl+0  zoom the page in / out / reset
  *                                    (Ctrl+= is Plus; a held key repeats)
+ *   Alt+Plus / Alt+Minus / Alt+0     zoom this interface in / out /
+ *                                    reset, for this window only (the
+ *                                    Ctrl chords zoom the page, never
+ *                                    the tab bar, menus or prompts;
+ *                                    a held key repeats)
  *   Ctrl+F        find in page       Ctrl+G / Ctrl+Shift+G
  *                                    next / previous match
+ *   Ctrl+P        print the active tab's page
  *   F3 / Shift+F3 next / previous match (a held key repeats,
  *                                    as Ctrl+G does)
- *   Escape        close the tab drawer, else the find bar,
+ *   Escape        close the frontmost layer: the tab drawer,
+ *                 else whichever of the site panel and the
+ *                 find bar holds the focus, else the other,
  *                 else stop loading
  *   mouse back / forward buttons     history back / forward
  *
  *   Y.installShortcuts({ newTab(), closeActive(), focusAddress(),
- *                        closeDrawer() -> boolean, stopLoading(),
+ *                        escape(),
  *                        activateAt(n), back(), forward(), reload(),
  *                        home(), bookmarkPage(), openHistory(),
- *                        openBookmarks(), openDownloads(), reopenClosed(), nextTab(),
- *                        prevTab(), zoomIn(), zoomOut(), zoomReset(),
- *                        find(), findNext(), findPrev(),
- *                        closeFind() -> boolean })
+ *                        openBookmarks(), openDownloads(), reopenClosed(),
+ *                        nextTab(), prevTab(), zoomIn(), zoomOut(),
+ *                        zoomReset(), interfaceZoomIn(),
+ *                        interfaceZoomOut(), interfaceZoomReset(),
+ *                        find(), findNext(), findPrev(), print() })
+ *
+ * Every handler is required: the one caller (ui/shell-ui.js)
+ * supplies them all, so none is guarded here.
  *
  * activateAt(n): n is 1..8 for that position, 9 for the last tab. The
  * same actions arrive from the container as 'ui:shortcut' messages when
  * the shortcut is pressed with focus inside a tab's page
  * (protocol/ui-messages.js); both paths run the same handlers.
+ * Interface zoom is forwarded from an internal page, from
+ * the container document (ui/container-keys.js) and from a
+ * proxied page (the page patch's shortcut forwarding) alike.
  * Held keys do not repeat a shortcut (zoom and find-next /
  * find-previous excepted: holding Ctrl+Plus steps through the
  * levels and holding Ctrl+G steps through the matches, as in a
@@ -42,7 +60,12 @@
  * composition, and no shortcut runs while the context menu or a
  * permission prompt is open (they own the keyboard then) - zoom
  * excepted again: it answers no prompt and chooses no menu item,
- * and the menu's zoom row follows it. The zoom and find chords
+ * and the menu's zoom row follows it. Interface zoom is excepted
+ * the same way, so a menu or a prompt can itself be enlarged
+ * while it is open. While the tab drawer is
+ * open the find chords are claimed but do not run (the find bar
+ * is inert then); the other shortcuts keep their own rules. The
+ * zoom and find chords
  * are always claimed, so the browser's own zoom and find never
  * take the whole shell with it; Alt or Meta beside Ctrl is
  * neither a zoom nor a find chord, and Ctrl+Shift+F is not one
@@ -53,50 +76,22 @@
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
-  function overlayOpen() {
-    var menu = document.getElementById('ctxmenu');
-    return !!(menu && !menu.hidden);
-  }
-
-  /* A permission prompt does not lock the tab bar: tab switching
-   * shortcuts run while it is shown, the rest do not. */
-  function promptOpen() {
-    var prompt = document.getElementById('permission-backdrop');
-    return !!(prompt && !prompt.hidden);
-  }
-
-  /* The zoom chord an event is, or null: Ctrl with Plus (or =),
-   * Minus, or 0, on the main keys or the numeric pad. The key
-   * itself is read, not its position, so the chord is the one the
-   * key cap names on any layout. */
-  function zoomAction(ev) {
-    if (!ev.ctrlKey || ev.altKey || ev.metaKey) return null;
-    if (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd') {
-      return 'zoomIn';
-    }
-    if (ev.key === '-' || ev.key === '_' || ev.code === 'NumpadSubtract') {
-      return 'zoomOut';
-    }
-    if (ev.key === '0' || ev.code === 'Numpad0') return 'zoomReset';
-    return null;
-  }
-
-  /* The find action an event is, or null: Ctrl+F opens the bar,
-   * Ctrl+G / Ctrl+Shift+G and F3 / Shift+F3 step through the
-   * matches. The key itself is read for the Ctrl chords, not its
-   * position, as with zoom. */
-  function findAction(ev) {
-    if (ev.code === 'F3' && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-      return ev.shiftKey ? 'findPrev' : 'findNext';
-    }
-    if (!ev.ctrlKey || ev.altKey || ev.metaKey) return null;
-    var key = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
-    if (key === 'f' && !ev.shiftKey) return 'find';
-    if (key === 'g') return ev.shiftKey ? 'findPrev' : 'findNext';
-    return null;
-  }
+  /* The chord readers live in common/shortcut-keys.js, shared
+   * with the documents that forward these chords here. */
+  var zoomAction = Y.shortcutKeys.zoomAction;
+  var interfaceZoomAction = Y.shortcutKeys.interfaceZoomAction;
+  var findAction = Y.shortcutKeys.findAction;
 
   function installShortcuts(deps) {
+    /* Whether a menu, a permission prompt or the tab drawer is
+     * open is read from ui/overlay-state.js, the one reading of
+     * the DOM state each owner writes: a menu or prompt owns the
+     * keyboard, a prompt does not lock the tab bar (tab switching
+     * shortcuts run while it is shown, the rest do not), and the
+     * drawer is modal while open (the find bar in it is inert, so
+     * the find chords are claimed but do not run then; other
+     * shortcuts keep their own rules, and several close the
+     * drawer as they run). */
     /* The mouse back / forward buttons navigate the active tab, never
      * this document: their default action would move the interface
      * frame itself through its own history. */
@@ -106,7 +101,7 @@
     document.addEventListener('auxclick', function (ev) {
       if (ev.button !== 3 && ev.button !== 4) return;
       ev.preventDefault();
-      if (overlayOpen() || promptOpen()) return;
+      if (Y.ui.contextMenuOpen() || Y.ui.permissionPromptOpen()) return;
       if (ev.button === 3) deps.back();
       else deps.forward();
     });
@@ -115,29 +110,48 @@
       var zoom = zoomAction(ev);
       if (zoom) {
         ev.preventDefault();
-        if (deps[zoom]) deps[zoom]();
+        deps[zoom]();
+        return;
+      }
+      var interfaceZoom = interfaceZoomAction(ev);
+      if (interfaceZoom) {
+        ev.preventDefault();
+        deps[interfaceZoom]();
+        return;
+      }
+      if (ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey &&
+          ev.code === 'KeyP') {
+        /* Ctrl+P prints the active tab's page, not this interface
+         * document. Claimed as find is; a held key does not repeat. */
+        ev.preventDefault();
+        if (Y.ui.contextMenuOpen() || Y.ui.permissionPromptOpen() ||
+            Y.ui.drawerOpen()) return;
+        if (ev.repeat) return;
+        deps.print();
         return;
       }
       var find = findAction(ev);
       if (find) {
-        /* Always claimed, even while a menu or a prompt owns the
-         * keyboard and the action itself does not run: the
-         * browser's own find must not take the shell. Opening
-         * does not repeat; stepping does. */
+        /* Always claimed, even while a menu, a prompt or the
+         * drawer owns the keyboard and the action itself does
+         * not run: the browser's own find must not take the
+         * shell. Opening does not repeat; stepping does. */
         ev.preventDefault();
-        if (overlayOpen() || promptOpen()) return;
+        if (Y.ui.contextMenuOpen() || Y.ui.permissionPromptOpen() ||
+            Y.ui.drawerOpen()) return;
         if (find === 'find' && ev.repeat) return;
-        if (deps[find]) deps[find]();
+        deps[find]();
         return;
       }
       if (ev.repeat) return;
-      if (overlayOpen()) return;
-      if (ev.key === 'Escape') {
+      if (Y.ui.contextMenuOpen()) return;
+      /* Plain Escape only: a modified Escape is another chord. */
+      if (ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey &&
+          !ev.metaKey && !ev.shiftKey) {
         /* While the address bar is being edited, Escape belongs to it
-         * (revert); it must not also close the drawer or stop the
-         * page. Otherwise the drawer closes first, and only with no
-         * drawer open does Escape stop the loading page, as in a
-         * browser. */
+         * (revert); it must not also close a layer or stop the
+         * page. Otherwise Escape closes the frontmost layer
+         * (the shell's escape handler), as in a browser. */
         var target = ev.target;
         /* Only an address draft (or its suggestion list) owns
          * Escape in the address bar; with nothing typed, Escape
@@ -148,56 +162,42 @@
         var otherField = target && target.id !== 'address' &&
           (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
            target.isContentEditable);
-        if (!editing && !otherField && !deps.closeDrawer() &&
-            !(deps.closeFind && deps.closeFind())) deps.stopLoading();
+        if (!editing && !otherField) deps.escape();
         return;
       }
       /* F5 reloads the tab, not this interface document. */
       if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
-        if (promptOpen()) return;
+        if (Y.ui.permissionPromptOpen()) return;
         ev.preventDefault();
         deps.reload();
         return;
       }
-      if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
-      /* Shift belongs to exactly two chords (Alt+Shift+T and
-       * Alt+Shift+B); every other shifted Alt chord is left to the
-       * browser / operating system. */
-      if (ev.shiftKey && ev.code !== 'KeyT' && ev.code !== 'KeyB') return;
+      var alt = Y.shortcutKeys.altAction(ev);
+      /* Alt+Z is the toast's chord in the interface (ui/toast.js),
+       * not a handler here. */
+      if (!alt || alt.action === 'toastAction') return;
       /* A permission prompt does not lock the tab bar: opening,
        * closing and switching tabs run while it is shown. */
-      if (promptOpen() && !(ev.code === 'KeyT' && !ev.shiftKey) &&
-          ev.code !== 'KeyW' && ev.code !== 'PageDown' &&
-          ev.code !== 'PageUp' && !/^Digit[1-9]$/.test(ev.code)) return;
-      var action = null;
-      if (ev.code === 'KeyT') action = ev.shiftKey ? 'reopenClosed' : 'newTab';
-      else if (ev.code === 'KeyW') action = 'closeActive';
-      else if (ev.code === 'KeyL' || ev.code === 'KeyD') action = 'focusAddress';
-      else if (ev.code === 'KeyR') action = 'reload';
-      else if (ev.code === 'KeyB') action = ev.shiftKey ? 'bookmarkPage' : 'openBookmarks';
-      else if (ev.code === 'KeyH') action = 'openHistory';
-      else if (ev.code === 'KeyJ') action = 'openDownloads';
-      else if (ev.code === 'ArrowLeft') action = 'back';
-      else if (ev.code === 'ArrowRight') action = 'forward';
-      else if (ev.code === 'Home') action = 'home';
-      else if (ev.code === 'PageDown') action = 'nextTab';
-      else if (ev.code === 'PageUp') action = 'prevTab';
-      if (action) {
-        ev.preventDefault();
-        deps[action]();
-      } else if (/^Digit[1-9]$/.test(ev.code)) {
-        ev.preventDefault();
-        deps.activateAt(Number(ev.code.slice(5)));
-      }
+      if (Y.ui.permissionPromptOpen() &&
+          ['newTab', 'closeActive', 'nextTab', 'prevTab', 'activateAt']
+            .indexOf(alt.action) === -1) return;
+      ev.preventDefault();
+      if (alt.action === 'activateAt') deps.activateAt(alt.index);
+      else deps[alt.action]();
     });
   }
 
   Y.installShortcuts = installShortcuts;
-  /* The menu and the permission prompt let a zoom or find chord
-   * through to the handler above instead of claiming it as a
-   * modified key of their own (ui/context-menu.js,
-   * ui/permission-dialog.js): zoom runs, find is claimed and
-   * does not run while they own the keyboard. */
+  /* The menu and the permission prompt let a zoom, interface
+   * zoom or find chord through to the handler above instead of
+   * claiming it as a modified key of their own
+   * (ui/context-menu.js, ui/permission-dialog.js): both zooms
+   * run, find is claimed and
+   * does not run while they own the keyboard. Those files load
+   * before this one in the shell-ui bundle, but their handlers
+   * run only once the whole bundle has loaded, so they read
+   * these directly, unguarded. */
   Y.zoomShortcutAction = zoomAction;
+  Y.interfaceZoomShortcutAction = interfaceZoomAction;
   Y.findShortcutAction = findAction;
 })(window);

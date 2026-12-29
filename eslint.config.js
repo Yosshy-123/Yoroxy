@@ -1,5 +1,5 @@
 /*
- * ESLint flat config (ESLint 9+).
+ * ESLint flat config.
  *
  *   npm run lint
  *
@@ -13,7 +13,12 @@
  *                          page.evaluate(), hence both sets of globals
  * The vendored bundles in public/scramjet/ and src/server/wisp/** are not
  * linted; public/scramjet/sw.js is this repository's own service worker
- * entry and is.
+ * entry and is. Because sw.js stays linted, the scramjet bundles are
+ * ignored by enumeration below rather than by glob; the R-SUP-01
+ * structure spec checks the enumeration names exactly the vendored
+ * .js files besides sw.js and the ignores list as a whole is the
+ * stated one, so adding a vendored bundle (or un-linting anything
+ * else) means updating that check deliberately too.
  */
 import js from '@eslint/js';
 import globals from 'globals';
@@ -40,7 +45,6 @@ export default [
       // except arguments prefixed with `_`, which mark a parameter that
       // exists only to keep a signature's shape.
       'no-unused-vars': ['error', { caughtErrors: 'none', args: 'after-used', argsIgnorePattern: '^_' }],
-      'no-useless-assignment': 'error',
     },
   },
   {

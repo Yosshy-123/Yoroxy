@@ -6,16 +6,19 @@
   color-scheme: light dark;
 
   /* layout */
-  --radius: 14px;
+  --radius: 12px;
   --radius-sm: 8px;
+  --radius-xs: 6px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
 
   /* motion */
   --ease: cubic-bezier(.2, .9, .3, 1);
-  --dur-base: 320ms;
-  --dur-fast: 140ms;
+  --dur-base: 200ms;
+  --dur-fast: 120ms;
 
   /* type */
-  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans JP", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 
   /* =================
@@ -30,7 +33,6 @@
   /* text (secondary reaches 4.5:1 on the subtle and hover backgrounds) */
   --color-text-primary: #0b1220;
   --color-text-secondary: #596273;
-  --color-text-tertiary-on-subtle: #596273;
 
   /* brand (accent-strong reaches 4.5:1 as text on the light backgrounds;
    * accent-solid is the fill under white text, accent-text-on-tint is
@@ -41,10 +43,14 @@
   --color-accent-text-on-tint: #1f5aa8;
 
   /* status (danger is text/border on the page background; danger-solid
-   * is the fill under white text; warning is text on the page background) */
+   * is the fill under white text; warning is text on the page
+   * background; warning-solid is the fill under dark text, the same
+   * amber in both themes, where the light warning text colour as a
+   * fill would leave dark text at 3.13:1) */
   --color-danger: #c81e1e;
   --color-danger-solid: #c81e1e;
   --color-warning: #8a5a00;
+  --color-warning-solid: #f0b429;
 
   /* glass */
   --color-glass-bg: rgba(255, 255, 255, 0.72);
@@ -61,6 +67,27 @@
   --color-pressed: color-mix(in srgb, var(--color-text-primary) 14%, transparent);
   --color-selected: color-mix(in srgb, var(--color-accent) 18%, transparent);
   --focus-ring: 2px solid var(--color-accent-strong);
+
+  /* dark palette values, named once: the two dark selectors
+   * below (system-dark and pinned-dark) assign from these */
+  --dark-color-bg-base: #071026;
+  --dark-color-bg-subtle: #07152a;
+  --dark-color-bg-elevated: #0b162f;
+  --dark-color-text-primary: #e6eef8;
+  --dark-color-text-secondary: #9aa3b2;
+  --dark-color-accent: #6aa8ff;
+  --dark-color-accent-strong: #3f8cff;
+  --dark-color-accent-solid: #1f68d6;
+  --dark-color-accent-text-on-tint: #7ab3ff;
+  --dark-color-danger: #f97066;
+  --dark-color-danger-solid: #c81e1e;
+  --dark-color-warning: #f0b429;
+  --dark-color-warning-solid: #f0b429;
+  --dark-color-glass-bg: rgba(12, 16, 24, 0.6);
+  --dark-color-glass-border: rgba(255, 255, 255, 0.06);
+  --dark-shadow-soft: 0 10px 40px rgba(0, 0, 0, 0.6);
+  --dark-shadow-strong: 0 30px 80px rgba(0, 0, 0, 0.7);
+  --dark-shadow-pop: 0 14px 40px rgba(0, 0, 0, 0.65);
 }
 
 /* =========================
@@ -73,69 +100,47 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    /* background */
-    --color-bg-base: #071026;
-    --color-bg-subtle: #07152a;
-    --color-bg-elevated: #0b162f;
-
-    /* text */
-    --color-text-primary: #e6eef8;
-    --color-text-secondary: #9aa3b2;
-    --color-text-tertiary-on-subtle: #9aa3b2;
-
-    /* brand */
-    --color-accent: #6aa8ff;
-    --color-accent-strong: #3f8cff;
-    --color-accent-solid: #1f68d6;
-    --color-accent-text-on-tint: #7ab3ff;
-
-    /* status */
-    --color-danger: #f97066;
-    --color-danger-solid: #c81e1e;
-    --color-warning: #f0b429;
-
-    /* glass */
-    --color-glass-bg: rgba(12, 16, 24, 0.6);
-    --color-glass-border: rgba(255, 255, 255, 0.06);
-
-    /* effects */
-    --shadow-soft: 0 10px 40px rgba(0, 0, 0, 0.6);
-    --shadow-strong: 0 30px 80px rgba(0, 0, 0, 0.7);
-    --shadow-pop: 0 14px 40px rgba(0, 0, 0, 0.65);
+    --color-bg-base: var(--dark-color-bg-base);
+    --color-bg-subtle: var(--dark-color-bg-subtle);
+    --color-bg-elevated: var(--dark-color-bg-elevated);
+    --color-text-primary: var(--dark-color-text-primary);
+    --color-text-secondary: var(--dark-color-text-secondary);
+    --color-accent: var(--dark-color-accent);
+    --color-accent-strong: var(--dark-color-accent-strong);
+    --color-accent-solid: var(--dark-color-accent-solid);
+    --color-accent-text-on-tint: var(--dark-color-accent-text-on-tint);
+    --color-danger: var(--dark-color-danger);
+    --color-danger-solid: var(--dark-color-danger-solid);
+    --color-warning: var(--dark-color-warning);
+    --color-warning-solid: var(--dark-color-warning-solid);
+    --color-glass-bg: var(--dark-color-glass-bg);
+    --color-glass-border: var(--dark-color-glass-border);
+    --shadow-soft: var(--dark-shadow-soft);
+    --shadow-strong: var(--dark-shadow-strong);
+    --shadow-pop: var(--dark-shadow-pop);
   }
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  /* background */
-  --color-bg-base: #071026;
-  --color-bg-subtle: #07152a;
-  --color-bg-elevated: #0b162f;
-
-  /* text */
-  --color-text-primary: #e6eef8;
-  --color-text-secondary: #9aa3b2;
-  --color-text-tertiary-on-subtle: #9aa3b2;
-
-  /* brand */
-  --color-accent: #6aa8ff;
-  --color-accent-strong: #3f8cff;
-  --color-accent-solid: #1f68d6;
-  --color-accent-text-on-tint: #7ab3ff;
-
-  /* status */
-  --color-danger: #f97066;
-  --color-danger-solid: #c81e1e;
-  --color-warning: #f0b429;
-
-  /* glass */
-  --color-glass-bg: rgba(12, 16, 24, 0.6);
-  --color-glass-border: rgba(255, 255, 255, 0.06);
-
-  /* effects */
-  --shadow-soft: 0 10px 40px rgba(0, 0, 0, 0.6);
-  --shadow-strong: 0 30px 80px rgba(0, 0, 0, 0.7);
-  --shadow-pop: 0 14px 40px rgba(0, 0, 0, 0.65);
+  --color-bg-base: var(--dark-color-bg-base);
+  --color-bg-subtle: var(--dark-color-bg-subtle);
+  --color-bg-elevated: var(--dark-color-bg-elevated);
+  --color-text-primary: var(--dark-color-text-primary);
+  --color-text-secondary: var(--dark-color-text-secondary);
+  --color-accent: var(--dark-color-accent);
+  --color-accent-strong: var(--dark-color-accent-strong);
+  --color-accent-solid: var(--dark-color-accent-solid);
+  --color-accent-text-on-tint: var(--dark-color-accent-text-on-tint);
+  --color-danger: var(--dark-color-danger);
+  --color-danger-solid: var(--dark-color-danger-solid);
+  --color-warning: var(--dark-color-warning);
+  --color-warning-solid: var(--dark-color-warning-solid);
+  --color-glass-bg: var(--dark-color-glass-bg);
+  --color-glass-border: var(--dark-color-glass-border);
+  --shadow-soft: var(--dark-shadow-soft);
+  --shadow-strong: var(--dark-shadow-strong);
+  --shadow-pop: var(--dark-shadow-pop);
 }
 
 :root[data-theme="light"] {
@@ -170,6 +175,19 @@ button {
   outline-offset: 2px;
 }
 
+/* Read by assistive technology, never shown. */
+.visually-hidden {
+  position: absolute;
+  width: .0625rem;
+  height: .0625rem;
+  margin: -.0625rem;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Touch browsers zoom the page when a focused field's text is smaller
  * than 16px; keep every field at or above that size on coarse pointers. */
 @media (pointer: coarse) {
@@ -187,9 +205,7 @@ button {
 }
 
 /* =========================
-   Discord button
-   Shared by the New Tab footer and the Settings "About" section so both
-   entry points look and behave identically.
+   Discord button (New Tab footer and Version page)
 ========================= */
 
 :root {
@@ -201,6 +217,13 @@ button {
 .discord-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  /* The label wraps inside the screen instead of standing
+   * past both edges at a high interface zoom, where the
+   * nowrap pill measured 604px wide on a 360px screen. */
+  max-width: 100%;
+  text-align: center;
+  overflow-wrap: anywhere;
   gap: 8px;
   padding: 9px 18px 9px 14px;
   border: 1px solid transparent;
@@ -210,8 +233,9 @@ button {
   font: inherit;
   font-size: 0.875rem;
   font-weight: 600;
-  line-height: 20px;
-  white-space: nowrap;
+  /* The 20px line stands at the usual size; zoomed text
+   * keeps its own leading when the label wraps. */
+  line-height: max(20px, 1.25em);
   text-decoration: none;
   cursor: pointer;
   box-shadow: 0 1px 2px rgba(16, 24, 40, 0.08);
@@ -242,6 +266,50 @@ button {
   outline-offset: 2px;
 }
 
+/* 44px tall on coarse pointers (the pill is 40px with a mouse). */
+@media (pointer: coarse) {
+  .discord-btn {
+    padding-top: 11px;
+    padding-bottom: 11px;
+  }
+}
+
+/* Thin scrollbars everywhere instead of the platform's wide default
+ * in some panes and none in others. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--color-text-secondary) 45%, transparent) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--color-text-secondary) 45%, transparent);
+  border: 3px solid transparent;
+  border-radius: var(--radius-pill);
+  background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::selection {
+  background: var(--color-selected);
+}
+
+input,
+textarea {
+  caret-color: var(--color-accent-strong);
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -249,7 +317,24 @@ button {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
+    transition-delay: 0s !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* More contrast asked for by the system: secondary text moves
+ * toward the primary colour, borders and hover states strengthen,
+ * and the focus ring thickens. The mixes are taken from the
+ * active theme's own colours, so both themes follow. Forced
+ * colors (below) is the stronger request and replaces author
+ * colours outright. */
+@media (prefers-contrast: more) {
+  :root {
+    --color-text-secondary: color-mix(in srgb, var(--color-text-primary) 82%, var(--color-bg-base));
+    --color-border: color-mix(in srgb, var(--color-text-primary) 45%, transparent);
+    --color-hover: color-mix(in srgb, var(--color-text-primary) 16%, transparent);
+    --color-pressed: color-mix(in srgb, var(--color-text-primary) 24%, transparent);
+    --focus-ring: 3px solid var(--color-accent-strong);
   }
 }
 
@@ -274,5 +359,56 @@ button {
   .discord-btn:active {
     outline: 2px solid Highlight;
     outline-offset: 2px;
+  }
+}
+
+/* =========================
+   Print (internal pages)
+========================= */
+
+/* Printing an internal page prints its content on the light
+   palette, without the navigation, search and controls around it.
+   The selectors name internal-page classes only, so the shell's own
+   document is untouched by this block. */
+@media print {
+  :root,
+  :root[data-theme="dark"],
+  :root:not([data-theme="light"]) {
+    color-scheme: light;
+    --color-bg-base: #ffffff;
+    --color-bg-subtle: #ffffff;
+    --color-bg-elevated: #ffffff;
+    --color-text-primary: #0b1220;
+    --color-text-secondary: #3d4654;
+    --color-accent: #1f68c8;
+    --color-accent-strong: #1f68c8;
+    --color-accent-solid: #1f5aa8;
+    --color-accent-text-on-tint: #1f5aa8;
+    --color-danger: #c81e1e;
+    --color-warning: #8a5a00;
+    --color-glass-bg: #ffffff;
+    --color-glass-border: transparent;
+    --shadow-soft: none;
+    --shadow-strong: none;
+    --shadow-pop: none;
+  }
+
+  body {
+    background: #ffffff;
+    color: #0b1220;
+  }
+
+  .internal-nav,
+  .page-nav,
+  .toc,
+  .settings-search,
+  .search-area,
+  .searchbar,
+  .search-form,
+  .actions,
+  .undo-bar,
+  dialog,
+  button {
+    display: none !important;
   }
 }

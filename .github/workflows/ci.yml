@@ -6,18 +6,26 @@ on:
   pull_request:
   # Weekly, so a new dependency advisory or a browser/Node change is
   # noticed even in a week with no commits. The scheduled run executes
-  # every job below, the audit included.
+  # every job below, the audit included. GitHub disables scheduled
+  # workflows in a public repository after 60 days without repository
+  # activity, so the weekly notice lasts only while the repository
+  # has been active within that window; it is not a guarantee for a
+  # repository left untouched longer than that.
   schedule:
     - cron: '17 3 * * 1'
 
 permissions:
   contents: read
 
-# A newer push to a pull request supersedes the run still going for it.
-# Pushes to main are not cancelled: every commit that lands there gets a
-# complete run.
+# A newer push to a pull request supersedes the run still going for it,
+# so pull-request runs share one group per ref. Every other run (a push
+# to main, the weekly schedule) gets its own group, keyed by run id:
+# in a shared group GitHub keeps at most one running and one pending
+# run and cancels a pending run when a newer one arrives, so sharing
+# the group would silently drop main commits (and could drop the
+# weekly run behind a push) instead of giving each a complete run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # No step is retried: a failure that a retry would hide is exactly the
@@ -44,28 +52,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+          cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npm run lint
       - run: npm run verify:vendor
       - run: npm run test:node
-      # Report only: a coverage failure must not fail the job, and there
-      # are no thresholds to meet. It runs on one matrix line; the
-      # report would be the same on the other.
-      - name: Server coverage (report only)
-        if: matrix.node == 22
-        continue-on-error: true
-        run: node test/run-coverage.mjs
-      # Uploaded whenever the report exists, pass or fail: it is a
-      # report to read, not failure evidence, and the coverage step
-      # above cannot fail the job, so a failure-only upload would
-      # never carry it.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && hashFiles('test/reports/lcov.info') != '' }}
-        with:
-          name: coverage-lcov
-          path: test/reports/lcov.info
-          if-no-files-found: ignore
-          retention-days: 14
 
   e2e:
     name: E2E (Chromium, incl. visual)
@@ -79,35 +70,72 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: package-lock.json
       - run: npm ci
-      # The browser binaries are keyed to the lockfile, which pins the
-      # Playwright version that selects them. On a cache hit only the
-      # system libraries are installed; they are not part of the cache.
-      - name: Cache Playwright browsers
+      # The browser binaries are cached under a key naming the OS,
+      # architecture, browser, runner image (ImageOS), and the
+      # installed Playwright version, which selects the browser
+      # revision: a lockfile change that leaves Playwright alone
+      # keeps the key, and a Playwright bump changes it, so no
+      # entry carries a stale revision beside the current one.
+      # There is no restore prefix: a partial restore would bring
+      # back another version's browsers for the install step to
+      # sort out, and the exact key already hits whenever the
+      # version is unchanged.
+      - name: Playwright version
+        id: playwright-version
+        run: echo "version=$(node -p "require('./node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+      # Restore and save are separate steps, with the save right
+      # after the install below and before the tests: the combined
+      # actions/cache saves only when the whole job succeeds, so a
+      # run whose tests fail would leave the next run to download
+      # the browsers again. The save runs only on an exact miss
+      # (cache-hit is 'true' only for an exact-key restore) and,
+      # like every step whose condition names no status function,
+      # only while the job is still succeeding, so a failed
+      # install saves nothing. If another run saved the same key
+      # between the restore and the save, the save logs that it
+      # could not reserve the key and the step still succeeds;
+      # that run's entry, under the same key, is the one later
+      # runs restore. On a cache hit only the system libraries
+      # are installed; they are not part of the cache.
+      # The install steps use npx --no-install: after npm ci the
+      # pinned Playwright is in node_modules, and plain npx would
+      # fetch an unpinned latest Playwright instead if it were
+      # somehow absent, installing browsers for the wrong version.
+      # A corrupt exact-key cache entry (the browser install is
+      # skipped on the hit, then the browser launch fails with a
+      # missing or broken executable) cannot be repaired by
+      # rerunning: the key is unchanged, so the same entry is
+      # restored and the save step does not run. Delete that cache
+      # entry (the repository's Actions caches, or
+      # `gh cache delete <key>` with the key in the restore step's
+      # log) and rerun; the rerun misses, installs the browsers
+      # with their system libraries, and the save step stores a
+      # fresh entry before the tests run, whether or not they pass.
+      - name: Restore Playwright browsers
         id: playwright-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-chromium-${{ hashFiles('package-lock.json') }}
-          # A lockfile change that leaves the Playwright version alone
-          # restores the previous browsers; the install step below then
-          # finds them already present and only the system libraries
-          # are actually installed. A
-          # Playwright bump downloads the new browsers into the restored
-          # directory, and the exact-key cache saved at the end of the
-          # job carries them from then on.
-          restore-keys: |
-            playwright-${{ runner.os }}-chromium-
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-chromium-${{ env.ImageOS }}-${{ steps.playwright-version.outputs.version }}
       - name: Install Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
+        run: npx --no-install playwright install --with-deps chromium
       - name: Install Chromium system libraries
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
+        run: npx --no-install playwright install-deps chromium
+      - name: Save Playwright browsers
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-chromium-${{ env.ImageOS }}-${{ steps.playwright-version.outputs.version }}
       # Visual baselines are rendered with the bundled test fonts
       # (test/fonts/), so no host font packages are needed for them to
       # match.
-      # YOROXY_TEST_JOBS: the local default (2, see test/run-all.mjs) is
+      # YOROXY_TEST_JOBS: the local default (min(2, available
+      # parallelism), see test/run-all.mjs) is
       # conservative because a development machine is shared with
       # everything else on it. A CI runner is dedicated to this job, so
       # 4 browser workers use it without contending with other work.
@@ -123,30 +151,40 @@ jobs:
       # written by test/run-all.mjs; when the run died before writing
       # it (a timeout, a crash), there is nothing to summarise and the
       # log and artifacts are the evidence.
+      # A summary jq cannot parse is given up on the same way
+      # (exit 0), so this step never adds a failure of its own.
+      # The lines are fenced as code and their backticks and
+      # newlines are flattened first: a test name or error is
+      # arbitrary text, and unfenced it could inject its own
+      # headings, links, or HTML into the run summary.
       - name: Failure summary
-        if: failure()
+        if: ${{ failure() || cancelled() }}
         run: |
           if [ -f test/reports/summary.json ]; then
-            lines=$(jq -r '.failures[] | "- \(.file) \(.name): \(.error | gsub("[\n\r]+"; " "))"' test/reports/summary.json)
+            lines=$(jq -r '.failures[] | "- \(.file) \(.name): \(.error)" | gsub("[\n\r`]+"; " ")' test/reports/summary.json) || exit 0
             if [ -n "$lines" ]; then
-              { echo '## Failed tests'; echo; echo "$lines"; } >> "$GITHUB_STEP_SUMMARY"
+              { echo '## Failed tests'; echo; echo '```'; echo "$lines"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+      # overwrite replaces the same-named artifact from an earlier
+      # attempt of this run, but only when this step runs: a rerun
+      # whose tests pass uploads nothing, and the earlier attempt's
+      # e2e-reports remains on the run, describing that attempt.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ failure() || cancelled() }}
         with:
           name: e2e-reports
+          overwrite: true
           path: |
             test/reports/junit.xml
             test/reports/summary.json
-            test/reports/traceability-report.json
             test/reports/visual-diffs/
             test/reports/failures/
           if-no-files-found: ignore
           retention-days: 14
 
   firefox:
-    name: Firefox subset (21 spec files)
+    name: Firefox subset
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -157,34 +195,48 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: package-lock.json
       - run: npm ci
-      - name: Cache Playwright browsers
+      # Explicit, as in the lint job: this job runs test/run-all.mjs
+      # directly, so it does not pass through the pretest script that
+      # runs verify:vendor for the Chromium job's npm test.
+      - run: npm run verify:vendor
+      # The Playwright cache is keyed, restored, and saved as in
+      # the Chromium job above, with firefox in the key: the exact
+      # key only, no restore prefix, saved right after the install
+      # on an exact miss and before the tests.
+      # A corrupt exact-key cache entry is deleted and the job
+      # rerun, as there:
+      # rerunning alone restores the same entry and saves nothing
+      # fresh, while the run after deletion misses, reinstalls,
+      # and saves a fresh entry before its tests run.
+      - name: Playwright version
+        id: playwright-version
+        run: echo "version=$(node -p "require('./node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright browsers
         id: playwright-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-firefox-${{ hashFiles('package-lock.json') }}
-          # A lockfile change that leaves the Playwright version alone
-          # restores the previous browsers; the install step below then
-          # finds them already present and only the system libraries
-          # are actually installed. A
-          # Playwright bump downloads the new browsers into the restored
-          # directory, and the exact-key cache saved at the end of the
-          # job carries them from then on.
-          restore-keys: |
-            playwright-${{ runner.os }}-firefox-
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-firefox-${{ env.ImageOS }}-${{ steps.playwright-version.outputs.version }}
       - name: Install Firefox
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps firefox
+        run: npx --no-install playwright install --with-deps firefox
       - name: Install Firefox system libraries
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps firefox
-      # The routes whose behaviour differs by engine, as 21 spec files:
+        run: npx --no-install playwright install-deps firefox
+      - name: Save Playwright browsers
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-firefox-${{ env.ImageOS }}-${{ steps.playwright-version.outputs.version }}
+      # The areas whose behaviour differs by engine, as 21 spec files:
       # the launcher and its standalone fallback, window.open handle
       # modes, tab history, browser-chrome behaviour, page zoom, find
       # in page, the Discord call to action, settings
-      # (appearance, search engines, storage fallback) and the internal
-      # pages, the English UI,
+      # (appearance, search engines, storage fallback), the settings
+      # pages, and the internal pages, the English UI,
       # address-bar resolution, and the six security specs (CSP, site
       # permissions, reach paths, exposure, UI isolation, top
       # isolation). The full suite runs on Chromium above. The spec list is
@@ -205,23 +257,33 @@ jobs:
       # written by test/run-all.mjs; when the run died before writing
       # it (a timeout, a crash), there is nothing to summarise and the
       # log and artifacts are the evidence.
+      # A summary jq cannot parse is given up on the same way
+      # (exit 0), so this step never adds a failure of its own.
+      # The lines are fenced as code and their backticks and
+      # newlines are flattened first: a test name or error is
+      # arbitrary text, and unfenced it could inject its own
+      # headings, links, or HTML into the run summary.
       - name: Failure summary
-        if: failure()
+        if: ${{ failure() || cancelled() }}
         run: |
           if [ -f test/reports/summary.json ]; then
-            lines=$(jq -r '.failures[] | "- \(.file) \(.name): \(.error | gsub("[\n\r]+"; " "))"' test/reports/summary.json)
+            lines=$(jq -r '.failures[] | "- \(.file) \(.name): \(.error)" | gsub("[\n\r`]+"; " ")' test/reports/summary.json) || exit 0
             if [ -n "$lines" ]; then
-              { echo '## Failed tests'; echo; echo "$lines"; } >> "$GITHUB_STEP_SUMMARY"
+              { echo '## Failed tests'; echo; echo '```'; echo "$lines"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+      # overwrite replaces the same-named artifact from an earlier
+      # attempt of this run, but only when this step runs: a rerun
+      # whose tests pass uploads nothing, and the earlier attempt's
+      # firefox-reports remains on the run, describing that attempt.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ failure() || cancelled() }}
         with:
           name: firefox-reports
+          overwrite: true
           path: |
             test/reports/junit.xml
             test/reports/summary.json
-            test/reports/traceability-report.json
             test/reports/failures/
           if-no-files-found: ignore
           retention-days: 14
@@ -237,8 +299,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      # Moderate-or-higher advisories in any dependency, development
-      # ones included (the audit script in package.json).
+      # No npm ci here: npm audit reads package-lock.json, so
+      # installing would only run the dependencies' install scripts
+      # in a job that needs none of the installed code.
+      # Moderate-or-higher advisories in any npm dependency,
+      # development ones included (the audit script in
+      # package.json). The vendored files are not npm dependencies
+      # in the lockfile, so this job does not audit them; they are
+      # updated manually (see vendor/scramjet/UPSTREAM.md).
       - run: npm run audit

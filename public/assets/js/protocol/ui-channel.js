@@ -17,12 +17,28 @@
  *
  * Anything that fails a check is dropped without a reply.
  *
- *   Y.uiChannel.createContainerEnd({ frame, handlers, acceptReady })
- *     -> { send(msg) }
+ *   Y.uiChannel.createContainerEnd({ frame, handlers, acceptReady, gate,
+ *                                    onQueuedDrop })
+ *     -> { send(msg), reset() }
+ *     reset() forgets the accepted interface: the ready latch,
+ *     the held queue and the outstanding toast / permission ids
+ *     belong to the document that was replaced, and the next
+ *     interface must announce itself again before anything is
+ *     sent to it. onQueuedDrop(msg), when given, is told of a
+ *     held message dropped without being sent (pushed out of
+ *     the queue, or discarded by reset), so a toast dropped
+ *     that way can run its dismissal, and a permission request
+ *     its withdrawal, instead of leaving whatever waits on
+ *     them waiting.
  *     acceptReady(msg) decides whether a 'ui:ready' announcement is
  *     the interface document the container loaded; only an accepted
  *     announcement releases the held messages and reaches the
  *     handler. Without it, the first announcement is accepted.
+ *     gate(msg), when given, decides whether a message is acted
+ *     on at all; it is asked before an answer's outstanding id
+ *     is consumed, so a gated-out permission decision or toast
+ *     answer leaves its id outstanding for the genuine answer
+ *     instead of spending it on a message that was dropped.
  *   Y.uiChannel.createUiEnd({ handlers })               -> { send(msg) }
  *
  * The message tables are in ui-messages.js, the checks in validators.js.
@@ -106,20 +122,59 @@
       } catch (err) { /* frame gone */ }
     }
 
+    /* A queued message dropped to make room was never shown: its
+     * id stops being outstanding, so an answer cannot be
+     * attributed to it and the id is not held for the session,
+     * and the drop is reported for whatever waits on it. */
+    function releaseQueued(msg) {
+      if (msg.type === 'ui:toast') toasts.release(msg.id);
+      if (msg.type === 'ui:permissionRequest') permissions.release(msg.id);
+      if (opts.onQueuedDrop) opts.onQueuedDrop(msg);
+    }
+
     function enqueue(msg) {
       if (msg.type === 'ui:tabs' || msg.type === 'ui:active') {
+        /* Full state supersedes queued state and the answers
+         * computed from it (suggestions, a history list, a find
+         * result): showing those against the new state would
+         * name tabs and entries as they no longer are. */
         queue = queue.filter(function (queued) {
-          return queued.type !== 'ui:tabs' && queued.type !== 'ui:active' && queued.type !== 'ui:update';
+          return ['ui:tabs', 'ui:active', 'ui:update', 'ui:suggestions',
+            'ui:historyEntries', 'ui:findResult'].indexOf(queued.type) === -1;
+        });
+      } else if (msg.type === 'ui:update') {
+        queue = queue.filter(function (queued) {
+          return !(queued.type === 'ui:update' &&
+            queued.tab && msg.tab && queued.tab.id === msg.tab.id);
         });
       } else if (msg.type === 'ui:layout' || msg.type === 'ui:suggestions') {
         /* The newest layout / suggestion list supersedes a queued one. */
         queue = queue.filter(function (queued) { return queued.type !== msg.type; });
+      } else if (msg.type === 'ui:historyEntries') {
+        queue = queue.filter(function (queued) {
+          return !(queued.type === 'ui:historyEntries' &&
+            queued.direction === msg.direction);
+        });
+      } else if (msg.type === 'ui:findResult') {
+        queue = queue.filter(function (queued) {
+          return !(queued.type === 'ui:findResult' && queued.id === msg.id);
+        });
       } else if (msg.type === 'ui:permissionCancel') {
         /* A request still queued was never shown; the cancel alone is
          * enough for the interface to ignore it if it arrives later. */
         queue = queue.filter(function (queued) {
           return !(queued.type === 'ui:permissionRequest' && queued.id === msg.id);
         });
+      } else if (msg.type === 'ui:toastDismiss') {
+        /* A toast still queued was never shown: dropping it is
+         * the whole dismissal, and the dismissal itself is not
+         * queued behind it for the interface to act on a toast
+         * it never saw. A toast already sent is not in this
+         * queue, and its dismissal goes out when ready. */
+        queue = queue.filter(function (queued) {
+          return !(queued.type === 'ui:toast' && queued.id === msg.id);
+        });
+        return;
       }
       while (queue.length >= MAX_QUEUE) {
         /*
@@ -137,13 +192,13 @@
         for (var t = 0; t < tiers.length && !dropped; t++) {
           for (var i = 0; i < queue.length; i++) {
             if (tiers[t].indexOf(queue[i].type) !== -1) {
-              queue.splice(i, 1);
+              releaseQueued(queue.splice(i, 1)[0]);
               dropped = true;
               break;
             }
           }
         }
-        if (!dropped) queue.shift();
+        if (!dropped) releaseQueued(queue.shift());
       }
       queue.push(msg);
     }
@@ -153,6 +208,7 @@
       if (ev.origin !== 'null') return;
       var msg = validate(FROM_UI, ev.data);
       if (!msg) return;
+      if (opts.gate && !opts.gate(msg)) return;
       if (isToastAnswer(msg)) toasts.release(msg.id);
       /* A decision for a request that is not outstanding (already answered,
        * or cancelled since) is dropped, never delivered. */
@@ -185,8 +241,20 @@
           throw new Error('ui-channel: duplicate or excess permission request id ' + clean.id);
         }
         if (clean.type === 'ui:permissionCancel') permissions.release(clean.id);
+        if (clean.type === 'ui:toastDismiss') toasts.release(clean.id);
         if (ready) post(clean);
         else enqueue(clean);
+      },
+      reset: function () {
+        ready = false;
+        var held = queue;
+        queue = [];
+        toasts = toastTracker();
+        permissions = permissionTracker();
+        /* Held messages discarded with the replaced interface
+         * were never shown: report the drops as the queue's
+         * own drops are reported. */
+        if (opts.onQueuedDrop) held.forEach(opts.onQueuedDrop);
       }
     };
   }
@@ -209,6 +277,7 @@
       if (msg.type === 'ui:toast' && !toasts.claim(msg.id)) return;
       if (msg.type === 'ui:permissionRequest' && !permissions.claim(msg.id)) return;
       if (msg.type === 'ui:permissionCancel') permissions.release(msg.id);
+      if (msg.type === 'ui:toastDismiss') toasts.release(msg.id);
       if (hasOwn(handlers, msg.type)) handlers[msg.type](msg);
     });
 

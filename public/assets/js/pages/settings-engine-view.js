@@ -4,7 +4,10 @@
  *
  *   Y.settingsEngineView.showError / setInvalid        DOM helpers
  *   Y.settingsEngineView.create(opts)                  -> { render(settings), stopEditing() }
- *     opts = { listEl, showNotice(message), rerender(), onDeleted?, onTest? }
+ *     opts = { listEl, showNotice(message), rerender(),
+ *              applyChange(apply), onDeleted? }
+ * applyChange runs a setting change through the page's
+ * confirmation when the saved settings cannot be read.
  *
  * Rendering rebuilds the list, so it carries over what a rebuild would
  * otherwise lose: the focused control (by its data-focus-key, with the text
@@ -19,7 +22,7 @@
   var C = Y.config;
   var S = Y.settings;
 
-  function el(tag, attrs, children) {
+  function elWithAttrs(tag, attrs, children) {
     var node = document.createElement(tag);
     Object.keys(attrs || {}).forEach(function (key) {
       var value = attrs[key];
@@ -59,7 +62,7 @@
     function warningLine(template) {
       var warning = S.templateWarning(template);
       if (!warning) return null;
-      return el('span', { class: 'engine-warning', text: 'Warning: ' + warning });
+      return elWithAttrs('span', { class: 'engine-warning', text: 'Warning: ' + warning });
     }
 
     function renderEngineRow(engine, settings) {
@@ -67,10 +70,10 @@
 
       if (editingId === engine.id) return renderEditRow(engine);
 
-      /* The label wraps the name, pills, URL and any warning, so the
+      /* The label wraps the name, URL and any warning, so the
        * radio's accessible name is stated outright instead of being read
        * off all of that. */
-      var radio = el('input', {
+      var radio = elWithAttrs('input', {
         type: 'radio', name: 'default-engine', value: engine.id,
         'aria-label': 'Use ' + engine.name + ' as the default search engine',
         'data-focus-key': 'default:' + engine.id
@@ -78,38 +81,41 @@
       radio.checked = isDefault;
       radio.addEventListener('change', function () {
         if (radio.checked) {
-          opts.showNotice('');
-          S.setDefaultEngine(engine.id);
+          opts.applyChange(function () {
+            opts.showNotice('');
+            if (!S.setDefaultEngine(engine.id) &&
+                !S.loadError()) {
+              opts.showNotice('The default search engine ' +
+                'could not be saved to storage, so the change ' +
+                'stands in this window only.', null, null, true);
+            }
+          });
         }
       });
 
-      var nameLine = el('span', { class: 'engine-name' }, [el('span', { text: engine.name })]);
-      if (engine.builtin) nameLine.appendChild(el('span', { class: 'pill', text: 'Built-in' }));
-      if (isDefault) nameLine.appendChild(el('span', { class: 'pill pill-default', text: 'Default' }));
+      var nameLine = elWithAttrs('span', { class: 'engine-name' }, [elWithAttrs('span', { text: engine.name })]);
 
-      var urlLine = el('span', { class: 'engine-url', text: engine.template });
       var warning = warningLine(engine.template);
-      if (warning) urlLine.appendChild(warning);
-      var row = el('div', { class: 'engine', 'data-id': engine.id }, [
-        el('label', { class: 'engine-main' }, [radio, nameLine, urlLine])
+      var mainChildren = [radio, nameLine];
+      if (!engine.builtin || warning) {
+        var urlLine = elWithAttrs('span', {
+          class: 'engine-url',
+          text: engine.builtin ? '' : engine.template
+        });
+        if (warning) urlLine.appendChild(warning);
+        mainChildren.push(urlLine);
+      }
+      var row = elWithAttrs('div', { class: 'engine', 'data-id': engine.id }, [
+        elWithAttrs('label', { class: 'engine-main' }, mainChildren)
       ]);
 
-      var actions = el('span', { class: 'engine-actions' });
-      if (opts.onTest) {
-        var test = el('button', {
-          type: 'button', class: 'btn btn-small', text: 'Test',
-          'aria-label': 'Test search with ' + engine.name,
-          'data-focus-key': 'test:' + engine.id
-        });
-        test.addEventListener('click', function () { opts.onTest(engine); });
-        actions.appendChild(test);
-      }
+      var actions = elWithAttrs('span', { class: 'engine-actions' });
       if (!engine.builtin) {
         var custom = settings.search.customEngines;
         var customIndex = -1;
         custom.forEach(function (e, i) { if (e.id === engine.id) customIndex = i; });
         [['Move up', -1, 'up'], ['Move down', 1, 'down']].forEach(function (move) {
-          var btn = el('button', {
+          var btn = elWithAttrs('button', {
             type: 'button', class: 'btn btn-small', text: move[0].replace('Move ', ''),
             'aria-label': move[0] + ': ' + engine.name,
             'data-focus-key': move[2] + ':' + engine.id
@@ -118,10 +124,21 @@
             customIndex + move[1] < 0 || customIndex + move[1] >= custom.length;
           btn.addEventListener('click', function () {
             if (S.moveEngine(engine.id, move[1])) opts.rerender();
+            else if (!S.loadError() && !S.isPersistent()) {
+              opts.rerender();
+              opts.showNotice('The new order could not be ' +
+                'saved to storage, so it stands in this ' +
+                'window only.', null, null, true);
+            } else if (S.loadError()) {
+              opts.showNotice('Saved settings could not be read, ' +
+                'so this change was not saved. Copy or discard ' +
+                'the unreadable value from the warning banner ' +
+                'first.', null, null, true);
+            }
           });
           actions.appendChild(btn);
         });
-        var edit = el('button', {
+        var edit = elWithAttrs('button', {
           type: 'button', class: 'btn btn-small', text: 'Edit',
           'aria-label': 'Edit ' + engine.name, 'data-focus-key': 'edit:' + engine.id
         });
@@ -131,24 +148,38 @@
           focusEditOnRender = true;
           opts.rerender();
         });
-        var del = el('button', {
+        var del = elWithAttrs('button', {
           type: 'button', class: 'btn btn-small btn-danger', text: 'Delete',
           'aria-label': 'Delete ' + engine.name, 'data-focus-key': 'delete:' + engine.id
         });
         del.addEventListener('click', function () {
           var wasDefault = S.load().search.defaultEngineId === engine.id;
           var res = S.deleteEngine(engine.id);
-          if (res.ok && opts.onDeleted) opts.onDeleted(engine, wasDefault);
+          if (res.ok && opts.onDeleted) {
+            opts.onDeleted(engine, wasDefault, customIndex);
+          }
           var notice = '';
+          if (!res.ok && S.loadError()) {
+            notice = 'Saved settings could not be read, so this ' +
+              'change was not saved. Copy or discard the ' +
+              'unreadable value from the warning banner first.';
+          }
+          if (res.ok && res.persisted === false) {
+            notice = 'The deletion could not be saved to ' +
+              'storage, so the engine may return when this ' +
+              'window closes.';
+          }
           if (res.resetDefault) {
             /* Name the engine that is default now, from the saved settings. */
             var current = S.load();
             var fallback = S.getEngines(current).filter(function (e) {
               return e.id === current.search.defaultEngineId;
             })[0];
-            notice = 'The default search engine was reset to ' + (fallback ? fallback.name : 'the default') + '.';
+            notice = (notice ? notice + ' ' : '') +
+              'The default search engine was reset to ' + (fallback ? fallback.name : 'the default') + '.';
           }
-          opts.showNotice(notice);
+          opts.showNotice(notice, null, null,
+            !res.ok || res.persisted === false);
         });
         actions.appendChild(edit);
         actions.appendChild(del);
@@ -158,8 +189,10 @@
     }
 
     function focusEditButton(id) {
-      var row = opts.listEl.querySelector('[data-id="' + id + '"]');
-      var button = row && row.querySelector('.engine-actions button');
+      /* The Edit button itself, by its focus key: the first
+       * action button in the row is Move up. */
+      var button = opts.listEl.querySelector(
+        '[data-focus-key="edit:' + id + '"]');
       if (button) button.focus();
     }
 
@@ -167,12 +200,12 @@
       if (!draft || draft.id !== engine.id) {
         draft = { id: engine.id, name: engine.name, template: engine.template, errors: {} };
       }
-      var nameInput = el('input', { type: 'text', id: 'edit-name', value: draft.name, maxlength: String(C.MAX_ENGINE_NAME), autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-name-error', 'data-focus-key': 'edit-name' });
-      var urlInput = el('input', { type: 'text', id: 'edit-url', value: draft.template, maxlength: String(C.MAX_ENGINE_TEMPLATE), autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-url-help edit-url-warning edit-url-error', 'data-focus-key': 'edit-url' });
-      var nameError = el('p', { class: 'field-error', id: 'edit-name-error', role: 'alert', hidden: true });
-      var urlError = el('p', { class: 'field-error', id: 'edit-url-error', role: 'alert', hidden: true });
-      var urlWarning = el('p', { class: 'field-warning', id: 'edit-url-warning', role: 'status', hidden: true });
-      var generalError = el('p', { class: 'field-error', role: 'alert', tabindex: '-1', hidden: true, 'data-focus-key': 'edit-general' });
+      var nameInput = elWithAttrs('input', { type: 'text', id: 'edit-name', value: draft.name, maxlength: String(C.MAX_ENGINE_NAME), autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-name-error', 'data-focus-key': 'edit-name' });
+      var urlInput = elWithAttrs('input', { type: 'text', id: 'edit-url', value: draft.template, maxlength: String(C.MAX_ENGINE_TEMPLATE), autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-url-warning edit-url-error', 'data-focus-key': 'edit-url' });
+      var nameError = elWithAttrs('p', { class: 'field-error', id: 'edit-name-error', role: 'alert', hidden: true });
+      var urlError = elWithAttrs('p', { class: 'field-error', id: 'edit-url-error', role: 'alert', hidden: true });
+      var urlWarning = elWithAttrs('p', { class: 'field-warning', id: 'edit-url-warning', role: 'status', hidden: true });
+      var generalError = elWithAttrs('p', { class: 'field-error', role: 'alert', tabindex: '-1', hidden: true, 'data-focus-key': 'edit-general' });
 
       function refreshWarning() {
         var warning = S.templateWarning(urlInput.value);
@@ -194,19 +227,18 @@
       applyErrors();
       refreshWarning();
 
-      var form = el('form', { class: 'engine-edit', novalidate: true }, [
-        el('div', { class: 'field' }, [el('label', { for: 'edit-name', text: 'Name' }), nameInput, nameError]),
-        el('div', { class: 'field' }, [
-          el('label', { for: 'edit-url', text: 'Search URL' }),
+      var form = elWithAttrs('form', { class: 'engine-edit', novalidate: true }, [
+        elWithAttrs('div', { class: 'field' }, [elWithAttrs('label', { for: 'edit-name', text: 'Name' }), nameInput, nameError]),
+        elWithAttrs('div', { class: 'field' }, [
+          elWithAttrs('label', { for: 'edit-url', text: 'Search URL' }),
           urlInput,
-          el('p', { class: 'field-help', id: 'edit-url-help', text: 'Use %s where the search terms should go. Example: https://example.com/search?q=%s' }),
           urlWarning,
           urlError
         ]),
         generalError,
-        el('div', { class: 'actions' }, [
-          el('button', { type: 'submit', class: 'btn btn-primary btn-small', text: 'Save', 'data-focus-key': 'edit-save' }),
-          el('button', { type: 'button', class: 'btn btn-small', text: 'Cancel', 'data-action': 'cancel', 'data-focus-key': 'edit-cancel' })
+        elWithAttrs('div', { class: 'actions' }, [
+          elWithAttrs('button', { type: 'submit', class: 'btn btn-primary btn-small', text: 'Save', 'data-focus-key': 'edit-save' }),
+          elWithAttrs('button', { type: 'button', class: 'btn btn-small', text: 'Cancel', 'data-action': 'cancel', 'data-focus-key': 'edit-cancel' })
         ])
       ]);
 
@@ -216,6 +248,12 @@
         if (res.ok) {
           stopEditing();
           opts.rerender();
+          opts.showNotice('Search engine "' +
+            (res.engine ? res.engine.name : engine.name) +
+            '" saved.' + (res.persisted === false
+              ? ' The change could not be saved to storage, ' +
+                'so it stands in this window only.'
+              : ''), null, null, res.persisted === false);
           focusEditButton(engine.id);
           return;
         }
@@ -231,7 +269,7 @@
         focusEditButton(engine.id);
       });
 
-      return el('div', { class: 'engine', 'data-id': engine.id }, [form]);
+      return elWithAttrs('div', { class: 'engine', 'data-id': engine.id }, [form]);
     }
 
     /*
@@ -263,19 +301,35 @@
 
     function restoreFocus(captured) {
       if (!captured) return;
+      /* A disabled control cannot take focus (Move up on the row
+       * that just reached the top, say): every candidate below
+       * is the nearest enabled one, never a disabled stand-in
+       * that would drop focus to the page body. */
+      function nearestEnabled(list, index) {
+        for (var step = 0; step < list.length; step++) {
+          var after = list[index + step];
+          if (after && !after.disabled) return after;
+          var before = list[index - step];
+          if (step && before && !before.disabled) return before;
+        }
+        return null;
+      }
       var target = opts.listEl.querySelector('[data-focus-key="' + captured.key + '"]');
+      if (target && target.disabled) target = null;
       if (!target && captured.index >= 0 &&
           (captured.kind === 'default' || captured.kind === 'edit' || captured.kind === 'delete' ||
-          captured.kind === 'test' || captured.kind === 'up' || captured.kind === 'down')) {
+          captured.kind === 'up' || captured.kind === 'down')) {
         var sameKind = opts.listEl.querySelectorAll('[data-focus-key^="' + captured.kind + ':"]');
-        target = sameKind[Math.min(captured.index, sameKind.length - 1)] || null;
+        target = nearestEnabled(sameKind,
+          Math.min(captured.index, sameKind.length - 1));
       }
       /* The control itself is gone (the engine being edited was deleted
        * elsewhere, say): hand focus to the nearest surviving control in
        * the list rather than dropping it to the page body. */
       if (!target && captured.allIndex >= 0) {
         var all = opts.listEl.querySelectorAll('[data-focus-key]');
-        target = all[Math.min(captured.allIndex, all.length - 1)] || null;
+        target = nearestEnabled(all,
+          Math.min(captured.allIndex, all.length - 1));
       }
       if (!target) return;
       target.focus();

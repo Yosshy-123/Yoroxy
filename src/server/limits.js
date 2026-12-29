@@ -43,7 +43,14 @@ const LIMIT_PROFILES = Object.freeze({
   }),
 });
 
-const RANGES = {
+/*
+ * The one definition of each limit's range: resolveLimits
+ * validates overrides against it, and config.js reads the two
+ * Wisp connection caps' ranges from it for its environment
+ * variables, so the two cannot drift into accepting different
+ * values for the same cap.
+ */
+export const LIMIT_RANGES = Object.freeze({
   maxWispConnectionsPerClient: [1, 4096],
   maxWispConnectionsTotal: [1, 65536],
   maxHttpConnections: [1, 65536],
@@ -55,7 +62,7 @@ const RANGES = {
   connectingLimitGlobal: [1, 65536],
   clientByteBudget: [1024 * 1024, 16 * 1024 * 1024 * 1024],
   globalByteBudget: [1024 * 1024, 64 * 1024 * 1024 * 1024],
-};
+});
 
 /*
  * A complete limits object: the named profile (standard unless
@@ -65,16 +72,20 @@ const RANGES = {
  * its configuration.
  */
 export function resolveLimits(profile = 'standard', overrides = {}) {
-  const base = LIMIT_PROFILES[profile];
+  // Own properties only: a profile or override named __proto__,
+  // constructor or toString is unknown, not the inherited member
+  // of that name (which would spread to an empty limits object or
+  // validate against a non-range).
+  const base = Object.hasOwn(LIMIT_PROFILES, profile) ? LIMIT_PROFILES[profile] : undefined;
   if (!base) {
-    throw new Error(`unknown limit profile ${JSON.stringify(profile)} (expected one of: ${Object.keys(LIMIT_PROFILES).join(', ')})`);
+    throw new Error(`unknown limit profile (expected one of: ${Object.keys(LIMIT_PROFILES).join(', ')})`);
   }
   const limits = { ...base };
   for (const [key, value] of Object.entries(overrides)) {
-    const range = RANGES[key];
+    const range = Object.hasOwn(LIMIT_RANGES, key) ? LIMIT_RANGES[key] : undefined;
     if (!range) throw new Error(`unknown limit ${JSON.stringify(key)}`);
     if (!Number.isInteger(value) || value < range[0] || value > range[1]) {
-      throw new Error(`${key} must be an integer from ${range[0]} to ${range[1]} (got ${JSON.stringify(value)})`);
+      throw new Error(`${key} must be an integer from ${range[0]} to ${range[1]}`);
     }
     limits[key] = value;
   }

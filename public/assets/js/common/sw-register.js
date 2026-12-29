@@ -13,12 +13,14 @@
   'use strict';
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
-  var C = Y.config;
-  var SCRIPT = C.SW_SCRIPT;
-  var TIMEOUT = C.SW_READY_TIMEOUT_MS;
+  /* The server serves the worker script at /sw.js (static-routes.js);
+   * its scope is the whole origin, so it can intercept the proxied
+   * paths. TIMEOUT bounds the wait for an activated worker. */
+  var SCRIPT = '/sw.js';
+  var TIMEOUT = 5000;
 
   function scope() {
-    return C.SW_SCOPE;
+    return '/';
   }
 
   /*

@@ -21,6 +21,15 @@ import { readConfig } from '../../src/server/config.js';
 import { createServer } from '../../src/server/create-server.js';
 import { installLifecycle } from '../../src/server/lifecycle.js';
 
+// No arguments are defined (the harness spawns this file with
+// none, PORT in the environment); one passed anyway is a usage
+// error, not silently ignored while a server starts.
+const args = process.argv.slice(2);
+if (args.length > 0) {
+  console.error(`usage: node test/support/start-app.mjs (got: ${args.join(' ')})`);
+  process.exit(2);
+}
+
 const { port, host } = readConfig({ PORT: process.env.PORT, HOST: '127.0.0.1' });
 const app = createServer({ testOnly: { allowLocalTargets: true, disableRateLimit: true, exposeTestHooks: true } });
 installLifecycle(app);

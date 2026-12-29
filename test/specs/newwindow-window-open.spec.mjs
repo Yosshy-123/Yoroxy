@@ -6,7 +6,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
   tabsInfo,
   activeFrame,
@@ -14,11 +13,10 @@ import {
   waitForTabTitle,
   withShellTest,
 } from '../support/shell.mjs';
-import { assertStable } from '../support/stable.mjs';
+import { assertStable, pollUntil } from '../support/stable.mjs';
 
 describe('new-window: window.open', () => {
   it('T-22: window.open(url, "_blank", features) opens a tab, ignores features, and returns a usable handle', async () => {
-    covers('T-22', ['FR-NEW-07']);
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-22', page, async () => {
         let frame = await activeFrame(page);
@@ -47,7 +45,6 @@ describe('new-window: window.open', () => {
   });
 
   it('T-22b: window.open() / window.open("about:blank") returns a handle for a blank tab', async () => {
-    covers('T-22b', ['FR-NEW-07']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-22b', page, async () => {
         const frame = await activeFrame(page);
@@ -61,7 +58,6 @@ describe('new-window: window.open', () => {
   });
 
   it('T-32: window.close() closes a script/link-created tab, but is ignored on a user-opened tab', async () => {
-    covers('T-32', ['PROXY-WINDOW-CLOSE']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-32', page, async () => {
         const frame = await activeFrame(page);
@@ -91,7 +87,6 @@ describe('new-window: window.open', () => {
   });
 
   it('T-73: a window.open() handle can postMessage into the tab it opened', async () => {
-    covers('T-73', ['BRIDGE-POSTMESSAGE', 'FR-NEW-07']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-73', page, async () => {
         const opener = await activeFrame(page);
@@ -106,13 +101,12 @@ describe('new-window: window.open', () => {
           window.addEventListener('message', (ev) => { window.__lastMessage = ev.data; });
         });
         await opener.evaluate(() => window.__w.postMessage({ hello: 'world' }));
-        await destFrame.waitForFunction(() => window.__lastMessage && window.__lastMessage.hello === 'world');
+        await destFrame.waitForFunction(() => window.__lastMessage && window.__lastMessage.hello === 'world', null, { polling: 100 });
       });
     });
   });
 
   it('T-73b: handle.postMessage is fail-closed - delivered only to a positively identified receiver the opener named or the tab trusts', async () => {
-    covers('T-73b', ['BRIDGE-POSTMESSAGE']);
     // Drives the real createBridgeProxy() with a fake tab manager whose iframe
     // location we control, so every branch of the guard is checked
     // deterministically without a proxied site.
@@ -122,40 +116,79 @@ describe('new-window: window.open', () => {
           const Y = window.Yoroxy;
           const site = (u) => Y.url.abs(Y.url.proxyPath('/sj/test-controller/test-frame/', u));
           const sent = [];
-          const listeners = [];
           const A = 'https://a.example/x';
-          const makeTab = (href) => {
+          // Tabs are real records (tabModel.createTabRecord), so
+          // a field the bridge or guard starts reading is the
+          // field production tabs carry, not a hand-copied subset
+          // that silently lacks it. Only the iframe window is
+          // fake: its location is what the guard reads, and its
+          // postMessage is where deliveries are counted.
+          const makeTab = (id, href, origin) => {
             const win = {
               location: { href },
               postMessage: (m, o) => sent.push({ m, o }),
             };
-            return { id: 'fake', closed: false, kind: 'web', url: A, pending: null, loading: false, name: '', origin: 'script', iframe: { contentWindow: win }, win };
+            const tab = Y.tabModel.createTabRecord({
+              id, iframe: { contentWindow: win }, origin,
+            });
+            tab.kind = 'web';
+            tab.url = A;
+            tab.win = win;
+            return tab;
           };
+          let navSeq = 0;
           const setup = (tab) => {
             // The bridge only opens tabs for a caller it can place in a tab,
-            // so the fake manager knows one opener tab.
-            const openerWin = { location: { href: site(A) }, postMessage: () => {} };
-            const openerTab = { id: 'opener', closed: false, kind: 'web', url: A, pending: null, loading: false, name: '', origin: 'user', popupTimes: [], iframe: { contentWindow: openerWin }, win: openerWin };
+            // so the fake manager knows one opener tab. Its event
+            // listeners live in this setup alone: a later setup's
+            // load must not fire an earlier guard's listeners
+            // (each guard would learn origins for a tab it never
+            // opened), which the shared list this replaces did.
+            const openerTab = makeTab('opener', site(A), 'user');
+            const listeners = new Map();
             const tabs = {
-              on: (type, fn) => { if (type === 'update') listeners.push(fn); },
-              tabForWindow: (w) => (w === openerWin ? openerTab : null),
+              on: (type, fn) => {
+                if (!listeners.has(type)) listeners.set(type, []);
+                listeners.get(type).push(fn);
+              },
+              tabForWindow: (w) => (w === openerTab.win ? openerTab : null),
               getActive: () => openerTab,
+              getTabs: () => [openerTab, tab],
               findByName: () => null,
-              createTab: () => tab,
-              navigate: () => {},
+              // Creating/navigating starts a shell load: a fresh
+              // positive navigation token, which is what the
+              // guard binds redirect learning to.
+              createTab: (opts) => {
+                tab.url = opts.target;
+                tab.navToken = ++navSeq;
+                return tab;
+              },
+              navigate: (t, url) => { t.url = url; t.navToken = ++navSeq; },
               reload: () => {},
               activate: () => {},
               close: () => {},
+              rename: () => {},
             };
             const bridge = Y.createBridgeProxy({ tabs, activation: () => true });
-            return bridge.openTab({ url: A, opener: openerWin, userActivated: true, source: 'script' }).window;
+            const handle = bridge.openTab({
+              url: A, opener: openerTab.win, userActivated: true, source: 'script',
+            }).window;
+            // The load landing the tab manager reports
+            // (tab-manager.js onLoad): this tab, the token of
+            // the shell load standing when it landed, started
+            // by the shell, not failed.
+            const loaded = () => {
+              for (const fn of listeners.get('load') || []) {
+                fn({ tab, token: tab.navToken, shellStarted: true, failed: false });
+              }
+            };
+            return { handle, loaded };
           };
-          const loaded = (tab) => listeners.forEach((fn) => fn(tab)); // 'update' event after a load
           // returns how many messages reached the iframe
           const attempt = (href, { learn = true, mutate, args = [] } = {}) => {
-            const tab = makeTab(site(A));
-            const handle = setup(tab);
-            if (learn) loaded(tab);
+            const tab = makeTab('fake', site(A), 'script');
+            const { handle, loaded } = setup(tab);
+            if (learn) loaded();
             tab.win.location.href = href;
             if (mutate) mutate(tab);
             sent.length = 0;
@@ -168,8 +201,8 @@ describe('new-window: window.open', () => {
           out.requestedOriginNeverLearned = attempt(site(A), { learn: false });
           out.otherOrigin = attempt(site('https://evil.example/'));
           out.otherOriginNeverLearned = attempt(site('https://evil.example/'), { learn: false });
-          out.otherOriginWhileLoading = attempt(site('https://evil.example/'), { mutate: (t) => { t.loading = true; t.pending = site('https://evil.example/'); } });
-          out.requestedOriginWhileLoading = attempt(site(A), { mutate: (t) => { t.loading = true; t.pending = site('https://evil.example/'); } });
+          out.otherOriginWhileLoading = attempt(site('https://evil.example/'), { mutate: (t) => { t.loadState = 'loading'; t.pending = site('https://evil.example/'); } });
+          out.requestedOriginWhileLoading = attempt(site(A), { mutate: (t) => { t.loadState = 'loading'; t.pending = site('https://evil.example/'); } });
           out.internalPage = attempt(Y.url.abs(Y.url.internalPath({ kind: 'internal', name: 'newtab' })));
           out.unproxiedAppPath = attempt(window.location.origin + '/scramjet/scramjet.js');
           out.blank = attempt('about:blank');
@@ -192,10 +225,10 @@ describe('new-window: window.open', () => {
           out.targetSlashOpenerOrigin = attempt(site(A), { args: ['/'] });
           {
             // a first-load redirect (a -> b) is learned; the requested origin stays allowed; a third origin is not
-            const tab = makeTab(site(A));
-            const handle = setup(tab);
+            const tab = makeTab('fake', site(A), 'script');
+            const { handle, loaded } = setup(tab);
             tab.win.location.href = site('https://b.example/landing');
-            loaded(tab);
+            loaded();
             sent.length = 0; handle.postMessage({ n: 1 }); out.redirectTarget = sent.length;
             tab.win.location.href = site('https://a.example/back');
             sent.length = 0; handle.postMessage({ n: 2 }); out.backToRequested = sent.length;
@@ -245,31 +278,51 @@ describe('new-window: window.open', () => {
     });
   });
 
-  it('T-74: the bridge rejects a URL over the 32768-char limit', async () => {
-    covers('T-74', ['BRIDGE-VALIDURL']);
+  it('T-74: the bridge accepts a URL at the 32768-char limit and rejects one past it', async () => {
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-74', page, async () => {
         const frame = await activeFrame(page);
-        const before = (await tabsInfo(page)).length;
-        await frame.evaluate((fixtureBase) => {
-          const longUrl = fixtureBase + '/p2?pad=' + 'x'.repeat(33000);
+        const beforeTabs = await tabsInfo(page);
+        const before = beforeTabs.length;
+        const beforeIds = new Set(beforeTabs.map((t) => t.id));
+        // The padding rides in the fragment, so the accepted
+        // address still loads the fixture page: a 32k query would
+        // be refused by the fixture server's header limit instead.
+        const urlOfLength = (length) => {
+          const prefix = `${fixtureBase}/p2#`;
+          return prefix + 'x'.repeat(length - prefix.length);
+        };
+        await frame.evaluate((longUrl) => {
           window.top.__yoroxyShell.openTab({ url: longUrl, active: true, opener: window, source: 'script', userActivated: true });
-        }, fixtureBase);
+        }, urlOfLength(32769));
         // Asserting an absence (no tab created) has no positive condition
         // to wait on, so poll the tab count unchanged over the window.
         await assertStable(async () => (await tabsInfo(page)).length, {
           windowMs: 300,
           expected: before,
-          message: 'an over-long URL must be rejected, no tab created',
+          message: 'a 32769-char URL must be rejected, no tab created',
         });
-        assert.equal((await tabsInfo(page)).length, before, 'an over-long URL must be rejected, no tab created');
+        assert.equal((await tabsInfo(page)).length, before, 'a 32769-char URL must be rejected, no tab created');
+
+        await frame.evaluate((longUrl) => {
+          window.top.__yoroxyShell.openTab({ url: longUrl, active: true, opener: window, source: 'script', userActivated: true });
+        }, urlOfLength(32768));
+        // The accepted tab is the one whose id is new, waited
+        // on by its address: a count alone resolves before the
+        // address lands, and slicing by position assumes the
+        // new tab appends.
+        const added = await pollUntil(
+          async () => (await tabsInfo(page)).filter((t) => !beforeIds.has(t.id)),
+          (tabs) => tabs.length === 1 && tabs[0].url.startsWith(`${fixtureBase}/p2#`),
+          { timeoutMs: 15000, message: 'a 32768-char URL is accepted at the long address' },
+        );
+        assert.equal(added.length, 1, 'a 32768-char URL is accepted');
       });
     });
   });
 
   it('T-75: the bridge rejects a javascript: URL passed directly', async () => {
-    covers('T-75', ['BRIDGE-VALIDURL']);
-    await withShellTest({ loadPath: '/' }, async (page) => {
+    await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-75', page, async () => {
         const frame = await activeFrame(page);
         const before = (await tabsInfo(page)).length;
@@ -284,6 +337,14 @@ describe('new-window: window.open', () => {
           message: 'a javascript: URL must be rejected, no tab created',
         });
         assert.equal((await tabsInfo(page)).length, before);
+
+        // Positive control for the window above (an unproven
+        // constant, see support/stable.mjs): the same bridge call
+        // with an ordinary address does open a tab.
+        await frame.evaluate((url) => {
+          window.top.__yoroxyShell.openTab({ url, active: true, opener: window, source: 'script', userActivated: true });
+        }, fixtureBase + '/p2');
+        await waitForTabCount(page, before + 1);
       });
     });
   });

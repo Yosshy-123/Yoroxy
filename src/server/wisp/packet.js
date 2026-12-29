@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
 // Wisp packet parsing / serialization.
 //
 // Yoroxy patch: payloads are views (subarray) into the received frame, not
@@ -167,7 +169,7 @@ export class InfoPayload {
   }
 }
 
-export const packet_classes = {
+const packet_classes = {
   0x01: ConnectPayload,
   0x02: DataPayload,
   0x03: ContinuePayload,
@@ -180,6 +182,16 @@ export const stream_types = {
   UDP: 0x02,
 };
 
+// The protocol's close-reason table, kept whole: the reasons
+// this server never sends (no extensions are offered, so
+// IncompatibleExtensions is never sent; ClientError is the
+// client's to send) stay named so every wire value is readable
+// where one is received or logged. A stream that never opened
+// is announced with the specific reason its failure supports -
+// UnreachableHost, NoResponse, ConnRefused, HostBlocked,
+// ConnThrottled - and NetworkError only when the failure does
+// not distinguish itself (connection.js stream_failure_reason),
+// so the client's error page can name what happened.
 export const close_reasons = {
   Unknown: 0x01,
   Voluntary: 0x02,

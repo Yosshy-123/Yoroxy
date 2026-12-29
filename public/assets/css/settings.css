@@ -6,64 +6,181 @@ body {
   /* 100dvh, not 100%: a percentage would resolve against html's height,
      which is auto, so it would not cover the viewport. */
   min-height: 100dvh;
-  background: var(--color-bg-base);
-  font-size: 14px;
+  background: linear-gradient(180deg, var(--color-bg-base), var(--color-bg-subtle));
+  font-size: 15px;
   line-height: 1.5;
 }
 
+/* Left navigation rail beside one content column. The header is
+ * display:contents so its children (page nav, title, search, the
+ * settings table of contents) can take their grid places directly:
+ * title and nav in the rail, search over the content. The content
+ * spans the rail's rows so the rail's height never pushes it down. */
 .page {
   width: 100%;
-  max-width: 680px;
+  max-width: 1180px;
   margin: 0 auto;
-  padding: clamp(16px, 4vw, 32px) clamp(16px, 4vw, 24px) 48px;
+  padding: clamp(20px, 4vw, 40px) clamp(16px, 4vw, 24px) 64px;
+  display: grid;
+  grid-template-columns: 248px minmax(0, 680px);
+  column-gap: 48px;
+  justify-content: center;
+  align-items: start;
+}
+
+.page-header {
+  display: contents;
+}
+
+.page > *:not(.page-header) {
+  grid-column: 2;
+  min-width: 0;
 }
 
 .page-header h1 {
-  margin: 0 0 20px;
+  grid-column: 1;
+  grid-row: 1;
+  margin: 2px 0 18px;
+  padding: 0 12px;
   font-size: 1.625rem;
   letter-spacing: -0.01em;
 }
 
-.visually-hidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
+/* The heading takes focus when the page arrives (internal-common.js
+ * focusHeading), however it was reached, so the ring would frame the
+ * whole title width on a mouse navigation too, around nothing to
+ * operate. As on the error page, the heading itself carries no ring;
+ * Tab from it lands on the first control, which does. */
+.page-header h1:focus {
+  outline: none;
 }
 
-.settings-search {
+.internal-nav {
+  grid-column: 1;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 0 18px;
+  font-size: 0.9375rem;
+}
+
+.toc {
+  grid-column: 1;
+  grid-row: 3;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   margin: 0 0 20px;
 }
 
+.settings-search {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  margin: 0 0 16px;
+}
+
+.save-status {
+  grid-column: 2;
+  grid-row: 2;
+  align-self: start;
+  margin: 0 0 14px;
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+}
+
+.page > .sections,
+.page > main {
+  grid-row: 2 / span 4;
+}
+
+/* The save state sits between the search pill and the first card. */
+.page:has(.save-status) > .sections {
+  margin-top: 34px;
+}
+
+/* Narrow: one column, the rail becomes a row of pills on top. */
+@media (max-width: 900px) {
+  .page {
+    grid-template-columns: minmax(0, 680px);
+    column-gap: 0;
+  }
+
+  .page > *:not(.page-header),
+  .page-header h1,
+  .internal-nav,
+  .toc,
+  .settings-search,
+  .save-status,
+  .page > .sections,
+  .page > main {
+    grid-column: 1;
+    grid-row: auto;
+  }
+
+  .page:has(.save-status) > .sections {
+    margin-top: 0;
+  }
+
+  .page-header h1 {
+    margin: 0 0 14px;
+    padding: 0;
+  }
+}
+
 .settings-search input {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
   width: 100%;
   box-sizing: border-box;
-  padding: 10px 14px;
+  height: 48px;
+  padding: 0 20px;
   border: 1px solid var(--color-border);
   border-radius: 999px;
   background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-soft);
   color: inherit;
   font: inherit;
 }
 
 .settings-search input:focus-visible {
+  border-color: var(--color-accent);
   outline: var(--focus-ring);
   outline-offset: 2px;
 }
 
+/* Every field's placeholder (search, engine form, permission filter,
+ * saved-page edit) in the secondary text colour, unfaded: some engines
+ * otherwise render placeholders at reduced opacity, below the contrast
+ * that colour is checked at. */
+input::placeholder {
+  color: var(--color-text-secondary);
+  opacity: 1;
+}
+
+.settings-search .btn {
+  border-radius: 999px;
+}
+
 .shortcut-list {
-  margin: 12px 0 0;
+  margin: 4px 0 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
 }
 
 .shortcut-list > div {
   display: flex;
   align-items: baseline;
   gap: 16px;
+  padding: 8px 0;
+}
+
+.shortcut-list > div + div {
+  border-top: 1px solid var(--color-border);
 }
 
 .shortcut-list dt {
@@ -118,10 +235,11 @@ body {
 /* ---- section card ---- */
 
 .section {
-  padding: 16px 20px;
-  border-radius: 12px;
+  padding: 20px clamp(16px, 3vw, 24px);
+  border-radius: calc(var(--radius) + 2px);
   border: 1px solid var(--color-border);
-  background: var(--color-bg-elevated);
+  background: var(--color-glass-bg);
+  box-shadow: var(--shadow-soft);
   scroll-margin-top: 16px;
 }
 
@@ -135,18 +253,38 @@ body {
   font-size: 0.9375rem;
 }
 
-.subhead {
-  margin-bottom: 8px;
-  font-weight: 600;
-  font-size: 0.875rem;
-}
-
 .row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
+}
+
+/* Stacked setting rows are separated by a hairline, not by gaps. */
+.section > .row {
+  padding: 12px 0;
+}
+
+.section > .row:first-of-type {
+  padding-top: 0;
+}
+
+.section > .row + .row,
+.section > .row-block + .row-block {
+  border-top: 1px solid var(--color-border);
+}
+
+.section > .row-block {
+  padding: 12px 0;
+}
+
+.section > .row-block:first-of-type {
+  padding-top: 0;
+}
+
+.section > .row-block:last-of-type {
+  padding-bottom: 0;
 }
 
 .row-title {
@@ -176,7 +314,7 @@ body {
 .segmented {
   display: inline-flex;
   padding: 3px;
-  border-radius: 12px;
+  border-radius: 999px;
   border: 1px solid var(--color-border);
   background: var(--color-bg-subtle);
 }
@@ -195,10 +333,12 @@ body {
 }
 
 .seg span {
-  display: block;
+  display: flex;
+  align-items: center;
+  min-height: 44px;
   padding: 6px 16px;
-  border-radius: 9px;
-  color: var(--color-text-tertiary-on-subtle);
+  border-radius: 999px;
+  color: var(--color-text-secondary);
   font-size: 0.875rem;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
@@ -229,6 +369,13 @@ body {
   display: none;
 }
 
+/* A failed action's notice, apart from a success or plain
+ * information in the selected tint above. */
+.notice.is-error {
+  color: var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger) 10%, transparent);
+}
+
 .engine-list {
   margin: 0 0 20px;
   padding: 0;
@@ -241,8 +388,8 @@ body {
 .engine {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: .5rem;
+  padding: .625rem .75rem;
 }
 
 .engine + .engine {
@@ -262,8 +409,8 @@ body {
   min-width: 0;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  column-gap: 12px;
-  row-gap: 2px;
+  column-gap: .75rem;
+  row-gap: .125rem;
   cursor: pointer;
 }
 
@@ -272,6 +419,8 @@ body {
   grid-row: 1 / 3;
   align-self: center;
   justify-self: center;
+  width: .8125rem;
+  height: .8125rem;
   margin: 0;
   accent-color: var(--color-accent-strong);
 }
@@ -282,25 +431,8 @@ body {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: .5rem;
   font-weight: 500;
-}
-
-.pill {
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--color-border);
-  color: var(--color-text-secondary);
-  font-size: 0.6875rem;
-  font-weight: 500;
-  line-height: 18px;
-}
-
-.pill-default {
-  border-color: transparent;
-  background: var(--color-selected);
-  color: var(--color-accent-text-on-tint);
-  font-weight: 600;
 }
 
 .engine-url {
@@ -314,7 +446,7 @@ body {
 
 .engine-warning {
   display: block;
-  margin-top: 2px;
+  margin-top: .125rem;
   color: var(--color-warning);
   font-family: var(--font-ui);
   font-size: 0.75rem;
@@ -322,7 +454,7 @@ body {
 
 .engine-actions {
   display: flex;
-  gap: 4px;
+  gap: .25rem;
   flex: 0 0 auto;
 }
 
@@ -361,6 +493,8 @@ body {
 
 .field input {
   width: 100%;
+  min-height: 44px;
+  box-sizing: border-box;
   padding: 9px 12px;
   border-radius: 10px;
   border: 1px solid var(--color-border);
@@ -375,16 +509,10 @@ body {
   border-color: var(--color-danger);
 }
 
-.field-help {
-  margin: 0;
-  color: var(--color-text-secondary);
-  font-size: 0.75rem;
-}
-
 .field-error {
   margin: 0;
   color: var(--color-danger);
-  font-size: 0.8125rem;
+  font-size: 13px;
 }
 
 .field-error[hidden] {
@@ -414,12 +542,21 @@ body {
   margin-top: 16px;
 }
 
+.btn[hidden],
+.settings-search[hidden],
+.permission-tools[hidden],
+.permission-actions[hidden],
+.actions[hidden],
+.field[hidden] {
+  display: none;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 7px 14px;
-  border-radius: 10px;
+  padding: 7px 16px;
+  border-radius: 999px;
   border: 1px solid var(--color-border);
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
@@ -443,7 +580,7 @@ body {
 .btn-primary:hover {
   background: var(--color-accent-solid);
   color: #fff;
-  filter: brightness(1.15);
+  filter: brightness(1.08);
 }
 
 .btn-small {
@@ -478,12 +615,43 @@ body {
 
 .dialog {
   max-width: min(420px, calc(100vw - 32px));
-  padding: 20px;
+  /* Capped to the viewport with the title and text scrolling inside
+   * it and the answer row below the scrolling text, as the
+   * permission prompt stands. The row takes at most half the
+   * dialog and scrolls itself past that, so neither the text
+   * nor the answers can push the other off screen on a low
+   * screen. */
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  overflow: hidden;
   border: 1px solid var(--color-border);
   border-radius: 16px;
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
   box-shadow: var(--shadow-pop);
+}
+
+.dialog form {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 32px);
+}
+
+.dialog-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  min-height: 0;
+  /* A long word at a high interface zoom breaks instead of
+   * widening the scrolling text past the dialog. */
+  overflow-wrap: anywhere;
+  padding: 20px 20px 0;
+}
+
+/* A Tab stop only while the text overflows (internal-common.js);
+ * the ring stands inside the region, where the dialog's own
+ * clipping cannot cut it. */
+.dialog-scroll:focus-visible {
+  outline-offset: -2px;
 }
 
 .dialog::backdrop {
@@ -500,28 +668,37 @@ body {
     outline-offset: -2px;
   }
 
-  .pill-default,
   .btn,
   .btn-primary,
   .btn-danger-solid,
   .dialog,
   .engine-list,
   .permission-list,
-  .add-form {
+  .add-form,
+  .notice {
     border: 1px solid ButtonText;
+  }
+
+  .field input[aria-invalid="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
   }
 
   .btn:disabled {
     color: GrayText;
     border-color: GrayText;
   }
+
+  /* Placeholder text is forced to GrayText at full strength, which
+   * stands out over the entered text beside it; faded, it reads as
+   * the hint it is. */
+  input::placeholder {
+    color: GrayText;
+    opacity: 0.6;
+  }
 }
 
 /* ---- site permissions ---- */
-
-.permission-desc {
-  margin-bottom: 12px;
-}
 
 .permission-list {
   border: 1px solid var(--color-border);
@@ -536,6 +713,7 @@ body {
 
 .permission-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 10px 12px;
@@ -553,12 +731,6 @@ body {
   gap: 2px;
 }
 
-.permission-origin {
-  font-family: var(--font-mono);
-  font-size: 0.8125rem;
-  overflow-wrap: anywhere;
-}
-
 .permission-feature {
   color: var(--color-text-secondary);
   font-size: 0.8125rem;
@@ -573,8 +745,8 @@ body {
 }
 
 .btn:disabled {
-  opacity: 0.4;
-  cursor: default;
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .btn:disabled:hover {
@@ -604,11 +776,22 @@ body {
 
   .segmented {
     display: flex;
+    max-width: 100%;
   }
 
+  /* The segments shrink below their labels' min-content
+   * (218px for System/Light/Dark held the page at 251px);
+   * narrower padding and a wrapped label fit a 240px window. */
   .seg {
     flex: 1;
+    min-width: 0;
     text-align: center;
+  }
+
+  .seg span {
+    justify-content: center;
+    padding: 6px 8px;
+    overflow-wrap: anywhere;
   }
 
   .engine {
@@ -651,6 +834,7 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 44px;
   cursor: pointer;
 }
 
@@ -667,16 +851,25 @@ body {
 .saved-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
 }
 
+/* Saved pages are hairline rows inside the card, not mini-cards. */
 .saved-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--color-border);
-  border-radius: 10px;
+  gap: 12px;
+  min-height: 52px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.saved-row:hover {
+  background: var(--color-hover);
+}
+
+.saved-list > .saved-row:last-child {
+  border-bottom: 0;
 }
 
 .saved-main {
@@ -689,31 +882,39 @@ body {
 .saved-title {
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
   font-weight: 600;
+  color: var(--color-accent-text-on-tint);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .saved-url {
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
   color: var(--color-text-secondary);
   font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .history-tab-title {
   margin: 12px 0 2px;
   font-weight: 600;
+  font-size: 0.9375rem;
   overflow-wrap: anywhere;
 }
 
 .permission-tools {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin: 10px 0;
 }
 
 .permission-tools input {
+  min-height: 44px;
+  box-sizing: border-box;
   flex: 1;
   min-width: 0;
   padding: 6px 10px;
@@ -735,6 +936,9 @@ body {
 }
 
 .undo-bar {
+  flex-wrap: wrap;
+  justify-content: center;
+  text-align: center;
   position: fixed;
   left: 50%;
   bottom: 20px;
@@ -744,12 +948,17 @@ body {
   align-items: center;
   gap: 10px;
   max-width: calc(100vw - 32px);
+  /* Zoomed text wraps and the bar scrolls inside a share of
+   * the screen instead of standing past the top edge. */
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   padding: 10px 14px;
   border: 1px solid var(--color-border);
   border-radius: 12px;
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
-  box-shadow: var(--shadow-pop, 0 8px 30px rgba(0, 0, 0, 0.25));
+  box-shadow: var(--shadow-pop);
 }
 
 .undo-bar[hidden] {
@@ -758,38 +967,9 @@ body {
 
 /* ---- header, table of contents, save state ---- */
 
-.page-header h1 {
-  margin-bottom: 4px;
-}
-
-.save-status {
-  margin: 0 0 14px;
-  color: var(--color-text-secondary);
-  font-size: 0.8125rem;
-}
-
 .save-status.is-warning {
   color: var(--color-warning);
   font-weight: 600;
-}
-
-.settings-search {
-  display: flex;
-  gap: 8px;
-  align-items: stretch;
-}
-
-.settings-search input {
-  flex: 1;
-  min-width: 0;
-  min-height: 44px;
-}
-
-.toc {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0 0 20px;
 }
 
 .toc a {
@@ -818,6 +998,37 @@ body {
   display: none;
 }
 
+/* Wide: the settings sections continue the left rail under the page
+ * nav, labels aligned with the nav labels (icon column skipped).
+ * Narrow keeps the pill chips above. */
+@media (min-width: 901px) {
+  .toc {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    gap: 2px;
+    margin: 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--color-border);
+  }
+
+  .toc a {
+    border: 0;
+    background: transparent;
+    min-height: 36px;
+    padding: 0 16px 0 46px;
+    font-size: 0.875rem;
+    font-weight: 500;
+  }
+
+  .toc a:hover {
+    background: var(--color-hover);
+  }
+
+  .toc a:active {
+    background: var(--color-pressed);
+  }
+}
+
 .banner p {
   margin: 0 0 10px;
 }
@@ -844,37 +1055,87 @@ body {
   min-height: 36px;
 }
 
-.btn:disabled,
 .field input:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
 
-.seg span {
-  display: flex;
-  align-items: center;
-  min-height: 44px;
+/* On/off settings are toggle switches: pale track, blue when on. */
+.feature-toggle input[type="checkbox"] {
+  appearance: none;
+  flex: 0 0 auto;
+  width: 2.25rem;
+  height: 1.25rem;
+  margin: 0;
+  border: .125rem solid color-mix(in srgb, var(--color-text-primary) 35%, transparent);
+  border-radius: 999px;
+  background: var(--color-bg-subtle);
+  position: relative;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
 }
 
-.feature-toggle {
-  min-height: 44px;
+.feature-toggle input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: .125rem;
+  width: .75rem;
+  height: .75rem;
+  border-radius: 50%;
+  background: var(--color-text-secondary);
+  transform: translateY(-50%);
+  transition: left var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
 }
 
-.feature-toggle input {
-  width: 20px;
-  height: 20px;
-  accent-color: var(--color-accent-strong);
+.feature-toggle input[type="checkbox"]:checked {
+  background: var(--color-accent-solid);
+  border-color: var(--color-accent-solid);
 }
 
-.max-tabs-control input,
-.permission-tools input,
-.field input {
+.feature-toggle input[type="checkbox"]:checked::after {
+  left: 1rem;
+  background: #fff;
+}
+
+.feature-toggle input[type="checkbox"]:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.feature-toggle input[type="checkbox"]:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+@media (forced-colors: active) {
+  .feature-toggle input[type="checkbox"] {
+    appearance: auto;
+    width: auto;
+    height: auto;
+  }
+
+  .feature-toggle input[type="checkbox"]::after {
+    content: none;
+  }
+}
+
+.max-tabs-control input {
   min-height: 44px;
   box-sizing: border-box;
 }
 
 label.btn {
   cursor: pointer;
+}
+
+/* The import file input is visually hidden and stands after its
+ * label, so the label carries the input's focus ring. */
+.actions:has(> #import-file:focus-visible) > label[for="import-file"] {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
 }
 
 /* ---- features ---- */
@@ -884,14 +1145,17 @@ label.btn {
   border-top: 1px solid var(--color-border);
 }
 
-.feature-block .row-desc {
-  margin-top: 2px;
+.feature-block:first-of-type {
+  padding-top: 0;
+  border-top: 0;
 }
 
-.feature-state {
-  color: var(--color-text-secondary);
-  font-size: 0.8125rem;
-  white-space: nowrap;
+.feature-block:last-of-type {
+  padding-bottom: 0;
+}
+
+.feature-block .row-desc {
+  margin-top: 2px;
 }
 
 #feature-status {
@@ -899,17 +1163,6 @@ label.btn {
 }
 
 /* ---- saved rows ---- */
-
-.saved-row {
-  flex-wrap: wrap;
-}
-
-.saved-title {
-  color: var(--color-accent-text-on-tint);
-  text-decoration: none;
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
 
 .saved-title:hover {
   text-decoration: underline;
@@ -919,11 +1172,6 @@ label.btn {
   outline: var(--focus-ring);
   outline-offset: 2px;
   border-radius: 4px;
-}
-
-.saved-url {
-  overflow-wrap: anywhere;
-  white-space: normal;
 }
 
 .saved-meta {
@@ -945,19 +1193,7 @@ label.btn {
   gap: 10px;
 }
 
-.history-tab-title {
-  font-size: 0.9375rem;
-}
-
 /* ---- permissions ---- */
-
-.permission-desc-list {
-  margin: 0 0 12px;
-  padding-left: 20px;
-  color: var(--color-text-secondary);
-  font-size: 0.8125rem;
-  line-height: 1.5;
-}
 
 .permission-site {
   margin: 0;
@@ -965,14 +1201,6 @@ label.btn {
   font-family: var(--font-mono);
   font-size: 0.8125rem;
   overflow-wrap: anywhere;
-}
-
-.permission-row {
-  flex-wrap: wrap;
-}
-
-.permission-tools {
-  flex-wrap: wrap;
 }
 
 .notice-action {
@@ -987,13 +1215,24 @@ label.btn {
 }
 
 .dialog .actions {
-  margin-top: 16px;
+  flex: 0 0 auto;
+  max-height: calc(50dvh - 16px);
+  min-height: 0;
+  overflow-y: auto;
+  margin-top: 0;
+  padding: 16px 20px 20px;
 }
 
-.undo-bar {
-  flex-wrap: wrap;
-  justify-content: center;
-  text-align: center;
+.dialog .actions .btn {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A Tab stop only while the answers overflow
+ * (internal-common.js); the ring stands inside the row, as
+ * the scrolling text has it. */
+.dialog .actions:focus-visible {
+  outline-offset: -2px;
 }
 
 .undo-bar .btn {
@@ -1018,30 +1257,76 @@ label.btn {
 }
 
 
-/* Internal page navigation: the row of links between the
- * yoroxy:// pages, under the page title. */
-.internal-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
-  margin: 0 0 10px;
-  font-size: 14px;
-}
+/* Internal page navigation: the left rail of icon + label rows
+ * between the yoroxy:// pages, the current page on a blue-tinted
+ * pill. Narrow viewports wrap it into a row of pills on top. */
 .internal-nav a {
-  color: var(--color-accent-text-on-tint);
-  text-decoration: none;
-  padding: 2px 0;
-}
-.internal-nav a:hover { text-decoration: underline; }
-.internal-nav a[aria-current="page"] {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 40px;
+  padding: 0 16px 0 12px;
+  border-radius: 999px;
   color: var(--color-text-primary);
-  font-weight: 600;
+  font-weight: 500;
   text-decoration: none;
 }
+
+.internal-nav a svg {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.internal-nav a:hover {
+  background: var(--color-hover);
+}
+
+.internal-nav a:active {
+  background: var(--color-pressed);
+}
+
+.internal-nav a[aria-current="page"] {
+  background: var(--color-selected);
+  color: var(--color-accent-text-on-tint);
+  font-weight: 600;
+}
+
 .internal-nav a:focus-visible {
   outline: var(--focus-ring);
-  outline-offset: 2px;
-  border-radius: 4px;
+  outline-offset: -2px;
+}
+
+@media (max-width: 900px) {
+  .internal-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+
+  .internal-nav a {
+    min-height: 36px;
+    padding: 0 14px 0 10px;
+    gap: 8px;
+  }
+
+  .internal-nav a svg {
+    width: 18px;
+    height: 18px;
+  }
+}
+
+@media (forced-colors: active) {
+  .internal-nav a[aria-current="page"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 /* Bookmark edit form, in place of the bookmark's row. */
@@ -1065,8 +1350,46 @@ label.btn {
 .saved-edit-form input[aria-invalid="true"] {
   border-color: var(--color-danger);
 }
-.field-error {
-  margin: 0;
-  font-size: 13px;
-  color: var(--color-danger);
+
+@media (forced-colors: active) {
+  .saved-edit-form input[aria-invalid="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+}
+
+/* Version source link: under the 24px minimum target height as
+ * plain text (coarse pointers raise it to 44px). */
+#source-link {
+  min-height: 1.5rem;
+}
+
+/* Touch targets: rows and small buttons reach 44px on coarse
+ * pointers; the fine-pointer sizes above stand. */
+@media (pointer: coarse) {
+  .internal-nav a,
+  .toc a {
+    min-height: 44px;
+  }
+
+  .btn-small {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .engine-main {
+    min-height: 2.75rem;
+    align-content: center;
+  }
+
+  .saved-title,
+  #source-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .saved-edit-form input[type="text"] {
+    min-height: 44px;
+  }
 }

@@ -45,7 +45,8 @@
     try {
       fn();
     } catch (err) {
-      console.error('[Yoroxy] ' + label + ' failed', err);
+      console.error('[Yoroxy] ' + label + ' failed: ' +
+        (err && err.name || 'Error'));
     }
   }
 
@@ -117,13 +118,20 @@
 
   function viewOf(tab) {
     var view = baseViewOf(tab);
-    var url = tab.kind === 'web' && tab.url
-      ? Y.url.stripCredentials(tab.url) : null;
+    /* The whole address, not its capped display form: a bookmarked
+     * page past the cap is still bookmarked. */
+    var whole = webUrlOf(tab);
+    var url = whole ? Y.url.stripCredentials(whole) : null;
     view.bookmarked = !!(url && bookmarkedUrls[url]);
     view.permissionWaiting = typeof permissionQueue !== 'undefined'
       ? permissionQueue.filter(function (entry) {
           return entry.tab === tab;
-        }).length
+        }).length +
+        /* A shown prompt suspended by switching away from its
+         * tab waits for that tab to come forward again. */
+        (typeof permissionActive !== 'undefined' && permissionActive &&
+         permissionActive.suspended && permissionActive.tab === tab
+          ? 1 : 0)
       : 0;
     return view;
   }
@@ -166,9 +174,28 @@
       channel.send(msg);
       return;
     }
+    /* A toast taken down while the interface is replaced: its
+     * held copy is dropped, so the restored interface is never
+     * shown a toast whose action is already gone, and the
+     * dismissal itself is not held for a toast it never saw -
+     * as the channel's own held queue treats it (ui-channel.js). */
+    if (msg.type === 'ui:toastDismiss') {
+      uiSendQueue = uiSendQueue.filter(function (queued) {
+        return !(queued.type === 'ui:toast' && queued.id === msg.id);
+      });
+      return;
+    }
     if (msg.type !== 'ui:toast' && msg.type !== 'ui:permissionCancel') return;
     uiSendQueue.push(msg);
-    while (uiSendQueue.length > MAX_UI_SEND_QUEUE) uiSendQueue.shift();
+    while (uiSendQueue.length > MAX_UI_SEND_QUEUE) {
+      var dropped = uiSendQueue.shift();
+      /* A held toast pushed out of the queue is never shown:
+       * its dismissal runs now, or a confirmation waiting on it
+       * would wait for an answer that can no longer come. */
+      if (dropped.type === 'ui:toast' && toasts) {
+        toasts.onDismiss(dropped.id);
+      }
+    }
   }
 
   var pendingTabsType = null;
@@ -203,12 +230,26 @@
       focusAddress();
       return;
     }
-    try { tab.iframe.focus(); } catch (err) { /* ignore */ }
+    /* Window focus, not the frame element (an empty Tab stop
+     * after the page's own); a still-blank document does not
+     * take it from the interface, so the element is fallback. */
+    try { tab.iframe.contentWindow.focus(); } catch (err) { /* ignore */ }
+    if (document.activeElement !== tab.iframe) tab.iframe.focus();
   }
 
-  /* Set while submitText creates a tab, so the generic limit toast does not
-   * repeat the specific one below. The limit event fires synchronously. */
+  /* Set while a caller that reports the tab limit itself (a typed
+   * address, a bulk open or restore with its own count) creates
+   * tabs, so the generic limit toast does not repeat it. The
+   * limit event fires synchronously. */
   var suppressLimitToast = false;
+  function withoutLimitToast(fn) {
+    suppressLimitToast = true;
+    try {
+      return fn();
+    } finally {
+      suppressLimitToast = false;
+    }
+  }
 
   /* Actions on a tab that are not navigations, asked for by the
    * interface as 'ui:action' naming the tab: bookmark it, copy its
@@ -216,10 +257,33 @@
    * act on that tab and navigate nothing, except share/site, which
    * open Settings showing the link / the site's settings. */
 
+  /* The tab's whole web address, or null: tab.url is capped at the
+   * display limit, so past it the frame's identity URL is read
+   * back (tab-sync-poller.js fullUrl) and a pending destination
+   * past the cap - whose whole form the shell does not hold -
+   * answers null rather than its capped form. */
   function webUrlOf(tab) {
     if (!tab || tab.closed || tab.kind !== 'web' || !tab.url) return null;
+    /* A navigation away from a beforeunload document may have been
+     * cancelled, leaving the old page showing under the destination's
+     * pending address: the address of the page actually showing is
+     * the frame's own, not the destination's. */
+    if (tab.pending && tab.pendingBeforeUnload) {
+      try {
+        var showing = Y.tabSyncPoller.identityUrl(
+          tab.iframe.contentWindow.location.href);
+        if (showing) {
+          var shown = new URL(showing);
+          if (shown.protocol === 'http:' || shown.protocol === 'https:') {
+            return shown.href;
+          }
+        }
+      } catch (err) { /* fall through to the pending address */ }
+    }
+    var whole = Y.tabSyncPoller.fullUrl(tab);
+    if (!whole) return null;
     try {
-      var u = new URL(tab.url);
+      var u = new URL(whole);
       return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
     } catch (err) {
       return null;
@@ -251,7 +315,26 @@
   function shellAction(action, target) {
     var url = webUrlOf(target);
     if (!url) {
-      toast({ message: 'That action needs a web page tab.', kind: 'warning' });
+      /* Site settings need only the origin, which sits at the start
+       * of even a capped address. The rest need the whole address,
+       * and say so when it cannot be had instead of acting on the
+       * capped form. */
+      if (action === 'site' && target && target.kind === 'web' &&
+          target.url) {
+        try {
+          openSettingsAt('#site=' + encodeURIComponent(
+            Y.urlCodec.encode(new URL(target.url).origin)));
+          return;
+        } catch (err) { /* the refusal below */ }
+      }
+      toast({
+        message: target && target.kind === 'web' && target.url &&
+            target.url.length >= C.MAX_BRIDGE_URL
+          ? 'This address is too long to use whole while it is ' +
+            'still loading. Wait for the page, then try again.'
+          : 'That action needs a web page tab.',
+        kind: 'warning'
+      });
       return;
     }
     if (action === 'bookmark') {
@@ -277,11 +360,25 @@
       var result = Y.settings.toggleBookmark(url, target.title);
       refreshBookmarks();
       sendTabs('ui:tabs');
-      if (result === 'added') {
-        toast({ message: 'Bookmarked: ' + (target.title || Y.url.hostOf(url)), kind: 'success' });
-      } else if (result === 'removed') {
+      if (result === 'added' || result === 'added-unsaved') {
         toast({
-          message: 'Bookmark removed.',
+          message: 'Bookmarked: ' + (target.title || Y.url.hostOf(url)) +
+            (result === 'added-unsaved'
+              ? ' It could not be saved to storage, so it ' +
+                'stands in this window only and is lost when ' +
+                'the window closes.'
+              : ''),
+          kind: result === 'added' ? 'success' : 'warning'
+        });
+      } else if (result === 'removed' ||
+          result === 'removed-unsaved') {
+        toast({
+          message: 'Bookmark removed.' +
+            (result === 'removed-unsaved'
+              ? ' The removal could not be saved to storage, ' +
+                'so the bookmark may return when this window ' +
+                'closes.'
+              : ''),
           kind: 'info',
           actionLabel: 'Undo',
           timeout: 10000,
@@ -291,6 +388,24 @@
               refreshBookmarks();
               sendTabs('ui:tabs');
               toast({ message: 'Bookmark restored.', kind: 'success' });
+            } else if (removedEntry && Y.settings.getBookmarks()
+                .some(function (b) { return b.url === removedEntry.url; })) {
+              refreshBookmarks();
+              sendTabs('ui:tabs');
+              toast({
+                message: 'Bookmark restored in this window ' +
+                  'only: the change could not be saved to storage.',
+                kind: 'warning'
+              });
+            } else {
+              /* The undo is spent either way; say it did not
+               * restore (the feature went off, or the list
+               * filled) instead of silently doing nothing. A
+               * bookmark already back counts as restored. */
+              toast({
+                message: 'The bookmark could not be restored.',
+                kind: 'warning'
+              });
             }
           }
         });
@@ -300,7 +415,12 @@
           kind: 'error',
           message: Y.url.hasCredentials(url)
             ? 'This address contains credentials, so it was not bookmarked.'
-            : 'This page could not be bookmarked (the address is too long, or the bookmark limit is reached).'
+            : Y.settings.unreadableList &&
+                Y.settings.unreadableList('bookmarks') !== null
+              ? 'Saved bookmarks could not be read, so nothing new ' +
+                'is recorded until the unreadable value is copied ' +
+                'or discarded in Settings.'
+              : 'This page could not be bookmarked (the address is too long, or the bookmark limit is reached).'
         });
       }
       return;
@@ -350,7 +470,8 @@
     }
     /* site */
     var origin = new URL(url).origin;
-    openSettingsAt('#site=' + encodeURIComponent(origin));
+    openSettingsAt('#site=' +
+      encodeURIComponent(Y.urlCodec.encode(origin)));
     return;
   }
 
@@ -375,13 +496,9 @@
     var desc = Y.url.resolve(text, Y.settings.load());
     if (desc.kind === 'none') return;
     if (newTab) {
-      suppressLimitToast = true;
-      var created;
-      try {
-        created = tabs.createTab({ target: desc, active: true, origin: 'user', index: tabs.indexOf(tab.id) + 1 });
-      } finally {
-        suppressLimitToast = false;
-      }
+      var created = withoutLimitToast(function () {
+        return tabs.createTab({ target: desc, active: true, origin: 'user', index: tabs.indexOf(tab.id) + 1 });
+      });
       if (!created) {
         /* At the tab limit the typed address must not just vanish: it stays
          * in the address bar, and the toast can open it in this tab. */
@@ -406,9 +523,25 @@
     focusContent(tabs.getActive());
   }
 
-  function focusAddress() {
-    try { uiFrame.focus(); } catch (err) { /* ignore */ }
-    sendToUi({ type: 'ui:focusAddress' });
+  function focusAddress(opts) {
+    /* The delayed last-tab replacement asks conditionally: focus
+     * in a tab page (or anywhere but this document's body and
+     * the interface frame) is the user's place and is not taken.
+     * The interface then applies the same rule inside its own
+     * document (a drawer, a menu, a focused control). */
+    if (opts && opts.onlyIfFocusDropped) {
+      var focus = document.activeElement;
+      if (focus && focus !== document.body && focus !== uiFrame) return;
+      try { uiFrame.contentWindow.focus(); } catch (err) { /* ignore */ }
+      sendToUi({ type: 'ui:focusAddress', onlyIfFocusDropped: true });
+      return;
+    }
+    /* Window focus, not the frame element: focusing the element
+     * fixes the sequential-focus starting point on it and Tab
+     * walks the interface twice. The message alone does not
+     * take focus from this document's body, hence both. */
+    try { uiFrame.contentWindow.focus(); } catch (err) { /* ignore */ }
+    sendToUi({ type: 'ui:focusAddress', onlyIfFocusDropped: false });
   }
 
   function newTab() {
@@ -428,71 +561,136 @@
    * here. Restoring reopens the address with its history; a tab
    * whose current address is stored truncated is restored to its
    * history position without loading the truncated form. */
+  /* A copy of a tab's sandbox restriction lists, so a snapshot,
+   * a session entry and the tab they came from never share a
+   * list one of them could mutate. */
+  function copySandboxRestrictions(value) {
+    return Array.isArray(value)
+      ? value.map(function (list) {
+          return Array.isArray(list) ? list.slice() : list;
+        })
+      : null;
+  }
+  function sameSandboxRestrictions(a, b) {
+    return JSON.stringify(copySandboxRestrictions(a)) ===
+      JSON.stringify(copySandboxRestrictions(b));
+  }
+
   function snapshotTab(tab) {
+    /* A load that committed in the frame is where the tab
+     * stands: the snapshot's history ends there. */
+    tabs.recordCommittedLoad(tab);
+    /* The whole descriptor (an internal page's section, search and
+     * fragment included; a web address past the display cap read
+     * back from the frame), or null when the whole form cannot be
+     * had - then a web snapshot holds no address at all, so it is
+     * not restorable from its capped form. */
+    var descriptor = Y.tabSyncPoller.descriptorOf(tab);
     return {
-      url: tab.url,
+      url: descriptor && descriptor.kind === 'web'
+        ? descriptor.url
+        : (tab.kind === 'web' ? '' : tab.url),
+      descriptor: descriptor,
       title: tab.title,
       kind: tab.kind,
       internalName: tab.internalName,
       index: tabs.indexOf(tab.id),
       pinned: !!tab.pinned,
       wasActive: tabs.getActive() === tab,
-      history: tab.history.snapshot(),
-      truncated: tab.history.truncatedAt(-1)
+      sandboxRestrictions: copySandboxRestrictions(
+        tab.sandboxRestrictions),
+      history: tab.history.snapshot(true)
     };
   }
 
   /* Tabs the user closed, most recent last, for reopening
    * (Alt+Shift+T and the menus). Snapshots live in memory only -
    * nothing is written to storage for this, whatever the saved-pages
-   * settings say - and the stack is bounded like the stored
-   * closed-tab list. One entry is one close action, so closing
-   * several tabs at once reopens them together. */
+   * settings say - and the stack is bounded (config
+   * MAX_CLOSED_STACK close actions). A snapshot shares its
+   * entries' history.state objects with the tab they came from
+   * (tab-history.js), so closing and reopening an unchanged tab
+   * keeps one copy of its states however many records name it;
+   * records whose states differ each hold their own, and there
+   * is no total size bound on the states the stack holds.
+   * One entry is one close
+   * action, so closing
+   * several tabs at once reopens them together. An entry is a
+   * record, { snapshots }, shared by the stack and the close's
+   * Undo toast: whichever of Undo and reopening reaches it
+   * first consumes it (restoreClosedRecord), so the other
+   * cannot restore the same tabs again, and a partial restore
+   * leaves the rest in the same record for the other. */
   var closedStack = [];
-  var MAX_CLOSED_STACK = 25;
 
   /* A snapshot whose address is past this length is not kept for
    * restoring: the history stack's own character cap is the bound
    * one tab's addresses may pin in memory. */
-  var MAX_RESTORE_URL = 256 * 1024;
+  var MAX_RESTORE_URL = Y.tabHistory.MAX_TOTAL_CHARS;
 
   function restorable(snap) {
+    if (snap.descriptor) {
+      return snap.descriptor.kind !== 'web' ||
+        snap.descriptor.url.length <= MAX_RESTORE_URL;
+    }
     if (snap.kind === 'internal' && snap.internalName) return true;
     if (snap.kind === 'blank') return true;
     return snap.kind === 'web' && !!snap.url &&
       snap.url.length <= MAX_RESTORE_URL;
   }
 
+  /* Restores what fits and returns the snapshots that did not, so
+   * the caller can keep them on the reopen stack instead of the
+   * part past the tab limit being lost with the attempt. */
   function restoreTabs(snapshots, forceActive) {
     var restored = 0;
+    var remaining = [];
+    /* One restored tab takes the front: the one that was active,
+     * else (a reopen, which asks for the front) the first. Making
+     * every restored tab active in turn would leave the last. */
+    var activeSnap = null;
     snapshots.forEach(function (snap) {
-      var desc;
-      if (snap.kind === 'internal' && snap.internalName) {
-        desc = { kind: 'internal', name: snap.internalName };
-      } else if (snap.kind === 'web' && snap.url &&
-          snap.url.length <= MAX_RESTORE_URL) {
-        /* The snapshot holds the whole address in memory, even when
-         * the history entry for it is stored truncated: loading the
-         * whole address settles on that entry (its stored form
-         * matches), so the history position is restored with it. */
-        desc = Y.tabTraversal.describeUrl(snap.url);
-      } else if (snap.kind === 'blank') {
-        desc = { kind: 'blank' };
-      } else {
-        return;
-      }
-      var tab = tabs.createTab({
-        target: desc,
-        active: !!forceActive || snap.wasActive,
-        origin: 'user',
-        index: Math.min(snap.index, tabs.getTabs().length),
-        history: snap.history,
-        title: snap.title,
-        /* A reopened tab keeps its pin; the registry clamps its
-         * position into the pinned region. */
-        pinned: !!snap.pinned
+      if (snap.wasActive) activeSnap = snap;
+    });
+    if (!activeSnap && forceActive) activeSnap = snapshots[0] || null;
+    withoutLimitToast(function () {
+      snapshots.forEach(function (snap) {
+        var desc;
+        if (snap.descriptor && (snap.descriptor.kind !== 'web' ||
+            snap.descriptor.url.length <= MAX_RESTORE_URL)) {
+          /* The snapshot holds the whole descriptor in memory, even
+           * when the history entry for it is stored truncated:
+           * loading the whole address settles on that entry (its
+           * stored form matches), so the history position is
+           * restored with it. */
+          desc = snap.descriptor;
+        } else if (snap.kind === 'internal' && snap.internalName) {
+          desc = { kind: 'internal', name: snap.internalName };
+        } else if (snap.kind === 'web' && snap.url &&
+            snap.url.length <= MAX_RESTORE_URL) {
+          desc = Y.tabTraversal.describeUrl(snap.url);
+        } else if (snap.kind === 'blank') {
+          desc = { kind: 'blank' };
+        } else {
+          remaining.push(snap);
+          return;
+        }
+        var tab = tabs.createTab({
+          target: desc,
+          active: snap === activeSnap,
+          origin: 'user',
+          index: Math.min(snap.index, tabs.getTabs().length),
+          history: snap.history,
+          sandboxRestrictions: copySandboxRestrictions(
+            snap.sandboxRestrictions),
+          title: snap.title,
+          /* A reopened tab keeps its pin; the registry clamps its
+           * position into the pinned region. */
+          pinned: !!snap.pinned
+        });
+        if (tab) restored++;
+        else remaining.push(snap);
       });
-      if (tab) restored++;
     });
     if (!restored) {
       toast({
@@ -507,17 +705,107 @@
         kind: 'warning'
       });
     }
-    return restored;
+    return remaining;
   }
 
-  function closeWithUndo(list, message) {
+  /*
+   * The one place a closed-tab record is consumed, by its Undo
+   * toast and by reopening alike. The record leaves the stack,
+   * its snapshots are taken out of it before any tab is
+   * restored, and what did not fit goes back into the same
+   * record, in the record's place on the stack (the top, for a
+   * reopen, whose record stood there). A record the other path
+   * already consumed holds nothing: false, and nothing is
+   * restored again. `focusRestored` is a reopen's: focus goes
+   * to the front tab when any tab came back, even when the one
+   * that was to take the front did not fit. An Undo focuses
+   * only when it brought a tab to the front; restoring only
+   * background tabs leaves focus where it is.
+   */
+  function restoreClosedRecord(record, forceActive, focusRestored) {
+    var at = closedStack.indexOf(record);
+    if (at !== -1) closedStack.splice(at, 1);
+    var snapshots = record.snapshots;
+    record.snapshots = [];
+    if (!snapshots.length) {
+      sendTabs('ui:tabs');
+      return false;
+    }
+    var activeBefore = tabs.getActive();
+    var remaining = restoreTabs(snapshots, forceActive);
+    record.snapshots = remaining;
+    if (remaining.length) {
+      closedStack.splice(
+        at === -1 ? closedStack.length
+          : Math.min(at, closedStack.length), 0, record);
+      while (closedStack.length > C.MAX_CLOSED_STACK) {
+        closedStack.shift();
+      }
+    }
+    var activeAfter = tabs.getActive();
+    if (activeAfter && (activeAfter !== activeBefore ||
+        (focusRestored && remaining.length < snapshots.length))) {
+      focusContent(activeAfter);
+    }
+    sendTabs('ui:tabs');
+    return true;
+  }
+
+  function closeWithUndo(list, message, force) {
     var closing = list.filter(function (tab) { return tab && !tab.closed; });
     if (!closing.length) return;
+    /* A page with a beforeunload handler may hold unsaved work:
+     * removing its iframe would close it without the warning a
+     * browser shows, so the shell asks first. Presence is all the
+     * patch reports, so a page that always registers a handler is
+     * asked about even when it would have let the tab close.
+     * Dismissing the toast leaves the tabs open. */
+    var guarded = closing.filter(function (tab) { return tab.beforeUnload; });
+    if (!force && guarded.length) {
+      var guardedHost = guarded.length === 1
+        ? (Y.url.hostOf(guarded[0].url) || 'This page') : null;
+      toast({
+        kind: 'warning',
+        message: guarded.length === 1
+          ? guardedHost + ' may have unsaved changes. Close the tab anyway?'
+          : guarded.length + ' of these tabs may have unsaved changes. ' +
+            'Close them anyway?',
+        actionLabel: 'Close anyway',
+        timeout: 15000,
+        dedupeKey: 'beforeunload-close\n' +
+          closing.map(function (tab) { return tab.id; }).join(','),
+        onAction: function () { closeWithUndo(closing, message, true); }
+      });
+      return;
+    }
     var snapshots = closing.map(snapshotTab);
+    var closedTabUnsaved = false;
     closing.forEach(function (tab) {
       var url = webUrlOf(tab);
-      if (url) Y.settings.recordClosedTab(url, tab.title);
+      if (url && url.length <= C.MAX_STORED_URL &&
+          !Y.url.hasCredentials(url) &&
+          Y.settings.load().features.closedTabs &&
+          !Y.settings.recordClosedTab(url, tab.title,
+            copySandboxRestrictions(tab.sandboxRestrictions))) {
+        closedTabUnsaved = true;
+      }
     });
+    if (closedTabUnsaved) {
+      toast({
+        kind: 'warning',
+        message: Y.settings.unreadableList('closedTabs') !== null ||
+            Y.settings.listAccessUnreadable('closedTabs')
+          ? 'The closed tab was not recorded: saved closed ' +
+            'tabs could not be read, so nothing new is ' +
+            'recorded until the unreadable value is copied ' +
+            'or discarded in Settings.'
+          : 'The closed tab could not be saved to storage, ' +
+            'so it may not stand in History when this window ' +
+            'closes.',
+        dedupeKey: 'closed-tab-save',
+        timeout: 10000
+      });
+    }
     closing.slice().forEach(function (tab) {
       if (tabs.find(tab.id)) tabs.close(tab.id, { focus: false });
     });
@@ -541,9 +829,10 @@
         ? ' It cannot be restored (the address is too long).'
         : ' None of them can be restored (the addresses are too long).';
     }
-    if (undoable.length) {
-      closedStack.push(undoable);
-      while (closedStack.length > MAX_CLOSED_STACK) closedStack.shift();
+    var record = undoable.length ? { snapshots: undoable } : null;
+    if (record) {
+      closedStack.push(record);
+      while (closedStack.length > C.MAX_CLOSED_STACK) closedStack.shift();
     }
     /* The reopen count in the menus follows the stack. */
     sendTabs('ui:tabs');
@@ -552,34 +841,35 @@
       kind: undoable.length === total ? 'info' : 'warning',
       actionLabel: undoable.length ? 'Undo' : undefined,
       timeout: 10000,
-      onAction: undoable.length ? function () {
-        /* Undone tabs leave the reopen stack: they are open again,
-         * and reopening would duplicate them. */
-        var at = closedStack.indexOf(undoable);
-        if (at !== -1) closedStack.splice(at, 1);
-        restoreTabs(undoable);
-        sendTabs('ui:tabs');
+      onAction: record ? function () {
+        if (!restoreClosedRecord(record, false, false)) {
+          toast({
+            message: 'Those tabs were already reopened.',
+            kind: 'info'
+          });
+        }
       } : undefined
     });
   }
 
   function reopenClosed() {
-    var snapshots = closedStack.pop();
-    if (!snapshots) {
+    var record = closedStack[closedStack.length - 1];
+    if (!record) {
       toast({ message: 'No closed tab to reopen.', kind: 'warning' });
       return;
     }
-    if (restoreTabs(snapshots, true)) {
-      var active = tabs.getActive();
-      if (active) focusContent(active);
-    }
+    /* What did not fit stays in the record on top of the stack:
+     * closing a tab to make room and reopening again reaches
+     * it, and the close's Undo toast, if it is still up,
+     * restores that remainder and nothing already reopened. */
+    restoreClosedRecord(record, true, true);
   }
 
   /* The entries for the Back / Forward list: at most fifteen,
    * nearest first, the current entry first and marked. Labels are
    * the addresses without passwords, capped; an internal page names
-   * itself. The step is relative to the current entry, which is
-   * what 'ui:historyGo' carries back. */
+   * itself. A choice carries the entry's index and label back as
+   * 'ui:historyGo', and the step is recomputed there. */
   function historyEntries(direction) {
     var tab = tabs.getActive();
     if (!tab) return [];
@@ -588,12 +878,13 @@
     var out = [];
     var step = direction === 'back' ? -1 : 1;
     for (var i = index; i >= 0 && i < snapshot.urls.length &&
-        out.length < 15; i += step) {
+        out.length < C.MAX_HISTORY_MENU_ENTRIES; i += step) {
       out.push({
-        label: Y.url.stripPassword(snapshot.urls[i]).slice(0, 300),
-        title: String((snapshot.titles && snapshot.titles[i]) ||
-          (i === index ? tab.title : '') || '').slice(0, 200),
-        delta: i - index,
+        index: i,
+        label: Y.url.stripPassword(snapshot.urls[i])
+          .slice(0, C.MAX_HISTORY_MENU_LABEL),
+        title: Y.text.truncate(String((snapshot.titles && snapshot.titles[i]) ||
+          (i === index ? tab.title : '') || ''), C.MAX_HISTORY_TITLE),
         current: i === index
       });
       if (step < 0 && i === 0) break;
@@ -624,7 +915,14 @@
       closeWithUndo(others,
         others.length + (others.length === 1 ? ' other tab' : ' other tabs') +
         ' closed.');
-      if (tabs.find(id)) tabs.activate(id);
+      var kept = tabs.find(id);
+      if (kept) {
+        tabs.activate(id);
+        /* The kept tab is the front now; focus goes to its
+         * page, not to whichever tab the closes left active
+         * on the way. */
+        focusContent(kept);
+      }
     } else if (action === 'closeAfter') {
       var after = tabs.getTabs().slice(tabs.indexOf(id) + 1)
         .filter(function (t) { return !t.pinned; });
@@ -683,6 +981,10 @@
   var uiReady = false;
   var geometryReported = false;
   var prewarmStarted = false;
+  /* Start-up is over (the interface announced itself and reported
+   * geometry, or the fallback said so): a prewarm held back only
+   * by the connection may start when the connection allows. */
+  var prewarmEligible = false;
 
   /* A connection that asks for less data, or is slow enough that the
    * controller's wasm would compete with the first page the user
@@ -710,10 +1012,35 @@
   function maybePrewarmController(startupOver) {
     if (prewarmStarted) return;
     if (!startupOver && (!uiReady || !geometryReported)) return;
+    prewarmEligible = true;
+    /* A data-saver connection holds the prewarm back without
+     * spending it: the latch is set only when the prewarm is
+     * actually scheduled, and a connection change retries. */
+    if (connectionSaver()) {
+      watchConnectionForPrewarm();
+      return;
+    }
     prewarmStarted = true;
-    if (connectionSaver()) return;
     schedulePrewarm();
   }
+
+  var prewarmConnectionWatched = false;
+  function watchConnectionForPrewarm() {
+    if (prewarmConnectionWatched) return;
+    try {
+      var connection = global.navigator && global.navigator.connection;
+      if (!connection || !connection.addEventListener) return;
+      prewarmConnectionWatched = true;
+      connection.addEventListener('change', function () {
+        if (prewarmEligible) maybePrewarmController(true);
+      });
+    } catch (err) { /* no connection signal: first navigation builds it */ }
+  }
+
+  /* Controller prewarm: idle time after this delay, forced by the
+   * timeout. */
+  var CONTROLLER_PREWARM_DELAY_MS = 1000;
+  var CONTROLLER_PREWARM_IDLE_TIMEOUT_MS = 5000;
 
   function schedulePrewarm() {
     var warm = function () {
@@ -725,16 +1052,22 @@
         });
         return;
       }
-      if (connectionSaver()) return;
+      if (connectionSaver()) {
+        /* The connection turned saver while waiting: unspend the
+         * latch and let a later change schedule it again. */
+        prewarmStarted = false;
+        watchConnectionForPrewarm();
+        return;
+      }
       scramjet.ensure().catch(function () { /* surfaced on first navigation */ });
     };
     setTimeout(function () {
       if (typeof global.requestIdleCallback === 'function') {
-        global.requestIdleCallback(warm, { timeout: C.CONTROLLER_PREWARM_IDLE_TIMEOUT_MS });
+        global.requestIdleCallback(warm, { timeout: CONTROLLER_PREWARM_IDLE_TIMEOUT_MS });
       } else {
         setTimeout(warm, 0);
       }
-    }, C.CONTROLLER_PREWARM_DELAY_MS);
+    }, CONTROLLER_PREWARM_DELAY_MS);
   }
 
   /* ------------------------------------------------------- permissions */
@@ -761,8 +1094,9 @@
    * inside the tab may ask; omitted means the tab's top document), and
    * `features` a non-empty subset of PERMISSION_FEATURES, at most
    * C.MAX_PERMISSION_FEATURES of them. `detail` is the granularity
-   * inside the one feature the request names (config.js
-   * Y.permissionDetail), or null; it is part of the request's identity
+   * inside the one feature the request names (common/
+   * permission-detail.js), or null; it is part of the request's
+   * identity
    * everywhere below - the joining of identical requests, the block
    * cooldown and the stored grant - so a decision for one form of a
    * feature never answers for another. The promise never rejects and
@@ -777,21 +1111,30 @@
    *   container -> interface  ui:permissionRequest
    *                           { id, origin, topOrigin, features, detail }
    *   interface -> container  ui:permissionDecision
-   *                           { id, decision, features? }
+   *                           { id, decision, features }
    *                           decision: 'allow' | 'always' | 'block' |
    *                           'dismiss' (no answer, no cooldown);
-   *                           features names the allowed subset of an
-   *                           allowing answer
+   *                           features always crosses, naming the
+   *                           allowed subset of an allowing answer
+   *                           (empty for block / dismiss)
    *   container -> interface  ui:permissionCancel  { id }
    *                           (the request was withdrawn: tab closed or
    *                           navigated, or the dialog timed out)
+   *   interface -> container  ui:permissionFocusReturn { id }
+   *                           (the prompt closed with focus in it and
+   *                           no interface place to return it to: it
+   *                           came from the page, and goes back to
+   *                           the element the page had focused when
+   *                           the prompt was shown)
    * Ids are "perm-<n>", one outstanding dialog at a time, like toast
    * ids. Requests queue in order; an identical request (same tab, same
    * requesting document, origin, feature set and detail) joins the dialog
    * already queued or showing instead of opening another. A dialog is
    * only shown for the active tab: a request from a background tab is
-   * held in the queue until its tab is brought forward, so the prompt
-   * is never attributed to whichever tab happens to be showing. A
+   * held in the queue until its tab is brought forward, and a
+   * showing dialog hides when its tab goes to the background and
+   * shows again when it returns, so the prompt is never
+   * attributed to whichever tab happens to be showing. A
    * request whose asking document is gone - the tab closed, its top
    * document replaced, or the requesting document itself replaced or
    * no longer on the origin that asked, checked when it is shown and
@@ -831,16 +1174,22 @@
   var PERMISSION_FEATURES = C.PERMISSION_FEATURES;
   var MAX_PERMISSION_QUEUE = 8;
   var PERMISSION_DIALOG_TIMEOUT_MS = 120000;
-  /* A request from a background tab waits at most this long for its
-   * tab to come forward; after that it is denied without a dialog
-   * (and without a cooldown), rather than surfacing long after the
-   * page asked. */
+  /* A request waits at most this long with its tab in the
+   * background for the tab to come forward; after that it is
+   * denied without a dialog (and without a cooldown), rather than
+   * surfacing long after the page asked. Time queued behind
+   * another prompt with its tab in front is not background time
+   * and does not spend this budget. */
   var PERMISSION_BACKGROUND_TIMEOUT_MS = 60000;
   var PERMISSION_BLOCK_COOLDOWN_MS = 5 * 60 * 1000;
   var MAX_PERMISSION_COOLDOWNS = 512;
   var permissionSeq = 0;
   var permissionQueue = [];
   var permissionActive = null;
+  /* The last prompt withdrawn without a decision: its focus
+   * return, if the interface sends one, arrives after the
+   * withdrawal settled it, and names it by id. */
+  var permissionWithdrawn = null;
   var permissionCooldowns = Object.create(null); // origin + feature + detail -> expiry
   var permissionCooldownOrder = [];
 
@@ -854,15 +1203,11 @@
     toast({
       kind: 'warning',
       message: 'A permission request from ' +
-        Y.settings.displayOrigin(entry.origin) +
+        Y.originDisplay.displayOrigin(entry.origin) +
         ' expired without an answer and was refused.',
       timeout: 10000,
       dedupeKey: 'permission-expired\n' + entry.origin
     });
-  }
-
-  function cooldownKey(origin, feature, detail) {
-    return origin + '\n' + feature + '\n' + Y.permissionDetail.key(detail);
   }
 
   /* True when any of `features`, in the form `detail` names, is in its
@@ -872,20 +1217,35 @@
     var now = performance.now();
     var cooled = false;
     features.forEach(function (feature) {
-      var key = cooldownKey(origin, feature, detail);
+      var key = Y.permissionDetail.identityKey(origin, feature, detail);
       var until = permissionCooldowns[key];
       if (!until) return;
       if (until > now) cooled = true;
-      else delete permissionCooldowns[key];
+      else dropBlockCooldown(key);
     });
     return cooled;
+  }
+
+  /* The order list is the cooldowns' eviction order, oldest first,
+   * and holds each live key exactly once: an expired key leaves
+   * both structures together, and noting a cooldown again moves
+   * its key to the newest end. A stale order entry left behind
+   * would otherwise evict the live cooldown a later block created
+   * under the same key, and a refreshed cooldown kept at its first
+   * place would be evicted ahead of older untouched ones. */
+  function dropBlockCooldown(key) {
+    delete permissionCooldowns[key];
+    var at = permissionCooldownOrder.indexOf(key);
+    if (at !== -1) permissionCooldownOrder.splice(at, 1);
   }
 
   function noteBlockCooldown(origin, features, detail) {
     var until = performance.now() + PERMISSION_BLOCK_COOLDOWN_MS;
     features.forEach(function (feature) {
-      var key = cooldownKey(origin, feature, detail);
-      if (!permissionCooldowns[key]) permissionCooldownOrder.push(key);
+      var key = Y.permissionDetail.identityKey(origin, feature, detail);
+      var at = permissionCooldownOrder.indexOf(key);
+      if (at !== -1) permissionCooldownOrder.splice(at, 1);
+      permissionCooldownOrder.push(key);
       permissionCooldowns[key] = until;
     });
     while (permissionCooldownOrder.length > MAX_PERMISSION_COOLDOWNS) {
@@ -928,12 +1288,8 @@
    * request's, so a grant for MIDI without sysex does not cover a
    * request with it, and the reverse. */
   function uncoveredFeatures(entries, origin, features, detail) {
-    var detailKey = Y.permissionDetail.key(detail);
     return features.filter(function (feature) {
-      return !entries.some(function (e) {
-        return e.origin === origin && e.feature === feature &&
-          Y.permissionDetail.key(e.detail || null) === detailKey;
-      });
+      return !Y.permissionDetail.findGrant(entries, origin, feature, detail);
     });
   }
 
@@ -1023,13 +1379,62 @@
       var inside = false;
       for (var depth = 0; w && depth < 32; depth++) {
         if (w === top) { inside = true; break; }
-        if (!w.parent || w.parent === w) break;
-        w = w.parent;
+        var wParent = Y.frameAccess.parent(w);
+        if (!wParent || wParent === w) break;
+        w = wParent;
       }
       return inside && documentOrigin(entry.document) === entry.origin;
     } catch (err) {
       return false;
     }
+  }
+
+  /*
+   * The element the page had focused when the prompt was shown,
+   * remembered on the entry: taking focus into the interface
+   * blurs it (the page document's activeElement falls back to
+   * its body), so nothing later can name it again. The walk
+   * follows the focus chain - a nested frame's document, a
+   * shadow root - to the deepest element; focusing that element
+   * again restores the whole chain. Focus in the interface, or
+   * nowhere, leaves the top document's body active and records
+   * nothing.
+   */
+  function capturePermissionFocus(entry) {
+    entry.focusReturn = null;
+    try {
+      var el = entry.topDocument && entry.topDocument.activeElement;
+      while (el) {
+        var next = null;
+        if (el.shadowRoot && el.shadowRoot.activeElement) {
+          next = el.shadowRoot.activeElement;
+        } else if (Y.frameAccess.contentDocument(el) &&
+            Y.frameAccess.contentDocument(el).activeElement) {
+          next = Y.frameAccess.contentDocument(el).activeElement;
+        }
+        if (!next || next === el) break;
+        el = next;
+      }
+      if (el && el !== entry.topDocument.body &&
+          el !== entry.topDocument.documentElement) {
+        entry.focusReturn = el;
+      }
+    } catch (err) { /* the page went away: nothing to return to */ }
+  }
+
+  /* Focus back to the captured element, or to the page itself
+   * when there is none left to focus. Only while the asking tab
+   * is the one in front: returning focus into a background tab
+   * would take it from wherever the user now is. */
+  function restorePermissionFocus(entry) {
+    var el = entry.focusReturn;
+    entry.focusReturn = null;
+    if (entry.tab !== tabs.getActive() || entry.tab.closed) return;
+    if (el && el.isConnected && !el.disabled &&
+        !(el.closest && el.closest('[hidden]'))) {
+      try { el.focus(); return; } catch (err) { /* gone: below */ }
+    }
+    focusContent(entry.tab);
   }
 
   /* `userDecided` marks an answer the user actually gave, as opposed
@@ -1051,16 +1456,24 @@
     if (permissionActive !== entry) return;
     permissionActive = null;
     clearTimeout(entry.timer);
+    /* A withdrawn prompt's focus return arrives after this
+     * settle and names it; a decided one's arrived before its
+     * decision. The previous withdrawn entry's captured element
+     * is released either way. */
+    if (permissionWithdrawn && permissionWithdrawn !== entry) {
+      permissionWithdrawn.focusReturn = null;
+    }
+    permissionWithdrawn = userDecided ? null : entry;
     var current = permissionTabCurrent(entry);
     var allowed = (decision === 'allow' || decision === 'always')
       ? entry.features.filter(function (feature) {
-        return !grantedFeatures || grantedFeatures.indexOf(feature) !== -1;
+        return grantedFeatures.indexOf(feature) !== -1;
       })
       : [];
     var refused = entry.features.filter(function (feature) {
       return allowed.indexOf(feature) === -1;
     });
-    if (userDecided && decision !== 'dismiss' && refused.length) {
+    if (current && userDecided && decision !== 'dismiss' && refused.length) {
       noteBlockCooldown(entry.origin, refused, entry.detail);
     }
     if (current && decision === 'always' && allowed.length) {
@@ -1077,9 +1490,28 @@
         });
       }
     }
+    /* The covered part is read again as the answer lands: a grant
+     * revoked while the prompt was showing no longer covers its
+     * feature, and one saved meanwhile covers a feature the prompt
+     * did not name. A feature the prompt did name and the user
+     * refused stays refused whatever was saved meanwhile. */
+    var coveredNow = current
+      ? coveredFeatures(alwaysAllowEntries(), entry.origin,
+          entry.requested, entry.detail)
+      : [];
+    /* Focus returns before the page is answered and before the
+     * next prompt is shown: the page's own continuation may move
+     * it again, and the next prompt captures the place this one
+     * returned it to. */
+    if (entry.restoreFocus && current) restorePermissionFocus(entry);
+    else if (userDecided) entry.focusReturn = null;
+    /* A withdrawn entry keeps its captured element for the
+     * focus return that follows the withdrawal. */
     answerWaiters(entry, current
       ? entry.requested.filter(function (feature) {
-        return refused.indexOf(feature) === -1;
+        return allowed.indexOf(feature) !== -1 ||
+          (entry.features.indexOf(feature) === -1 &&
+            coveredNow.indexOf(feature) !== -1);
       })
       : []);
     pumpPermissionQueue();
@@ -1099,7 +1531,11 @@
     var queuedBefore = permissionQueue.length;
     permissionQueue = permissionQueue.filter(function (entry) {
       if (permissionTabCurrent(entry)) return true;
-      clearTimeout(entry.backgroundTimer);
+      if (entry.backgroundTimer !== null) {
+        clearTimeout(entry.backgroundTimer);
+        entry.backgroundTimer = null;
+      }
+      entry.backgroundSince = null;
       answerWaiters(entry, []);
       return false;
     });
@@ -1109,6 +1545,48 @@
     }
   }
 
+  /* The background budget runs only while the entry's tab is not
+   * the active one. Coming forward pauses it with what remains;
+   * going back resumes it. An entry whose budget runs out is
+   * denied for the part no stored grant covers, as a queued
+   * expiry always was. */
+  function syncBackgroundWait(entry) {
+    var queued = permissionQueue.indexOf(entry) !== -1;
+    if (!queued || entry.tab === tabs.getActive()) {
+      if (entry.backgroundTimer !== null) {
+        clearTimeout(entry.backgroundTimer);
+        entry.backgroundTimer = null;
+      }
+      if (entry.backgroundSince !== null) {
+        entry.backgroundMsLeft = Math.max(0,
+          entry.backgroundMsLeft -
+            (performance.now() - entry.backgroundSince));
+        entry.backgroundSince = null;
+      }
+      return;
+    }
+    if (entry.backgroundTimer !== null) return;
+    entry.backgroundSince = performance.now();
+    entry.backgroundTimer = setTimeout(function () {
+      entry.backgroundTimer = null;
+      entry.backgroundSince = null;
+      entry.backgroundMsLeft = 0;
+      if (entry.tab === tabs.getActive()) return;
+      var at = permissionQueue.indexOf(entry);
+      if (at === -1) return;
+      permissionQueue.splice(at, 1);
+      permissionExpiredToast(entry);
+      syncPermissionBadges();
+      answerWaiters(entry,
+        coveredFeatures(alwaysAllowEntries(), entry.origin,
+          entry.requested, entry.detail));
+    }, entry.backgroundMsLeft);
+  }
+
+  function syncBackgroundWaits() {
+    permissionQueue.slice().forEach(syncBackgroundWait);
+  }
+
   function pumpPermissionQueue() {
     if (permissionActive || uiSwapped) return;
     for (var i = 0; i < permissionQueue.length; i++) {
@@ -1116,10 +1594,13 @@
       /* Held until its tab is the active one (see the note above);
        * later requests for the active tab are not held behind it. */
       if (entry.tab !== tabs.getActive()) continue;
-      if (entry.deadline && performance.now() > entry.deadline) {
+      if (entry.backgroundMsLeft <= 0) {
+        /* The budget ran out while its timer was throttled (a
+         * hidden shell): bringing the tab forward now does not
+         * revive a request that waited too long behind it. */
         permissionQueue.splice(i, 1);
         i--;
-        clearTimeout(entry.backgroundTimer);
+        syncBackgroundWait(entry);
         permissionExpiredToast(entry);
         answerWaiters(entry,
           coveredFeatures(alwaysAllowEntries(), entry.origin,
@@ -1128,7 +1609,7 @@
       }
       permissionQueue.splice(i, 1);
       i--;
-      clearTimeout(entry.backgroundTimer);
+      syncBackgroundWait(entry);
       if (!permissionTabCurrent(entry)) {
         answerWaiters(entry, []);
         continue;
@@ -1151,46 +1632,99 @@
         continue;
       }
       permissionActive = entry;
+      entry.suspended = false;
       entry.timer = setTimeout(function () {
         permissionExpiredToast(entry);
         cancelPermission(entry);
       }, PERMISSION_DIALOG_TIMEOUT_MS);
-      try {
-        /* The prompt names the embedded origin and the top page's
-         * origin when they differ. */
-        sendToUi({
-          type: 'ui:permissionRequest',
-          id: entry.id,
-          origin: entry.origin,
-          topOrigin: entry.topOrigin,
-          features: entry.features.slice(),
-          detail: entry.detail
-        });
-      } catch (err) {
-        /* No interface to ask: deny rather than leave the page
-         * waiting. */
-        settlePermission(entry, 'block');
-      }
+      sendPermissionRequest(entry);
       syncPermissionBadges();
       return;
     }
     syncPermissionBadges();
   }
 
+  /* Shows the active entry's prompt in the interface, first time
+   * or again after its tab came forward (syncPermissionPrompt). */
+  function sendPermissionRequest(entry) {
+    /* Before the prompt takes focus: the place it returns to. */
+    capturePermissionFocus(entry);
+    try {
+      /* The prompt names the embedded origin and the top page's
+       * origin when they differ. */
+      sendToUi({
+        type: 'ui:permissionRequest',
+        id: entry.id,
+        origin: entry.origin,
+        topOrigin: entry.topOrigin,
+        features: entry.features.slice(),
+        detail: entry.detail
+      });
+    } catch (err) {
+      /* No interface to ask: deny rather than leave the page
+       * waiting. */
+      settlePermission(entry, 'block');
+    }
+  }
+
+  /* The shown prompt belongs to its tab: switching away hides
+   * it (the tab carries the waiting badge, and the dialog
+   * timeout keeps running), and bringing the tab forward shows
+   * it again, grant guard and all, rather than leaving it over
+   * an unrelated tab where an answer would grant the
+   * background tab's origin. Hiding is the interface's cancel,
+   * which answers nothing; the entry stays active here. */
+  function syncPermissionPrompt() {
+    var entry = permissionActive;
+    if (!entry) return;
+    if (entry.tab !== tabs.getActive() && !entry.suspended) {
+      entry.suspended = true;
+      try {
+        sendToUi({ type: 'ui:permissionCancel', id: entry.id });
+      } catch (err) { /* interface gone */ }
+      syncPermissionBadges();
+    } else if (entry.tab === tabs.getActive() && entry.suspended) {
+      entry.suspended = false;
+      /* The focus return the hiding sent named the place focus
+       * had then; the reshown prompt captures its own. */
+      entry.restoreFocus = false;
+      sendPermissionRequest(entry);
+      syncPermissionBadges();
+    }
+  }
+
   function onPermissionDecision(m) {
     if (!permissionActive || m.id !== permissionActive.id) return;
     if (m.decision !== 'allow' && m.decision !== 'always' &&
         m.decision !== 'block' && m.decision !== 'dismiss') return;
-    /* A partial answer names the features allowed; anything else in
+    /* The answer names the features allowed; anything else in
      * the list is ignored, and a list naming none of the requested
      * features is a refusal of all of them. */
-    var grantedFeatures = null;
-    if (Array.isArray(m.features)) {
-      grantedFeatures = permissionActive.features.filter(function (feature) {
+    var grantedFeatures = permissionActive.features.filter(
+      function (feature) {
         return m.features.indexOf(feature) !== -1;
       });
-    }
     settlePermission(permissionActive, m.decision, true, grantedFeatures);
+  }
+
+  /* The prompt closed with focus in it and no interface place
+   * to return it to. Before a decision it marks the showing
+   * prompt, and settlePermission returns the focus; after a
+   * withdrawal it names the withdrawn prompt, and the focus
+   * returns here - unless the next prompt is already showing,
+   * whose own close returns it instead. */
+  function onPermissionFocusReturn(m) {
+    if (permissionActive && m.id === permissionActive.id) {
+      permissionActive.restoreFocus = true;
+      return;
+    }
+    if (!permissionActive && permissionWithdrawn &&
+        m.id === permissionWithdrawn.id) {
+      var entry = permissionWithdrawn;
+      permissionWithdrawn = null;
+      if (permissionTabCurrent(entry)) restorePermissionFocus(entry);
+      else entry.focusReturn = null;
+    }
   }
 
   function requestPermission(req) {
@@ -1245,7 +1779,22 @@
       var sameRequest = function (e) {
         return e.key === key && e.document === document;
       };
-      var existing = permissionActive && sameRequest(permissionActive)
+      /* Joining the prompt on screen only when every feature
+       * this request names is one the prompt presents: a feature
+       * a stored grant covers now is not presented, and if that
+       * grant is revoked while the prompt stands, a joined
+       * request would be refused for it without the user ever
+       * being asked. Such a request queues on its own instead;
+       * when its turn comes the grants are re-read, so it is
+       * answered from the grant if it still stands and asked
+       * about if it does not. A queued entry may still be
+       * joined either way: its features are recomputed from
+       * every waiter's request before it is shown. */
+      var presented = permissionActive && features.every(function (feature) {
+        return permissionActive.features.indexOf(feature) !== -1;
+      });
+      var existing = permissionActive && presented &&
+          sameRequest(permissionActive)
         ? permissionActive
         : permissionQueue.filter(sameRequest)[0];
       if (existing) {
@@ -1265,7 +1814,7 @@
         toast({
           kind: 'warning',
           message: 'Too many permission requests are already waiting, ' +
-            'so the request from ' + Y.settings.displayOrigin(req.origin) +
+            'so the request from ' + Y.originDisplay.displayOrigin(req.origin) +
             ' was refused.',
           timeout: 10000,
           dedupeKey: 'permission-queue-full'
@@ -1287,21 +1836,15 @@
         features: ask,
         detail: detail,
         waiters: [{ resolve: resolve, requested: features }],
+        focusReturn: null,
+        restoreFocus: false,
         timer: null,
-        deadline: performance.now() + PERMISSION_BACKGROUND_TIMEOUT_MS,
+        backgroundMsLeft: PERMISSION_BACKGROUND_TIMEOUT_MS,
+        backgroundSince: null,
         backgroundTimer: null
       };
-      entry.backgroundTimer = setTimeout(function () {
-        var at = permissionQueue.indexOf(entry);
-        if (at === -1) return; /* shown, settled or withdrawn already */
-        permissionQueue.splice(at, 1);
-        permissionExpiredToast(entry);
-        syncPermissionBadges();
-        answerWaiters(entry,
-          coveredFeatures(alwaysAllowEntries(), entry.origin,
-            entry.requested, entry.detail));
-      }, PERMISSION_BACKGROUND_TIMEOUT_MS);
       permissionQueue.push(entry);
+      syncBackgroundWait(entry);
       syncPermissionBadges();
       pumpPermissionQueue();
     });
@@ -1340,7 +1883,8 @@
    * the address to another app. The confirmation is a toast naming
    * the site and the scheme, with an Open action; nothing is
    * stored, so the next such click asks again. An Open pressed
-   * within CONFIRM_GUARD_MS of the toast appearing is dropped and
+   * within the activation guard (common/config.js
+   * ACTIVATION_GUARD_MS) of the toast appearing is dropped and
    * the toast shown again, so a click already on its way to
    * whatever the toast replaced cannot confirm an action the user
    * has not seen. Dismissing the toast, or letting it expire,
@@ -1350,10 +1894,35 @@
    * this window, and transient activation reaches the tab's frame
    * with it.
    */
-  var CONFIRM_GUARD_MS = 750;
   var CONFIRM_TIMEOUT_MS = 30000;
   var MAX_CONFIRMS = 4;
   var confirmsPending = 0;
+  /* The confirmations still waiting, by the tab that asked and
+   * the toast currently asking: closing that tab withdraws its
+   * toast instead of leaving it naming a tab that is gone
+   * (pruneConfirms, on tab changes). */
+  var pendingConfirms = [];
+
+  /* Withdraws a waiting confirmation's toast: its dismissal
+   * settles the confirmation as refused and forgets the action,
+   * and the interface is told to take the toast down (while the
+   * interface is replaced, sendToUi drops its held copy instead,
+   * so it never goes out late). */
+  function withdrawConfirm(entry) {
+    var toastId = entry.toastId;
+    if (!toastId) return;
+    toasts.onDismiss(toastId);
+    sendToUi({ type: 'ui:toastDismiss', id: toastId });
+  }
+
+  function pruneConfirms() {
+    pendingConfirms.slice().forEach(function (entry) {
+      if (!entry.tab.closed && tabs.find(entry.tab.id) === entry.tab) {
+        return;
+      }
+      withdrawConfirm(entry);
+    });
+  }
 
   function confirmAction(req) {
     return new Promise(function (resolve) {
@@ -1378,22 +1947,41 @@
       var shownAt = 0;
       var deadline = performance.now() + CONFIRM_TIMEOUT_MS;
       var host = Y.url.hostOf(req.origin) || req.origin;
+      var entry = { tab: tab, toastId: null };
+      /* The deadline stands on its own, not on the toast: a
+       * toast held for a replaced interface, pushed out of a
+       * queue, or never answered settles as refused here
+       * instead of leaving the confirmation (and its place
+       * under MAX_CONFIRMS) waiting for a dismissal that may
+       * never be reported. Queue drops also report their
+       * dismissal (sendToUi, ui-channel.js), which settles
+       * sooner; this is the bound either way. */
+      var deadlineTimer = setTimeout(function () {
+        /* Withdraw the toast with the refusal: one still held
+         * must not be shown after the deadline with an action
+         * that no longer answers. */
+        withdrawConfirm(entry);
+        settle(false);
+      }, CONFIRM_TIMEOUT_MS);
       function settle(allowed) {
         if (settled) return;
         settled = true;
+        clearTimeout(deadlineTimer);
         confirmsPending--;
+        var at = pendingConfirms.indexOf(entry);
+        if (at !== -1) pendingConfirms.splice(at, 1);
         resolve(allowed === true && !tab.closed &&
           tabs.find(tab.id) === tab);
       }
       function show() {
         shownAt = performance.now();
-        toast({
+        entry.toastId = toast({
           message: host + ' wants to open a ' + scheme +
             ' link in another app.',
           actionLabel: 'Open',
           timeout: Math.max(1000, deadline - performance.now()),
           onAction: function () {
-            if (performance.now() - shownAt < CONFIRM_GUARD_MS) {
+            if (performance.now() - shownAt < C.ACTIVATION_GUARD_MS) {
               if (performance.now() < deadline) show();
               else settle(false);
               return;
@@ -1402,7 +1990,12 @@
           },
           onDismiss: function () { settle(false); }
         });
+        /* Not shown at all (dropped as a repetition): nothing
+         * will answer, so refuse now rather than at the
+         * deadline. */
+        if (!entry.toastId) settle(false);
       }
+      pendingConfirms.push(entry);
       show();
     });
   }
@@ -1419,7 +2012,20 @@
         var held = uiSendQueue;
         uiSendQueue = [];
         held.forEach(function (msg) {
-          try { channel.send(msg); } catch (err) { /* stale id: dropped */ }
+          /* An action toast whose action is already gone
+           * (dismissed, evicted, or cleared with the replaced
+           * interface) must not be shown to the restored one:
+           * its button would do nothing. A plain toast is
+           * still its message, and goes out. */
+          if (msg.type === 'ui:toast' && msg.actionLabel &&
+              !toasts.isPending(msg.id)) return;
+          try {
+            channel.send(msg);
+          } catch (err) {
+            /* Stale id: dropped, and its dismissal runs so a
+             * confirmation waiting on it settles. */
+            if (msg.type === 'ui:toast') toasts.onDismiss(msg.id);
+          }
         });
       }
       Y.tabView.resetFavicons(tabs.getTabs());
@@ -1450,6 +2056,20 @@
     'ui:back': function () { withActive(tabs.back); },
     'ui:forward': function () { withActive(tabs.forward); },
     'ui:reload': function () { withActive(tabs.reload); },
+    'ui:print': function () {
+      /* The active tab's own document prints: a web page as itself,
+       * an internal page with its print styles. The shell's own
+       * document is never the one printed. */
+      var tab = tabs.getActive();
+      if (!tab || tab.closed) return;
+      try {
+        var win = tab.iframe.contentWindow;
+        if (win) {
+          win.focus();
+          win.print();
+        }
+      } catch (err) { /* the frame went away */ }
+    },
     'ui:stop': function () { withActive(tabs.stop); },
     'ui:home': function () { withActive(function (t) { tabs.navigate(t, { kind: 'internal', name: 'newtab' }); }); },
     'ui:internal': function (m) {
@@ -1490,13 +2110,31 @@
       });
     },
     'ui:historyMenu': function (m) {
+      /* The entries name their tab: the interface drops an answer
+       * that arrives after the active tab moved on, instead of
+       * showing one tab's history over another. */
       sendToUi({
-        type: 'ui:historyEntries', direction: m.direction,
+        type: 'ui:historyEntries', id: activeId(), direction: m.direction,
         entries: historyEntries(m.direction)
       });
     },
     'ui:historyGo': function (m) {
-      withActive(function (t) { tabs.go(t, m.delta); });
+      withActive(function (t) {
+        /* The entry is verified by place and address and the
+         * step recomputed from where the tab stands now: it may
+         * have moved while the list was open. */
+        var snapshot = t.history.snapshot();
+        if (Y.url.stripPassword(snapshot.urls[m.index] || '')
+            .slice(0, C.MAX_HISTORY_MENU_LABEL) !== m.label) {
+          toast({
+            message: 'That history entry has moved; open the list again.',
+            kind: 'warning'
+          });
+          return;
+        }
+        var delta = m.index - snapshot.index;
+        if (delta) tabs.go(t, delta);
+      });
     },
     'ui:submit': function (m) { withActive(function (t) { submitText(m.text, t, m.newTab); }); },
     'ui:addressInput': function (m) {
@@ -1505,7 +2143,8 @@
     'ui:toastAction': function (m) { toasts.onAction(m.id); },
     /* A toast is gone (closed, expired, acted on): drop its action. */
     'ui:toastDismiss': function (m) { toasts.onDismiss(m.id); },
-    'ui:permissionDecision': onPermissionDecision
+    'ui:permissionDecision': onPermissionDecision,
+    'ui:permissionFocusReturn': onPermissionFocusReturn
   };
 
   /*
@@ -1539,18 +2178,34 @@
     return false;
   }
 
-  var gatedHandlers = {};
-  Object.keys(uiHandlers).forEach(function (type) {
-    gatedHandlers[type] = function (m) {
-      if (type !== 'ui:ready' && (!uiReady || uiSwapped)) return;
-      uiHandlers[type](m);
-    };
-  });
-
   var channel = Y.uiChannel.createContainerEnd({
     frame: uiFrame,
-    handlers: gatedHandlers,
-    acceptReady: acceptUiReady
+    handlers: uiHandlers,
+    acceptReady: acceptUiReady,
+    /* The gate stands in the channel, before an answer's
+     * outstanding id is consumed (ui-channel.js): a decision or
+     * toast answer from a replaced document, or before the
+     * genuine interface announced itself, is dropped without
+     * spending the id the genuine answer still needs. */
+    gate: function (m) {
+      return m.type === 'ui:ready' || (uiReady && !uiSwapped);
+    },
+    /* A toast dropped from the channel's held queue was never
+     * shown: run its dismissal, or a confirmation waiting on
+     * it would wait for an answer that can no longer come.
+     * A permission request dropped the same way was never
+     * shown either: withdraw it now instead of leaving the
+     * page waiting for the dialog timeout to refuse it.
+     * cancelPermission settles it as a block the user did not
+     * decide, so no block cooldown starts and no expired
+     * toast is shown for a prompt nobody saw. */
+    onQueuedDrop: function (msg) {
+      if (msg.type === 'ui:toast') toasts.onDismiss(msg.id);
+      if (msg.type === 'ui:permissionRequest' && permissionActive &&
+          permissionActive.id === msg.id) {
+        cancelPermission(permissionActive);
+      }
+    }
   });
 
   /*
@@ -1603,6 +2258,10 @@
   function uiDocumentReplaced() {
     uiSwapped = true;
     uiReady = false;
+    /* The channel's ready latch, held queue and outstanding ids
+     * were the replaced document's: the restored interface
+     * announces itself into a fresh generation. */
+    channel.reset();
     uiFrame.classList.remove('is-modal');
     toasts.clear();
     if (permissionActive) cancelPermission(permissionActive);
@@ -1642,20 +2301,230 @@
   /* Settings changed (in a Settings tab, or another window): the
    * layout, the bookmark star and the tab limit all follow. */
   var sessionRestoreWasOn = Y.settings.load().features.sessionRestore;
-  function settingsChanged() {
+  /* The pending debounced session save (saveSessionSoon below) and
+   * the saved session as this shell last saw it. A session change
+   * this shell did not make - turning the feature off and undoing
+   * it, importing a backup, editing the saved list in History,
+   * another window's save - supersedes a save still pending from
+   * before it: that timer would otherwise fire (or flush on
+   * pagehide / hiding) and overwrite the restored or imported
+   * session with the tabs as they stand, undoing the undo. Such a
+   * change cancels the pending save; the next tab change after it
+   * schedules a fresh one, so the session follows the tabs again
+   * from there. Cancelling only on the off transition would leave
+   * the import and History paths, which replace the session while
+   * the feature stays on. Identity is the session's content, not
+   * its saved-at time, which a save whose stored form
+   * already stands does not move (store.js saveSession). */
+  var sessionSaveTimer = null;
+  var ownSessionSave = false;
+  /* Saved-session tabs a restore could not open (the tab limit
+   * was reached, at boot or from History's Restore all), and
+   * restored tabs whose first load landed on the error page
+   * (restoredSessionTabs below). They stay part of the saved
+   * session: every save below writes them after the open web
+   * tabs, so the save that follows a partial restore cannot
+   * overwrite the saved session with only the tabs that opened
+   * and lose the rest for good. They open at the next boot
+   * that has room for them, or from History's Restore all once
+   * room is made; deleting one in History (an external session
+   * change) drops it here too. */
+  var unopenedSessionTabs = [];
+  function pruneUnopenedSessionTabs() {
+    if (!unopenedSessionTabs.length) return;
+    var session = null;
+    try { session = Y.settings.getSession(); } catch (err) { /* none */ }
+    if (!session) {
+      unopenedSessionTabs = [];
+      return;
+    }
+    /* What stands in the saved session beyond the open web
+     * tabs, counted with multiplicity: an unopened tab is kept
+     * only while such a standing entry still names it, so a
+     * History deletion, an import or a feature-off undo that
+     * replaced the session cannot be undone by the next save
+     * writing the old remainder back. */
+    var standing = session.tabs.slice();
+    tabs.getTabs().forEach(function (tab) {
+      var url = webUrlOf(tab);
+      if (!url) return;
+      var at = -1;
+      standing.forEach(function (item, i) {
+        if (at === -1 && item.url === url &&
+            !!item.pinned === !!tab.pinned &&
+            sameSandboxRestrictions(item.sandboxRestrictions,
+              tab.sandboxRestrictions)) at = i;
+      });
+      if (at !== -1) standing.splice(at, 1);
+    });
+    unopenedSessionTabs = unopenedSessionTabs.filter(function (item) {
+      var at = -1;
+      standing.forEach(function (entry, i) {
+        if (at === -1 && entry.url === item.url &&
+            !!entry.pinned === !!item.pinned &&
+            sameSandboxRestrictions(entry.sandboxRestrictions,
+              item.sandboxRestrictions)) at = i;
+      });
+      if (at === -1) return false;
+      standing.splice(at, 1);
+      return true;
+    });
+  }
+  /* A restored tab whose first load lands on the error page -
+   * the address unreachable for now - has not opened, any more
+   * than a tab the limit stopped: while it stands on that error
+   * page its saved entry joins the unopened remainder above,
+   * so the save that follows cannot overwrite the saved
+   * session without it and lose the tab for good over a
+   * temporary failure. The entry leaves the remainder while a
+   * shell navigation from the error page is in flight (the tab
+   * is saved by its destination meanwhile), and where that
+   * navigation lands decides the watch: loaded, internal or
+   * blank ends it, entry dropped, and a fresh error landing
+   * keeps the entry - the retry after a redirect names the
+   * redirect target, not the saved address, so the destination
+   * alone cannot tell a retry from being taken elsewhere. The
+   * watch also ends when the first load's page loads or the
+   * tab closes (saveSessionNow sweeps closed tabs): from there it
+   * is an ordinary tab, and an error page it reaches later is
+   * not saved, as for any other tab. The entry is the saved
+   * item itself, so the pruning above drops it like any other
+   * remainder entry when the session is replaced from
+   * elsewhere; standing on the error page does not put it
+   * back - only a fresh landing there after a retry does. */
+  var restoredSessionTabs = []; // { tab, item, onError, retrying }
+  function watchRestoredSessionTab(tab, item) {
+    restoredSessionTabs.push({
+      tab: tab, item: item, onError: false, retrying: false
+    });
+  }
+  function dropRestoredSessionTab(watch) {
+    var at = restoredSessionTabs.indexOf(watch);
+    if (at !== -1) restoredSessionTabs.splice(at, 1);
+    var entryAt = unopenedSessionTabs.indexOf(watch.item);
+    if (entryAt !== -1) unopenedSessionTabs.splice(entryAt, 1);
+  }
+  function noteRestoredSessionTab(tab) {
+    for (var i = restoredSessionTabs.length - 1; i >= 0; i--) {
+      var watch = restoredSessionTabs[i];
+      if (watch.tab !== tab) continue;
+      if (tab.internalName === 'error') {
+        if (!watch.onError) {
+          watch.onError = true;
+          watch.retrying = false;
+          unopenedSessionTabs.push(watch.item);
+        }
+      } else if (tab.pending) {
+        /* A shell navigation is heading somewhere. From the
+         * error page it is judged where it lands (above), not
+         * by its destination: a retry after a redirect names
+         * the redirect target, not the saved address. While it
+         * is in flight the entry leaves the remainder, so the
+         * tab is saved once, by its destination. Before any
+         * error landing, a destination other than the restored
+         * address is the tab being taken on, and the entry is
+         * dropped; a redirect during the first load is not a
+         * shell navigation - the pending address stays the
+         * restored one - so it keeps the watch. */
+        if (watch.onError) {
+          watch.onError = false;
+          watch.retrying = true;
+          var entryAt = unopenedSessionTabs.indexOf(watch.item);
+          if (entryAt !== -1) unopenedSessionTabs.splice(entryAt, 1);
+        } else if (!watch.retrying &&
+            tab.pending !== watch.item.url) {
+          dropRestoredSessionTab(watch);
+        }
+      } else if (tab.kind === 'web' && tab.loadState === 'loaded') {
+        dropRestoredSessionTab(watch);
+      } else if (watch.onError || tab.kind !== 'web') {
+        /* Left the error page without a shell navigation
+         * pending (a traversal, say), or taken to an internal
+         * or blank page before the first load landed. */
+        dropRestoredSessionTab(watch);
+      }
+      /* Otherwise the first load is still in flight, stopped,
+       * timed out, or failed onto the browser's error
+       * document: the tab is still a web tab at its address
+       * and is saved as one, so the watch simply stands. */
+    }
+  }
+  function sessionKey() {
+    var session = null;
+    try { session = Y.settings.getSession(); } catch (err) { /* none */ }
+    return session
+      ? JSON.stringify([session.tabs, session.activeIndex]) : null;
+  }
+  var lastSessionKey = sessionKey();
+  function watchExternalSessionChange() {
+    var key = sessionKey();
+    if (key === lastSessionKey) return;
+    lastSessionKey = key;
+    if (!ownSessionSave) {
+      cancelSessionSave();
+      pruneUnopenedSessionTabs();
+    }
+  }
+  /* `exceptTab` is the internal tab that reported the change
+   * and has already rendered it, or null for a change made
+   * here or in another window. The other internal tabs are
+   * told to re-read: a write that reached storage reaches them
+   * as a storage event, but one that landed only in memory
+   * (storage unavailable, or a full quota) fires none, and
+   * without this their lists and theme would stand stale
+   * until they happened to re-render. Re-reading the same
+   * state is idempotent, so a tab that got both notices
+   * renders the same thing again. */
+  var divergenceWarned = false;
+  function settingsChanged(exceptTab) {
+    watchExternalSessionChange();
+    if (!divergenceWarned && Y.settings.storageDiverged &&
+        Y.settings.storageDiverged()) {
+      divergenceWarned = true;
+      toast({
+        kind: 'warning',
+        message: 'Another window saved newer settings or ' +
+          'saved pages, and an unsaved change in this window ' +
+          'was replaced by them. Changes that cannot be saved ' +
+          'apply in this window only and are not seen by ' +
+          'other windows.',
+        dedupeKey: 'storage-diverged',
+        timeout: 15000
+      });
+    }
     refreshBookmarks();
     sendLayout();
     if (uiReady) sendTabs('ui:tabs');
+    tabs.getTabs().forEach(function (tab) {
+      if (tab === exceptTab || tab.closed ||
+          tab.kind !== 'internal' || !tab.internalName) return;
+      try {
+        tab.iframe.contentWindow.postMessage(
+          { type: 'yoroxy:settingsReload' }, Y.url.appOrigin());
+      } catch (err) { /* the page went away */ }
+    });
     /* Turning session restore on saves the current session at once,
      * not at the next tab change: what is open now is the session
-     * the user just asked to keep. */
+     * the user just asked to keep - unless a saved session already
+     * stands, as one an undo just restored does (the restore writes
+     * it before opening the gate), which the current tabs must not
+     * overwrite. A manual turn-on clears any stale session before
+     * opening the gate (setFeature), so it still saves at once.
+     * The was-on flag moves first: saving announces itself, and
+     * the nested settingsChanged must not read the toggle as
+     * newly on again. */
     var sessionRestoreOn = Y.settings.load().features.sessionRestore;
-    if (sessionRestoreOn && !sessionRestoreWasOn) saveSessionNow();
+    var wasOn = sessionRestoreWasOn;
     sessionRestoreWasOn = sessionRestoreOn;
+    if (sessionRestoreOn && !wasOn && !Y.settings.getSession()) {
+      saveSessionNow();
+    }
   }
 
   tryStep('settings subscription', function () {
-    Y.settings.onChange(settingsChanged); // storage events from other windows
+    /* Storage events from other windows, and this shell's own
+     * writes: no reporting tab to except. */
+    Y.settings.onChange(function () { settingsChanged(null); });
   });
 
   /* ------------------------------------------------------------ tab events */
@@ -1664,18 +2533,107 @@
    * tabs' addresses, which of them are pinned, and which one is
    * active, written as tabs change so a shell that goes away
    * leaves the last state behind. URLs with credentials are left
-   * out by the store. */
-  var sessionSaveTimer = null;
+   * out by the store. The timer and the last-seen session stand
+   * with settingsChanged above, which cancels a pending save a
+   * session change from elsewhere has superseded. */
+  function cancelSessionSave() {
+    if (sessionSaveTimer === null) return;
+    clearTimeout(sessionSaveTimer);
+    sessionSaveTimer = null;
+  }
+  var sessionSaveWarned = false;
+  var sessionTruncationWarned = false;
   function saveSessionNow() {
-    if (!Y.settings.load().features.sessionRestore) return;
     var list = tabs.getTabs();
+    /* A restored tab that closed takes its kept entry with it
+     * (restoredSessionTabs above); one still open keeps its
+     * entry's pin as the tab's pin now stands. */
+    for (var i = restoredSessionTabs.length - 1; i >= 0; i--) {
+      var watch = restoredSessionTabs[i];
+      if (watch.tab.closed || list.indexOf(watch.tab) === -1) {
+        dropRestoredSessionTab(watch);
+      } else {
+        watch.item.pinned = !!watch.tab.pinned;
+      }
+    }
+    if (!Y.settings.load().features.sessionRestore) return;
     var webTabs = list.filter(function (tab) { return webUrlOf(tab); });
     var active = tabs.getActive();
-    Y.settings.saveSession(
-      webTabs.map(function (tab) {
-        return { url: tab.url, title: tab.title, pinned: !!tab.pinned };
-      }),
-      Math.max(0, webTabs.indexOf(active)));
+    /* Whole addresses, and the active tab's place among the saved
+     * ones - or -1 when the active tab is not saved (an internal
+     * page, a capped pending destination), so restoring does not
+     * bring a different tab forward as if it had been active. A
+     * restored tab standing on its error page is saved by its
+     * kept entry in the remainder, and its place is that
+     * entry's. The store recomputes the place again over what
+     * it keeps. */
+    var activeIndex = webTabs.indexOf(active);
+    if (activeIndex === -1 && active) {
+      restoredSessionTabs.forEach(function (entry) {
+        var at = entry.tab === active
+          ? unopenedSessionTabs.indexOf(entry.item) : -1;
+        if (at !== -1) activeIndex = webTabs.length + at;
+      });
+    }
+    /* The unopened remainder of a partial restore rides after
+     * the open tabs (see unopenedSessionTabs above): closing
+     * every open web tab does not delete a saved session whose
+     * rest never opened. */
+    var entries = webTabs.map(function (tab) {
+      var entry = { url: webUrlOf(tab), title: tab.title,
+        pinned: !!tab.pinned };
+      var restrictions = copySandboxRestrictions(
+        tab.sandboxRestrictions);
+      if (restrictions && restrictions.length) {
+        entry.sandboxRestrictions = restrictions;
+      }
+      return entry;
+    }).concat(unopenedSessionTabs);
+    /* The save announces itself through settingsChanged; the flag
+     * tells that nested notice the change is this shell's own, to
+     * adopt rather than to cancel a pending save over. */
+    ownSessionSave = true;
+    try {
+      var sessionSaved = Y.settings.saveSession(entries, activeIndex);
+      /* Open tabs plus the unopened remainder past the saved
+       * session's cap: the remainder's tail is dropped, once
+       * warned of until a save fits again. */
+      var dropped = Y.settings.sessionSaveDropped
+        ? Y.settings.sessionSaveDropped() : 0;
+      if (!dropped) {
+        sessionTruncationWarned = false;
+      } else if (!sessionTruncationWarned) {
+        sessionTruncationWarned = true;
+        toast({
+          kind: 'warning',
+          message: 'The saved session holds at most ' + C.MAX_TABS +
+            ' tabs, so ' + dropped + ' saved tab(s) that had not ' +
+            'opened yet were dropped from it and will not be ' +
+            'restored.',
+          dedupeKey: 'session-truncated',
+          timeout: 10000
+        });
+      }
+      if (sessionSaved) {
+        sessionSaveWarned = false;
+      } else if (entries.length && !sessionSaveWarned &&
+          !Y.settings.isPersistent()) {
+        /* Once until a save lands: the session is saved as
+         * tabs change, and a toast per change would bury the
+         * warning it carries. */
+        sessionSaveWarned = true;
+        toast({
+          kind: 'warning',
+          message: 'The saved session could not be saved to ' +
+            'storage, so these tabs may not be restored when ' +
+            'this window closes.',
+          dedupeKey: 'session-save',
+          timeout: 10000
+        });
+      }
+    } finally {
+      ownSessionSave = false;
+    }
   }
   function saveSessionSoon() {
     if (!Y.settings.load().features.sessionRestore) return;
@@ -1685,9 +2643,23 @@
       saveSessionNow();
     }, 2000);
   }
+  /* The shell going away, or being hidden, must not lose the last
+   * changes to the debounce: flush a pending save at once. A save
+   * with nothing pending is not forced - hiding the shell is not
+   * a tab change. */
+  function flushSessionSave() {
+    if (sessionSaveTimer === null) return;
+    cancelSessionSave();
+    saveSessionNow();
+  }
+  global.addEventListener('pagehide', flushSessionSave);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) flushSessionSave();
+  });
 
   tabs.on('tabs', function () {
     invalidateStalePermissions();
+    pruneConfirms();
     find.prune(tabs.getTabs());
     sendTabs('ui:tabs');
     saveSessionSoon();
@@ -1697,22 +2669,116 @@
     sendTabs('ui:active');
     saveSessionSoon();
     /* A permission request held for the tab just brought forward can
-     * show now. */
+     * show now; the ones left behind resume their background
+     * budget, and the one brought forward stops spending it. A
+     * prompt already showing follows its tab the same way. */
+    syncBackgroundWaits();
+    syncPermissionPrompt();
     pumpPermissionQueue();
   });
+  /*
+   * A web tab standing on the browser's own error document: the
+   * load failed before any document of this origin stood - the
+   * server stopped while the page was loading, so the proxied
+   * request and the error page it would have been sent to both
+   * went unanswered - and the browser left its error document in
+   * the frame instead. That document is cross-origin to the
+   * shell, so its address cannot be read; every document a tab
+   * legitimately shows (a proxied page, an internal page) is on
+   * this origin and readable, and a site failure the proxy could
+   * answer lands on the readable error page. An unreadable frame
+   * address on a web tab that is not loading is therefore the
+   * browser error document, not a site failure. Left alone it is
+   * a blank tab still titled "Loading..." and reported loaded,
+   * with nothing saying why or what to do; reloading it reloads
+   * the failed proxied address through the dead transport and
+   * hangs. So the tab is marked failed, titled for its
+   * destination, and told once per landing, with a retry that
+   * navigates to the recorded address afresh - the load that
+   * rebuilds the transport connection. The retry is offered
+   * only when the recorded address is whole: at the display cap
+   * it may be the capped form, and navigating to that would
+   * open a truncated address. A new load clears the once-per-
+   * landing mark, so a retry that fails the same way is told
+   * again. Returns whether the tab stands on that document, so
+   * the loading-timeout notice below does not also claim the
+   * page may still finish.
+   */
+  var browserErrorNotified = new WeakSet();
+  function noteBrowserErrorDocument(tab) {
+    if (tab.kind !== 'web' || !tab.iframe) {
+      browserErrorNotified.delete(tab);
+      return false;
+    }
+    try {
+      void tab.iframe.contentWindow.location.href;
+      browserErrorNotified.delete(tab);
+      return false;
+    } catch (err) { /* unreadable: the browser error document */ }
+    if (tab.loadState === 'loading') {
+      browserErrorNotified.delete(tab);
+      return true;
+    }
+    tab.loadState = 'failed';
+    if (tab.title === 'Loading…') {
+      tab.title = Y.url.hostOf(tab.url) || 'Error';
+      tab.iframe.title = tab.title;
+    }
+    if (!browserErrorNotified.has(tab)) {
+      browserErrorNotified.add(tab);
+      var retryUrl = tab.url && tab.url.length < C.MAX_BRIDGE_URL
+        ? tab.url : null;
+      toast({
+        kind: 'warning',
+        message: 'This page could not be loaded. The connection ' +
+          'to Yoroxy may have been lost; when it is back, ' +
+          (retryUrl ? 'try again.' : 'open the address again.'),
+        actionLabel: retryUrl ? 'Try again' : undefined,
+        timeout: 20000,
+        dedupeKey: 'browser-error\n' + tab.id,
+        onAction: retryUrl ? function () {
+          if (tab.closed) return;
+          /* The frame does not show the recorded address, so a
+           * same-address navigation must load, not settle as a
+           * fragment step in the document it assumes is showing
+           * (tab-navigation.js): marking the tab loading first
+           * is what makes the navigation a load. */
+          tab.loadState = 'loading';
+          tabs.navigate(tab, { kind: 'web', url: retryUrl, via: 'url' },
+            { replace: true });
+        } : undefined
+      });
+    }
+    return true;
+  }
+
   tabs.on('update', function (tab) {
     if (tab.closed) return;
+    noteRestoredSessionTab(tab);
     invalidateStalePermissions();
     /* A navigation or reload under an open find bar re-searches
      * the new document (container/tab-find.js). */
     find.refresh(tab);
+    var onBrowserError = noteBrowserErrorDocument(tab);
     if (tab.loadTimeoutNotice) {
       tab.loadTimeoutNotice = false;
-      toast({
+      var mayHaveStayed = tab.loadTimeoutBeforeUnload;
+      tab.loadTimeoutBeforeUnload = false;
+      /* On the browser error document the notice above already
+       * named the failure and its retry; this one would claim
+       * the load may still finish, which it cannot. */
+      if (!onBrowserError) toast({
         kind: 'warning',
-        message: 'This page is taking too long to load. It may still ' +
-          'finish, or you can try again.',
-        actionLabel: 'Retry',
+        /* A load that left a beforeunload document may never have
+         * started: the user may have chosen to stay. The notice
+         * says so instead of claiming a page is still loading. */
+        message: mayHaveStayed
+          ? 'This page did not finish loading. If you chose to stay ' +
+            'on the page, nothing is loading; otherwise it may still ' +
+            'finish, or you can reload.'
+          : 'This page is taking too long to load. It may still ' +
+            'finish, or you can try again.',
+        actionLabel: mayHaveStayed ? 'Reload' : 'Retry',
         timeout: 15000,
         dedupeKey: 'load-timeout\n' + tab.id,
         onAction: function () { if (!tab.closed) tabs.reload(tab); }
@@ -1736,7 +2802,6 @@
       message: notice.kind === 'fullscreen'
         ? host + ' is now fullscreen. Press Esc to exit.'
         : host + ' left fullscreen.',
-      timeout: 6000,
       dedupeKey: 'notice\n' + tab.id + '\n' + notice.kind + '\n'
     });
   });
@@ -1754,40 +2819,53 @@
   /* ------------------------------------------- suggestions and history */
 
   /*
-   * Address suggestions for the New Tab page, from what is already
-   * on this device: bookmarks and closed tabs (while those features
-   * are on) and the open tabs' history entries. Nothing is sent to
-   * a search engine or any other service. Matching is a substring
-   * test on the title and the address; credential-bearing addresses
-   * are never suggested.
+   * Address suggestions for the address bar and the New Tab page,
+   * from what is already on this device: bookmarks and closed
+   * tabs (while those features are on) and the open tabs'
+   * history entries. Nothing is sent to a search engine or any
+   * other service. Every word of the query must appear in the
+   * title or the address, as the internal pages' list search
+   * matches; credential-bearing addresses are never suggested,
+   * not even with the credentials stripped - the stripped form
+   * is a different address from the one that was visited.
    */
   function suggestionsFor(text) {
     var query = String(text || '').trim().toLowerCase();
     if (!query) return [];
+    var terms = query.split(/\s+/);
     var seen = Object.create(null);
     var candidates = [];
-    /* Ranked by how the match reads - a host or title starting with
-     * the query first, then a word in the title, then any substring -
-     * with the source as a tiebreak, and no source taking more than
-     * half the list while another source has matches, so a run of
-     * bookmarks cannot crowd closed tabs out entirely. */
+    /* Ranked by how the match reads - a host or title starting
+     * with the first word first, then a word in the title, then
+     * any substring - with the source as a tiebreak. Each source
+     * takes at most half the list in the first pass while
+     * another source has matches, so a run of bookmarks cannot
+     * crowd closed tabs out entirely; places the cap leaves
+     * empty are then filled from any source, so a source can
+     * pass half the list only when the others could not fill
+     * their half. */
     function offer(url, title, source, sourceRank) {
-      if (!url || url.length > 2048) return;
+      if (!url || url.length > C.MAX_SUGGESTION_URL) return;
+      if (Y.url.hasCredentials(url)) return;
       var clean = Y.url.stripCredentials(url);
       if (!clean || seen[clean]) return;
       var shownTitle = String(title || Y.url.hostOf(clean));
       var host = (Y.url.hostOf(clean) || '').toLowerCase();
       var titleLower = shownTitle.toLowerCase();
       var haystack = (shownTitle + '\n' + clean).toLowerCase();
-      if (haystack.indexOf(query) === -1) return;
+      var matched = terms.every(function (term) {
+        return haystack.indexOf(term) !== -1;
+      });
+      if (!matched) return;
+      var first = terms[0];
       var score = 3;
-      if (host.indexOf(query) === 0 || titleLower.indexOf(query) === 0) score = 0;
-      else if (titleLower.indexOf(' ' + query) !== -1) score = 1;
-      else if (host.indexOf(query) !== -1) score = 2;
+      if (host.indexOf(first) === 0 || titleLower.indexOf(first) === 0) score = 0;
+      else if (titleLower.indexOf(' ' + first) !== -1) score = 1;
+      else if (host.indexOf(first) !== -1) score = 2;
       seen[clean] = true;
       candidates.push({
         url: clean,
-        title: shownTitle.slice(0, 200),
+        title: Y.text.truncate(shownTitle, C.MAX_SUGGESTION_TITLE),
         source: source,
         score: score,
         sourceRank: sourceRank,
@@ -1817,16 +2895,18 @@
     var perSource = Object.create(null);
     var sourcesPresent = Object.create(null);
     candidates.forEach(function (c) { sourcesPresent[c.source] = true; });
-    var cap = Object.keys(sourcesPresent).length > 1 ? 4 : 8;
+    var cap = Object.keys(sourcesPresent).length > 1
+      ? Math.floor(C.MAX_SUGGESTIONS / 2) : C.MAX_SUGGESTIONS;
     candidates.forEach(function (c) {
-      if (out.length >= 8) return;
+      if (out.length >= C.MAX_SUGGESTIONS) return;
       if ((perSource[c.source] || 0) >= cap) return;
       perSource[c.source] = (perSource[c.source] || 0) + 1;
       out.push(c);
     });
-    if (out.length < 8) {
+    if (out.length < C.MAX_SUGGESTIONS) {
       candidates.forEach(function (c) {
-        if (out.length >= 8 || out.indexOf(c) !== -1) return;
+        if (out.length >= C.MAX_SUGGESTIONS ||
+            out.indexOf(c) !== -1) return;
         out.push(c);
       });
       out.sort(function (a, b) {
@@ -1834,63 +2914,89 @@
           a.order - b.order;
       });
     }
-    var items = out.map(function (c) {
+    return out.map(function (c) {
       return { url: c.url, title: c.title, source: c.source };
     });
-    /* A browser's omnibox always answers, even with nothing saved:
-     * the typed text itself as a search (or a visit, when it already
-     * reads as an address), then any Yoroxy page it names. */
-    var typed = String(text || '').trim();
-    var desc = Y.url.resolve(typed, Y.settings.load());
-    if (desc.kind === 'web' && desc.via === 'search') {
-      items.unshift({
-        url: typed.slice(0, 2048),
-        title: ('Search for "' + typed + '"').slice(0, 200),
-        source: 'Search'
-      });
-    } else if (desc.kind === 'web') {
-      items.unshift({
-        url: typed.slice(0, 2048),
-        title: typed.slice(0, 200),
-        source: 'Visit'
-      });
-    }
-    [['Settings', 'yoroxy://settings'], ['History', 'yoroxy://history'],
-      ['Bookmarks', 'yoroxy://bookmarks'],
-      ['Downloads', 'yoroxy://downloads'],
-      ['New Tab', 'yoroxy://newtab']].forEach(function (page) {
-      if (page[0].toLowerCase().indexOf(query) !== -1 ||
-          page[1].indexOf(query) !== -1) {
-        items.push({ url: page[1], title: page[0], source: 'Yoroxy page' });
-      }
-    });
-    return items.slice(0, 8);
   }
 
   /* The open tabs and their history entries, for the History page. Addresses are shown without passwords and capped;
    * an entry past the cap is marked truncated and cannot be jumped
    * to from the list (the tab's own Back / Forward still can, when
-   * the frame's history holds it). */
-  function historyListData() {
+   * the frame's history holds it). At most fifty entries per tab
+   * cross. Without a query they are a window that always holds
+   * the tab's current position - the most recent fifty, unless
+   * the tab has stepped back past them, and then a window around
+   * where it stands. With a query the whole history of every tab
+   * is searched here, as the suggestions search it, and the
+   * fifty most recent matches cross; a query that matches
+   * nothing has then matched nothing in the full history, not
+   * only in the window. Either way the counts left out on
+   * either side cross too, so the page can say what it is not
+   * showing instead of entries silently vanishing. Matching is
+   * the page's own rule: every word of the query in the entry's
+   * title or address, or in the tab's. */
+  function historyListData(queryText) {
+    var terms = String(queryText || '').trim().toLowerCase()
+      .split(/\s+/).filter(Boolean);
     return tabs.getTabs().map(function (tab) {
       var snapshot = tab.history.snapshot();
-      var entries = snapshot.urls.map(function (url, i) {
-        var shown = Y.url.stripPassword(url);
+      var total = snapshot.urls.length;
+      var tabTitle = Y.text.truncate(String(tab.title || ''),
+        C.MAX_HISTORY_TITLE);
+      var tabUrl = Y.url.stripPassword(tab.url || '')
+        .slice(0, C.MAX_HISTORY_LIST_URL);
+      function entryAt(i) {
+        var shown = Y.url.stripPassword(snapshot.urls[i]);
         return {
-          url: shown.slice(0, 2048),
-          title: String((snapshot.titles && snapshot.titles[i]) || '')
-            .slice(0, 200),
-          truncated: shown.length > 2048 || !!snapshot.hashes[i],
-          current: i === snapshot.index,
-          delta: i - snapshot.index
+          index: i,
+          url: shown.slice(0, C.MAX_HISTORY_LIST_URL),
+          title: Y.text.truncate(
+            String((snapshot.titles && snapshot.titles[i]) || ''),
+            C.MAX_HISTORY_TITLE),
+          truncated: shown.length > C.MAX_HISTORY_LIST_URL ||
+            !!snapshot.hashes[i],
+          current: i === snapshot.index
         };
-      });
+      }
+      var entries;
+      var omittedBefore;
+      var omittedAfter;
+      if (!terms.length) {
+        var start = Math.max(0, Math.min(
+          snapshot.index - Math.floor(C.MAX_HISTORY_LIST_ENTRIES / 2),
+          total - C.MAX_HISTORY_LIST_ENTRIES));
+        entries = snapshot.urls
+          .slice(start, start + C.MAX_HISTORY_LIST_ENTRIES)
+          .map(function (_url, offset) { return entryAt(start + offset); });
+        omittedBefore = start;
+        omittedAfter = total - start - entries.length;
+      } else {
+        var tabHaystack = (tabTitle + '\n' + tabUrl).toLowerCase();
+        var matching = [];
+        snapshot.urls.forEach(function (url, i) {
+          var haystack = tabHaystack + '\n' +
+            Y.text.truncate(
+              String((snapshot.titles && snapshot.titles[i]) || ''),
+              C.MAX_HISTORY_TITLE).toLowerCase() + '\n' +
+            Y.url.stripPassword(url)
+              .slice(0, C.MAX_HISTORY_LIST_URL).toLowerCase();
+          if (terms.every(function (term) {
+            return haystack.indexOf(term) !== -1;
+          })) matching.push(i);
+        });
+        var shownIndexes = matching.slice(-C.MAX_HISTORY_LIST_ENTRIES);
+        entries = shownIndexes.map(entryAt);
+        omittedBefore = matching.length - shownIndexes.length;
+        omittedAfter = 0;
+      }
       return {
         id: tab.id,
-        title: String(tab.title || '').slice(0, 200),
-        url: Y.url.stripPassword(tab.url || '').slice(0, 2048),
+        title: tabTitle,
+        url: tabUrl,
         active: tabs.getActive() === tab,
-        entries: entries.slice(-50)
+        entries: entries,
+        omittedBefore: omittedBefore,
+        omittedAfter: omittedAfter
       };
     });
   }
@@ -1931,28 +3037,74 @@
         submitText(text, tab, !!newTab);
       },
       restoreSession: function (savedTabs, activeIndex) {
-        var opened = [];
+        var opened = []; // { tab, index } - index in the saved list
         var skipped = 0;
-        (savedTabs || []).forEach(function (item) {
-          var clean = item && Y.url.stripCredentials(item.url);
-          if (!clean || clean !== item.url) { skipped++; return; }
-          var created = tabs.createTab({
-            target: { kind: 'web', url: clean, via: 'url' },
-            active: false, origin: 'user', pinned: !!item.pinned
+        /* Tabs the tab limit stopped stay in the saved session
+         * (unopenedSessionTabs), as at boot: the save following
+         * this partial restore must not overwrite the session
+         * with only what opened. An address that may not be
+         * stored is not kept - the store would drop it anyway. */
+        var unopened = [];
+        withoutLimitToast(function () {
+          (savedTabs || []).forEach(function (item, index) {
+            var clean = item && Y.url.stripCredentials(item.url);
+            if (!clean || clean !== item.url) { skipped++; return; }
+            var created = tabs.createTab({
+              target: { kind: 'web', url: clean, via: 'url' },
+              active: false, origin: 'user', pinned: !!item.pinned,
+              sandboxRestrictions: copySandboxRestrictions(
+                item.sandboxRestrictions),
+              /* The saved title, as the boot restore passes it:
+               * the tab is named before its page loads. */
+              title: item.title
+            });
+            if (created) {
+              opened.push({ tab: created, index: index });
+              var watchItem = { url: clean, title: item.title,
+                pinned: !!item.pinned };
+              var watchRestrictions = copySandboxRestrictions(
+                item.sandboxRestrictions);
+              if (watchRestrictions && watchRestrictions.length) {
+                watchItem.sandboxRestrictions = watchRestrictions;
+              }
+              watchRestoredSessionTab(created, watchItem);
+            } else {
+              skipped++;
+              var unopenedItem = { url: clean, title: item.title,
+                pinned: !!item.pinned };
+              var unopenedRestrictions = copySandboxRestrictions(
+                item.sandboxRestrictions);
+              if (unopenedRestrictions && unopenedRestrictions.length) {
+                unopenedItem.sandboxRestrictions = unopenedRestrictions;
+              }
+              unopened.push(unopenedItem);
+            }
           });
-          if (created) opened.push(created);
-          else skipped++;
         });
-        if (opened.length) {
-          var focus = opened[Math.min(activeIndex || 0, opened.length - 1)];
-          tabs.activate(focus.id);
-          focusContent(focus);
+        unopenedSessionTabs = unopened;
+        /* The tab that was active when saved, by its saved place -
+         * a skipped tab before it must not shift the front onto
+         * its neighbour. -1: no saved tab was active, so none is
+         * brought forward. A saved-active tab that could not open
+         * leaves the front to the next restored tab after it. */
+        if (opened.length && typeof activeIndex === 'number' &&
+            activeIndex >= 0) {
+          var focus = null;
+          opened.forEach(function (entry) {
+            if (!focus && entry.index >= activeIndex) focus = entry;
+          });
+          if (!focus) focus = opened[opened.length - 1];
+          tabs.activate(focus.tab.id);
+          focusContent(focus.tab);
         }
         if (skipped) {
           toast({
             kind: 'warning',
             message: skipped + ' saved tab(s) could not be opened ' +
-              '(tab limit reached, or an address that may not be stored).',
+              '(tab limit reached, or an address that may not be stored)' +
+              (unopened.length
+                ? '; the ones the limit stopped remain in the saved session.'
+                : '.'),
             timeout: 10000
           });
         } else if (opened.length) {
@@ -1962,15 +3114,77 @@
           });
         }
       },
+      openAll: function (urls) {
+        /* Bookmarks, opened in list order after the tabs already
+         * open, as a session restore opens its tabs: one bulk
+         * message, so no address is dropped by the per-page
+         * message budget and none lands beside the Bookmarks tab
+         * reversing the list. What could not be opened is
+         * counted here and said in one toast. */
+        var opened = 0;
+        var skipped = 0;
+        withoutLimitToast(function () {
+          (urls || []).forEach(function (url) {
+            var clean = Y.url.stripCredentials(url);
+            if (!clean || clean !== url) { skipped++; return; }
+            var created = tabs.createTab({
+              target: { kind: 'web', url: clean, via: 'url' },
+              active: false, origin: 'user'
+            });
+            if (created) opened++;
+            else skipped++;
+          });
+        });
+        if (skipped) {
+          toast({
+            kind: 'warning',
+            message: 'Opened ' + opened + ' of ' +
+              (opened + skipped) + ' bookmark(s); ' + skipped +
+              ' could not be opened (tab limit reached, or an ' +
+              'address that may not be stored).',
+            timeout: 10000
+          });
+        } else if (opened) {
+          toast({
+            kind: 'success',
+            message: 'Opened ' + opened +
+              ' bookmark(s) in new tabs.'
+          });
+        }
+      },
       newTab: newTab,
       settingsChanged: settingsChanged,
       suggestions: suggestionsFor,
       historyList: historyListData,
-      openHistory: function (tabId, delta) {
+      deleteCookies: function (host) {
+        /* The zoom and mute this shell remembers for the site
+         * are site data too (tab-manager.js forgetSite). */
+        tabs.forgetSite(host || null);
+        return scramjet.deleteCookies(host || null);
+      },
+      openHistory: function (tabId, index, url) {
         var tab = tabs.find(tabId);
-        if (!tab) return;
+        if (!tab) {
+          toast({
+            message: 'That tab is closed; open History again.',
+            kind: 'warning'
+          });
+          return;
+        }
+        /* Verified by place and address, step recomputed from
+         * where the tab stands now (see ui:historyGo). */
+        var snapshot = tab.history.snapshot();
+        if (Y.url.stripPassword(snapshot.urls[index] || '')
+            .slice(0, C.MAX_HISTORY_LIST_URL) !== url) {
+          toast({
+            message: 'That history entry has moved; open History again.',
+            kind: 'warning'
+          });
+          return;
+        }
         tabs.activate(tab.id);
-        if (delta) tabs.go(tab, delta);
+        var step = index - snapshot.index;
+        if (step) tabs.go(tab, step);
         focusContent(tab);
       },
       /* A shortcut pressed inside an internal page, as one pressed
@@ -2002,6 +3216,7 @@
    * way, and this only ensures there is one when the page has none.
    */
   global.addEventListener('beforeunload', function (event) {
+    flushSessionSave();
     var list = tabs.getTabs();
     var wouldLose = list.some(function (tab) {
       return tab.kind === 'web' || tab.pendingKind === 'web';
@@ -2022,21 +3237,35 @@
 
   /* Registration only; the controller itself is built by the prewarm above
    * or by the first web navigation. A synchronous failure is treated like
-   * the asynchronous one: surfaced as an error page on first navigation. */
-  Promise.resolve()
-    .then(function () { return tabs.ensureSW(); })
-    .catch(function () { /* surfaced as an error page on first navigation */ });
+   * the asynchronous one: surfaced as an error page on first navigation.
+   * Only the real container document registers here: the injected
+   * about:blank shell has no service-worker client of its own, and
+   * registering through a transient real document would load that whole
+   * document just to register. On that route the launcher has already
+   * registered from its own real document, the New Tab page registers
+   * from the tab frame, and the controller host registers when the
+   * prewarm or the first navigation builds it. */
+  if (global.location.pathname === '/container.html') {
+    Promise.resolve()
+      .then(function () { return tabs.ensureSW(); })
+      .catch(function () { /* surfaced as an error page on first navigation */ });
+  }
 
   /* The first tab is created once the interface has said where the pages go,
    * so that it loads at its real size. */
   /*
-   * A standalone internal page hands its destination over as goto=<url>
-   * (a proxied page only works while a shell window owns it). Both the
-   * query (?goto=) and the fragment (#goto=) spellings are read, so the
-   * handover works whichever of them a given route to the shell document
-   * preserves: a shell written into an about:blank window inherits the
-   * launcher's URL, and browsers differ in which parts of that URL the
-   * written document ends up with.
+   * A standalone internal page hands its destination over as
+   * goto=<encoded address> (a proxied page only works while a shell
+   * window owns it). Both the query (?goto=) and the fragment
+   * (#goto=) spellings are read, so the handover works whichever of
+   * them a given route to the shell document preserves: a shell
+   * written into an about:blank window inherits the launcher's URL,
+   * and browsers differ in which parts of that URL the written
+   * document ends up with. The value is read only in the URL
+   * codec's form, as every hand-off and share link writes it; a
+   * plain address is not taken (the launcher refuses it the same
+   * way), so a real address never rides in this window's query or
+   * fragment as a destination.
    */
   /* Removes goto from this window's own URL once it has been read: the
    * address it carries may hold credentials, and neither they nor an
@@ -2073,16 +3302,15 @@
       }
     } catch (err) { /* no handover address */ }
     if (goto) stripGotoParam();
-    /* A share link carries the address in the URL codec's form
-     * (common/url-codec.js), so the site name and path are not
-     * readable in the link; a plain http(s) address is also taken.
-     * Only an http(s) address within the address cap is handed
-     * over; anything else - another scheme, an over-long or
-     * unparseable value - starts on a New Tab page instead of
-     * navigating. */
+    /* Only the codec form is decoded (common/url-codec.js), so the
+     * site name and path are not readable in the link. Only an
+     * http(s) address within the address cap is handed over;
+     * anything else - a plain address, another scheme, an
+     * over-long or unparseable value - starts on a New Tab page
+     * instead of navigating. */
     try {
-      var decoded = goto;
-      if (goto && goto.charAt(0) === '~') decoded = Y.urlCodec.decode(goto);
+      var decoded = goto && goto.charAt(0) === '~'
+        ? Y.urlCodec.decode(goto) : null;
       if (decoded && decoded.length <= C.MAX_BRIDGE_URL &&
           /^https?:\/\//i.test(decoded)) {
         return { kind: 'web', url: new URL(decoded).href, via: 'url' };
@@ -2105,18 +3333,37 @@
     maybePrewarmController(true);
   }, GEOMETRY_FALLBACK_MS);
   /* A stored settings value that could not be read: defaults are in
-   * use and the stored value is untouched until the next save.
-   * Say so once, with the way to inspect it. */
+   * use and the stored value is untouched; saving a setting asks for
+   * confirmation before replacing it. Say so once, with the way to
+   * inspect it. */
   var settingsProblem = null;
   try { settingsProblem = Y.settings.loadError(); } catch (err) { /* defaults */ }
   if (settingsProblem) {
     toast({
       kind: 'error',
-      message: 'Your saved settings could not be read, so defaults ' +
-        'are in use. Saving a setting will replace the unreadable value.',
+      message: settingsProblem === 'unreadable'
+        ? 'Your saved settings cannot be read from storage, ' +
+          'so defaults are in use and the saved value is kept ' +
+          'untouched. Changing a setting will ask before ' +
+          'replacing it.'
+        : 'Your saved settings could not be read, so defaults ' +
+          'are in use. Changing a setting will ask before replacing ' +
+          'the unreadable value.',
       actionLabel: 'Open Settings',
       timeout: 15000,
       dedupeKey: 'settings-broken',
+      onAction: function () { openInternal('settings'); }
+    });
+  } else if (!Y.settings.isPersistent()) {
+    toast({
+      kind: 'warning',
+      message: 'Changes cannot be saved to storage right now ' +
+        '(it may be full or unavailable). They apply in this ' +
+        'window only, are not seen by other windows, and are ' +
+        'lost when this window closes.',
+      actionLabel: 'Open Settings',
+      timeout: 15000,
+      dedupeKey: 'storage-unavailable',
       onAction: function () { openInternal('settings'); }
     });
   }
@@ -2186,16 +3433,50 @@
       if (session && session.tabs.length) {
         var limit = tabs.tabLimit();
         var restored = session.tabs.slice(0, limit);
+        /* Past the tab limit, and any tab that could not be
+         * created at all, stays in the saved session instead
+         * of being overwritten by the first save of the tabs
+         * that did open (see unopenedSessionTabs). */
+        unopenedSessionTabs = session.tabs.slice(limit);
+        var openedCount = 0;
         restored.forEach(function (item, i) {
-          tabs.createTab({
+          var created = tabs.createTab({
             target: { kind: 'web', url: item.url, via: 'url' },
             active: i === Math.min(session.activeIndex, restored.length - 1),
             origin: 'user',
             title: item.title,
-            pinned: !!item.pinned
+            pinned: !!item.pinned,
+            sandboxRestrictions: copySandboxRestrictions(
+              item.sandboxRestrictions)
           });
+          if (created) {
+            openedCount++;
+            watchRestoredSessionTab(created, item);
+          } else unopenedSessionTabs.push(item);
         });
-        if (tabs.getTabs().length) return;
+        if (unopenedSessionTabs.length) {
+          toast({
+            kind: 'warning',
+            message: 'Restored ' + openedCount + ' of ' +
+              session.tabs.length + ' saved tab(s); ' +
+              unopenedSessionTabs.length + ' could not be opened ' +
+              '(the tab limit is ' + limit + ') and remain in the ' +
+              'saved session. Close tabs or raise the limit in ' +
+              'Settings, then restore them from History.',
+            timeout: 15000
+          });
+        }
+        if (tabs.getTabs().length) {
+          /* No saved tab was active (activeIndex -1: the active tab
+           * was not one of the saved ones, an internal page say):
+           * the shell still needs a front tab, so the first
+           * restored one takes it. A restore into a running
+           * shell (History) keeps its own rule and brings none
+           * forward. */
+          if (!tabs.getActive()) tabs.activate(tabs.getTabs()[0].id);
+          focusContent(tabs.getActive());
+          return;
+        }
       }
     }
     tabs.createTab({ target: target, active: true, origin: 'user' });

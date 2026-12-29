@@ -6,7 +6,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
   tabsInfo,
   activeFrame,
@@ -17,7 +16,6 @@ import { assertStable } from '../support/stable.mjs';
 
 describe('new-window: pop-up blocking', () => {
   it('T-23: a script-initiated open with no user activation is blocked, with a recoverable toast', async () => {
-    covers('T-23', ['FR-NEW-21', 'FR-NEW-22']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-23', page, async () => {
         const frame = await activeFrame(page);
@@ -55,7 +53,6 @@ describe('new-window: pop-up blocking', () => {
   });
 
   it('T-24: 50 window.open() calls from a single click still only open one tab', async () => {
-    covers('T-24', ['FR-NEW-21']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-24', page, async () => {
         const frame = await activeFrame(page);

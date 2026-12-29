@@ -9,19 +9,39 @@
  * bridge-internal.js).
  *
  *   openTab({ url, active, name, opener, noopener, noreferrer,
- *             userActivated, source })
+ *             userActivated, source, sandboxRestrictions })
  *       -> { blocked: boolean, window: WindowHandle | null }
  *   closeTabOf(win)               -> boolean
  *   traverse(win, delta)          -> boolean   history.back/forward/go of a tab's page
  *   replaceNext(win)              -> boolean   the page's next load replaces it (meta refresh)
- *   consumeNativeTraverse(win)    -> boolean   the shell started this traversal itself
- *   noteHistory(win, type)        -> boolean   pushState / replaceState in the tab
- *   prepareFormTarget({ opener, name, noopener, source, userActivated })
+ *   consumeNativeTraverse(win, delta) -> boolean
+ *                                             the shell started this traversal itself
+ *   noteHistory(win, type, previousUrl, state, inPopstate)
+ *                                 -> boolean   pushState / replaceState in the tab;
+ *                                              inPopstate says the call was
+ *                                              made from a popstate handler
+ *   initialHistoryState(win, url) -> { state } | null
+ *                                              the state a document starting
+ *                                              at url begins with
+ *   prepareFormTarget({ opener, active, name, noopener, noreferrer,
+ *                           source, userActivated, sandboxRestrictions })
  *                                 -> { frameName, tabId, framePrefix } | { abort }
  *   noteTempWindowName(win)       -> boolean   a POST form is about to set
- *                                              (or has restored) a temporary
+ *                                              (or restore) a temporary
  *                                              window.name on the tab's top
- *                                              document
+ *                                              document; the note arms the
+ *                                              shell to adopt the one set
+ *                                              that follows without a
+ *                                              rename, and a second note
+ *                                              with no set between disarms
+ *   windowName(win)               -> string    the name the tab whose top
+ *                                              document win is claims, or
+ *                                              '' when it claims none
+ *   renameWindow(win, name)       -> boolean   the top document set its
+ *                                              window.name; the tab's
+ *                                              claim moves to it (capped),
+ *                                              unless a temporary-name
+ *                                              note armed this set
  *   requestPermission({ opener, features, detail }, respond)
  *                                 -> boolean   a powerful-feature request
  *                                              from the opener document;
@@ -42,8 +62,8 @@
  *                                              shell with the request.
  *                                              `detail` is the granularity
  *                                              inside the one feature
- *                                              (config.js
- *                                              Y.permissionDetail); a
+ *                                              (common/
+ *                                              permission-detail.js); a
  *                                              detail outside that shape
  *                                              denies the request.
  *   permissionState({ opener, features, detail }, respond)
@@ -80,9 +100,10 @@
  *                                              frame of the active tab);
  *                                              action is one of the names
  *                                              ui/shortcuts.js uses (the
- *                                              Alt chords, the Ctrl zoom
- *                                              and find chords, F3, F5,
- *                                              the mouse buttons), index
+ *                                              Alt chords, the Ctrl zoom,
+ *                                              find and print chords, F3,
+ *                                              F5, Escape, the mouse
+ *                                              buttons), index
  *                                              the digit 1-9 for
  *                                              activateAt and null for the
  *                                              rest. True when the shell
@@ -91,14 +112,39 @@
  *                                 a page event the shell announces:
  *                                 kind is 'clipboard-write',
  *                                 'fullscreen', 'fullscreen-exit',
- *                                 'download',
+ *                                 'download-failed',
  *                                 'opaque-navigation-blocked',
- *                                 'dialog-suppressed' or
- *                                 'plaintext-fragment'; detail is an
- *                                 optional short string (a download's
- *                                 file name, a suppressed dialog's
- *                                 type). The shell names the site from
- *                                 the opener document itself.
+ *                                 'dialog-suppressed',
+ *                                 'plaintext-fragment' or
+ *                                 'file-drop-blocked'; detail is an
+ *                                 optional short string (a failed
+ *                                 download's file name, a suppressed
+ *                                 dialog's type). The shell names the
+ *                                 site from the opener document itself.
+ *   saveDownload({ opener, blob, filename, url, trusted }) -> boolean
+ *                                 the patch fetched a download through
+ *                                 the proxy; the shell saves the blob
+ *                                 under filename in this document, where
+ *                                 no rewriting touches it. url is the
+ *                                 same-origin http(s) address it came
+ *                                 from, or null for a blob: / data:
+ *                                 download. Only a trusted click's
+ *                                 download is recorded and announced.
+ *   noteNavigationDownload({ opener, url, filename, subframe })
+ *                                 -> boolean
+ *                                 a tab navigation's response is an
+ *                                 attachment, so the browser downloads
+ *                                 it and no document lands: the shell
+ *                                 records and announces the download,
+ *                                 closes a fresh tab left blank by it,
+ *                                 and ends an existing tab's loading
+ *                                 (a subframe's download settles
+ *                                 nothing). Called by the patch
+ *                                 plugin's fetch hook, not by a page.
+ *   noteBeforeUnload({ opener, present }) -> boolean
+ *                                 the tab's top document gained or lost
+ *                                 a beforeunload handler, so closing
+ *                                 the tab can ask first.
  *   openerHandle(win)             -> { postMessage, closed } | null
  *                                              for the tab whose top
  *                                              document `win` is, a handle
@@ -131,8 +177,8 @@
    * the shell's prompt, its stored always-allow entries and the tab
    * frame's allow delegation all name the same thing.
    */
-  var PERMISSION_FEATURES = Object.create(null);
-  C.PERMISSION_FEATURES.forEach(function (feature) { PERMISSION_FEATURES[feature] = 1; });
+  var PERMISSION_FEATURE_SET = Object.create(null);
+  C.PERMISSION_FEATURES.forEach(function (feature) { PERMISSION_FEATURE_SET[feature] = 1; });
   var MAX_PERMISSION_FEATURES = C.MAX_PERMISSION_FEATURES;
   var MAX_PERMISSION_ORIGIN = C.MAX_PERMISSION_ORIGIN;
   /* In-flight caps: the shell queues and joins identical requests, so
@@ -184,7 +230,7 @@
     var shellOpenDownloads = typeof deps.openDownloads === 'function'
       ? deps.openDownloads : null;
     var guard = Y.createPostMessageGuard({ tabs: tabs });
-    var makeHandle = Y.createWindowHandleFactory({ tabs: tabs, guard: guard });
+    var makeHandle = Y.windowHandle.createFactory({ tabs: tabs, guard: guard });
     var isValidUrl = Y.windowHandle.isValidUrl;
     var groupSeq = 0;
 
@@ -206,6 +252,31 @@
 
     function isActiveTab(tab) {
       return tabs.getActive() === tab;
+    }
+
+    /* The sandbox restrictions a pop-up inherits from its opener
+     * document (scramjet-patch.js popupSandboxRestrictions): a
+     * list of token lists, rebuilt here from validated tokens
+     * only, or null when there are none. An empty list stands:
+     * it is sandbox="" and restricts everything. The patch is
+     * the only caller, and a page forging a call could only
+     * restrict its own pop-up further. */
+    function normalizeSandboxRestrictions(value) {
+      if (!Array.isArray(value) || !value.length) return null;
+      var out = [];
+      for (var i = 0; i < value.length && i < 32; i++) {
+        var list = value[i];
+        if (!Array.isArray(list)) continue;
+        var tokens = [];
+        for (var j = 0; j < list.length && j < 32; j++) {
+          var token = list[j];
+          if (typeof token === 'string' &&
+              /^[a-z][a-z-]{0,63}$/.test(token) &&
+              tokens.indexOf(token) === -1) tokens.push(token);
+        }
+        out.push(tokens);
+      }
+      return out.length ? out : null;
     }
 
     /* Names are exact: link / form targets are trimmed by the patch (as
@@ -234,25 +305,67 @@
      * is not believed: the shell asks the browser. Activation propagates from
      * a click in a tab's iframe to the shell window, its ancestor.
      */
+    /* The per-tab sliding-window rate limit the pop-up gate (when
+     * navigator.userActivation is unavailable), the page notices
+     * and the navigation-download notes share: at most this many
+     * in the window, a stamp exactly one window old expired.
+     * True, with the slot taken, when the event may proceed. */
+    var RATE_LIMIT = 3;
+    var RATE_WINDOW_MS = 10000;
+
+    function takeRateSlot(tab, field) {
+      var now = performance.now();
+      var bucket = tab[field].filter(function (at) {
+        return now - at < RATE_WINDOW_MS;
+      });
+      tab[field] = bucket;
+      if (bucket.length >= RATE_LIMIT) return false;
+      bucket.push(now);
+      return true;
+    }
+
     function allowScriptOpen(openerTab, claimed) {
       if (claimed === false) return false;
       var active = activation();
       if (active === true) return true;
       if (active === false) return false;
       /* navigator.userActivation unavailable: rate limit instead */
-      var bucket = openerTab.popupTimes;
-      var now = performance.now();
-      while (bucket.length && now - bucket[0] > C.POPUP_RATE_WINDOW_MS) bucket.shift();
-      if (bucket.length >= C.POPUP_RATE_LIMIT) return false;
-      bucket.push(now);
-      return true;
+      return takeRateSlot(openerTab, 'popupTimes');
+    }
+
+    /* The navigation target for a page-asked open: the address,
+     * with the asking document's origin as its initiator where
+     * the shell could decode one, and that document as the
+     * navigation's referrer source - a _blank link, form or
+     * window.open sends its Referer and fetch site as a browser
+     * sends them, where a shell navigation naming no referrer
+     * went out as an address-bar one and an Origin-checking
+     * site refused a regular submission. A noreferrer open
+     * names no referrer, and a sandbox-opaque document names
+     * none either and stands as the opaque initiator instead
+     * (the patch's claim, which can only suppress its own
+     * headers further). about:blank loads nothing and stands
+     * as written. */
+    function webTarget(url, initiatorOrigin, referrer) {
+      if (url === 'about:blank') return url;
+      if (!initiatorOrigin && !referrer) return url;
+      var target = { kind: 'web', url: url, via: 'url' };
+      if (initiatorOrigin) target.initiatorOrigin = initiatorOrigin;
+      if (referrer && referrer.url) target.referrerUrl = referrer.url;
+      if (referrer && referrer.opaque) target.opaqueInitiator = true;
+      return target;
     }
 
     /* `url` and `name` are fixed copies taken when the pop-up was blocked:
      * the toast action runs later and must not re-read the request object,
      * which the calling page could have mutated in between. */
-    function showBlocked(openerTab, url, name) {
+    function showBlocked(openerTab, url, name, sandboxRestrictions, initiatorOrigin, referrer) {
       var target = String(url);
+      /* The opener document's origin when the pop-up was blocked:
+       * the navigation the user lets through is still the one
+       * that page asked for, and its cookies are judged so. */
+      var initiator = initiatorOrigin || null;
+      var referrerSource = referrer || null;
       var tabName = name;
       var groupId = openerTab ? groupOf(openerTab) : null;
       var openerId = openerTab ? openerTab.id : null;
@@ -270,18 +383,28 @@
         onAction: function () {
           var existing = tabName ? tabs.findByName(tabName, groupId) : null;
           if (existing) {
-            if (target !== 'about:blank') tabs.navigate(existing, target);
+            if (target !== 'about:blank') {
+              tabs.navigate(existing, webTarget(target, initiator, referrerSource));
+            }
             tabs.activate(existing.id);
             return;
           }
-          tabs.createTab({
-            target: target,
+          var created = tabs.createTab({
+            target: webTarget(target, initiator, referrerSource),
             active: true,
             openerId: openerTab && !openerTab.closed ? openerId : null,
             origin: 'script',
             name: tabName,
-            groupId: groupId
+            groupId: groupId,
+            /* The pop-up the user lets through stands under the
+             * restrictions it would have inherited unblocked. */
+            sandboxRestrictions: sandboxRestrictions
           });
+          /* The child reports back to the opener document standing
+           * now, as a fresh window.open child's does. */
+          if (created && openerTab && !openerTab.closed) {
+            guard.trustCurrentOrigin(openerTab, created);
+          }
         }
       });
     }
@@ -299,35 +422,62 @@
       var noopener = !!(req.noopener || req.noreferrer);
       var name = noopener ? null : normalizeName(req.name);
       var url = String(req.url);
+      var sandboxRestrictions =
+        normalizeSandboxRestrictions(req.sandboxRestrictions);
 
       /* A background tab does not pop tabs into the foreground. */
       if (source === 'script' && !isActiveTab(openerTab)) {
         return { blocked: true, window: null };
       }
+      /* The origin of the document asking, decoded from its own
+       * proxied location by the shell, never the page's claim:
+       * the navigation's cookies are judged as a browser judges
+       * one that document started. */
+      var initiatorOrigin = requestingOrigin(req.opener);
+      /* The referrer source is decoded from the asking
+       * document's own proxied location by the shell, never
+       * the page's claim, as its origin is. */
+      var referrer = {
+        url: req.noreferrer ? null : requestingUrl(req.opener),
+        opaque: !!req.sandboxOpaque
+      };
       if (source === 'script' && !allowScriptOpen(openerTab, req.userActivated)) {
-        showBlocked(openerTab, url, name);
+        showBlocked(openerTab, url, name, sandboxRestrictions,
+          initiatorOrigin, referrer);
         return { blocked: true, window: null };
       }
 
       /* A named tab is reused, like a named browsing context, but only
-       * inside the opener's group. */
+       * inside the opener's group. A reused tab keeps the
+       * restrictions it was created under, as a browsing
+       * context keeps its sandboxing flags; only a tab created
+       * here inherits the opener's. */
       var existing = name ? tabs.findByName(name, groupOf(openerTab)) : null;
       if (existing) {
-        if (url !== 'about:blank') tabs.navigate(existing, url);
+        if (url !== 'about:blank') {
+          tabs.navigate(existing, webTarget(url, initiatorOrigin, referrer));
+        }
         if (req.active !== false) tabs.activate(existing.id);
-        return { blocked: false, window: makeHandle(existing, openerTab, url, { reused: true }) };
+        return { blocked: false,
+          window: makeHandle(existing, openerTab, url, req.opener) };
       }
 
       var tab = tabs.createTab({
-        target: url,
+        target: webTarget(url, initiatorOrigin, referrer),
         active: req.active !== false,
         openerId: noopener ? null : openerTab.id,
         origin: noopener ? 'user' : source,
         name: name,
-        groupId: noopener ? newGroup() : groupOf(openerTab)
+        groupId: noopener ? newGroup() : groupOf(openerTab),
+        sandboxRestrictions: sandboxRestrictions
       });
       if (!tab) return { blocked: true, window: null }; /* MAX_TABS (toast shown by the shell) */
-      return { blocked: false, window: noopener ? null : makeHandle(tab, openerTab, url) };
+      /* window.opener.postMessage(msg, '*') in the child reaches
+       * the opener document that opened it - the origin in the
+       * opener tab at this moment, and no later site. */
+      if (!noopener) guard.trustCurrentOrigin(openerTab, tab);
+      return { blocked: false,
+        window: noopener ? null : makeHandle(tab, openerTab, url, req.opener) };
     }
 
     function closeTabOf(win) {
@@ -349,7 +499,7 @@
       if (!tab) return false;
       if (typeof delta !== 'number' || !isFinite(delta) || Math.floor(delta) !== delta ||
           delta === 0 || Math.abs(delta) > 1000) return false;
-      return tabs.go(tab, delta);
+      return tabs.goFromPage(tab, delta);
     }
 
     function replaceNext(win) {
@@ -359,17 +509,28 @@
       return true;
     }
 
-    function consumeNativeTraverse(win) {
+    function consumeNativeTraverse(win, delta) {
       if (!topTabOf(win)) return false;
-      return tabs.consumeNativeTraverse(win);
+      return tabs.consumeNativeTraverse(win, delta);
     }
 
-    function noteHistory(win, type) {
+    function noteHistory(win, type, previousUrl, state, inPopstate) {
       if (type !== 'push' && type !== 'replace') return false;
       var tab = topTabOf(win);
       if (!tab) return false;
-      tabs.noteHistory(tab, type);
+      tabs.noteHistory(tab, type,
+        typeof previousUrl === 'string' ? previousUrl : null, state,
+        inPopstate === true);
       return true;
+    }
+
+    /* The state a document starting at `url` begins with, when
+     * it loads onto a history entry that has one: { state }, or
+     * null. Only the tab's own top document may ask. */
+    function initialHistoryState(win, url) {
+      var tab = topTabOf(win);
+      if (!tab || typeof url !== 'string') return null;
+      return tabs.initialHistoryState(tab, url);
     }
 
     /* Every failure to prepare a form target is an abort with a notice
@@ -393,6 +554,8 @@
       var source = options.source === 'script' ? 'script' : 'link';
       var noopener = !!(options.noopener || options.noreferrer);
       var name = noopener ? null : normalizeName(options.name);
+      var sandboxRestrictions =
+        normalizeSandboxRestrictions(options.sandboxRestrictions);
 
       /* Reusing a named tab and a user-submitted form are not pop-ups;
        * only a script creating a fresh tab passes the gate. A blocked
@@ -418,62 +581,130 @@
          * front. */
         var existingPrefix = tabs.framePrefix(existing);
         if (!existingPrefix) return abortFormTarget();
-        tabs.activate(existing.id);
-        return { frameName: existing.iframe.name, tabId: existing.id, framePrefix: existingPrefix };
+        /* A Ctrl-click submission stands in the background: the
+         * receiving tab is not brought forward. */
+        if (options.active !== false) tabs.activate(existing.id);
+        /* The receiving frame is found by its browsing-context
+         * name, which the patch keeps equal to the tab's claimed
+         * name; the element's own name is that only before the
+         * patch has run in it. */
+        return { frameName: existing.name || existing.iframe.name, tabId: existing.id, framePrefix: existingPrefix };
       }
       var tab = tabs.createTab({
         target: 'about:blank',
-        active: true,
+        active: options.active !== false,
         openerId: noopener ? null : openerTab.id,
         origin: noopener ? 'user' : source,
         name: name,
-        groupId: noopener ? newGroup() : groupOf(openerTab)
+        groupId: noopener ? newGroup() : groupOf(openerTab),
+        sandboxRestrictions: sandboxRestrictions
       });
       if (!tab) return { abort: true }; /* MAX_TABS (toast shown by the shell) */
       var framePrefix = tabs.framePrefix(tab);
       if (!framePrefix) {
         /* Close the tab just created for this submission instead of
-         * leaving a stray blank tab. */
+         * leaving a stray blank tab. No trust is granted for a
+         * submission that never happened. */
         tabs.close(tab.id);
         return abortFormTarget();
       }
+      if (!noopener) guard.trustCurrentOrigin(openerTab, tab);
       return { frameName: tab.iframe.name, tabId: tab.id, framePrefix: framePrefix };
     }
 
     /* A POST form targeting the tab's own top document by a temporary
      * window.name (scramjet-patch.js) is not the page renaming itself.
-     * Resetting the poller's last-seen name makes it adopt the temporary
-     * name, and then the restored one, without a registry rename either
-     * way. Only the tab's top document may ask. */
+     * The note comes just before the set (and just before the
+     * restore): it arms the shell to adopt the one set that follows
+     * without a registry rename, and resetting the poller's
+     * last-seen name makes the poller adopt it the same way. A
+     * second note with no set between disarms, which is how the
+     * patch unwinds a set that threw. Only the tab's top document
+     * may ask. */
     function noteTempWindowName(win) {
       var tab = topTabOf(win);
       if (!tab) return false;
+      tab.tempWindowNameArmed = !tab.tempWindowNameArmed;
       tab.lastWindowName = null;
       return true;
     }
 
-    /* The real origin of the document in `win` right now, decoded from
-     * its proxied location, or null when it is not a proxied web page.
-     * A nested frame answers for itself, so a subframe's request is
-     * attributed to the subframe's site, not the tab's top site. The
-     * origin comes from decoding the proxied path itself, never from
-     * the location as displayed: a location in proxied form that does
-     * not decode, and any other page on this app's origin, has no
-     * requesting origin here - reading its href as a real URL would
-     * attribute the request to this app. The fragment and query play
-     * no part, so neither can change the attribution. */
-    function requestingOrigin(win) {
+    /* The name the tab whose top document win is claims, for the
+     * patch's window.name (scramjet-patch.js): the frame's own
+     * internal name never reaches the page. */
+    function windowName(win) {
+      var tab = topTabOf(win);
+      return tab && tab.name ? tab.name : '';
+    }
+
+    /* The top document set its window.name: the tab's claim moves
+     * to it at once, so a named target resolves to this tab
+     * without waiting for the name poller. A set a temporary-name
+     * note armed is adopted without renaming. The poller's
+     * last-seen name follows either way, so it does not report
+     * the same change again. */
+    function renameWindow(win, name) {
+      var tab = topTabOf(win);
+      if (!tab || tab.closed) return false;
+      var capped = typeof name === 'string'
+        ? name.slice(0, C.MAX_WINDOW_NAME) : '';
+      if (tab.tempWindowNameArmed) {
+        tab.tempWindowNameArmed = false;
+        tab.lastWindowName = capped;
+        return true;
+      }
+      tabs.rename(tab, capped);
+      tab.lastWindowName = tab.name || '';
+      return true;
+    }
+
+    /* The real address of the document in `win` right now, decoded
+     * from its proxied location, or null when it is not a proxied
+     * web page. A nested frame answers for itself, so a
+     * subframe's request is attributed to the subframe's site,
+     * not the tab's top site; an about: document (srcdoc,
+     * about:blank) stands on its embedder, so the walk continues
+     * to the nearest proxied ancestor, whose address is its
+     * initiator and referrer source as a browser names them.
+     * The address comes from decoding the proxied path itself,
+     * never from the location as displayed: a location in
+     * proxied form that does not decode, and any other page on
+     * this app's origin, has no requesting address here -
+     * reading its href as a real URL would attribute the
+     * request to this app. */
+    function requestingUrl(win) {
       try {
-        var here = new URL(win.location.href);
-        if (here.origin !== Y.url.appOrigin()) return null;
-        var decoded = Y.url.decodeProxyPath(here.pathname, '', '');
-        if (!decoded) return null;
-        var u = new URL(decoded);
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-        return u.origin.length <= MAX_PERMISSION_ORIGIN ? u.origin : null;
+        for (var depth = 0; win && depth < 32; depth++) {
+          var here = new URL(win.location.href);
+          if (here.protocol === 'about:') {
+            var parent = win.parent;
+            if (!parent || parent === win) return null;
+            win = parent;
+            continue;
+          }
+          if (here.origin !== Y.url.appOrigin()) return null;
+          var decoded = Y.url.decodeProxyPath(here.pathname, '', '');
+          if (!decoded) return null;
+          var u = new URL(decoded);
+          if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+            return null;
+          }
+          return u.href;
+        }
+        return null;
       } catch (err) {
         return null;
       }
+    }
+
+    /* The asking document's real origin, from the same address.
+     * The fragment and query play no part, so neither can change
+     * the attribution. */
+    function requestingOrigin(win) {
+      var url = requestingUrl(win);
+      if (!url) return null;
+      var origin = new URL(url).origin;
+      return origin.length <= MAX_PERMISSION_ORIGIN ? origin : null;
     }
 
     /* The canonical form of a feature list, or null: a non-empty list
@@ -485,7 +716,7 @@
       var out = [];
       for (var i = 0; i < features.length; i++) {
         var feature = features[i];
-        if (typeof feature !== 'string' || !PERMISSION_FEATURES[feature]) return null;
+        if (typeof feature !== 'string' || !PERMISSION_FEATURE_SET[feature]) return null;
         if (!seen[feature]) {
           seen[feature] = 1;
           out.push(feature);
@@ -537,7 +768,7 @@
       var tab = opener ? tabs.tabForWindow(opener) : null;
       var features = normalizeFeatures(req.features);
       /* The detail is validated against the one definition
-       * (config.js Y.permissionDetail) and handed on in canonical
+       * (common/permission-detail.js) and handed on in canonical
        * form; a detail outside that shape denies the request rather
        * than being dropped, which would ask about a narrower request
        * than the one being made. */
@@ -722,11 +953,7 @@
     }
 
     var SHORTCUT_ACTIONS = Object.create(null);
-    ['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
-      'forward', 'reload', 'home', 'openHistory',
-      'openBookmarks', 'openDownloads', 'bookmarkPage', 'reopenClosed',
-      'nextTab', 'prevTab', 'zoomIn', 'zoomOut', 'zoomReset',
-      'find', 'findNext', 'findPrev']
+    Y.uiMessages.SHORTCUT_ACTIONS
       .forEach(function (action) { SHORTCUT_ACTIONS[action] = 1; });
 
     /*
@@ -801,7 +1028,8 @@
             guard.deliver(openerTab, tab, targetOrigin, send);
           } catch (err) {
             if (err && err.name === 'DataCloneError') throw err;
-            console.warn('[Yoroxy] postMessage to an opener handle failed', err);
+            console.warn('[Yoroxy] postMessage to an opener handle failed: ' +
+              (err && err.name || 'Error'));
           }
         }
       };
@@ -811,16 +1039,42 @@
             !!(tabs.find && tabs.find(openerTab.id) !== openerTab);
         }
       });
+      /* Internal, for the page-realm facade's closures alone, as
+       * on the window handle (window-handle.js): the opener tab's
+       * real window, its id and the origin of the document in it
+       * now. The handle itself never reaches the page. */
+      Object.defineProperty(handle, '__yoroxyWindow', {
+        get: function () { return Y.tabRegistry.frameWindow(openerTab); }
+      });
+      Object.defineProperty(handle, '__yoroxyTabId', {
+        get: function () { return openerTab.id; }
+      });
+      Object.defineProperty(handle, '__yoroxyReceiverOrigin', {
+        get: function () { return guard.receiverOrigin(openerTab); }
+      });
       return handle;
     }
 
     var NOTICE_KINDS = Object.create(null);
-    ['clipboard-write', 'fullscreen', 'fullscreen-exit', 'download',
+    ['clipboard-write', 'fullscreen', 'fullscreen-exit', 'download-failed',
       'opaque-navigation-blocked', 'dialog-suppressed',
-      'plaintext-fragment']
+      'plaintext-fragment', 'file-drop-blocked']
       .forEach(function (kind) { NOTICE_KINDS[kind] = 1; });
-    var NOTICE_RATE_LIMIT = 3;
-    var NOTICE_RATE_WINDOW_MS = 10000;
+
+    /* The one download file-name disposition, from the settings
+     * store (common/settings/store.js cleanDownloadFilename, loaded
+     * before this file in the container bundle): the name saved
+     * here is the name recorded and announced. '' means no usable
+     * name; the caller falls back to 'Download'. */
+    var cleanDownloadFilename = Y.settings.cleanDownloadFilename;
+
+    /* Page-supplied text as a toast shows it (a file name, a
+     * notice's detail): capped at this many characters. */
+    var TOAST_TEXT_MAX = 120;
+
+    function toastFilename(filename) {
+      return Y.text.truncate(filename, TOAST_TEXT_MAX);
+    }
 
     /* A page event the user should hear about, announced by the
      * shell so the notice cannot be drawn by the page or attributed
@@ -841,57 +1095,24 @@
       if (req.kind === 'plaintext-fragment') {
         if (topTabOf(req.opener) !== tab) return false;
         if (tab.fragmentNoticeOrigin === origin) return false;
+        /* Latched below, once the notice is actually shown: a
+         * warning the rate limit swallowed must not count as the
+         * one showing this origin gets. */
+      }
+      if (!takeRateSlot(tab, 'noticeTimes')) return false;
+      if (req.kind === 'plaintext-fragment') {
         tab.fragmentNoticeOrigin = origin;
       }
-      /* A download is recorded in the download list while that
-       * feature is on, before the notice rate limit below: the
-       * patch reports only a trusted click on a download link, and
-       * the list itself is capped. The address is kept only when
-       * it is an http(s) address on the opener's own origin - the
-       * form the patch reports - and never with credentials (the
-       * store refuses those). */
-      var downloadRecorded = false;
-      if (req.kind === 'download' && Y.settings &&
-          Y.settings.recordDownload) {
-        var downloadUrl = null;
-        if (typeof req.url === 'string' && req.url.length <= 8192) {
-          try {
-            var parsedDownload = new URL(req.url);
-            if ((parsedDownload.protocol === 'http:' ||
-                parsedDownload.protocol === 'https:') &&
-                parsedDownload.origin === origin) {
-              downloadUrl = parsedDownload.href;
-            }
-          } catch (err) { /* no address kept */ }
-        }
-        var filename = typeof req.detail === 'string' ? req.detail : '';
-        if (!filename && downloadUrl) {
-          /* A download attribute with no name takes the file name
-           * from the address, as the browser does. */
-          try {
-            var base = new URL(downloadUrl).pathname.split('/').pop();
-            filename = decodeURIComponent(base || '');
-          } catch (err) { /* the store names it Download */ }
-        }
-        downloadRecorded = !!Y.settings.recordDownload({
-          filename: filename,
-          url: downloadUrl,
-          source: Y.url.hostOf(origin) || origin
-        });
-      }
-      var now = performance.now();
-      tab.noticeTimes = (tab.noticeTimes || []).filter(function (at) {
-        return now - at < NOTICE_RATE_WINDOW_MS;
-      });
-      if (tab.noticeTimes.length >= NOTICE_RATE_LIMIT) return false;
-      tab.noticeTimes.push(now);
       var host = Y.url.hostOf(origin) || origin;
       var detail = '';
       if (typeof req.detail === 'string') {
-        detail = req.detail.split('').filter(function (ch) {
+        detail = Y.text.truncate(req.detail.split('').filter(function (ch) {
           var code = ch.charCodeAt(0);
-          return code >= 0x20 && code !== 0x7f;
-        }).join('').slice(0, 120);
+          return code >= 0x20 && code !== 0x7f &&
+            !(code >= 0x202a && code <= 0x202e) &&
+            !(code >= 0x2066 && code <= 0x2069) &&
+            code !== 0x200e && code !== 0x200f;
+        }).join(''), TOAST_TEXT_MAX);
       }
       var message;
       if (req.kind === 'clipboard-write') {
@@ -911,23 +1132,221 @@
       } else if (req.kind === 'plaintext-fragment') {
         message = 'The part of this address after # is readable in ' +
           'the proxied address (from ' + host + ').';
+      } else if (req.kind === 'file-drop-blocked') {
+        message = 'Files can\'t be opened in Yoroxy. The dropped ' +
+          'file was not opened.';
       } else {
-        message = 'Download started' + (detail ? ': ' + detail : '') +
-          ' (from ' + host + ').';
+        message = 'Download failed' + (detail ? ': ' + detail : '') +
+          ' (from ' + host + '). The file was not saved.';
       }
       toast({
         message: message,
-        timeout: 6000,
-        dedupeKey: 'notice\n' + tab.id + '\n' + req.kind + '\n' + detail,
-        actionLabel: downloadRecorded && shellOpenDownloads
+        kind: req.kind === 'download-failed' ? 'warning' : undefined,
+        dedupeKey: 'notice\n' + tab.id + '\n' + req.kind + '\n' + detail
+      });
+      return true;
+    }
+
+    /* The patch fetched a download through the proxy and hands the
+     * blob over: saving it from this document is what makes the
+     * browser download it at all, since a download request for the
+     * proxied URL bypasses the service worker (scramjet-patch.js
+     * startDownload). The blob is the page's, from its own realm, so
+     * it is judged by shape, not by instanceof. A trusted click's
+     * download is recorded in the download list while that feature is
+     * on and announced, as the start it now is - the file is already
+     * in hand, so the announcement is not made for a download that
+     * then fails to arrive. The address is kept only when it is an
+     * http(s) address on the opener's own origin and never with
+     * credentials (the store refuses those). */
+    function saveDownload(req) {
+      req = req || {};
+      var tab = req.opener ? tabs.tabForWindow(req.opener) : null;
+      if (!tab || tab.closed) return false;
+      var origin = requestingOrigin(req.opener);
+      if (!origin) return false;
+      var blob = req.blob;
+      if (!blob || typeof blob.size !== 'number' ||
+          typeof blob.type !== 'string' ||
+          typeof blob.arrayBuffer !== 'function') return false;
+      var filename = cleanDownloadFilename(req.filename) || 'Download';
+      var objectUrl;
+      try {
+        objectUrl = URL.createObjectURL(blob);
+        var a = global.document.createElement('a');
+        a.href = objectUrl;
+        a.download = filename;
+        (global.document.body || global.document.documentElement)
+          .appendChild(a);
+        a.click();
+        a.remove();
+      } catch (err) {
+        if (objectUrl) {
+          try { URL.revokeObjectURL(objectUrl); } catch (ignore) { /* ignore */ }
+        }
+        return false;
+      }
+      /* The browser takes the blob at the click; the object URL is
+       * revoked once that task has passed, not in it. */
+      setTimeout(function () {
+        try { URL.revokeObjectURL(objectUrl); } catch (err) { /* ignore */ }
+      }, 0);
+      if (req.trusted !== true) return true;
+      var downloadUrl = null;
+      if (typeof req.url === 'string' && req.url.length <= C.MAX_STORED_URL) {
+        try {
+          var parsedDownload = new URL(req.url);
+          if ((parsedDownload.protocol === 'http:' ||
+              parsedDownload.protocol === 'https:') &&
+              parsedDownload.origin === origin &&
+              !parsedDownload.username && !parsedDownload.password) {
+            downloadUrl = parsedDownload.href;
+          }
+        } catch (err) { /* no address kept */ }
+      }
+      var recorded = !!Y.settings.recordDownload({
+        filename: filename,
+        url: downloadUrl,
+        source: Y.url.hostOf(origin) || origin
+      });
+      var host = Y.url.hostOf(origin) || origin;
+      toast({
+        message: 'Download started: ' + toastFilename(filename) +
+          ' (from ' + host + ').',
+        dedupeKey: 'notice\n' + tab.id + '\ndownload\n' + filename,
+        actionLabel: recorded && shellOpenDownloads
           ? 'View downloads' : undefined,
-        onAction: downloadRecorded && shellOpenDownloads
+        onAction: recorded && shellOpenDownloads
           ? function () { shellOpenDownloads(); } : undefined
       });
       return true;
     }
 
-    return Object.freeze({ openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, requestPermission: requestPermission, permissionState: permissionState, confirmAction: confirmAction, shortcut: shortcut, notify: notify, openerHandle: openerHandle });
+    /* A navigation that became a download (see the header): the
+     * response is the browser's to download, so nothing here saves
+     * it - this only records and announces it, and settles the tab
+     * the navigation was loading. The settling waits a second: the
+     * fetch hook runs before the response reaches the browser, and
+     * closing the tab or stopping the frame in that moment could
+     * cancel the download the browser has not taken yet. The wait
+     * is a plain delay, not a signal that the download started;
+     * when it ends the tab is settled only if it still stands as
+     * the navigation left it, so a tab the user has since taken
+     * elsewhere is left alone. */
+    function noteNavigationDownload(req) {
+      req = req || {};
+      var tab = req.opener ? topTabOf(req.opener) : null;
+      if (!tab || tab.closed) return false;
+      var url = null;
+      if (typeof req.url === 'string' && req.url.length <= C.MAX_STORED_URL) {
+        try {
+          var parsed = new URL(req.url);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            url = parsed;
+          }
+        } catch (err) { /* no address */ }
+      }
+      if (!url) return false;
+      var filename = cleanDownloadFilename(req.filename);
+      if (!filename) {
+        var segment = url.pathname.split('/').filter(Boolean).pop() || '';
+        try { segment = decodeURIComponent(segment); } catch (err) { /* raw */ }
+        filename = cleanDownloadFilename(segment);
+      }
+      filename = filename || 'Download';
+      /* Recording and announcing, whoever started the navigation:
+       * the browser has taken the file either way, and hiding a
+       * page-started download from the list would only hide it
+       * from the user. Two bounds keep a page from flooding
+       * either: the same address noted again within a second is
+       * the same download seen twice (a refresh the browser and
+       * the patch both followed, say), not a second one, and a
+       * tab's navigation downloads are recorded and announced at
+       * most as often as its other notices. The tab settling
+       * below runs either way: a download the list does not take
+       * still leaves no document behind. */
+      var now = performance.now();
+      var lastNote = tab.lastNavigationDownload;
+      var duplicate = !!lastNote && lastNote.url === url.href &&
+        now - lastNote.at < 1000;
+      if (!duplicate) {
+        tab.lastNavigationDownload = { url: url.href, at: now };
+      }
+      if (!duplicate && takeRateSlot(tab, 'downloadNoteTimes')) {
+        var recorded = !!Y.settings.recordDownload({
+          filename: filename,
+          /* An address carrying credentials is recorded with
+           * no address: the entry stands, the secret does not. */
+          url: url.username || url.password ? null : url.href,
+          source: Y.url.hostOf(url.origin) || url.origin
+        });
+        var host = Y.url.hostOf(url.origin) || url.origin;
+        toast({
+          message: 'Download started: ' + toastFilename(filename) +
+            ' (from ' + host + ').',
+          dedupeKey: 'notice\n' + tab.id + '\ndownload\n' + filename,
+          actionLabel: recorded && shellOpenDownloads
+            ? 'View downloads' : undefined,
+          onAction: recorded && shellOpenDownloads
+            ? function () { shellOpenDownloads(); } : undefined
+        });
+      }
+      /* A subframe's download lands no document in that frame and
+       * leaves the tab's own page standing: nothing to settle. */
+      if (req.subframe === true) return true;
+      /* A fresh tab the download leaves empty: no history entry
+       * has landed, and the tab still stands on the download
+       * address itself (its pending destination or its url). The
+       * tab is already a web tab on that address by the time the
+       * response is noted - not a blank tab on about:blank - so
+       * kind and about:blank name nothing here. Judged again when
+       * the wait ends, so a tab taken elsewhere in between is
+       * neither closed nor stopped. */
+      var freshTab = function () {
+        return tab.history.snapshot().urls.length === 0 &&
+          (tab.pending === url.href || tab.url === url.href);
+      };
+      var fresh = freshTab();
+      var pendingAt = tab.pending;
+      var urlAt = tab.url;
+      setTimeout(function () {
+        if (tab.closed) return;
+        if (freshTab()) {
+          tabs.close(tab.id);
+        } else if (!fresh && tab.loadState === 'loading' &&
+            tab.pending === pendingAt && tab.url === urlAt) {
+          tabs.stop(tab);
+        }
+      }, 1000);
+      return true;
+    }
+
+    /* The tab's top document has (or no longer has) a beforeunload
+     * handler. Only the top document reports: a handler in a nested
+     * frame does not hold the tab's close. */
+    function noteBeforeUnload(req) {
+      req = req || {};
+      var tab = req.opener ? topTabOf(req.opener) : null;
+      if (!tab || tab.closed) return false;
+      tab.beforeUnload = req.present === true;
+      /* Which document reported: a handler registered while the
+       * document was still parsing is reported before its load
+       * event, and the load handler's reset must not clear a report
+       * that belongs to the document that just loaded. */
+      try {
+        tab.beforeUnloadDoc = req.present === true
+          ? req.opener.document : null;
+      } catch (err) { tab.beforeUnloadDoc = null; }
+      return true;
+    }
+
+    var bridge = { openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, initialHistoryState: initialHistoryState, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, windowName: windowName, renameWindow: renameWindow, requestPermission: requestPermission, permissionState: permissionState, confirmAction: confirmAction, shortcut: shortcut, notify: notify, saveDownload: saveDownload, noteNavigationDownload: noteNavigationDownload, noteBeforeUnload: noteBeforeUnload, openerHandle: openerHandle };
+    /* The functions are frozen with the object: a property hung on
+     * one would widen the bridge surface past the pinned keys. */
+    Object.keys(bridge).forEach(function (name) {
+      Object.freeze(bridge[name]);
+    });
+    return Object.freeze(bridge);
   }
 
   Y.createBridgeProxy = createBridgeProxy;

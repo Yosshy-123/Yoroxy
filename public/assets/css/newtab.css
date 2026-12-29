@@ -32,6 +32,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: clamp(20px, 5vh, 48px) 0;
 }
 
 .center-panel {
@@ -45,53 +46,53 @@ body {
 .card {
   width: 100%;
   max-width: 680px;
-  padding: clamp(16px, 3vw, 24px);
+  padding: clamp(28px, 5vw, 44px) clamp(20px, 5vw, 40px);
   border-radius: calc(var(--radius) + 2px);
 
-  background: transparent;
-  border: 0;
+  background: var(--color-glass-bg);
+  border: 1px solid var(--color-glass-border);
+  backdrop-filter: blur(16px) saturate(140%);
+
+  box-shadow: var(--shadow-soft);
 
   display: flex;
   flex-direction: column;
-  gap: 16px;
 
-  transition:
-    transform var(--dur-base) var(--ease),
-    box-shadow var(--dur-base) var(--ease);
+  transition: box-shadow var(--dur-base) var(--ease);
 }
 
-
-
-.card-header {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  width: 100%;
+.card:focus-within {
+  box-shadow: var(--shadow-strong);
 }
 
 .brand {
-  margin: 0;
+  margin: 0 0 clamp(22px, 3vw, 30px);
   font-weight: 600;
-  font-size: 2.5rem;
+  font-size: clamp(2.75rem, 8vw, 3.75rem);
+  line-height: 1.05;
   letter-spacing: -0.02em;
+  text-align: center;
   color: var(--color-accent-strong);
 }
 
+/* Shortcut row under the search bar, on the card's centre axis with
+ * the brand, the search bar and the Discord pill below. */
 .page-nav {
-  display: none;
+  display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 6px;
+  margin-top: 20px;
 }
 
 .nav-link {
   display: inline-flex;
   align-items: center;
   min-height: 36px;
-  padding: 6px 12px;
+  padding: 6px 14px;
   border: 1px solid var(--color-border);
   border-radius: 999px;
+  background: var(--color-glass-bg);
   color: var(--color-text-primary);
   font-size: 0.875rem;
   text-decoration: none;
@@ -108,28 +109,6 @@ body {
   outline-offset: 2px;
 }
 
-.engine-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin: 10px 4px 0;
-}
-
-.engine-chip {
-  padding: 2px 10px;
-  border-radius: 999px;
-  background: var(--color-selected);
-  color: var(--color-accent-text-on-tint);
-  font-size: 0.8125rem;
-  font-weight: 600;
-}
-
-.engine-hint {
-  color: var(--color-text-secondary);
-  font-size: 0.8125rem;
-}
-
 /* ---- search ---- */
 
 .search-area {
@@ -141,10 +120,14 @@ body {
   align-items: center;
   gap: 12px;
   width: 100%;
+  min-height: 56px;
 
-  height: 48px;
-  padding: 0 18px;
+  padding: 0 20px;
   border-radius: 999px;
+  box-shadow: var(--shadow-soft);
+  transition:
+    border-color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
 
   background: linear-gradient(
     180deg,
@@ -156,6 +139,10 @@ body {
 }
 
 /* The input itself has no outline; the bar carries the focus ring. */
+.searchbar:hover {
+  box-shadow: var(--shadow-pop);
+}
+
 .searchbar:focus-within {
   border-color: var(--color-accent-strong);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 25%, transparent);
@@ -167,6 +154,7 @@ body {
 
 .search-error {
   margin: 10px 4px 0;
+  text-align: center;
   color: var(--color-danger);
   font-size: 0.875rem;
 }
@@ -197,99 +185,106 @@ body {
 
 .search-input {
   flex: 1;
+  /* The field fills the bar's height, so the whole bar is the
+   * field's tap target, not only the text line. */
+  align-self: stretch;
   border: none;
   background: transparent;
   outline: none;
 
   font: inherit;
   /* at least 16px: smaller text makes iOS zoom in on focus */
-  font-size: 16px;
+  font-size: clamp(16px, 2vw, 17px);
   color: var(--color-text-primary);
   min-width: 0;
 }
 
 .search-input::placeholder {
   color: var(--color-text-secondary);
+  opacity: 1;
 }
 
 /* ---- community link ---- */
 
 .page-footer {
   display: flex;
-  justify-content: flex-end;
-  padding-top: 8px;
+  justify-content: center;
+  padding-top: 4px;
 }
 
-/* The card is one column at every width: header, search, then the
- * saved lists full-width on the next row. */
-.card {
-  flex-direction: column;
+/* Short or narrow screens: the card and the footer no longer fit one
+ * fixed screen, so the page scrolls and the footer follows the card
+ * instead of overlapping it. */
+@media (max-height: 480px), (max-width: 560px) {
+  body {
+    height: auto;
+    min-height: 100dvh;
+  }
+
+  .app-root {
+    height: auto;
+    min-height: 100dvh;
+    flex-direction: column;
+  }
+
+  .layout {
+    height: auto;
+    flex: 1;
+    padding: 16px 0;
+  }
 }
 
-.search-area,
-.saved {
-  width: 100%;
-}
-
-/* Short screens: the card and the footer no longer fit one fixed screen,
- * so the page scrolls and the footer follows the card instead of
- * overlapping it. */
 @media (max-height: 480px) {
-  body {
-    height: auto;
-    min-height: 100dvh;
-  }
-
-  .app-root {
-    height: auto;
-    min-height: 100dvh;
-    flex-direction: column;
-  }
-
-  .layout {
-    height: auto;
-    flex: 1;
-    padding: 16px 0;
-  }
-
   .card {
-    gap: 10px;
-    padding: 14px 16px;
+    padding: 16px;
   }
 
-  .page-footer {
-    position: static;
-    padding-bottom: 4px;
-  }
-}
-
-/* Narrow screens: the footer follows the card instead of floating over
- * the space the card needs. */
-@media (max-width: 560px) {
-  body {
-    height: auto;
-    min-height: 100dvh;
-  }
-
-  .app-root {
-    height: auto;
-    min-height: 100dvh;
-    flex-direction: column;
-  }
-
-  .layout {
-    height: auto;
-    flex: 1;
-    padding: 16px 0;
-  }
-
-  .page-footer {
-    position: static;
-    padding-bottom: 4px;
+  .brand {
+    margin-bottom: 16px;
+    font-size: 2.25rem;
   }
 
   .searchbar {
-    border-radius: 20px;
+    min-height: 48px;
+  }
+}
+
+/* Narrow screens: the card gets the space it needs. */
+@media (max-width: 560px) {
+  .card {
+    padding: 20px 16px;
+  }
+
+  .searchbar {
+    padding: 0 16px;
+  }
+}
+
+/* Too narrow for one row of four: a 2x2 grid instead of a 3+1 wrap.
+ * The columns may shrink below a label's width (minmax(0, ...)):
+ * a plain 1fr keeps the label's minimum and pushes the grid past
+ * the card on a very narrow screen, so the label ellipsizes
+ * instead of overflowing. */
+@media (max-width: 480px) {
+  .page-nav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .nav-link {
+    justify-content: center;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+/* At 200px wide a half-card column clips "Bookmarks"/"Downloads";
+ * one column gives each label the full card width. */
+@media (max-width: 15rem) {
+  .page-nav {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -299,85 +294,76 @@ body {
     border: 1px solid CanvasText;
   }
 
+  .search-input::placeholder {
+    color: GrayText;
+    opacity: 0.6;
+  }
+
   .searchbar:focus-within {
     outline: 2px solid Highlight;
     outline-offset: 2px;
+  }
+
+  /* The invalid mark and the active suggestion are a border colour and
+   * a tint, both replaced here; outlines keep them visible. */
+  .searchbar:has(.search-input[aria-invalid="true"]) {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  .suggestion.is-active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 }
 
 /* Address suggestions and saved-page lists. */
 
+/* The list's rows stand in suggestions.css; the New Tab list is a
+ * card under the search box. */
 .suggestions {
   display: flex;
   flex-direction: column;
-  margin-top: 8px;
+  margin-top: 10px;
   border: 1px solid var(--color-border);
-  border-radius: 12px;
+  border-radius: 16px;
+  background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-pop);
   overflow: hidden;
   text-align: left;
-}
-
-.suggestions[hidden] {
-  display: none;
 }
 
 .suggestion {
-  display: flex;
   align-items: baseline;
-  gap: 10px;
   min-height: 44px;
   padding: 9px 14px;
-  border: 0;
   background: var(--color-bg-elevated);
-  color: var(--color-text-primary);
-  font: inherit;
-  font-size: 14px;
-  text-align: left;
-  cursor: pointer;
-  min-width: 0;
-}
-
-.suggestion:hover,
-.suggestion.is-active {
-  background: var(--color-hover);
-}
-
-.suggestion-title {
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.suggestion-url {
-  flex: 1 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--color-text-secondary);
-}
-
-.suggestion-source {
-  flex: 0 0 auto;
-  color: var(--color-text-secondary);
-  font-size: 11px;
 }
 
 .saved {
-  margin-top: 18px;
+  width: 100%;
+  margin: 28px 0 0;
   text-align: left;
 }
 
+.saved:empty {
+  display: none;
+}
+
 .saved-heading {
-  margin: 14px 0 6px;
+  margin: 20px 0 8px;
   font-size: 13px;
   color: var(--color-text-secondary);
+}
+
+.saved-heading:first-child {
+  margin-top: 0;
 }
 
 .saved-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .saved-item {
@@ -385,10 +371,10 @@ body {
   flex-direction: column;
   justify-content: center;
   min-height: 44px;
-  padding: 8px 12px;
+  padding: 10px 14px;
   text-decoration: none;
   border: 1px solid var(--color-border);
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
   font: inherit;
@@ -416,17 +402,11 @@ body {
   font-size: 12px;
 }
 
-
-.saved-intro,
-.saved-empty,
 .saved-more {
+  margin: 8px 0 0;
   color: var(--color-text-secondary);
   font-size: 0.875rem;
   line-height: 1.5;
-}
-
-.saved-intro p {
-  margin: 0 0 8px;
 }
 
 .saved-settings-link {
@@ -437,21 +417,10 @@ body {
   font-weight: 600;
 }
 
-.saved-more {
-  margin: 8px 0 0;
+/* Touch targets on coarse pointers; fine-pointer sizes stand. */
+@media (pointer: coarse) {
+  .nav-link,
+  .saved-settings-link {
+    min-height: 44px;
+  }
 }
-
-.page-footer .discord-btn {
-  padding: 6px 10px;
-  background: transparent;
-  color: var(--color-text-secondary);
-  font-size: 0.8125rem;
-  font-weight: 500;
-  box-shadow: none;
-}
-.page-footer .discord-btn:hover {
-  background: var(--color-hover);
-  color: var(--color-text-primary);
-  box-shadow: none;
-}
-.page-footer .discord-btn svg { width: 16px; height: 16px; flex-basis: 16px; }

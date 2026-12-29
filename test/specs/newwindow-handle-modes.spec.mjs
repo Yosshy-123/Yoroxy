@@ -13,7 +13,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
   activeFrame,
   loadFixturePath,
@@ -29,7 +28,6 @@ const MODES = [
 
 describe('new-window: window.open handle in both shell modes', () => {
   it('R-INT-01: handle.postMessage reaches the opened tab in the container and in the injected window', async () => {
-    covers('R-INT-01', ['HANDLE-POSTMESSAGE-ORIGIN']);
     for (const mode of MODES) {
       await withShellTest({ injected: mode.injected }, async (page, env) => {
         await withFailureArtifacts(`R-INT-01-${mode.name}`, page, async () => {
@@ -44,7 +42,7 @@ describe('new-window: window.open handle in both shell modes', () => {
             window.addEventListener('message', (ev) => { window.__lastMessage = ev.data; });
           });
           await opener.evaluate((name) => window.__w.postMessage({ hello: name }, '*'), mode.name);
-          await destination.waitForFunction(() => window.__lastMessage && window.__lastMessage.hello);
+          await destination.waitForFunction(() => window.__lastMessage && window.__lastMessage.hello, null, { polling: 100 });
           const received = await destination.evaluate(() => window.__lastMessage);
           assert.deepEqual(received, { hello: mode.name }, `${mode.name}: the message arrived intact`);
         });

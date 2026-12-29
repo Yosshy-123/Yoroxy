@@ -27,19 +27,22 @@ export async function withFailureArtifacts(name, page, fn) {
       await page.screenshot({ path: path.join(dir, 'screenshot.png'), timeout: 5000 }).catch(() => {});
       // Bounded: artifact collection must not hang a failing test on a
       // page that no longer answers.
+      let timer;
       const tabs = await Promise.race([
         page.evaluate(() => {
           try {
             const tabs = window.Yoroxy?.shell?.tabs;
             return tabs
-              ? tabs.getTabs().map((t) => ({ id: t.id, kind: t.kind, url: t.url, title: t.title, loading: t.loading }))
+              ? tabs.getTabs().map((t) => ({ id: t.id, kind: t.kind, url: t.url, title: t.title, loading: t.loadState === 'loading' }))
               : null;
           } catch (e) {
             return { evalError: String(e) };
           }
         }).catch((e) => ({ error: String(e) })),
-        new Promise((resolve) => setTimeout(() => resolve({ error: 'timed out reading tab state' }), 5000)),
-      ]);
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ error: 'timed out reading tab state' }), 5000);
+        }),
+      ]).finally(() => clearTimeout(timer));
       const logs = Array.isArray(page.testLogs) ? page.testLogs : [];
       await fs.writeFile(
         path.join(dir, 'state.json'),

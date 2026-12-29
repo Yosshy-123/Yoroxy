@@ -68,40 +68,129 @@ function chainValue(req, header, trustedProxy, trustedProxySources) {
   return trustedChainValue(req.headers[header], trustedProxy);
 }
 
-const FORWARDING_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'forwarded', 'x-real-ip'];
+const FORWARDING_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'forwarded', 'x-real-ip', 'via'];
+
+// What each chain decides, and what is used instead when that
+// chain is not believed. The three chains fall back
+// independently - a missing X-Forwarded-Host changes the
+// requested host, not the client identity - so the diagnostic
+// names the chain and its own fallback, never another chain's.
+const CHAIN_FALLBACKS = Object.freeze({
+  'x-forwarded-for': 'client identity falls back to the connection address',
+  'x-forwarded-host': 'the requested host falls back to the Host header (or the absolute-form authority)',
+  'x-forwarded-proto': 'the scheme falls back to the socket (https only on a TLS socket)',
+});
 
 /*
  * How the request's forwarding headers line up with the configured
  * hop count, for operator diagnostics (the gateway logs a
- * rate-limited warning on a mismatch; nothing here identifies the
- * client):
- *   'ok'             the chain is believed, or no proxy is
- *                    configured and none presented itself
- *   'unconfigured'   forwarding headers arrived but TRUSTED_PROXY
- *                    is 0: a proxy is likely in front, every
- *                    visitor shares its address and one bucket
- *   'missing'        TRUSTED_PROXY is set but no chain arrived:
- *                    the proxy is not appending, or the client
- *                    reached the server directly
+ * rate-limited warning per issue on a Wisp upgrade; plain HTTP
+ * requests are not diagnosed, and nothing here identifies the
+ * client). Returns one issue per chain that is not believed -
+ * { chain, status, fallback, advice } - and an empty array when
+ * every chain is believed, or no proxy is configured and none
+ * presented itself. The advice is per status (and, for a header
+ * this server never reads, per chain): the fix for a chain that
+ * arrived with no hop count configured is the opposite of the
+ * fix for one that did not arrive with a hop count set, and one
+ * generic line would send the operator the wrong way for half
+ * of them. All three chains the hop count is applied to are
+ * judged, not only X-Forwarded-For: a proxy appending one but not
+ * the others is the same deployment mismatch, and the host and
+ * scheme fall back silently without this.
+ *   'unconfigured'   the chain arrived but TRUSTED_PROXY is 0:
+ *                    it is ignored (a proxy is likely in front)
+ *   'missing'        TRUSTED_PROXY is set but the chain did not
+ *                    arrive: the proxy is not appending, or the
+ *                    client reached the server directly
  *   'short'          the chain has fewer entries than the hop
  *                    count (or an empty entry): not believed
  *   'untrusted-source' the connection is outside
- *                    TRUSTED_PROXY_SOURCES: not believed
- *   'invalid-entry'  the trusted entry is not an address: the
- *                    socket address is used instead
+ *                    TRUSTED_PROXY_SOURCES: no chain is believed
+ *   'invalid-entry'  the trusted X-Forwarded-For entry is not an
+ *                    address: the socket address is used instead
  */
-export function forwardedChainStatus(req, trustedProxy = 0, trustedProxySources = null) {
-  if (trustedProxy <= 0) {
-    return FORWARDING_HEADERS.some((name) => req.headers[name] !== undefined)
-      ? 'unconfigured'
-      : 'ok';
+const CHAIN_NAMES = Object.freeze({
+  'x-forwarded-for': 'X-Forwarded-For',
+  'x-forwarded-host': 'X-Forwarded-Host',
+  'x-forwarded-proto': 'X-Forwarded-Proto',
+});
+
+// What to change for one issue, in the operator's terms. Each
+// status has a different cause, so each gets its own advice;
+// the chain is named where the fix is per chain.
+function chainAdvice(chain, status) {
+  const name = CHAIN_NAMES[chain] ?? chain;
+  switch (status) {
+    case 'unconfigured':
+      // A header this server never reads does not become read
+      // by setting the hop count: the proxy must append the
+      // three chains that are read.
+      return CHAIN_NAMES[chain]
+        ? 'If a reverse proxy fronts this server, set TRUSTED_PROXY to the number of proxies ' +
+          'in front; if none does, the header is client-sent and ignored as configured.'
+        : `${name} is never read. If a reverse proxy fronts this server, configure it to append ` +
+          'X-Forwarded-For, X-Forwarded-Host and X-Forwarded-Proto, and set TRUSTED_PROXY to ' +
+          'the number of proxies in front.';
+    case 'missing':
+      return `Configure every trusted proxy to append ${name}, check TRUSTED_PROXY is not ` +
+        'higher than the number of proxies actually in front, and make sure clients cannot ' +
+        'reach this server directly, bypassing the proxy.';
+    case 'short':
+      return `Check every trusted proxy appends its own ${name} entry (an empty entry voids ` +
+        'the chain) and TRUSTED_PROXY does not exceed the number of proxies actually in front.';
+    case 'untrusted-source':
+      return "Check TRUSTED_PROXY_SOURCES names the reverse proxies' own address ranges and " +
+        'traffic actually arrives through one of them; do not widen it to client ranges.';
+    case 'invalid-entry':
+      return 'Configure the trusted proxy to append the client IP address itself to ' +
+        'X-Forwarded-For, not a host name or a placeholder.';
   }
-  if (!trustedProxyApplies(req, trustedProxy, trustedProxySources)) return 'untrusted-source';
-  const header = req.headers['x-forwarded-for'];
-  if (typeof header !== 'string') return 'missing';
-  const chain = header.split(',').map((entry) => entry.trim());
-  if (chain.length < trustedProxy || chain.some((entry) => entry === '')) return 'short';
-  return isIpAddress(chain[chain.length - trustedProxy]) ? 'ok' : 'invalid-entry';
+}
+
+function chainIssue(chain, status, fallback) {
+  return { chain, status, fallback, advice: chainAdvice(chain, status) };
+}
+
+export function forwardedChainStatus(req, trustedProxy = 0, trustedProxySources = null) {
+  const chains = Object.keys(CHAIN_FALLBACKS);
+  if (trustedProxy <= 0) {
+    const present = chains.filter((name) => req.headers[name] !== undefined);
+    if (present.length > 0) {
+      return present.map((chain) => chainIssue(chain, 'unconfigured', CHAIN_FALLBACKS[chain]));
+    }
+    // A forwarding header this server never reads still says a
+    // proxy is likely in front; name it, and only it.
+    return FORWARDING_HEADERS
+      .filter((name) => req.headers[name] !== undefined)
+      .map((chain) => chainIssue(chain, 'unconfigured', 'the header is ignored'));
+  }
+  if (!trustedProxyApplies(req, trustedProxy, trustedProxySources)) {
+    return [chainIssue(
+      'source',
+      'untrusted-source',
+      'no forwarded chain is believed: client identity, the requested host and the scheme ' +
+        'fall back to the connection address, the Host header (or the absolute-form authority) and the socket',
+    )];
+  }
+  const issues = [];
+  for (const chain of chains) {
+    const header = req.headers[chain];
+    if (typeof header !== 'string') {
+      issues.push(chainIssue(chain, 'missing', CHAIN_FALLBACKS[chain]));
+      continue;
+    }
+    const entries = header.split(',').map((entry) => entry.trim());
+    if (entries.length < trustedProxy || entries.some((entry) => entry === '')) {
+      issues.push(chainIssue(chain, 'short', CHAIN_FALLBACKS[chain]));
+      continue;
+    }
+    if (chain === 'x-forwarded-for' &&
+        !isIpAddress(entries[entries.length - trustedProxy])) {
+      issues.push(chainIssue(chain, 'invalid-entry', CHAIN_FALLBACKS[chain]));
+    }
+  }
+  return issues;
 }
 
 export function clientIp(req, trustedProxy = 0, trustedProxySources = null) {
@@ -120,13 +209,70 @@ export function clientIp(req, trustedProxy = 0, trustedProxySources = null) {
 }
 
 /*
+ * Splits a request target into the raw origin-form target to route
+ * on and, for an absolute-form target (scheme://authority/path,
+ * RFC 9112 3.2.2), the authority that replaces the Host header.
+ * An origin server must accept absolute-form and must ignore the
+ * Host header when it arrives, using the authority instead; the
+ * authority is validated as a host (splitHost, a bracketed IPv6
+ * literal checked as one, no userinfo, no percent spelling) and
+ * only the http/https schemes this server speaks are accepted.
+ * The path is the raw remainder after the authority, never run
+ * through the URL parser: that parser resolves dot segments, so
+ * /a/../container.html would route as /container.html in
+ * absolute-form while the same spelling in origin-form is a 404.
+ * An empty remainder is '/', a bare query is '/?...'. Returns
+ * null for a malformed absolute-form target (bad scheme or
+ * authority, a fragment); callers refuse it with a 400. Any other
+ * target - origin-form, asterisk-form, a bare authority - is
+ * returned as-is with no authority, for the caller to route or
+ * refuse as before.
+ */
+export function parseRequestTarget(url) {
+  const target = typeof url === 'string' ? url : '';
+  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(target);
+  if (!scheme) return { target, authority: null };
+  if (!['http', 'https'].includes(scheme[1].toLowerCase())) return null;
+  const rest = target.slice(scheme[0].length);
+  const authorityEnd = rest.search(/[/?#]/);
+  const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+  const remainder = authorityEnd === -1 ? '' : rest.slice(authorityEnd);
+  if (remainder.includes('#')) return null;
+  if (authority.includes('%') || authority.includes('\\')) return null;
+  const parts = splitHost(authority);
+  if (!parts) return null;
+  if (parts.bracketed && net.isIP(parts.hostname) !== 6) return null;
+  if (!parts.bracketed && /[[\]]/.test(authority)) return null;
+  return {
+    target: remainder === '' ? '/' : remainder.startsWith('?') ? `/${remainder}` : remainder,
+    authority,
+  };
+}
+
+// The host the request was addressed to, before any trusted
+// forwarding: the absolute-form authority when there is one (the
+// Host value is ignored then, RFC 9112 3.2.2), else the Host
+// header. '' when neither names a host, or the absolute-form
+// target is malformed (callers refuse that case themselves).
+function addressedHost(req) {
+  const parsed = parseRequestTarget(req.url);
+  if (parsed === null) return '';
+  if (parsed.authority !== null) return parsed.authority;
+  const host = req.headers.host;
+  return typeof host === 'string' ? host : '';
+}
+
+/*
  * True when the request carried more than one Host header. That is a
  * malformed request (RFC 9112 3.2), and Node's parser keeps only the
  * first in req.headers, so which host the request was for is
  * ambiguous - and the page CSP and the same-site check both read
  * that host. rawHeaders is the only place the duplicate is still
  * visible; callers refuse the request instead of silently picking
- * one of the hosts.
+ * one of the hosts. An absolute-form target does not excuse it:
+ * its authority replaces the Host value for routing, but more
+ * than one Host header is still the malformed request RFC 9112
+ * 3.2 makes a 400.
  */
 export function hasDuplicateHost(req) {
   const raw = req.rawHeaders ?? [];
@@ -146,15 +292,23 @@ export function clientKey(req, trustedProxy = 0, trustedProxySources = null) {
 /*
  * True when the request has no usable Host header: absent on an
  * HTTP/1.1 (or later) request, which RFC 9112 3.2 makes a 400, or
- * present but empty at any version. Node's parser refuses the
- * absent case on the plain-HTTP path before routing, but an
- * upgrade request reaches the upgrade handler with it, and an
- * empty value passes the parser on both paths - so both paths
- * judge it here and refuse it the same way. An HTTP/1.0 request
- * without Host is served: it predates the header, and the page
- * rendering falls back to the origin-less policy.
+ * present but empty at any version. The server is created with
+ * requireHostHeader: false (create-server.js), so Node does not
+ * answer the absent case itself - its bare 400 would bypass
+ * admission, the counters and the security headers - and every
+ * path (plain, checkContinue, checkExpectation, CONNECT,
+ * upgrade) judges it here and refuses it in its own shape.
+ * An HTTP/1.0 request without Host is served: it predates the
+ * header, and the page
+ * rendering falls back to the origin-less policy. An
+ * absolute-form target does not excuse a missing Host either:
+ * HTTP/1.1 requires the header even when the authority replaces
+ * its value for routing (RFC 9112 3.2). A malformed
+ * absolute-form target is refused by the caller as such, not
+ * as a missing host.
  */
 export function isMissingHost(req) {
+  if (parseRequestTarget(req.url) === null) return false;
   const host = req.headers.host;
   if (typeof host === 'string') return host.trim() === '';
   const major = req.httpVersionMajor ?? 1;
@@ -162,11 +316,120 @@ export function isMissingHost(req) {
   return major > 1 || (major === 1 && minor >= 1);
 }
 
+/*
+ * True when a Host header is present but its value cannot be a
+ * host at all: splitHost refuses it (a port outside 1-65535, an
+ * unbracketed colon, whitespace, '/' or '@'), or it is a
+ * bracketed literal that is not an IPv6 address - brackets are
+ * IPv6 spelling, so [example.com] and [127.0.0.1] name no host.
+ * That is the whole judgement: a name a browser would not spell
+ * in an origin (an underscore label, a percent spelling) is
+ * not refused here - requestOrigin simply spells no origin
+ * for it - because the request itself is still routable and
+ * refusing more than this would be strictness without a
+ * malformed request behind it. An absent Host is not invalid
+ * here: isMissingHost judges that (an HTTP/1.0 request without
+ * one is served), and an empty one is missing there and
+ * invalid here, refused either way. An absolute-form
+ * authority replaces the Host value for routing but does not
+ * excuse an invalid one, as with a duplicate or a missing
+ * Host: the header the client sent is malformed either way.
+ * Callers refuse it with a 400 on every path.
+ */
+export function hasInvalidHost(req) {
+  const host = req.headers.host;
+  if (typeof host !== 'string') return false;
+  const parts = splitHost(host);
+  if (!parts) return true;
+  return parts.bracketed && net.isIP(parts.hostname) !== 6;
+}
+
+/*
+ * True when an Expect header names an expectation this server
+ * does not understand. Expect is a list (RFC 9110 10.1.1), and
+ * Node joins repeated Expect lines into that list, so the
+ * judgement is over its elements: empty elements - an empty
+ * header, a stray comma - name no expectation, and every
+ * element that does name one must be 100-continue (compared
+ * case-insensitively, as a token is). Anything else is a
+ * different expectation, however it is spelled: a parameter
+ * (100-continue;foo=bar), a value (foo=100-continue) or a
+ * quoted string names something other than the bare
+ * 100-continue token, and a list mixing it with another
+ * expectation (100-continue, banana) still names the other
+ * one. The unknown case is a 417 (RFC 9110 10.1.1).
+ *
+ * This one judgement is shared by every path - plain,
+ * CONNECT and upgrade - because Node's own classification is
+ * not it: on the plain path Node emits checkContinue for any
+ * value merely containing the text 100-continue and
+ * checkExpectation for the rest, and only on HTTP/1.1, so
+ * delegating to that classification let the mixed spellings
+ * through with a 100 while the same header on a CONNECT or an
+ * upgrade was a 417, and an unknown expectation on HTTP/1.0
+ * was silently ignored on the plain path alone. The version
+ * does not change what the field names, so it does not change
+ * the judgement: an unknown expectation is a 417 on HTTP/1.0
+ * too, on the plain and CONNECT paths alike (an HTTP/1.0
+ * upgrade is already a 400, the handshake itself being
+ * HTTP/1.1, wisp-gateway.js). A known 100-continue needs no
+ * answer of its own on any path: no route reads a body, so
+ * the final response is the answer (create-server.js), and
+ * on a CONNECT or an upgrade that final status refuses or
+ * switches the connection either way.
+ */
+export function hasUnknownExpect(req) {
+  const expect = req.headers.expect;
+  if (typeof expect !== 'string') return false;
+  return expect
+    .split(',')
+    .map((element) => element.trim().toLowerCase())
+    .filter((element) => element !== '')
+    .some((element) => element !== '100-continue');
+}
+
+/*
+ * True when the request carries a body this server never reads:
+ * any Transfer-Encoding (chunked or not - the framing alone can
+ * still be malformed after the headers, in a chunk extension, a
+ * trailer, or a coding the parser refuses), or a Content-Length
+ * naming more than zero bytes. A Content-Length of exactly 0
+ * carries no body and is not one. The judgement is shared by
+ * every path that answers without consuming a body - the plain
+ * paths, which close the connection with their answer instead
+ * of promising keep-alive over bytes they will not parse
+ * (create-server.js), and the WebSocket handshake, which
+ * refuses a body outright rather than handing its bytes to the
+ * frame receiver (wisp-gateway.js).
+ */
+export function hasRequestBody(req) {
+  if (req.headers['transfer-encoding'] !== undefined) return true;
+  const length = req.headers['content-length'];
+  return length !== undefined && Number(length) !== 0;
+}
+
+/*
+ * True when the request line names an HTTP version this server
+ * does not speak. It speaks HTTP/1.0 and HTTP/1.1; the parser
+ * also accepts spellings such as HTTP/2.0 and HTTP/0.9, which
+ * no client of this server legitimately sends (HTTP/2 arrives
+ * over its own connection preface, never as an HTTP/1 request
+ * line) and a front proxy may judge differently from this
+ * server. Those are refused 505 (RFC 9112 2.5) on every path
+ * instead of being served as if they were HTTP/1.1. Versions
+ * the parser itself refuses (HTTP/1.2, HTTP/3.0) never reach
+ * this judgement.
+ */
+export function hasUnsupportedHttpVersion(req) {
+  const major = req.httpVersionMajor ?? 1;
+  const minor = req.httpVersionMinor ?? 1;
+  return !(major === 1 && (minor === 0 || minor === 1));
+}
+
 function expectedHost(req, trustedProxy, trustedProxySources = null) {
   const forwarded = chainValue(req, 'x-forwarded-host', trustedProxy, trustedProxySources);
   if (forwarded !== null) return forwarded;
-  const host = req.headers.host;
-  return typeof host === 'string' ? host : '';
+  return addressedHost(req);
 }
 
 /*
@@ -185,29 +448,39 @@ export function isSecureRequest(req, trustedProxy = 0, trustedProxySources = nul
 
 /*
  * Splits a Host header value into hostname and port (null when absent).
- * Returns null for a value that cannot be a host at all.
+ * Returns null for a value that cannot be a host at all, a port
+ * outside 1-65535 included: every caller judges the same hosts.
  */
 function splitHost(value) {
   const text = String(value).trim().toLowerCase();
   if (text === '' || /[\s/@]/.test(text)) return null;
-  const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(text);
-  if (bracketed) {
-    return { hostname: bracketed[1], port: bracketed[2] ? Number(bracketed[2]) : null, bracketed: true };
+  let hostname;
+  let port = null;
+  let bracketed = false;
+  const bracketedMatch = /^\[([^\]]+)\](?::(\d+))?$/.exec(text);
+  if (bracketedMatch) {
+    hostname = bracketedMatch[1];
+    port = bracketedMatch[2] ? Number(bracketedMatch[2]) : null;
+    bracketed = true;
+  } else {
+    const colon = text.lastIndexOf(':');
+    if (colon === -1) {
+      hostname = text;
+    } else {
+      hostname = text.slice(0, colon);
+      const portText = text.slice(colon + 1);
+      // A colon left in the hostname is an unbracketed IPv6 literal (or
+      // a second port): a Host header spells IPv6 in brackets, so this
+      // is not a host at all.
+      if (hostname.includes(':') || !/^\d+$/.test(portText)) return null;
+      port = Number(portText);
+    }
   }
-  const colon = text.lastIndexOf(':');
-  if (colon !== -1) {
-    const hostname = text.slice(0, colon);
-    const port = text.slice(colon + 1);
-    // A colon left in the hostname is an unbracketed IPv6 literal (or
-    // a second port): a Host header spells IPv6 in brackets, so this
-    // is not a host at all.
-    if (hostname.includes(':') || !/^\d+$/.test(port)) return null;
-    return { hostname, port: Number(port), bracketed: false };
-  }
-  return { hostname: text, port: null, bracketed: false };
+  if (port !== null && (port < 1 || port > 65535)) return null;
+  return { hostname, port, bracketed };
 }
 
-const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'ws:': 80, 'wss:': 443 };
+const DEFAULT_PORTS = { 'http:': 80, 'https:': 443 };
 
 /*
  * The origin this request was made to, as "scheme://host[:port]", or
@@ -242,7 +515,6 @@ export function requestOrigin(req, trustedProxy = 0, trustedProxySources = null)
   const parts = splitHost(raw);
   if (!parts) return null;
   const { hostname, port, bracketed } = parts;
-  if (port !== null && (port < 1 || port > 65535)) return null;
   const scheme = isSecureRequest(req, trustedProxy, trustedProxySources) ? 'https' : 'http';
   let host;
   if (bracketed) {
@@ -323,8 +595,12 @@ export function isSameSiteRequest(req, trustedProxy = 0, trustedProxySources = n
 export function isLocalUser(req, trustedProxy = 0) {
   if (trustedProxy > 0) return false;
   if (FORWARDING_HEADERS.some((name) => req.headers[name] !== undefined)) return false;
-  const host = req.headers.host;
-  if (typeof host !== 'string') return false;
+  // The addressed host: an absolute-form authority replaces the
+  // Host header here too, so a rebound name cannot dress itself
+  // as loopback in the header while addressing itself in the
+  // target (or the other way round).
+  const host = addressedHost(req);
+  if (host === '') return false;
   const split = splitHost(host);
   if (!split) return false;
   const name = split.hostname.replace(/\.$/, '');
@@ -355,10 +631,6 @@ export function isAllowedOrigin(req, allowedOrigins) {
   } catch {
     return false;
   }
-  if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) return false;
-  // ws/wss origins are spelled http/https by browsers; accept the
-  // entry in either spelling by comparing on the web scheme.
-  const spelled = url.origin.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
-  return allowedOrigins.some((entry) =>
-    entry.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:') === spelled);
+  if (!['http:', 'https:'].includes(url.protocol)) return false;
+  return allowedOrigins.includes(url.origin);
 }

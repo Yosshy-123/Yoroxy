@@ -1,51 +1,52 @@
 /*
- * Yoroxy URL helpers, shared by the shell and the internal pages.
+ * Yoroxy URL helpers, shared by the shell and the New Tab page.
+ * common/url-codec.js loads before this file in both bundles:
+ * proxyPath(), decodeProxyPath(), the proxied branch of
+ * fromLocation() and the error branch of internalPath() encode and
+ * decode through it, with no plain fallback.
  *
- *   resolve()        address-bar input   -> navigation descriptor
- *   internalPath()   descriptor          -> real path of an internal page
- *   fromLocation()   iframe location     -> { kind, url } for display
- *   proxyPath()      real URL + frame prefix -> proxied path
- *   stripPassword()  URL -> the form that may be shown (no password)
- *   appOrigin()      this app's origin (correct inside about:blank too)
+ *   resolve()          address-bar input -> navigation descriptor
+ *   internalPath()     descriptor -> real path of an internal page
+ *   fromLocation()     iframe location -> { kind, url } for display
+ *   proxyPath()        real URL + frame prefix -> proxied path
+ *   decodeProxyPath()  proxied path -> the real URL, or null
+ *   stripPassword()    URL -> the form that may be shown (no password)
+ *   stripCredentials() URL -> the form that may be stored or shared
+ *   hasCredentials()   whether a URL carries a user name or password
+ *   hostOf()           URL -> its host name, or ''
+ *   abs()              site-relative path -> absolute URL
+ *   appOrigin()        this app's origin (correct inside about:blank too)
+ *   SETTINGS_SECTIONS  the Settings sub-page names
  *
  * Note: the shell may run inside an about:blank document. Such a
  * document inherits its creator's origin (an opaque origin, serialised
  * as "null", is a different thing - a sandboxed frame's), but its own
  * URL names no origin, so this app's origin is derived from the base
  * URL the launcher sets, via document.baseURI.
- *
- * proxyPath(), decodeProxyPath() and the proxied branch of
- * fromLocation() need common/url-codec.js loaded before this file;
- * resolve(), internalPath(), stripPassword(), hostOf() and appOrigin()
- * do not. A bundle that only resolves address-bar input (the new-tab
- * page) therefore carries no codec, and decodeProxyPath() there
- * answers null for a proxied path instead of decoding it.
  */
 (function (global) {
   'use strict';
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
-  var INTERNAL_PAGES = Object.freeze({
-    newtab: '/internal/newtab.html',
-    history: '/internal/history.html',
-    bookmarks: '/internal/bookmarks.html',
-    downloads: '/internal/downloads.html',
-    settings: '/internal/settings.html',
-    version: '/internal/version.html',
-    error: '/internal/error.html'
-  });
+  /* The internal pages, by name; a page's path is its name under
+   * /internal/, derived where it is needed rather than tabulated
+   * beside the name. */
+  var INTERNAL_PAGE_NAMES = Object.freeze([
+    'newtab', 'history', 'bookmarks', 'downloads', 'settings',
+    'version', 'error'
+  ]);
+
+  function internalPagePath(name) {
+    return '/internal/' + name + '.html';
+  }
 
   /* The Settings sub-pages, named as a browser names them
    * (yoroxy://settings/content and kin). The page itself is the one
    * Settings document; the sub-page names the section it opens at. */
-  var SETTINGS_SECTIONS = Object.freeze({
-    appearance: 'appearance',
-    search: 'search',
-    content: 'content',
-    shortcuts: 'shortcuts',
-    reset: 'reset'
-  });
+  var SETTINGS_SECTIONS = Object.freeze([
+    'appearance', 'search', 'content', 'shortcuts', 'reset'
+  ]);
 
   /*
    * Schemes that name something this shell cannot open: script and local
@@ -76,7 +77,9 @@
     '(?:\\d{1,3}\\.){3}\\d{1,3}' +
     '|\\[[0-9a-fA-F:]+\\]' +
     '|(?:' + LABEL + '\\.)*localhost\\.?' +
-    '|(?:' + LABEL + '\\.)+[\\p{L}]{2,}\\.?';
+    /* A dotted domain's last label is letters, or a punycode label
+     * (xn--...), which is how an internationalised TLD is written. */
+    '|(?:' + LABEL + '\\.)+(?:[\\p{L}]{2,}|xn--[a-z0-9-]+)\\.?';
   var HOST_RE = new RegExp('^(?:' + HOST_SOURCE + ')(:\\d+)?([/?#].*)?$', 'iu');
   /* Loopback hosts are served over plain http in practice. */
   var LOOPBACK_RE = /^(?:localhost\.?|(?:[\p{L}\p{N}-]+\.)+localhost\.?|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/iu;
@@ -130,7 +133,11 @@
   }
 
   function isInternalName(name) {
-    return Object.prototype.hasOwnProperty.call(INTERNAL_PAGES, name);
+    return INTERNAL_PAGE_NAMES.indexOf(name) !== -1;
+  }
+
+  function isSettingsSection(name) {
+    return SETTINGS_SECTIONS.indexOf(name) !== -1;
   }
 
   /* ------------------------------------------------------------ resolving */
@@ -149,14 +156,48 @@
     /* 1. empty */
     if (!text) return { kind: 'none' };
 
-    /* 2-3. yoroxy:// */
-    if (/^yoroxy:\/\//i.test(text) && !/\s/.test(text)) {
+    /*
+     * The URL parser removes tab, LF and CR wherever they stand,
+     * so an address pasted with one inside it - a credential
+     * token split by a line wrap, say - is that address, not a
+     * search phrase carrying its password to the search engine.
+     * When removing them leaves a single address-shaped token,
+     * and no fragment either side of one was already a complete
+     * credential token (there the tab separated words, as in
+     * "user:password@host some", and joining would send the
+     * credentials to a host nobody named), the joined form is
+     * what is resolved. A phrase keeps its tabs: "hello\tworld"
+     * is not address-shaped joined, and a phrase with spaces is
+     * left to the credential check at 7b, which reads the
+     * joined tokens as well as the typed ones.
+     */
+    var joined = text.replace(/[\t\n\r]/g, '');
+    if (joined !== text && !/\s/.test(joined) &&
+        !text.split(/[\t\n\r]+/).some(looksLikeCredentials) &&
+        (looksLikeCredentials(joined) || HOST_RE.test(joined) ||
+         /^[a-z][a-z0-9+-]*:\S/i.test(joined) ||
+         /^\/\//.test(joined) ||
+         new RegExp('^' + LABEL + ':\\d{1,5}([/?#].*)?$', 'iu')
+           .test(joined) ||
+         /^[^\s/:?#@]+\.[^\s/:?#@]+:\S/.test(joined))) {
+      text = joined;
+    }
+
+    /* 2-3. yoroxy://, and yoroxy: with no slashes naming the
+     * same page (yoroxy:settings), as a browser reads its own
+     * scheme either way. The bare form is read as the slashed
+     * form it abbreviates, so an unknown page is the not-found
+     * error, never an unsupported scheme belonging to another
+     * app. */
+    if (/^yoroxy:/i.test(text) && !/\s/.test(text)) {
       var name;
       var search;
       var hash;
       var path;
       try {
-        var iu = new URL(text);
+        var iu = new URL(/^yoroxy:\/\//i.test(text)
+          ? text
+          : 'yoroxy://' + text.slice('yoroxy:'.length).replace(/^\/+/, ''));
         name = iu.hostname.toLowerCase();
         search = iu.search;
         hash = iu.hash;
@@ -168,8 +209,7 @@
         if (!path) {
           return { kind: 'internal', name: name, search: search, hash: hash };
         }
-        if (name === 'settings' &&
-            Object.prototype.hasOwnProperty.call(SETTINGS_SECTIONS, path)) {
+        if (name === 'settings' && isSettingsSection(path)) {
           return { kind: 'internal', name: name, path: path,
             search: search, hash: hash };
         }
@@ -192,6 +232,22 @@
       try {
         var httpUrl = new URL(text);
         if (httpUrl.hostname) {
+          /* This shell's own proxied address, as the browser's
+           * context menu copies it from a proxied page (Copy link
+           * address): pasted back into this shell's address bar
+           * it opens the page it names, decoded here rather than
+           * proxied a second time. Only this app's origin is
+           * read this way: another site's /sj/ path is that
+           * site's address as written. */
+          var ownOrigin = null;
+          try { ownOrigin = appOrigin(); } catch (err) { /* no base */ }
+          if (ownOrigin && httpUrl.origin === ownOrigin) {
+            var decoded = decodeProxyPath(
+              httpUrl.pathname, httpUrl.search, httpUrl.hash);
+            if (decoded) {
+              return { kind: 'web', url: decoded, via: 'url' };
+            }
+          }
           return { kind: 'web', url: httpUrl.href, via: 'url' };
         }
       } catch (err) { /* the error below */ }
@@ -256,16 +312,23 @@
       }
 
       /*
-       * 7b. A credential-shaped first token followed by more text
-       * ("user:password@host some words", "https://user:password@host
-       * words"): the whole input is not an address that can be opened
-       * as typed, and searching for it would send the password to the
-       * search engine. It is the credentials error, like the
-       * single-token shape that cannot be opened. A phrase whose first
-       * token carries no password ("email: foo@example.com") is not
-       * this shape and stays a search.
+       * 7b. A credential-shaped token anywhere in a phrase
+       * ("user:password@host some words", "some words
+       * user:password@host", "https://user:password@host words"):
+       * the whole input is not an address that can be opened as
+       * typed, and searching for it would send the password to the
+       * search engine wherever in the phrase it sits. It is the
+       * credentials error, like the single-token shape that cannot
+       * be opened. A token split by a tab or newline inside the
+       * phrase ("words user:pass<TAB>word@host") is read joined,
+       * as the URL parser would join it, and is the same error.
+       * A phrase whose tokens carry no password
+       * ("email: foo@example.com") is not this shape and stays a
+       * search.
        */
-      if (/\s/.test(text) && looksLikeCredentials(text.split(/\s+/)[0])) {
+      if (/\s/.test(text) &&
+          (text.split(/\s+/).some(looksLikeCredentials) ||
+           joined.split(/\s+/).some(looksLikeCredentials))) {
         return { kind: 'error', type: 'credentials' };
       }
 
@@ -274,10 +337,13 @@
        * host and port to the search engine. */
       if (!/\s/.test(text)) {
         var portMatch = new RegExp(
-          '^(?:' + HOST_SOURCE + '|' + LABEL + '):(\\d+)(?:[/?#].*)?$', 'iu')
+          '^(' + HOST_SOURCE + '|' + LABEL + '):(\\d+)(?:[/?#].*)?$', 'iu')
           .exec(text);
-        if (portMatch) {
-          var port = Number(portMatch[1]);
+        /* An all-digit single label is not a host name ("12:30" is a
+         * time, not 0.0.0.12 port 30): it is left to search below,
+         * port in range or not. */
+        if (portMatch && !/^\d+$/.test(portMatch[1])) {
+          var port = Number(portMatch[2]);
           if (!(port >= 1 && port <= 65535)) {
             return { kind: 'error', type: 'invalid-address' };
           }
@@ -298,7 +364,7 @@
        * "nas:5000" would hand the name and port to the search engine.
        * The label is one DNS label; the URL constructor has the final
        * say on the port. */
-      if (!/\s/.test(text) &&
+      if (!/\s/.test(text) && !/^\d+:\d/.test(text) &&
           new RegExp('^' + LABEL + ':\\d{1,5}([/?#].*)?$', 'iu').test(text)) {
         try {
           var single = new URL('http://' + text);
@@ -317,7 +383,7 @@
         var bareScheme = /^([a-z][a-z0-9+-]*):\S/i.exec(text);
         var SEARCH_OPERATORS = ['site', 'inurl', 'intitle', 'intext',
           'filetype', 'cache', 'related', 'link', 'define', 'weather',
-          'stocks', 'map', 'news', 'source', 'author', 'before', 'after'];
+          'stocks', 'map', 'source', 'author', 'before', 'after'];
         if (bareScheme &&
             SEARCH_OPERATORS.indexOf(bareScheme[1].toLowerCase()) === -1) {
           return { kind: 'error', type: 'unsupported-scheme',
@@ -341,27 +407,32 @@
   /* ----------------------------------------------------- internal / proxy */
 
   function internalPath(desc) {
-    if (!desc || typeof desc !== 'object') return INTERNAL_PAGES.newtab;
+    if (!desc || typeof desc !== 'object') return internalPagePath('newtab');
     if (desc.kind === 'internal' && isInternalName(desc.name)) {
       var search = desc.search || '';
       if (desc.name === 'settings' && desc.path &&
-          Object.prototype.hasOwnProperty.call(SETTINGS_SECTIONS, desc.path)) {
+          isSettingsSection(desc.path)) {
         var params = new URLSearchParams(
           search.charAt(0) === '?' ? search.slice(1) : search);
         params.set('section', desc.path);
         search = '?' + params.toString();
       }
-      return INTERNAL_PAGES[desc.name] + search + (desc.hash || '');
+      return internalPagePath(desc.name) + search + (desc.hash || '');
     }
     if (desc.kind === 'error') {
       var p = new URLSearchParams();
       p.set('type', desc.type);
       if (desc.name != null) p.set('name', desc.name);
       if (desc.scheme) p.set('scheme', desc.scheme);
-      if (desc.url) p.set('url', desc.url);
-      return INTERNAL_PAGES.error + '?' + p.toString();
+      /* The address that failed travels encoded, as a proxied
+       * address does: in plain form it would sit in the error
+       * page's request address. */
+      if (desc.url && /^https?:\/\//i.test(desc.url)) {
+        p.set('url', Y.urlCodec.encode(desc.url));
+      }
+      return internalPagePath('error') + '?' + p.toString();
     }
-    return INTERNAL_PAGES.newtab;
+    return internalPagePath('newtab');
   }
 
   /*
@@ -421,20 +492,26 @@
       /* The fragment in a proxied URL went through the codec, as
        * Scramjet writes it; the real fragment is its decoding, in the
        * serialised form the codec keeps. This is fragment position,
-       * so only the escaped leading '~' is read back: a literal
-       * leading '~' here is fragment text (a page script assigning
+       * so only the codec's leading escapes are read back (%7E for
+       * '~', and %257E / %25257E ... one level for a fragment that
+       * itself started that way - url-codec.js): a literal leading
+       * '~' here is fragment text (a page script assigning
        * location.hash writes it unencoded), never the encoded-URL
        * marker, which only appears in the path segment. */
       var frag = hash ? hash.slice(1) : '';
-      var realHash = hash
-        ? '#' + (frag.slice(0, 3) === '%7E' ? '~' + frag.slice(3) : frag)
-        : '';
+      var realFrag = frag.slice(0, 3) === '%7E' ? '~' + frag.slice(3)
+        : /^%25(?:25)*7E/.test(frag) ? '%' + frag.slice(3) : frag;
+      var realHash = hash ? '#' + realFrag : '';
       // Scramjet appends its own parameters ($io and friends) to the
       // proxied URL's query; they are not part of the real URL.
       var kept = [];
       if (search) {
         new URLSearchParams(search).forEach(function (value, key) {
-          if (key !== '$io' && key.indexOf('$scram') !== 0) kept.push([key, value]);
+          /* Every $-parameter is Scramjet's own ($io, $rfs, $dest
+           * and the rest): none of them is part of the real URL, and
+           * none may reach the address bar, history or a copied
+           * address. */
+          if (key.charAt(0) !== '$') kept.push([key, value]);
         });
       }
       if (!kept.length) {
@@ -497,13 +574,12 @@
      * another origin serving the same paths is just a web page.
      */
     if (u.origin === appOrigin()) {
-      var name;
-      for (name in INTERNAL_PAGES) {
-        if (Object.prototype.hasOwnProperty.call(INTERNAL_PAGES, name) && u.pathname === INTERNAL_PAGES[name]) {
+      for (var i = 0; i < INTERNAL_PAGE_NAMES.length; i++) {
+        var name = INTERNAL_PAGE_NAMES[i];
+        if (u.pathname === internalPagePath(name)) {
           var section = name === 'settings'
             ? u.searchParams.get('section') : null;
-          if (section &&
-              Object.prototype.hasOwnProperty.call(SETTINGS_SECTIONS, section)) {
+          if (section && isSettingsSection(section)) {
             var rest = new URLSearchParams(u.search);
             rest.delete('section');
             var restSearch = rest.toString();
@@ -515,10 +591,13 @@
                 (restSearch ? '?' + restSearch : '') + u.hash
             };
           }
+          /* The query stands as typed or as the page left it:
+           * dropping it would show an address other than the
+           * one the tab is on (yoroxy://settings?x=1). */
           return {
             kind: 'internal',
             name: name,
-            url: 'yoroxy://' + name + u.hash
+            url: 'yoroxy://' + name + u.search + u.hash
           };
         }
       }
@@ -537,17 +616,19 @@
    * credential the user typed or a site redirected through is not
    * displayed, copied out of the address bar, or kept in a view of the
    * tab. The URL that is loaded and recorded in history keeps it.
-   * Anything that is not an http(s) URL with a password is returned as
-   * given.
+   * A URL without a password is returned as given. One that does
+   * not parse is returned as '' rather than as given: its text may
+   * still carry a password this could not take out, and the form
+   * that may be shown must not be the one that leaks it.
    */
   function stripPassword(url) {
     try {
       var u = new URL(url);
-      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.password) return url;
+      if (!u.password) return url;
       u.password = '';
       return u.href;
     } catch (err) {
-      return url;
+      return '';
     }
   }
 
@@ -567,12 +648,18 @@
     }
   }
 
+  /* Whether a URL carries a user name or password. One that
+   * does not parse answers true, as stripPassword() and
+   * stripCredentials() refuse it rather than pass it on: every
+   * caller uses this as a guard (exclude, skip, warn), and a
+   * guard that cannot read its input must not wave it through
+   * on the chance it carries no credential. */
   function hasCredentials(url) {
     try {
       var u = new URL(url);
       return !!(u.username || u.password);
     } catch (err) {
-      return false;
+      return true;
     }
   }
 
@@ -585,9 +672,7 @@
   }
 
   Y.url = {
-    INTERNAL_PAGES: INTERNAL_PAGES,
     SETTINGS_SECTIONS: SETTINGS_SECTIONS,
-    isInternalName: isInternalName,
     abs: abs,
     appOrigin: appOrigin,
     resolve: resolve,

@@ -714,7 +714,7 @@ var libcurl = (function() {
     };
   }
   var wasmBinaryFile;
-  wasmBinaryFile = "libcurl.wasm"; /* Yoroxy patch: module served as a file next to this script, see vendor/scramjet/UPSTREAM.md */
+  wasmBinaryFile = "libcurl.wasm?v=6a7d769e903e"; /* Yoroxy patch: module served as a file next to this script, by content hash, see vendor/scramjet/UPSTREAM.md */
   if (!isDataURI(wasmBinaryFile)) {
     wasmBinaryFile = locateFile(wasmBinaryFile);
   }
@@ -5170,6 +5170,13 @@ var libcurl = (function() {
     let packet = concat_uint8array(packet_type_array, stream_id_array, payload);
     return packet;
   }
+  /* Yoroxy patch: progress counters for the session event loop
+   * (CurlSession.event_loop_func). _yoroxy_progress moves when a
+   * DATA packet is handed to the wisp socket or a response chunk
+   * arrives, and _yoroxy_queued_sends counts DATA packets held
+   * back by the CONTINUE window. See vendor/scramjet/UPSTREAM.md. */
+  let _yoroxy_progress = 0;
+  let _yoroxy_queued_sends = 0;
   class WispStream extends EventTarget {
     constructor(hostname, port, websocket, buffer_size, stream_id, connection, stream_type) {
       super();
@@ -5188,26 +5195,82 @@ var libcurl = (function() {
         let packet = create_packet(2, this.stream_id, data);
         this.ws.send(packet);
         this.buffer_size--;
+        _yoroxy_progress++;
       } else {
         this.send_buffer.push(data);
+        _yoroxy_queued_sends++;
       }
     }
     //handle receiving a CONTINUE packet
     continue_received(buffer_size) {
       this.buffer_size = buffer_size;
       while (this.buffer_size > 0 && this.send_buffer.length > 0) {
+        _yoroxy_queued_sends--;
         this.send(this.send_buffer.shift());
       }
     }
     //construct and send a CLOSE packet
     close(reason = 1) {
       if (!this.open) return;
+      _yoroxy_queued_sends -= this.send_buffer.length;
+      this.send_buffer = [];
       let payload = array_from_uint(reason, 1);
       let packet = create_packet(4, this.stream_id, payload);
       this.ws.send(packet);
       this.open = false;
       delete this.connection.active_streams[this.stream_id];
     }
+  }
+  /* Yoroxy patch: the specific wisp close reason a stream that
+   * never opened was announced with (HostBlocked, ConnRefused,
+   * UnreachableHost, NoResponse, ConnThrottled), recorded by
+   * destination so the HTTP layer can name it in the failure it
+   * reports; the transport's own error for the same failure is
+   * a generic curl code that does not distinguish them. An
+   * entry lives ten seconds: the failure it belongs to is
+   * reported within moments of the close, and a later failure
+   * to the same destination is judged by its own close. See
+   * vendor/scramjet/UPSTREAM.md. */
+  const _yoroxy_close_reasons = new Map();
+  /* Yoroxy patch: whether the wisp connection last closed as
+   * going away (1001: the server shutting down, not a dropped
+   * connection). Every stream on it dies with that close, so a
+   * site WebSocket the transport then reports as a receive
+   * error is the proxy going away, and is reported to the page
+   * as 1001 (CurlWebSocket.cleanup) instead of the abnormal
+   * 1006 a dropped connection gets. wasClean stays false: no
+   * close handshake with the site happened. The mark clears
+   * when a wisp connection next opens, so a failure after a
+   * reconnect is judged by its own ending. See
+   * vendor/scramjet/UPSTREAM.md. */
+  let _yoroxy_wisp_going_away = false;
+  function _yoroxy_record_close_reason(hostname, port, reason) {
+    if (![0x42, 0x43, 0x44, 0x47, 0x48, 0x49].includes(reason)) return;
+    const now = Date.now();
+    for (const [key, entry] of _yoroxy_close_reasons) {
+      if (now - entry.at > 10000) _yoroxy_close_reasons.delete(key);
+    }
+    /* An IPv6 literal destination travels under an encoded
+     * hostname (see LibcurlClient below); record it under the
+     * literal form the request URL names. */
+    let host = String(hostname).toLowerCase();
+    const encoded = /^yoroxy-ipv6-([0-9a-f-]+)\.invalid$/.exec(host);
+    if (encoded) host = "[" + encoded[1].replaceAll("-", ":") + "]";
+    _yoroxy_close_reasons.set(host + ":" + port, { reason, at: now });
+  }
+  function _yoroxy_close_reason_for(url) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (e) {
+      return null;
+    }
+    const port = parsed.port ||
+      (parsed.protocol === "https:" || parsed.protocol === "wss:" ? "443" : "80");
+    const entry = _yoroxy_close_reasons.get(
+      parsed.hostname.toLowerCase() + ":" + port);
+    if (!entry || Date.now() - entry.at > 10000) return null;
+    return entry.reason;
   }
   class WispConnection extends EventTarget {
     constructor(wisp_url) {
@@ -5232,7 +5295,8 @@ var libcurl = (function() {
         let error_event = new Event("error");
         this.dispatchEvent(error_event);
       });
-      this.ws.addEventListener("close", () => {
+      this.ws.addEventListener("close", (event) => {
+        _yoroxy_wisp_going_away = event.code === 1001;
         this.on_ws_close();
         let close_event = new CloseEvent("close");
         this.dispatchEvent(close_event);
@@ -5240,6 +5304,7 @@ var libcurl = (function() {
       this.ws.addEventListener("message", (event) => {
         this.on_ws_msg(event);
         if (this.connecting) {
+          _yoroxy_wisp_going_away = false;
           this.connected = true;
           this.connecting = false;
           let open_event = new Event("open");
@@ -5248,6 +5313,17 @@ var libcurl = (function() {
       });
     }
     close_stream(stream, reason) {
+      _yoroxy_record_close_reason(stream.hostname, stream.port, reason);
+      /* Yoroxy patch: packets the CONTINUE window held back on a
+       * stream the server (or a dropped wisp socket) closes are
+       * discarded with it, so they leave _yoroxy_queued_sends
+       * here, as they do on a client-initiated close
+       * (WispStream.close, which the closed stream's own close()
+       * then returns early from). Left counted, they held every
+       * session's event loop to one pass per tick for the life
+       * of the controller. See vendor/scramjet/UPSTREAM.md. */
+      _yoroxy_queued_sends -= stream.send_buffer.length;
+      stream.send_buffer = [];
       let close_event = new CloseEvent("close", { code: reason });
       stream.open = false;
       stream.dispatchEvent(close_event);
@@ -5657,6 +5733,7 @@ Several C libraries are used, and their licenses are listed below:
       delete this.request_callbacks[request_id];
     }
     data_callback(request_id, chunk_ptr, chunk_size) {
+      _yoroxy_progress++;
       let data = Module.HEAPU8.subarray(chunk_ptr, chunk_ptr + chunk_size);
       let chunk = new Uint8Array(data);
       this.request_callbacks[request_id].data(chunk);
@@ -5716,7 +5793,31 @@ Several C libraries are used, and their licenses are listed below:
     event_loop_func() {
       let libcurl_active = _session_get_active(this.session_ptr);
       if (libcurl_active || this.active_requests) {
-        _session_perform(this.session_ptr);
+        /* Yoroxy patch: perform until a pass moves nothing, not
+         * once per interval tick. The interval is clamped to
+         * about 4 ms in a browser and one pass sends at most one
+         * 64 KiB upload packet, which capped uploads near
+         * 16 MiB/s however fast the path was. A pass that moves
+         * nothing ends the loop, so waiting on the network still
+         * waits for the next tick; inbound data cannot refill
+         * during the loop (socket messages need the loop to
+         * yield), and an upload stops once the CONTINUE window
+         * holds packets back, so the loop is bounded by work
+         * already in hand. The queued count is judged against
+         * the count this loop started with, not against zero:
+         * packets another session's stalled upload holds back
+         * do not move while this loop runs (socket messages and
+         * other sessions' loops need the loop to yield), so they
+         * must not hold this session to one pass per tick, while
+         * a packet this loop itself queues still ends it.
+         * See vendor/scramjet/UPSTREAM.md. */
+        let progress;
+        const queued = _yoroxy_queued_sends;
+        do {
+          progress = _yoroxy_progress;
+          _session_perform(this.session_ptr);
+        } while (_yoroxy_progress !== progress &&
+          _yoroxy_queued_sends === queued);
       } else {
         clearInterval(this.event_loop);
         this.event_loop = null;
@@ -5739,13 +5840,27 @@ Several C libraries are used, and their licenses are listed below:
       }, 1);
     }
     //wrap request callbacks using a readable stream and return the new callbacks
-    stream_response(url, headers_callback, end_callback, abort_signal) {
+    stream_response(url, headers_callback, end_callback, abort_signal, response_headers_callback) {
       let stream_controller;
       let aborted = false;
       let headers_received = false;
       let stream = new ReadableStream({
         start(controller) {
           stream_controller = controller;
+        },
+        /* Yoroxy patch: a cancelled body ends the transfer.
+         * Without a cancel handler the stream's reader going
+         * away - a fetch abort, an EventSource close, the
+         * document itself closing or navigating - left the
+         * origin connection and the server stream standing
+         * until the idle limit, however long the origin held
+         * the response open. Cancelling runs the same end
+         * path the abort signal below runs. See
+         * vendor/scramjet/UPSTREAM.md. */
+        cancel() {
+          if (aborted) return;
+          aborted = true;
+          real_end_callback(-1);
         }
       });
       if (abort_signal instanceof AbortSignal) {
@@ -5758,13 +5873,24 @@ Several C libraries are used, and their licenses are listed below:
           real_end_callback(-1);
         });
       }
-      let real_data_callback = (new_data) => {
-        if (!headers_received) {
-          headers_received = true;
-          headers_callback(stream);
-        }
+      /* Yoroxy patch: response chunks arriving in one turn are
+       * enqueued as one chunk. The transport's write callback
+       * delivers at most 16 KiB at a time, and every enqueued
+       * chunk is a separate unit for the controller, the service
+       * worker and the page to hand on. Flushing on a microtask
+       * keeps the delay below a task turn, so a slow body still
+       * arrives as it comes; the byte stream is unchanged.
+       * See vendor/scramjet/UPSTREAM.md. */
+      let pending_chunks = [];
+      let flush_scheduled = false;
+      let flush_chunks = () => {
+        flush_scheduled = false;
+        if (pending_chunks.length === 0) return;
+        let chunk = pending_chunks.length === 1
+          ? pending_chunks[0] : merge_arrays(pending_chunks);
+        pending_chunks = [];
         try {
-          stream_controller.enqueue(new_data);
+          stream_controller.enqueue(chunk);
         } catch (e) {
           if (aborted) return;
           aborted = true;
@@ -5775,19 +5901,46 @@ Several C libraries are used, and their licenses are listed below:
           }
         }
       };
+      let real_data_callback = (new_data) => {
+        if (aborted) return;
+        if (!headers_received) {
+          headers_received = true;
+          headers_callback(stream);
+        }
+        pending_chunks.push(new_data);
+        if (!flush_scheduled) {
+          flush_scheduled = true;
+          queueMicrotask(flush_chunks);
+        }
+      };
       let real_end_callback = (error) => {
+        flush_chunks();
         if (!headers_received && error === 0) {
           headers_received = true;
           headers_callback(stream);
         }
         try {
-          stream_controller.close();
+          /* Yoroxy patch: a transfer that fails after the
+           * response was handed out (a body cut short of its
+           * Content-Length, a chunked body with no terminating
+           * chunk, a reset mid-body) errors the body stream
+           * instead of closing it cleanly, so reading the body
+           * rejects the way it does in a browser instead of
+           * silently delivering the truncated prefix as the
+           * whole response. See vendor/scramjet/UPSTREAM.md. */
+          if (error > 0 && headers_received) {
+            stream_controller.error(new TypeError(
+              `Request failed with error code ${error}: ${get_error_str(error)}`));
+          } else {
+            stream_controller.close();
+          }
         } catch {
         }
         end_callback(error);
       };
-      return this.create_request(url, real_data_callback, real_end_callback, () => {
-      });
+      return this.create_request(url, real_data_callback, real_end_callback,
+        response_headers_callback || (() => {
+        }));
     }
   }
   class HTTPSession extends CurlSession {
@@ -5828,7 +5981,37 @@ Several C libraries are used, and their licenses are listed below:
       return new Promise((resolve, reject) => {
         let http_handle = null;
         let body_ptr = null;
+        /* Yoroxy patch: a deadline for the response to start.
+         * The transport otherwise waits on a destination that
+         * accepts the connection and then says nothing (or a
+         * plain-HTTP port a TLS handshake is aimed at) until the
+         * stream idle limit, half an hour out. Thirty seconds
+         * to the first response headers - a design choice, not
+         * a measured optimum: a destination that legitimately
+         * holds a request longer than that before answering
+         * (a slow report endpoint, a long upload the server
+         * reads before replying) fails here where a browser
+         * tab would keep waiting. Once headers arrive the
+         * deadline is done, so a slow body, a long poll and a
+         * server-sent event stream are not cut by it. The
+         * failure is reported as curl's timeout code (28), not
+         * as an abort, so it lands on the error page instead of
+         * reading as the user stopping the load. See
+         * vendor/scramjet/UPSTREAM.md. */
+        let timed_out = false;
+        let abort_controller = new AbortController();
+        let response_timer = setTimeout(() => {
+          timed_out = true;
+          abort_controller.abort();
+        }, 30000);
+        let caller_abort = () => abort_controller.abort();
+        if (params.signal instanceof AbortSignal) {
+          if (params.signal.aborted) abort_controller.abort();
+          else params.signal.addEventListener("abort", caller_abort, { once: true });
+        }
+        let response_started = () => clearTimeout(response_timer);
         let headers_callback = (stream) => {
+          response_started();
           let response_json = c_func_str(_http_get_info, [http_handle]);
           let response = this.constructor.create_response(stream, JSON.parse(response_json));
           if (params.redirect === "error" && response.status >= 300 && response.status < 400) {
@@ -5838,6 +6021,10 @@ Several C libraries are used, and their licenses are listed below:
           resolve(response);
         };
         let finish_callback = (error) => {
+          clearTimeout(response_timer);
+          if (params.signal instanceof AbortSignal) {
+            params.signal.removeEventListener("abort", caller_abort);
+          }
           if (body_ptr != null) {
             _free(body_ptr);
             body_ptr = null;
@@ -5847,7 +6034,18 @@ Several C libraries are used, and their licenses are listed below:
           }
           if (error > 0) {
             error_msg(`Request "${url}" failed with error code ${error}: ${get_error_str(error)}`);
-            reject(new TypeError(`Request failed with error code ${error}: ${get_error_str(error)}`));
+            /* Yoroxy patch: the wisp close reason recorded for
+             * this destination rides with the failure, so the
+             * service worker can tell a blocked destination, a
+             * refused connection and an unresolvable name apart
+             * where the curl code alone cannot. */
+            const close_reason = _yoroxy_close_reason_for(url);
+            reject(new TypeError(
+              `Request failed with error code ${error}: ${get_error_str(error)}` +
+              (close_reason === null ? "" : ` (wisp close reason ${close_reason})`)));
+          } else if (error === -1 && timed_out) {
+            reject(new TypeError(
+              "Request failed with error code 28: Timeout was reached"));
           } else if (error === -1) {
             reject(new DOMException("The operation was aborted."));
           } else if (error === -2) {
@@ -5858,8 +6056,17 @@ Several C libraries are used, and their licenses are listed below:
         };
         body_ptr = body ? allocate_array(body) : null;
         let body_length = body ? body.length : 0;
+        /* Yoroxy patch: the body travels by pointer, never in the
+         * params JSON. It was still on params here, so a typed
+         * array body was serialized byte by byte into the JSON
+         * (a 1 MiB body made a 12.5 MB string) and parsed back in
+         * the wasm module before the first packet was sent.
+         * See vendor/scramjet/UPSTREAM.md. */
+        delete params.body;
         let params_json = JSON.stringify(params);
-        http_handle = this.stream_response(url, headers_callback, finish_callback, params.signal);
+        http_handle = this.stream_response(
+          url, headers_callback, finish_callback, abort_controller.signal,
+          response_started);
         c_func(_http_set_options, [http_handle, params_json, body_ptr, body_length]);
         if (this.cookie_filename && params.credentials !== "omit") {
           c_func(_http_set_cookie_jar, [http_handle, this.cookie_filename]);
@@ -5897,7 +6104,13 @@ Several C libraries are used, and their licenses are listed below:
     static create_response(response_data, response_info) {
       response_info.ok = response_info.status >= 200 && response_info.status < 300;
       response_info.statusText = status_messages[response_info.status] || "";
-      if (response_info.status === 204 || response_info.status === 205) {
+      /* Yoroxy patch: every null-body status (101, 204, 205, 304)
+       * drops the stream, not 204 and 205 alone. A 304 handed to
+       * the Response constructor with its stream throws there, in
+       * the headers callback, so the request promise never settled
+       * and the load hung however the site answered. See
+       * vendor/scramjet/UPSTREAM.md. */
+      if ([101, 204, 205, 304].includes(response_info.status)) {
         response_data = null;
       }
       let response_obj = new Response(response_data, response_info);
@@ -5978,6 +6191,17 @@ Several C libraries are used, and their licenses are listed below:
       this.recv_loop = null;
       this.http_handle = null;
       this.recv_buffer = [];
+      /* Yoroxy patch: the negotiated subprotocol and extensions,
+       * read from the handshake response headers, and the close
+       * information, read from the close frame. Upstream discarded
+       * both, so a page saw empty protocol/extensions and a close
+       * event with code 0. See vendor/scramjet/UPSTREAM.md. */
+      this.protocol = "";
+      this.extensions = "";
+      this.header_text = "";
+      this.requested_close = null;
+      this.close_timer = null;
+      this.cleaned_up = false;
       try {
         check_proxy(this.options.proxy);
         this.set_connections(1, 0);
@@ -5990,16 +6214,48 @@ Several C libraries are used, and their licenses are listed below:
     connect() {
       let data_callback = () => {
       };
-      let headers_callback = () => {
+      let headers_callback = (chunk) => {
+        this.header_text += new TextDecoder().decode(chunk);
+        for (let line of this.header_text.split(/\r?\n/)) {
+          let match = /^sec-websocket-(protocol|extensions)\s*:\s*(.*)$/i.exec(line);
+          if (match) this[match[1].toLowerCase()] = match[2].trim();
+        }
       };
       let finish_callback = (error) => {
         if (error === 0) {
           this.connected = true;
           this.recv_loop = setInterval(() => {
-            let data = this.recv();
-            if (data !== null) this.onmessage(data);
+            /* Yoroxy patch: drain what has already arrived, not
+             * one 64 KiB receive per clamped interval tick, which
+             * capped a large message's delivery near 16 MiB/s.
+             * recv() reports through _yoroxy_recv_progress
+             * whether it consumed anything; a pass that consumed
+             * nothing ends the drain. See
+             * vendor/scramjet/UPSTREAM.md. */
+            let data;
+            do {
+              data = this.recv();
+              if (data !== null) this.onmessage(data);
+            } while (this._yoroxy_recv_progress && !this.cleaned_up);
           }, 0);
-          this.onopen();
+          /* Yoroxy patch: a close asked for while the handshake
+           * was still in flight (close() below) is carried out
+           * now that the socket stands, instead of reporting an
+           * open the caller already gave up on. See
+           * vendor/scramjet/UPSTREAM.md. */
+          if (this.requested_close) {
+            this.send_close_frame(
+              this.requested_close.code, this.requested_close.reason);
+            this.close_timer = setTimeout(() => {
+              this.cleanup(0, {
+                code: this.requested_close.code,
+                reason: this.requested_close.reason,
+                wasClean: false
+              });
+            }, 1000);
+          } else {
+            this.onopen();
+          }
         } else {
           this.cleanup(error);
         }
@@ -6024,6 +6280,7 @@ Several C libraries are used, and their licenses are listed below:
       this.start_request(this.http_handle);
     }
     recv() {
+      this._yoroxy_recv_progress = false;
       let buffer_size = 64 * 1024;
       let result_ptr = _recv_from_websocket(this.http_handle, buffer_size);
       let data_ptr = _get_result_buffer(result_ptr);
@@ -6031,6 +6288,7 @@ Several C libraries are used, and their licenses are listed below:
       let result_closed = _get_result_closed(result_ptr);
       let returned_data = null;
       if (result_code === 0 && !result_closed) {
+        this._yoroxy_recv_progress = true;
         let data_size = _get_result_size(result_ptr);
         let data_heap = Module.HEAPU8.subarray(data_ptr, data_ptr + data_size);
         let data = new Uint8Array(data_heap);
@@ -6046,7 +6304,18 @@ Several C libraries are used, and their licenses are listed below:
           }
         }
       } else if (result_code === 0 && result_closed) {
-        this.cleanup();
+        let data_size = _get_result_size(result_ptr);
+        let payload = Module.HEAPU8.subarray(data_ptr, data_ptr + data_size);
+        let info = data_size >= 2
+          ? {
+              code: (payload[0] << 8) | payload[1],
+              reason: new TextDecoder().decode(payload.subarray(2)),
+              wasClean: true
+            }
+          : { code: 1005, reason: "", wasClean: true };
+        if (!this.requested_close)
+          this.send_close_frame(info.code === 1005 ? null : info.code, info.reason);
+        this.cleanup(0, info);
       } else if (result_code !== 81) {
         this.cleanup(result_code);
       }
@@ -6054,18 +6323,37 @@ Several C libraries are used, and their licenses are listed below:
       _free(result_ptr);
       return returned_data;
     }
-    cleanup(error = 0) {
-      if (!this.connected)
+    cleanup(error = 0, info = null) {
+      if (this.cleaned_up)
         return;
+      this.cleaned_up = true;
       if (this.recv_loop)
         clearInterval(this.recv_loop);
-      super.close();
+      if (this.close_timer)
+        clearTimeout(this.close_timer);
+      let was_connected = this.connected;
       this.connected = false;
+      if (this.session_ptr)
+        super.close();
+      if (error === true) {
+        // Construction failed and the caller rethrows; no handler
+        // has been attached yet, so nothing is reported here.
+        return;
+      }
       if (error) {
+        if (was_connected && _yoroxy_wisp_going_away) {
+          this.onclose(1001, "", false);
+          return;
+        }
         error_msg(`Websocket "${this.url}" encountered error code ${error}: ${get_error_str(error)}`);
         this.onerror(error);
+        this.onclose(1006, "", false);
+      } else if (info) {
+        this.onclose(info.code, info.reason, info.wasClean);
+      } else if (this.requested_close) {
+        this.onclose(this.requested_close.code, this.requested_close.reason, false);
       } else {
-        this.onclose();
+        this.onclose(was_connected ? 1005 : 1006, "", was_connected);
       }
     }
     send(data) {
@@ -6079,8 +6367,61 @@ Several C libraries are used, and their licenses are listed below:
       _send_to_websocket(this.http_handle, data_ptr, data_len, is_text);
       _free(data_ptr);
     }
-    close() {
-      this.cleanup();
+    /* Yoroxy patch: the transport's own close export sends a bare 1000 with no
+     * reason, and its send export cannot express a close frame, so
+     * the frame is written to the raw socket send instead: a masked
+     * close frame carrying the code and reason. A null code sends
+     * the empty payload a codeless close is answered with. */
+    send_close_frame(code, reason) {
+      let reason_bytes = new TextEncoder().encode(reason);
+      let payload = code === null
+        ? new Uint8Array(0)
+        : new Uint8Array(2 + reason_bytes.length);
+      if (code !== null) {
+        payload[0] = code >> 8;
+        payload[1] = code & 0xff;
+        payload.set(reason_bytes, 2);
+      }
+      let mask = new Uint8Array(4);
+      crypto.getRandomValues(mask);
+      let header_length = payload.length < 126 ? 2 : 4;
+      let frame = new Uint8Array(header_length + 4 + payload.length);
+      frame[0] = 0x88;
+      if (payload.length < 126) {
+        frame[1] = 0x80 | payload.length;
+      } else {
+        frame[1] = 0x80 | 126;
+        frame[2] = payload.length >> 8;
+        frame[3] = payload.length & 0xff;
+      }
+      frame.set(mask, header_length);
+      for (let i = 0; i < payload.length; i++)
+        frame[header_length + 4 + i] = payload[i] ^ mask[i % 4];
+      let frame_ptr = allocate_array(frame);
+      _send_to_socket(this.http_handle, frame_ptr, frame.length);
+      _free(frame_ptr);
+    }
+    close(code = 1000, reason = "") {
+      if (this.cleaned_up || this.requested_close)
+        return;
+      this.requested_close = { code, reason };
+      if (!this.connected) {
+        /* Yoroxy patch: cleaning the session up under a
+         * handshake still in flight crashes the renderer, so
+         * the close stands as requested and the finish
+         * callback carries it out when the handshake lands
+         * (or reports the handshake's own failure). See
+         * vendor/scramjet/UPSTREAM.md. */
+        return;
+      }
+      /* Send the close frame and wait for the peer's reply, which
+       * recv() reports with its code and reason. A peer that never
+       * replies is given up on, with the requested code and reason
+       * and wasClean false. */
+      this.send_close_frame(code, reason);
+      this.close_timer = setTimeout(() => {
+        this.cleanup(0, { code, reason, wasClean: false });
+      }, 1000);
     }
   }
   class FakeWebSocket extends EventTarget {
@@ -6114,14 +6455,15 @@ Several C libraries are used, and their licenses are listed below:
         this.onopen(open_event);
         this.dispatchEvent(open_event);
       };
-      this.socket.onclose = () => {
+      this.socket.onclose = (code, reason, wasClean) => {
+        if (this.status === this.CLOSED)
+          return;
         this.status = this.CLOSED;
-        let close_event = new CloseEvent("close");
+        let close_event = new CloseEvent("close", { code, reason, wasClean });
         this.dispatchEvent(close_event);
         this.onclose(close_event);
       };
       this.socket.onerror = (error) => {
-        this.status = this.CLOSED;
         let error_event = new Event("error");
         this.dispatchEvent(error_event);
         this.onerror(error_event);
@@ -6162,9 +6504,11 @@ Several C libraries are used, and their licenses are listed below:
         this.socket.send(data_to_array(data));
       }
     }
-    close() {
+    close(code = 1000, reason = "") {
+      if (this.status === this.CLOSED || this.status === this.CLOSING)
+        return;
       this.status = this.CLOSING;
-      this.socket.close();
+      this.socket.close(code, reason);
     }
     get readyState() {
       return this.status;
@@ -6173,10 +6517,10 @@ Several C libraries are used, and their licenses are listed below:
       return 0;
     }
     get protocol() {
-      return this.protocols[0] || "";
+      return this.socket ? this.socket.protocol : "";
     }
     get extensions() {
-      return "";
+      return this.socket ? this.socket.extensions : "";
     }
   }
   class TLSSocket extends CurlSession {
@@ -6214,8 +6558,11 @@ Several C libraries are used, and their licenses are listed below:
         if (error === 0) {
           this.connected = true;
           this.recv_loop = setInterval(() => {
-            let data = this.recv();
-            if (data != null) this.onmessage(data);
+            /* Yoroxy patch: drain as the WebSocket receive loop
+             * does (CurlWebSocket above). */
+            do {
+              this.recv();
+            } while (this._yoroxy_recv_progress && this.connected);
           }, 0);
           this.onopen();
         } else {
@@ -6230,12 +6577,14 @@ Several C libraries are used, and their licenses are listed below:
       this.start_request(this.http_handle);
     }
     recv() {
+      this._yoroxy_recv_progress = false;
       let buffer_size = 64 * 1024;
       let result_ptr = _recv_from_socket(this.http_handle, buffer_size);
       let data_ptr = _get_result_buffer(result_ptr);
       let result_code = _get_result_code(result_ptr);
       let result_closed = _get_result_closed(result_ptr);
       if (result_code === 0 && !result_closed) {
+        this._yoroxy_recv_progress = true;
         let data_size = _get_result_size(result_ptr);
         let data_heap = Module.HEAPU8.subarray(data_ptr, data_ptr + data_size);
         let data = new Uint8Array(data_heap);
@@ -6415,6 +6764,36 @@ Several C libraries are used, and their licenses are listed below:
 })();
 
 // src/main.ts
+/* Yoroxy patch: an IPv6 literal destination is handed to the
+ * transport under an encoded hostname,
+ * yoroxy-ipv6-<address with '-' for ':'>.invalid, which the
+ * Wisp server decodes back to the address and judges by the
+ * same destination allow-list as any other destination
+ * (src/server/wisp/server/net.js). The transport's curl is
+ * built without IPv6 support and cannot resolve an IPv6
+ * literal at all - it fails before any stream is opened - so
+ * the literal form never reaches the server. The Host header
+ * is set to the real literal host, so the destination sees the
+ * host the page addressed. For https the TLS server name and
+ * certificate check still use the encoded hostname, so an
+ * https IPv6 literal fails verification; that remains a known
+ * limitation (README). See vendor/scramjet/UPSTREAM.md. */
+function yoroxyIpv6FakeHostname(hostname) {
+  if (!hostname.startsWith("[") || !hostname.endsWith("]")) return null;
+  const address = hostname.slice(1, -1);
+  if (!address.includes(":")) return null;
+  return "yoroxy-ipv6-" + address.replaceAll(":", "-") + ".invalid";
+}
+function yoroxyRewriteIpv6Url(url, headersObj) {
+  const fake = yoroxyIpv6FakeHostname(url.hostname);
+  if (!fake) return url.href;
+  if (!Object.keys(headersObj).some((key) => key.toLowerCase() === "host")) {
+    headersObj["Host"] = url.host;
+  }
+  const rewritten = new URL(url.href);
+  rewritten.hostname = fake;
+  return rewritten.href;
+}
 var LibcurlClient = class {
   session;
   wisp;
@@ -6475,16 +6854,46 @@ var LibcurlClient = class {
     for (let [key, value] of headers) {
       headersObj[key] = value;
     }
-    let payload = await this.session.fetch(remote.href, {
-      method,
-      headers: headersObj,
-      body,
-      redirect: "manual",
-      signal
-    });
+    let payload = await this.session.fetch(
+      yoroxyRewriteIpv6Url(remote, headersObj), {
+        method,
+        headers: headersObj,
+        body,
+        redirect: "manual",
+        signal,
+        /* Yoroxy patch: plain http stays HTTP/1.1 (the transport's
+         * _libcurl_http_version value 1; 2 offers HTTP/2). Without
+         * this the transport offers an
+         * h2c upgrade on every cleartext request, and a server with an
+         * upgrade listener (http and WebSocket on one server) answers
+         * the page load itself as an upgrade and refuses it. https
+         * keeps the default, so ALPN still negotiates HTTP/2 there.
+         * See vendor/scramjet/UPSTREAM.md. */
+        ...(remote.protocol === "http:" ? { _libcurl_http_version: 1 } : {})
+      });
+    /* Yoroxy patch: duplicate response headers are combined
+     * into one entry, comma-joined as a browser's Headers
+     * presents them, because the controller's header store
+     * keeps one value per name and the earlier values were
+     * silently dropped. Set-Cookie stays separate: its values
+     * are not a comma list and the cookie handling reads them
+     * one by one. See vendor/scramjet/UPSTREAM.md. */
+    let response_headers = [];
+    let header_index = new Map();
+    for (let [name, value] of payload.raw_headers) {
+      let key = name.toLowerCase();
+      if (key !== "set-cookie" && header_index.has(key)) {
+        response_headers[header_index.get(key)][1] += ", " + value;
+      } else {
+        if (key !== "set-cookie") {
+          header_index.set(key, response_headers.length);
+        }
+        response_headers.push([name, value]);
+      }
+    }
     return {
       body: payload.body,
-      headers: payload.raw_headers,
+      headers: response_headers,
       status: payload.status,
       statusText: payload.statusText
     };
@@ -6494,15 +6903,18 @@ var LibcurlClient = class {
     for (let [key, value] of requestHeaders) {
       headersObj[key] = value;
     }
-    let socket = new libcurl.WebSocket(url.toString(), protocols, {
-      headers: headersObj
-    });
+    let socket = new libcurl.WebSocket(
+      yoroxyRewriteIpv6Url(url, headersObj), protocols, {
+        headers: headersObj
+      });
     socket.binaryType = "arraybuffer";
     socket.onopen = (event) => {
-      onopen("", "");
+      /* Yoroxy patch: the negotiated values, not empty strings.
+       * See vendor/scramjet/UPSTREAM.md. */
+      onopen(socket.protocol, socket.extensions);
     };
     socket.onclose = (event) => {
-      onclose(event.code, event.reason);
+      onclose(event.code, event.reason, event.wasClean);
     };
     socket.onerror = (event) => {
       onerror("");

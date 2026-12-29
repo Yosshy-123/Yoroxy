@@ -5,10 +5,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
   tabsInfo,
   loadFixturePath,
+  waitForTabOrder,
   withShellTest,
 } from '../support/shell.mjs';
 
@@ -24,7 +24,6 @@ const LABELED_TABS = {
 
 describe('tab drag & drop', () => {
   it('T-39: dragging shows .dragging / .drop-before-after visual state', async () => {
-    covers('T-39', ['FR-TAB-12']);
     await withShellTest(LABELED_TABS, async (page) => {
       await withFailureArtifacts('T-39', page, async () => {
         const first = page.locator('.tab').nth(0);
@@ -42,14 +41,19 @@ describe('tab drag & drop', () => {
         assert.ok(thirdHasDropMark, 'the hovered drop target should show a drop-before/after mark');
         await page.mouse.up();
 
-        // visual state must be cleared afterwards, whatever the outcome
-        assert.equal(await first.evaluate((e) => e.classList.contains('dragging')), false);
+        // Visual state must be cleared afterwards, whatever the
+        // outcome. mouse.up does not settle (it ends a gesture),
+        // so this waits for the cleared state itself.
+        await page.ui.waitForFunction(
+          () => !document.querySelector('.tab.dragging'),
+          null,
+          { timeout: 15000, polling: 100 }
+        );
       });
     });
   });
 
   it('T-40: dragging tab A past tab C reorders to B, C, A without reloading any tab', async () => {
-    covers('T-40', ['FR-TAB-12']);
     await withShellTest(LABELED_TABS, async (page) => {
       await withFailureArtifacts('T-40', page, async () => {
         const before = await tabsInfo(page);
@@ -61,6 +65,8 @@ describe('tab drag & drop', () => {
 
         await page.locator('.tab').nth(0).dragTo(page.locator('.tab').nth(2));
 
+        // dragTo ends the gesture; the reorder lands after it.
+        await waitForTabOrder(page, [bId, cId, aId]);
         const after = await tabsInfo(page);
         assert.deepEqual(
           after.map((t) => t.id),
@@ -75,17 +81,17 @@ describe('tab drag & drop', () => {
   });
 
   it('T-41: the same reordering works in the vertical layout (top-to-bottom)', async () => {
-    covers('T-41', ['FR-TAB-12']);
     await withShellTest(LABELED_TABS, async (page) => {
       await withFailureArtifacts('T-41', page, async () => {
         await page.evaluate(() => window.Yoroxy.settings.setTabLayout('vertical'));
-        await page.ui.waitForFunction(() => document.documentElement.getAttribute('data-tab-layout') === 'vertical');
+        await page.ui.waitForFunction(() => document.documentElement.getAttribute('data-tab-layout') === 'vertical', null, { polling: 100 });
 
         const before = await tabsInfo(page);
         const [aId, bId, cId] = before.map((t) => t.id);
 
         await page.locator('.tab').nth(0).dragTo(page.locator('.tab').nth(2));
 
+        await waitForTabOrder(page, [bId, cId, aId]);
         const after = await tabsInfo(page);
         assert.deepEqual(after.map((t) => t.id), [bId, cId, aId]);
       });

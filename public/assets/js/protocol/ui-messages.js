@@ -5,6 +5,9 @@
  *
  *   Y.uiMessages.FROM_UI          interface -> container
  *   Y.uiMessages.FROM_CONTAINER   container -> interface
+ *   Y.uiMessages.SHORTCUT_ACTIONS the shell shortcut action names
+ *   Y.uiMessages.SHORTCUT         the { action, index } entry both
+ *                                 shortcut messages carry
  *
  * Both documents (container.html and shell-ui.html) load this file.
  */
@@ -21,6 +24,31 @@
   var ID = function (v) { return typeof v === 'string' && /^tab-\d{1,9}$/.test(v) ? ok(v) : NO; };
   var TOAST_ID = function (v) { return typeof v === 'string' && /^toast-\d{1,9}$/.test(v) ? ok(v) : NO; };
   var PERMISSION_ID = function (v) { return typeof v === 'string' && /^perm-\d{1,9}$/.test(v) ? ok(v) : NO; };
+
+  /* The shell shortcut actions, named once: 'ui:shortcut' below,
+   * the internal pages' 'yoroxy:shortcut' (bridge-internal.js) and
+   * the proxied pages' forwarded shortcut gate (bridge-proxy.js)
+   * all read this list. index is 1..9 for activateAt (Alt+1..9,
+   * where 9 means the last tab) and null for every other action. */
+  var SHORTCUT_ACTIONS = Object.freeze([
+    'newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
+    'forward', 'reload', 'home', 'openHistory', 'openBookmarks',
+    'openDownloads', 'bookmarkPage', 'reopenClosed', 'nextTab',
+    'prevTab', 'zoomIn', 'zoomOut', 'zoomReset', 'interfaceZoomIn',
+    'interfaceZoomOut', 'interfaceZoomReset', 'find', 'findNext',
+    'findPrev', 'toastAction', 'print', 'escape'
+  ]);
+  var SHORTCUT = entry(
+    {
+      action: V.oneOf(SHORTCUT_ACTIONS),
+      index: V.nullable(V.int(1, 9))
+    },
+    function (msg) {
+      return msg.action === 'activateAt'
+        ? msg.index !== null
+        : msg.index === null;
+    }
+  );
 
   /*
    * A site permission request names the real origin asking (scheme, host and
@@ -45,7 +73,7 @@
   };
 
   /*
-   * The detail of a request (config.js Y.permissionDetail): null, or
+   * The detail of a request (common/permission-detail.js): null, or
    * the canonical detail object for the one feature it names. The
    * validator here only bounds the shape that crosses the wire - a
    * plain object of at most the known keys, strings, booleans and
@@ -128,7 +156,6 @@
     title: V.str(C.MAX_TAB_TITLE),
     favicon: FAVICON,
     faviconId: FAVICON_ID,
-    loading: V.bool,
     loadState: V.oneOf(['idle', 'loading', 'loaded', 'stopped', 'failed']),
     canGoBack: V.bool,
     canGoForward: V.bool,
@@ -138,6 +165,7 @@
     pinned: V.bool,
     muted: V.bool,
     audible: V.bool,
+    audibleUnknown: V.bool,
     /* the tab's page zoom, exactly one of the shell's levels */
     zoom: V.oneOf(C.ZOOM_LEVELS)
   }, function (tab) {
@@ -157,21 +185,14 @@
 
   var TABS = entry(
     { tabs: V.list(TAB_VIEW, C.MAX_TABS), activeId: V.nullable(ID),
-      reopenCount: V.int(0, 25) },
+      reopenCount: V.int(0, C.MAX_CLOSED_STACK) },
     tabsCheck
   );
 
-  /*
-   * How long a toast stays, in milliseconds. null means the interface's
-   * default; 0 is accepted as the same thing and normalised to null, so the
-   * value on the wire never has to be read as "expire immediately".
-   */
-  var TIMEOUT = function (v) {
-    if (v === null || v === 0) return ok(null);
-    return typeof v === 'number' && isFinite(v) && Math.floor(v) === v && v >= 1 && v <= C.MAX_TOAST_TIMEOUT_MS
-      ? ok(v)
-      : NO;
-  };
+  /* How long a toast stays, in milliseconds; null is the
+   * interface's default. The one producer (container/toast-registry.js)
+   * sends null for the default, never 0. */
+  var TIMEOUT = V.nullable(V.int(1, C.MAX_TOAST_TIMEOUT_MS));
 
   /* A rectangle in CSS pixels of the container window. */
   var RECT = V.obj({
@@ -200,6 +221,8 @@
     'ui:back': NONE,
     'ui:forward': NONE,
     'ui:reload': NONE,
+    /* Print the active tab's page (Ctrl+P, the menu's Print). */
+    'ui:print': NONE,
     'ui:stop': NONE,
     'ui:home': NONE,
     /* Open an internal page (the main menu and the history /
@@ -254,33 +277,32 @@
     ),
     /* The Back / Forward history list: the interface asks, the
      * container answers with 'ui:historyEntries', and a chosen entry
-     * comes back as a step from the current entry. */
+     * comes back by its index and label; the container recomputes
+     * the step from where the tab stands then. */
     'ui:historyMenu': { direction: V.oneOf(['back', 'forward']) },
-    'ui:historyGo': entry(
-      { delta: V.int(-200, 200) },
-      function (msg) { return msg.delta !== 0; }
-    ),
+    'ui:historyGo': { index: V.int(0, C.MAX_TAB_HISTORY_ENTRIES - 1),
+      label: V.str(C.MAX_HISTORY_MENU_LABEL) },
     'ui:submit': { text: V.str(C.MAX_BRIDGE_URL), newTab: V.bool },
     'ui:toastAction': { id: TOAST_ID },
     'ui:toastDismiss': { id: TOAST_ID },
     /* The address-bar text as the user types it, for suggestions.
-     * Only the first 512 characters cross: matching needs no more,
-     * and the typed text is the user's. */
-    'ui:addressInput': { text: V.str(512) },
+     * Only its first characters cross (config MAX_SUGGESTION_QUERY):
+     * matching needs no more, and the typed text is the user's. */
+    'ui:addressInput': { text: V.str(C.MAX_SUGGESTION_QUERY) },
     /* The answer to a 'ui:permissionRequest': allow this once, allow and
      * remember for this origin, block, or dismiss (Escape or a click
-     * outside the prompt: no answer, and no block cooldown). An
-     * allowing answer to a request for several features names the
-     * checked subset in `features`; the features left out are
-     * refused. */
+     * outside the prompt: no answer, and no block cooldown).
+     * `features` is always sent: the subset an allowing answer
+     * allows (the checked features, or every feature asked for),
+     * and empty for block / dismiss. The features left out of an
+     * allowing answer are refused. */
     'ui:permissionDecision': entry(
       {
         id: PERMISSION_ID,
         decision: V.oneOf(['allow', 'always', 'block', 'dismiss']),
-        features: V.optional(V.list(PERMISSION_FEATURE, MAX_PERMISSION_FEATURES))
+        features: V.list(PERMISSION_FEATURE, MAX_PERMISSION_FEATURES)
       },
       function (msg) {
-        if (!msg.features) return true;
         var seen = Object.create(null);
         for (var i = 0; i < msg.features.length; i++) {
           if (seen[msg.features[i]]) return false;
@@ -288,7 +310,13 @@
         }
         return true;
       }
-    )
+    ),
+    /* The prompt closed with focus still in it and no place in
+     * the interface to return it to: it came from the page, and
+     * the container returns it to the element the page had
+     * focused when the prompt was shown. Sent before the
+     * decision it belongs to, or after a withdrawal. */
+    'ui:permissionFocusReturn': { id: PERMISSION_ID }
   };
 
   var FROM_CONTAINER = {
@@ -296,10 +324,18 @@
     'ui:active': TABS,
     'ui:update': { tab: TAB_VIEW, activeId: V.nullable(ID) },
     'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']),
-      theme: V.optional(V.oneOf(['system', 'light', 'dark'])) },
+      theme: V.oneOf(['system', 'light', 'dark']) },
     'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT,
       kind: V.oneOf(['info', 'success', 'warning', 'error']) },
-    'ui:focusAddress': NONE,
+    /* The container taking a toast down itself (the tab a
+     * confirmation named was closed, say): the interface
+     * dismisses that toast, and its own dismissal report for
+     * it is then a no-op in the container. */
+    'ui:toastDismiss': { id: TOAST_ID },
+    /* onlyIfFocusDropped is always sent: true for the delayed
+     * last-tab replacement, which takes focus only when it is
+     * nowhere, false for an ordinary focus request. */
+    'ui:focusAddress': { onlyIfFocusDropped: V.bool },
     /* The answer to a 'ui:find', and the same report when the page
      * changes under an open bar (a navigation, a reload, the page
      * rewriting itself): the tab it belongs to, the query that was
@@ -323,61 +359,50 @@
       }
     ),
     /* Entries around the current one for the Back / Forward list,
-     * nearest first; the current entry is marked and its step is 0.
-     * Labels are addresses without passwords, capped by the
-     * container; they are untrusted text like a tab title. */
+     * nearest first; the current entry is marked.
+     * id names the tab the entries belong to (null when none is
+     * active), so an answer arriving after a tab switch is dropped
+     * rather than shown over the new tab. Labels are addresses
+     * without passwords, capped by the container; they are
+     * untrusted text like a tab title. */
     'ui:historyEntries': {
+      id: V.nullable(ID),
       direction: V.oneOf(['back', 'forward']),
       entries: V.list(V.obj({
-        label: V.str(300),
-        title: V.str(200),
-        delta: V.int(-200, 200),
+        index: V.int(0, C.MAX_TAB_HISTORY_ENTRIES - 1),
+        label: V.str(C.MAX_HISTORY_MENU_LABEL),
+        title: V.str(C.MAX_HISTORY_TITLE),
         current: V.bool
-      }), 15)
+      }), C.MAX_HISTORY_MENU_ENTRIES)
     },
     /* Address suggestions for the text of 'ui:addressInput', from
      * what is already on this device (bookmarks, closed tabs, open
-     * tabs' history): at most eight, each naming where it came
-     * from. The address and title caps are the ones the container
-     * offers suggestions within (container.js suggestionsFor). */
+     * tabs' history), each naming where it came from. The count
+     * and the address and title caps are config's suggestion caps,
+     * the ones the container offers within (suggestionsFor). */
     'ui:suggestions': {
       /* The text the list answers, echoed so a list for older input
        * is never shown against newer input. */
-      text: V.str(512),
+      text: V.str(C.MAX_SUGGESTION_QUERY),
       items: V.list(V.obj({
-        url: V.str(2048),
-        title: V.str(200),
-        source: V.oneOf(['Bookmark', 'Open tab history', 'Closed tab', 'Search', 'Visit', 'Yoroxy page'])
-      }), 8)
+        url: V.str(C.MAX_SUGGESTION_URL),
+        title: V.str(C.MAX_SUGGESTION_TITLE),
+        source: V.oneOf(['Bookmark', 'Open tab history', 'Closed tab'])
+      }), C.MAX_SUGGESTIONS)
     },
     /*
      * A shell shortcut pressed while focus was inside a tab's page,
      * forwarded by the container so it does exactly what the same
      * shortcut does with focus in the interface (ui/shortcuts.js):
      * the Alt-based chords, the Ctrl zoom and find chords and F3
-     * listed there, and the mouse back / forward buttons. index is null for every action except activateAt
-     * (Alt+1..9, where 9 means the last tab).
+     * listed there, and the mouse back / forward buttons.
      */
-    'ui:shortcut': entry(
-      {
-        action: V.oneOf(['newTab', 'closeActive', 'focusAddress', 'activateAt', 'back',
-          'forward', 'reload', 'home', 'openHistory',
-          'openBookmarks', 'openDownloads', 'bookmarkPage', 'reopenClosed',
-          'nextTab', 'prevTab', 'zoomIn', 'zoomOut', 'zoomReset',
-          'find', 'findNext', 'findPrev']),
-        index: V.nullable(V.int(1, 9))
-      },
-      function (msg) {
-        return msg.action === 'activateAt'
-          ? msg.index !== null
-          : msg.index === null;
-      }
-    ),
+    'ui:shortcut': SHORTCUT,
     'ui:permissionRequest': PERMISSION_REQUEST,
     /* The requesting tab went away or moved on: withdraw the request. The
      * interface closes it without sending a decision. */
     'ui:permissionCancel': { id: PERMISSION_ID }
   };
 
-  Y.uiMessages = Object.freeze({ FROM_UI: FROM_UI, FROM_CONTAINER: FROM_CONTAINER });
+  Y.uiMessages = Object.freeze({ FROM_UI: FROM_UI, FROM_CONTAINER: FROM_CONTAINER, SHORTCUT_ACTIONS: SHORTCUT_ACTIONS, SHORTCUT: SHORTCUT });
 })(window);

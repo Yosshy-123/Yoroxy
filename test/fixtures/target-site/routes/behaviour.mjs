@@ -138,12 +138,6 @@ export function handleHandleFacade(res) {
             out.selfIsSelf = w.self === w;
             out.windowIsSelf = w.window === w;
             out.assignType = typeof w.location.assign;
-            out.focusCtorIsPageFunction = !!(w.focus && w.focus.constructor === Function);
-            try {
-              out.assignCtorIsPageFunction = w.location.assign.constructor === Function;
-            } catch (e) {
-              out.assignCtorThrew = true;
-            }
             try {
               var g = w.location.assign.constructor('return this')();
               out.assignRealmIsPage = g === window;
@@ -281,6 +275,1180 @@ export function handleSpaPush3(res) {
           }
         });
       </script>`
+    )
+  );
+}
+
+/*
+ * A page whose loading and navigation destinations are absolute
+ * URLs carrying a blocked keyword in path and query, one per
+ * element/attribute form a page can load or navigate through.
+ * The destinations point back at this fixture (origin is the
+ * request's own), so every load really happens through the
+ * proxy and a spec can collect the request URLs the browser
+ * actually issued. Forms that only name a destination without
+ * loading it (cite, ping before a click, a meta image) are
+ * here for their attribute values. What a page writes as text
+ * or data-* is not here: that stays readable by design
+ * (SECURITY.md), and this page is about destinations.
+ */
+export function handleKeywordUrls(res, origin) {
+  // The value names its element, so a request that escapes the
+  // proxy identifies the destination form that issued it.
+  const kw = (path, tag) => `${origin}${path}?blockedkeyword=youtube-${tag}`;
+  // Raw HTML rather than page(): the manifest attribute belongs on
+  // the html element itself.
+  send(
+    res,
+    200,
+    '<!doctype html><html manifest="' + kw('/probe.css', 'manifest') + '">' +
+    '<head><meta charset="utf-8"><title>Keyword URLs</title>' +
+    `<link rel="icon" href="${kw('/icon.png', 'icon')}">` +
+    `<link id="kw-css" rel="stylesheet" href="${kw('/probe.css', 'css')}">` +
+    `<script id="kw-script" src="${kw('/probe-script.js', 'script')}"></script>` +
+    `<meta property="og:image" content="${kw('/icon.png', 'og')}">` +
+    '<script type="importmap" id="kw-importmap">' +
+    JSON.stringify({
+      imports: { 'kw-mod': kw('/probe-script.js', 'importmap') },
+      scopes: { [origin + '/']: { 'kw-scoped': kw('/probe-script.js', 'importmap-scope') } },
+      integrity: { [kw('/probe-script.js', 'importmap-integrity')]: 'sha384-AAAA' },
+    }) +
+    '</script>' +
+    '<script type="speculationrules" id="kw-speculation">' +
+    JSON.stringify({
+      prerender: [{ urls: [kw('/p2', 'speculation')] }],
+    }) +
+    '</script></head><body>' +
+      '<h1>Keyword URLs</h1>' +
+        `<a id="kw-link" href="${kw('/p2', 'link')}">link</a><br>` +
+        `<a id="kw-ping" href="/p2" ping="${kw('/ping-target', 'ping')}">ping</a><br>` +
+        `<img id="kw-img" src="${kw('/icon.png', 'img')}" alt="">` +
+        `<picture><source id="kw-picture-source" srcset="${kw('/icon.png', 'picture-source')}">` +
+        `<img id="kw-picture-img" src="${kw('/icon.png', 'picture-img')}" alt=""></picture>` +
+        `<iframe id="kw-frame" src="${kw('/inner', 'frame')}" style="width:200px;height:60px"></iframe>` +
+        // An HTTP redirect: the service worker rewrites the
+        // Location and stamps its $rfs/$io parameters on the
+        // redirected frame URL, which is a destination form of
+        // its own (NEW-T13).
+        `<iframe id="kw-redirect-frame" src="${kw('/keyword-redirect', 'redirect-frame')}" style="width:200px;height:60px"></iframe>` +
+        `<video id="kw-video" preload="metadata" poster="${kw('/icon.png', 'poster')}" ` +
+        `src="${kw('/probe-media.mp4', 'video')}">` +
+        `<source id="kw-video-source" src="${kw('/probe-media.mp4', 'video-source')}">` +
+        `<track id="kw-track" kind="captions" default src="${kw('/probe-captions.vtt', 'track')}">` +
+        '</video>' +
+        `<audio id="kw-audio" preload="metadata" src="${kw('/probe-audio.mp3', 'audio')}">` +
+        `<source id="kw-audio-source" src="${kw('/probe-audio.mp3', 'audio-source')}"></audio>` +
+        `<object id="kw-object" data="${kw('/inner', 'object')}"></object>` +
+        `<embed id="kw-embed" src="${kw('/inner', 'embed')}">` +
+        '<form id="kw-form" method="get" action="' + origin + '/search">' +
+        '<input name="blockedkeyword" value="youtube">' +
+        '<input id="kw-image-input" type="image" src="' + kw('/icon.png', 'image-input') + '" alt="go">' +
+        '<button id="kw-form-btn" type="submit">search</button></form>' +
+        `<table id="kw-table" background="${kw('/icon.png', 'table')}"><tr><td>cell</td></tr></table>` +
+        `<blockquote id="kw-blockquote" cite="${kw('/p2', 'blockquote')}">quoted</blockquote>` +
+        `<q id="kw-q" cite="${kw('/p2', 'q')}">quoted</q>` +
+        `<img id="kw-longdesc" src="${kw('/icon.png', 'longdesc-src')}" longdesc="${kw('/p2', 'longdesc')}" alt="">` +
+        `<img id="kw-usemap" src="${kw('/icon.png', 'usemap-src')}" usemap="${kw('/p2', 'usemap')}#kwmap" alt="">` +
+        `<map name="kwmap"><area id="kw-area" href="${kw('/p2', 'area')}" alt="area"></map>` +
+        '<svg width="120" height="30" xmlns:xlink="http://www.w3.org/1999/xlink">' +
+        `<a id="kw-svg-a" xlink:href="${kw('/p2', 'svg-a')}"><text x="0" y="15">svg</text></a>` +
+        `<image id="kw-svg-image" xlink:href="${kw('/icon.png', 'svg-image')}" width="10" height="10"></image></svg>` +
+        // A frame element created by script: in body markup the
+        // parser drops it outside a frameset, so this is the form
+        // a page can actually put in a document.
+        '<script>var f = document.createElement("frame");' +
+        'f.id = "kw-frame-el";' +
+        `f.setAttribute("src", ${JSON.stringify(kw('/inner', 'frame-el'))});` +
+        'document.body.appendChild(f);</script>' +
+    '</body></html>'
+  );
+}
+
+/*
+ * A page that starts workers (NEW-T20): a dedicated worker, a
+ * blob worker, a module worker and a shared worker. Each script
+ * fetches a same-origin file by relative address and reports its
+ * own location and what it got, so a spec can judge whether the
+ * worker ran encapsulated - its script and its fetch through the
+ * proxy - rather than against the app origin.
+ */
+
+/*
+ * The worker script the probe page's workers run: fetch a
+ * same-origin file by relative address, and open a WebSocket to
+ * the site's echo endpoint at an address derived from the
+ * worker's own location (host and href forms). Both outcomes are
+ * reported together, so a worker whose WebSocket throws or never
+ * opens says so instead of hanging the page.
+ */
+function workerProbeScript(post) {
+  return (
+    'var report = { href: location.href, host: location.host,' +
+    '  origin: location.origin };' +
+    'var pending = 2;' +
+    'function done() { if (--pending === 0) ' + post + '(report); }' +
+    'fetch("/file.txt")' +
+    '  .then(function (r) { return r.text(); })' +
+    '  .then(function (text) { report.text = text; done(); })' +
+    '  .catch(function (err) { report.error = String(err); done(); });' +
+    'try {' +
+    '  report.wsFromHref =' +
+    '    new URL("/compat-ws", location.href).href;' +
+    '} catch (err) { report.wsFromHref = "throw:" + String(err); }' +
+    'try {' +
+    '  var ws = new WebSocket(location.host' +
+    '    ? (location.protocol === "https:" ? "wss://" : "ws://") +' +
+    '      location.host + "/compat-ws"' +
+    '    : location.origin.replace(/^http/, "ws") + "/compat-ws");' +
+    '  var wsDone = false;' +
+    '  var wsFinish = function (value) {' +
+    '    if (wsDone) return; wsDone = true;' +
+    '    report.ws = value; done();' +
+    '  };' +
+    '  setTimeout(function () { wsFinish("timeout"); }, 4000);' +
+    '  ws.onopen = function () { ws.send("ping"); };' +
+    '  ws.onmessage = function (e) {' +
+    '    wsFinish("msg:" + e.data); ws.close();' +
+    '  };' +
+    '  ws.onerror = function () { wsFinish("error"); };' +
+    '} catch (err) {' +
+    '  report.ws = "throw:" + String(err); done();' +
+    '}'
+  );
+}
+
+export function handleWorkerProbe(res) {
+  send(
+    res,
+    200,
+    page(
+      'Worker Probe',
+      '<h1>Worker Probe</h1>' +
+        '<script>' +
+        'window.__worker = null;' +
+        'window.__workers = {};' +
+        'function watch(name, worker, port) {' +
+        '  var target = port || worker;' +
+        '  target.onmessage = function (e) {' +
+        '    window.__workers[name] = e.data;' +
+        '    if (name === "dedicated") window.__worker = e.data;' +
+        '  };' +
+        '  worker.onerror = function (e) {' +
+        '    window.__workers[name] =' +
+        '      { error: String(e.message || e) };' +
+        '    if (name === "dedicated") {' +
+        '      window.__worker = window.__workers[name];' +
+        '    }' +
+        '  };' +
+        '}' +
+        'watch("dedicated", new Worker("/worker-probe.js"));' +
+        'var blobUrl = URL.createObjectURL(new Blob([' +
+        JSON.stringify(workerProbeScript('postMessage')) +
+        '], { type: "text/javascript" }));' +
+        'watch("blob", new Worker(blobUrl));' +
+        'watch("module",' +
+        '  new Worker("/worker-probe.js", { type: "module" }));' +
+        'var shared = new SharedWorker("/worker-probe-shared.js");' +
+        'watch("shared", shared, shared.port);' +
+        'shared.port.start();' +
+        '</script>'
+    )
+  );
+}
+
+export function handleWorkerProbeSharedScript(res) {
+  send(
+    res,
+    200,
+    'onconnect = function (e) {' +
+      '  var port = e.ports[0]; port.start();' +
+      workerProbeScript('port.postMessage') +
+      '};',
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+export function handleWorkerProbeScript(res) {
+  send(
+    res,
+    200,
+    workerProbeScript('postMessage'),
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+/*
+ * A page answered with an HTTP Refresh header (NEW-T21): the
+ * destination form the header names - absolute, relative, or a
+ * non-http(s) scheme the refresh must not navigate to at all.
+ * The absolute form points back at this fixture (origin is the
+ * request's own), so a refresh that escapes the proxy lands on
+ * the real fixture page in a real browser page, where a spec
+ * can see it.
+ */
+export function handleRefreshHeader(res, origin, kind) {
+  const targets = {
+    absolute: origin + '/p3',
+    relative: '/p3',
+    data: 'data:text/html,<h1>Refresh Data</h1>',
+    javascript: 'javascript:void(0)',
+    file: 'file:///etc/passwd',
+  };
+  const target = targets[kind] || targets.relative;
+  send(res, 200, page('Refresh Header', '<h1>Refresh Header</h1>'), {
+    refresh: '0; url=' + target,
+  });
+}
+
+/* The Refresh header page inside a nested frame (NEW-T21). */
+export function handleRefreshHeaderFrame(res) {
+  send(
+    res,
+    200,
+    page(
+      'Refresh Header Frame',
+      '<h1>Refresh Header Frame</h1>' +
+        '<iframe id="nested" src="/refresh-header?kind=absolute" ' +
+        'style="width:300px;height:100px"></iframe>'
+    )
+  );
+}
+
+/*
+ * A meta refresh a script creates and inserts deep in the body
+ * (NEW-T21), and the same inside a nested frame: neither the
+ * head nor a direct body child, in either frame.
+ */
+export function handleDynamicMeta(res) {
+  send(
+    res,
+    200,
+    page(
+      'Dynamic Meta',
+      '<h1>Dynamic Meta</h1>' +
+        '<div><div><div id="deep"></div></div></div>' +
+        '<button id="insert-meta">insert meta</button>' +
+        '<iframe id="nested" src="/dynamic-meta-inner" ' +
+        'style="width:300px;height:100px"></iframe>' +
+        '<script>' +
+        "document.getElementById('insert-meta').addEventListener('click', function () {" +
+        "  var m = document.createElement('meta');" +
+        "  m.content = '0;url=/p3';" +
+        "  m.httpEquiv = 'refresh';" +
+        "  document.getElementById('deep').appendChild(m);" +
+        '});' +
+        '</script>'
+    )
+  );
+}
+
+export function handleDynamicMetaInner(res) {
+  send(
+    res,
+    200,
+    page(
+      'Dynamic Meta Inner',
+      '<h1>Dynamic Meta Inner</h1>' +
+        '<div><div><div id="deep"></div></div></div>' +
+        '<button id="insert-meta">insert meta</button>' +
+        '<script>' +
+        "document.getElementById('insert-meta').addEventListener('click', function () {" +
+        "  var m = document.createElement('meta');" +
+        "  m.setAttribute('http-equiv', 'refresh');" +
+        "  m.setAttribute('content', '0;url=/inner');" +
+        "  document.getElementById('deep').appendChild(m);" +
+        '});' +
+        '</script>'
+    )
+  );
+}
+
+/*
+ * A sandboxed frame (NEW-T22): allow-scripts only, so top
+ * navigation, pop-ups, forms, downloads and modals are all
+ * restricted. The inner page offers one of each; a spec drives
+ * them and judges that none takes effect, while a plain self
+ * link in the same frame still navigates the frame.
+ */
+export function handleSandboxFrame(res) {
+  send(
+    res,
+    200,
+    page(
+      'Sandbox Frame',
+      '<h1>Sandbox Frame</h1>' +
+        '<iframe id="nested" sandbox="allow-scripts" src="/sandbox-inner" ' +
+        'style="width:400px;height:300px"></iframe>'
+    )
+  );
+}
+
+export function handleSandboxInner(res) {
+  send(
+    res,
+    200,
+    page(
+      'Sandbox Inner',
+      '<h1>Sandbox Inner</h1>' +
+        '<a id="top-link" href="/p3" target="_top">top</a><br>' +
+        '<a id="blank-link" href="/p3" target="_blank">blank</a><br>' +
+        '<a id="self-link" href="/inner">self</a><br>' +
+        '<a id="download-link" href="/file.txt" download>download</a><br>' +
+        '<button id="open-blank">window.open blank</button>' +
+        '<button id="open-top">window.open top</button>' +
+        '<button id="alert-btn">alert</button>' +
+        '<form id="sandbox-form" method="post" action="/post">' +
+        '<input name="a" value="1">' +
+        '<button id="sandbox-submit" type="submit">submit</button></form>' +
+        '<script>' +
+        "document.getElementById('open-blank').addEventListener('click', function () { window.open('/p3', '_blank'); });" +
+        "document.getElementById('open-top').addEventListener('click', function () { window.open('/p3', '_top'); });" +
+        "document.getElementById('alert-btn').addEventListener('click', function () { window.__alerted = true; alert('sandbox'); window.__alertReturned = true; });" +
+        '</script>'
+    )
+  );
+}
+
+/*
+ * Sandboxed srcdoc frames (NEW-T22): one per sandbox token set,
+ * each offering the same pop-up, named, top, parent and form
+ * targets and a window.open button, so a spec drives them and
+ * judges which the tokens allow. The page itself offers a named
+ * link, so a srcdoc frame's link to that name has an existing
+ * tab to reuse.
+ */
+export function handleSrcdocSandbox(res) {
+  const inner =
+    '<a id="blank" href="/p3" target="_blank">blank</a><br>' +
+    '<a id="named-new" href="/p3" target="srcdocNamed">named new</a><br>' +
+    '<a id="named-exist" href="/p3" target="srcdocExist">named exist</a><br>' +
+    '<a id="top" href="/p3" target="_top">top</a><br>' +
+    '<a id="parent" href="/inner" target="_parent">parent</a><br>' +
+    '<button id="open-blank">window.open blank</button>' +
+    '<form method="post" action="/post" target="_blank">' +
+    '<button id="form-submit" type="submit">form</button></form>' +
+    '<script>' +
+    "document.getElementById('open-blank').addEventListener('click'," +
+    " function () { window.open('/p3', '_blank'); });" +
+    '</' + 'script>';
+  const escaped = inner
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const frame = (id, sandbox) =>
+    '<iframe id="' + id + '" name="' + id + '"' +
+    (sandbox ? ' sandbox="' + sandbox + '"' : '') +
+    ' srcdoc="' + escaped + '" style="width:300px;height:160px"></iframe>';
+  send(
+    res,
+    200,
+    page(
+      'Srcdoc Sandbox',
+      '<h1>Srcdoc Sandbox</h1>' +
+        '<a id="exist-link" href="/inner" target="srcdocExist">exist</a><br>' +
+        frame('sd-pop', 'allow-scripts allow-popups allow-forms') +
+        frame('sd-escape', 'allow-scripts allow-popups allow-forms ' +
+          'allow-popups-to-escape-sandbox') +
+        frame('sd-nopop', 'allow-scripts') +
+        frame('sd-none', null) +
+        frame('sd-top', 'allow-scripts allow-top-navigation')
+    )
+  );
+}
+
+/*
+ * A redirect to a non-http(s) scheme (NEW-T21): the tab must
+ * settle on an error document and stop loading, not navigate
+ * to the scheme or sit loading.
+ */
+export function handleRedirectSpecial(res, kind) {
+  const targets = {
+    file: 'file:///etc/passwd',
+    data: 'data:text/html,<h1>Redirect Data</h1>',
+    about: 'about:blank',
+    javascript: 'javascript:void(0)',
+    chrome: 'chrome://settings',
+  };
+  send(res, 302, '', { location: targets[kind] || targets.file });
+}
+
+/*
+ * Detached-link and javascript:-target clicks, a POST form for
+ * modifier clicks, and window.open feature forms (NEW-T22).
+ */
+export function handleClickForms(res) {
+  send(
+    res,
+    200,
+    page(
+      'Click Forms',
+      '<h1>Click Forms</h1>' +
+        '<button id="detached-blank">detached blank</button>' +
+        '<a id="js-blank" href="javascript:void(0)" target="_blank">js blank</a><br>' +
+        '<button id="open-features">open noopener noreferrer</button>' +
+        '<button id="open-features-false">open noopener=false</button>' +
+        '<form id="post-form" method="post" action="/post">' +
+        '<input name="a" value="1">' +
+        '<button id="post-submit" type="submit">post</button></form>' +
+        '<form id="external-form" method="get" action="unknownapp456:open">' +
+        '<input name="a" value="1">' +
+        '<button id="external-submit" type="submit">external</button></form>' +
+        '<script>' +
+        "document.getElementById('detached-blank').addEventListener('click', function () {" +
+        "  var a = document.createElement('a');" +
+        "  a.href = '/p3'; a.target = '_blank'; a.click();" +
+        '});' +
+        "document.getElementById('open-features').addEventListener('click', function () {" +
+        "  window.open('/opener-probe', '_blank', 'noopener noreferrer');" +
+        '});' +
+        "document.getElementById('open-features-false').addEventListener('click', function () {" +
+        "  window.open('/opener-probe', '_blank', 'noopener=false');" +
+        '});' +
+        '</script>'
+    )
+  );
+}
+
+/*
+ * A heavy single-page app in miniature, as the page's own script:
+ * many pushState / hash steps with popstate recording, the location
+ * fields a site reads, a WebSocket address derived from location,
+ * a favicon link added (and later switched) after load, and bulk
+ * DOM creation. Specs drive the buttons; nothing here runs through
+ * a test harness's evaluate, so the script is rewritten exactly as
+ * a site's is.
+ */
+export function handleHeavyProbe(res) {
+  send(
+    res,
+    200,
+    page(
+      'Heavy Probe',
+      '<h1>Heavy Probe</h1><p id="marker">kept</p><div id="root"></div>' +
+        '<button id="push-many">push many</button>' +
+        '<button id="hash-many">hash many</button>' +
+        '<button id="add-icon">add icon</button>' +
+        '<button id="switch-icon">switch icon</button>' +
+        '<button id="ws-probe">websocket</button>' +
+        '<button id="hist-back">back</button>' +
+        '<button id="hist-forward">forward</button>' +
+        '<button id="hist-go5">go -5</button>' +
+        '<script>' +
+        'window.__kept = "same document";' +
+        'window.__initialState = history.state;' +
+        'window.__events = [];' +
+        'window.__loc = {' +
+        '  href: location.href, pathname: location.pathname,' +
+        '  search: location.search, hash: location.hash,' +
+        '  host: location.host, hostname: location.hostname,' +
+        '  port: location.port, protocol: location.protocol,' +
+        '  origin: location.origin,' +
+        '  wsFromHref: new URL("/compat-ws", location.href).href,' +
+        '  wsFromHost: "ws://" + location.host + "/compat-ws"' +
+        '};' +
+        'window.addEventListener("popstate", function (e) {' +
+        '  window.__events.push("pop:" + location.pathname + location.hash +' +
+        '    ":" + JSON.stringify(e.state));' +
+        '});' +
+        'window.addEventListener("hashchange", function () {' +
+        '  window.__events.push("hash:" + location.pathname + location.hash);' +
+        '});' +
+        'document.getElementById("push-many").addEventListener("click", function () {' +
+        '  for (var i = 1; i <= 20; i++) {' +
+        '    history.pushState({ n: i }, "", "/heavy-probe/" + i);' +
+        '  }' +
+        '});' +
+        'document.getElementById("hash-many").addEventListener("click", function () {' +
+        '  for (var i = 1; i <= 20; i++) {' +
+        '    history.pushState({ n: i }, "", "#s" + i);' +
+        '  }' +
+        '});' +
+        'document.getElementById("add-icon").addEventListener("click", function () {' +
+        '  var link = document.createElement("link");' +
+        '  link.rel = "icon"; link.id = "dyn-icon";' +
+        '  link.href = "/icon-blue.png";' +
+        '  document.head.appendChild(link);' +
+        '});' +
+        'document.getElementById("switch-icon").addEventListener("click", function () {' +
+        '  var link = document.getElementById("dyn-icon");' +
+        '  if (link) link.href = "/icon-green.png";' +
+        '});' +
+        'window.__ws = null;' +
+        'document.getElementById("ws-probe").addEventListener("click", function () {' +
+        '  try {' +
+        '    var ws = new WebSocket(' +
+        '      new URL("/compat-ws", location.href).href' +
+        '        .replace(/^http/, "ws"));' +
+        '    ws.onopen = function () { ws.send("ping"); };' +
+        '    ws.onmessage = function (e) {' +
+        '      window.__ws = "msg:" + e.data; ws.close();' +
+        '    };' +
+        '    ws.onerror = function () { window.__ws = "error"; };' +
+        '  } catch (err) { window.__ws = "throw:" + String(err); }' +
+        '});' +
+        'document.getElementById("hist-back").addEventListener("click", function () { history.back(); });' +
+        'document.getElementById("hist-forward").addEventListener("click", function () { history.forward(); });' +
+        'document.getElementById("hist-go5").addEventListener("click", function () { history.go(-5); });' +
+        'window.__benchDom = function (kind, count) {' +
+        '  var root = document.getElementById("root");' +
+        '  root.textContent = "";' +
+        '  var start = performance.now();' +
+        '  var frag = document.createDocumentFragment();' +
+        '  for (var i = 0; i < count; i++) {' +
+        '    var el = document.createElement(kind);' +
+        '    if (kind === "a") el.href = "/p2?i=" + i;' +
+        '    if (kind === "img") el.src = "/icon.png?i=" + i;' +
+        '    el.textContent = "x" + i;' +
+        '    frag.appendChild(el);' +
+        '  }' +
+        '  root.appendChild(frag);' +
+        '  return performance.now() - start;' +
+        '};' +
+        '</script>'
+    )
+  );
+}
+
+/*
+ * A page that pushStates while it is still loading (a slow image
+ * holds the load event back): the initial entry and the pushed
+ * entry are both the tab's history, as in a browser.
+ */
+export function handleSpaLoadPush(res, params) {
+  const ms = Math.min(10000, Math.max(0,
+    Number(params && params.get('ms')) || 1500));
+  send(
+    res,
+    200,
+    page(
+      'SPA Load Push',
+      '<h1>SPA Load Push</h1><p id="marker">kept</p>' +
+        '<script>' +
+        'window.__popstates = [];' +
+        'addEventListener("popstate", function (e) {' +
+        '  window.__popstates.push(e.state);' +
+        '});' +
+        'history.pushState({ step: "route" }, "", "/spa-load-push/route");' +
+        '</script>' +
+        '<img src="/slow?ms=' + ms + '" alt="">'
+    )
+  );
+}
+
+/* A module worker script that statically imports another module,
+ * and the module it imports: the import request is the module
+ * worker path's own generated request. */
+export function handleModuleWorkerScript(res) {
+  send(
+    res,
+    200,
+    'import { value } from "/probe-module.js";' +
+      'postMessage({ value: value, href: location.href });',
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+export function handleProbeModule(res) {
+  send(res, 200, 'export const value = "module-ok";', {
+    'content-type': 'text/javascript',
+  });
+}
+
+/* A shared worker that counts its connections, so a spec can tell
+ * one shared instance (the count rises) from separate instances
+ * (each answers 1). */
+export function handleSharedCounterScript(res) {
+  send(
+    res,
+    200,
+    'var connections = 0;' +
+      'onconnect = function (e) {' +
+      '  connections++;' +
+      '  var port = e.ports[0];' +
+      '  port.onmessage = function () { port.postMessage(connections); };' +
+      '  port.start();' +
+      '};',
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+
+/* A page whose inline module script statically imports a module. */
+export function handleModuleImportPage(res) {
+  send(
+    res,
+    200,
+    page(
+      'Module Import',
+      '<h1>Module Import</h1>' +
+        '<script type="module">' +
+        'import { value } from "/probe-module.js";' +
+        'window.__modVal = value;' +
+        '</script>'
+    )
+  );
+}
+
+/* Import-map probe (NEW-T44): an exact entry, a trailing-slash
+ * prefix entry, a null entry and a scope, exercised by dynamic
+ * import() and import.meta.resolve() in the page's own module and
+ * in a module under the scope. */
+export function handleImportmapProbe(res) {
+  send(
+    res,
+    200,
+    page(
+      'Import Map',
+      '<h1>Import Map</h1>' +
+        '<script type="importmap">' +
+        JSON.stringify({
+          imports: {
+            pkg: '/probe-module.js',
+            'pkg/': '/im-lib/',
+            blocked: null,
+          },
+          scopes: {
+            '/im-scoped/': {
+              'scoped-pkg': '/probe-module.js',
+              'pkg/': '/im-scoped-lib/',
+            },
+          },
+        }) +
+        '</script>' +
+        '<script type="module">' +
+        'window.__im = {};' +
+        'const att = async (n, f) => { try { window.__im[n] = await f(); }' +
+        ' catch (e) { window.__im[n] = "ERR " + e.name; } };' +
+        'window.__imReady = (async () => {' +
+        'await att("resolveExact", () => import.meta.resolve("pkg"));' +
+        'await att("resolvePrefix", () => import.meta.resolve("pkg/probe-module.js"));' +
+        'await att("resolveBlocked", () => import.meta.resolve("blocked"));' +
+        'await att("resolveBare", () => import.meta.resolve("unregistered"));' +
+        'await att("resolveRelative", () => import.meta.resolve("./probe-module.js"));' +
+        'await att("importPrefix", async () => (await import("pkg/probe-module.js")).value);' +
+        'await att("importBlocked", async () => (await import("blocked")).value);' +
+        'await att("importBare", async () => (await import("unregistered")).value);' +
+        '})();' +
+        '</script>' +
+        '<script type="module" src="/im-scoped/main.js"></script>' +
+        '<script>' +
+        'window.__parentMsgs = [];' +
+        'addEventListener("message", (e) => {' +
+        ' window.__parentMsgs.push({ data: e.data, origin: e.origin }); });' +
+        'window.__sendMsgs = async (A, B) => {' +
+        ' const mk = (id, src, sandbox) => new Promise((resolve) => {' +
+        '  const el = document.createElement("iframe"); el.id = id;' +
+        '  if (sandbox) el.setAttribute("sandbox", sandbox);' +
+        '  el.src = src; el.onload = () => resolve(el);' +
+        '  document.body.append(el); setTimeout(() => resolve(el), 5000); });' +
+        ' const cross = await mk("msg-cross", B + "/msg-frame");' +
+        ' const sand = await mk("msg-sand", A + "/msg-frame", "allow-scripts");' +
+        ' cross.contentWindow.postMessage("to-cross-star", "*");' +
+        ' cross.contentWindow.postMessage("to-cross-B", B);' +
+        ' cross.contentWindow.postMessage("to-cross-A", A);' +
+        ' cross.contentWindow.postMessage("to-cross-slash", "/");' +
+        ' sand.contentWindow.postMessage("to-sand-star", "*");' +
+        ' sand.contentWindow.postMessage("to-sand-A", A);' +
+        ' sand.contentWindow.postMessage("to-sand-slash", "/");' +
+        ' window.postMessage("to-self-star", "*");' +
+        ' window.postMessage("to-self-slash", "/");' +
+        ' window.postMessage("to-self-A", A);' +
+        ' window.postMessage("to-self-B", B);' +
+        '};' +
+        '</script>'
+    )
+  );
+}
+
+export function handleImportmapScopedMain(res) {
+  send(
+    res,
+    200,
+    'window.__scoped = {};' +
+      'const att = async (n, f) => { try { window.__scoped[n] = await f(); }' +
+      ' catch (e) { window.__scoped[n] = "ERR " + e.name; } };' +
+      'window.__scopedReady = (async () => {' +
+      'await att("resolveScoped", () => import.meta.resolve("scoped-pkg"));' +
+      'await att("resolvePrefix", () => import.meta.resolve("pkg/probe-module.js"));' +
+      'await att("importScoped", async () => (await import("scoped-pkg")).value);' +
+      'await att("importPrefix", async () => (await import("pkg/probe-module.js")).value);' +
+      '})();',
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+/* Message-recording frame (NEW-T44): what postMessage delivered,
+ * with the origin and source identity the recipient saw. */
+export function handleMsgFrame(res) {
+  send(
+    res,
+    200,
+    page(
+      'Msg Frame',
+      '<h1>Msg Frame</h1>' +
+        '<script>window.__msgs = [];' +
+        'addEventListener("message", (e) => {' +
+        'window.__msgs.push({ data: e.data, origin: e.origin,' +
+        ' sourceIsParent: e.source === parent,' +
+        ' sourceIsSelf: e.source === window });' +
+        '});' +
+        'window.__sendToParent = (A) => {' +
+        ' parent.postMessage("from-frame-star", "*");' +
+        ' parent.postMessage("from-frame-slash", "/");' +
+        ' parent.postMessage("from-frame-A", A); };' +
+        '</script>'
+    )
+  );
+}
+
+/* Frame-isolation probe (SEC-T1): an embedder with a sibling frame
+ * and five child variants (same/cross origin, sandboxed with and
+ * without allow-same-origin). Each child's own script probes what
+ * it can reach through parent/top/descriptor routes and records
+ * plain results on window.__iso; the embedder records messages
+ * and source identity on window.__isoMsgs and probes the children
+ * back through contentWindow/contentDocument/frames/named access. */
+export function handleIsoChild(res) {
+  send(
+    res,
+    200,
+    page(
+      'Iso Child',
+      '<h1>Iso Child</h1><script>' +
+        'window.__isoMsgs = [];' +
+        'addEventListener("message", (e) => {' +
+        ' let doc; try { doc = e.source.document.title; }' +
+        ' catch (err) { doc = "ERR " + err.name; }' +
+        ' window.__isoMsgs.push({ data: e.data, origin: e.origin,' +
+        '  sourceIsParent: e.source === parent,' +
+        '  sourceIsSelf: e.source === window, sourceDoc: doc });' +
+        '});' +
+        'window.__iso = { variant: new URLSearchParams(location.search).get("v") };' +
+        'const t = (n, f) => { try { window.__iso[n] = String(f()); }' +
+        ' catch (e) { window.__iso[n] = "ERR " + e.name; } };' +
+        't("parentDoc", () => parent.document.title);' +
+        't("topDoc", () => top.document.title);' +
+        't("parentLS", () => { parent.localStorage.setItem("iso-k", "v");' +
+        ' return parent.localStorage.getItem("iso-k"); });' +
+        't("parentSS", () => parent.sessionStorage.length);' +
+        't("parentHref", () => parent.location.href);' +
+        't("parentHistLen", () => parent.history.length);' +
+        'window.__isoMutate = (kind) => { try {' +
+        ' if (kind === "push") parent.history.pushState({}, "", "#iso-pushed");' +
+        ' else if (kind === "hash") parent.location.hash = "iso-hash";' +
+        ' return "done"; } catch (e) { return "ERR " + e.name; } };' +
+        't("feOwner", () => frameElement ? frameElement.ownerDocument.title : null);' +
+        't("gopdTopDoc", () => Object.getOwnPropertyDescriptor(window, "top").get.call(window).document.title);' +
+        't("gopdParentDoc", () => Object.getOwnPropertyDescriptor(window, "parent").get.call(window).document.title);' +
+        't("gopdsTopDoc", () => Object.getOwnPropertyDescriptors(window).top.get.call(window).document.title);' +
+        't("reflectParentDoc", () => Reflect.get(window, "parent").document.title);' +
+        't("computedParentDoc", () => window["par" + "ent"].document.title);' +
+        't("spreadTopDoc", () => ({ ...window }).top.document.title);' +
+        't("spreadParentDoc", () => ({ ...window }).parent.document.title);' +
+        't("valuesParentDoc", () => Object.values(window).some((v) => {' +
+        ' try { return !!(v && v.document && v.document.title === "Iso Embed"); }' +
+        ' catch (e) { return false; } }));' +
+        't("destructureTopDoc", () => { const { top: dt } = window; return dt.document.title; });' +
+        't("siblingIndexDoc", () => parent.frames[1].document.title);' +
+        't("siblingNamedDoc", () => parent.frames.isoSib.document.title);' +
+        't("siblingParentNamedDoc", () => parent.isoSib.document.title);' +
+        't("bareSiblingDoc", () => isoSib.document.title);' +
+        't("parentLength", () => parent.length);' +
+        't("parentClosed", () => parent.closed);' +
+        't("parentName", () => parent.name);' +
+        't("topLength", () => top.length);' +
+        't("parentFocusType", () => typeof parent.focus);' +
+        't("parentCloseType", () => typeof parent.close);' +
+        't("framesIdentity", () => frames === window);' +
+        't("historyIdentity", () => history === window.history);' +
+        't("siblingPM", () => {' +
+        ' parent.frames[1].postMessage("iso-sib-index", "*");' +
+        ' parent.frames.isoSib.postMessage("iso-sib-named", "*");' +
+        ' parent.isoSib.postMessage("iso-sib-parentnamed", "*");' +
+        ' return "sent"; });' +
+        't("parentPM", () => { parent.postMessage("iso-hello", "*"); return "sent"; });' +
+        'window.__isoNav = (kind) => { try {' +
+        ' if (kind === "parentAssign") parent.location.assign("/p3");' +
+        ' else if (kind === "parentHrefSet") parent.location.href = "/p3";' +
+        ' else if (kind === "topAssign") top.location.assign("/p3");' +
+        ' else if (kind === "siblingAssign") parent.frames[1].location.href = "/p3";' +
+        ' else if (kind === "parentClose") parent.close();' +
+        ' return "done"; } catch (e) { return "ERR " + e.name; } };' +
+        '</script>'
+    )
+  );
+}
+
+export function handleIsoEmbed(res) {
+  send(
+    res,
+    200,
+    page(
+      'Iso Embed',
+      '<h1>Iso Embed</h1>' +
+        '<iframe name="isoParserEarly" sandbox="allow-scripts" ' +
+        'srcdoc="&lt;title&gt;Parser Early&lt;/title&gt;"></iframe>' +
+        '<script>' +
+        'window.__isoParserEarly = (() => {' +
+        ' const t = (f) => { try { return String(f()); }' +
+        '  catch (e) { return "ERR " + e.name; } };' +
+        ' return { namedDoc: t(() => window.isoParserEarly.document.title),' +
+        '  framesDoc: t(() => frames.isoParserEarly.document.title) };' +
+        '})();' +
+        '</script><script>' +
+        'window.__isoMsgs = [];' +
+        'const IDS = ["same", "cross", "sand", "crossSand", "sandSame"];' +
+        'addEventListener("message", (e) => {' +
+        ' let doc; try { doc = e.source.document.title; }' +
+        ' catch (err) { doc = "ERR " + err.name; }' +
+        ' const matches = IDS.filter((id) => {' +
+        '  const el = document.getElementById("iso-" + id);' +
+        '  return el && e.source === el.contentWindow; });' +
+        ' window.__isoMsgs.push({ data: e.data, origin: e.origin,' +
+        '  sourceDoc: doc, sourceIsSelf: e.source === window, matches });' +
+        ' if (e.data === "iso-hello") e.source.postMessage("iso-reply", "*");' +
+        '});' +
+        'const B = location.origin.replace("127.0.0.1", "localhost");' +
+        'const mk = (id, src, sandbox) => new Promise((resolve) => {' +
+        ' const el = document.createElement("iframe");' +
+        ' el.id = "iso-" + id; el.name = "iso-" + id;' +
+        ' if (sandbox) el.setAttribute("sandbox", sandbox);' +
+        ' el.src = src; el.onload = () => resolve(el);' +
+        ' document.body.append(el); setTimeout(() => resolve(el), 5000); });' +
+        'window.__isoReady = (async () => {' +
+        ' const sib = document.createElement("iframe");' +
+        ' sib.name = "isoSib"; sib.src = "/msg-frame";' +
+        ' document.body.append(sib);' +
+        ' await new Promise((r) => { sib.onload = r; setTimeout(r, 5000); });' +
+        ' await mk("same", "/iso-child?v=same", null);' +
+        ' await mk("cross", B + "/iso-child?v=cross", null);' +
+        ' await mk("sand", "/iso-child?v=sand", "allow-scripts");' +
+        ' await mk("crossSand", B + "/iso-child?v=crossSand", "allow-scripts");' +
+        ' await mk("sandSame", "/iso-child?v=sandSame",' +
+        '  "allow-scripts allow-same-origin");' +
+        ' return true; })();' +
+        'window.__isoEmbedProbe = () => {' +
+        ' const out = {};' +
+        ' IDS.forEach((id, i) => {' +
+        '  const el = document.getElementById("iso-" + id);' +
+        '  const t = (n, f) => { try { out[id + ":" + n] = String(f()); }' +
+        '   catch (e) { out[id + ":" + n] = "ERR " + e.name; } };' +
+        '  t("cwDoc", () => el.contentWindow.document.title);' +
+        '  t("cdTitle", () => el.contentDocument.title);' +
+        '  t("framesDoc", () => frames[i + 2].document.title);' +
+        '  t("indexDoc", () => window[i + 2].document.title);' +
+        '  t("namedDoc", () => window["iso-" + id].document.title);' +
+        '  t("cwLength", () => el.contentWindow.length);' +
+        '  t("cwClosed", () => el.contentWindow.closed);' +
+        '  t("cwName", () => el.contentWindow.name);' +
+        ' });' +
+        ' return out; };' +
+        /* A child frame probed in its initial document, before
+         * load, by every route that can name it: a sandboxed
+         * child (src, srcdoc and about:blank forms) answers the
+         * facade on each, as it does once loaded, while an
+         * unsandboxed about:blank or cross-origin child's
+         * initial document still stands on the embedder, as a
+         * browser leaves it. window[index] stands native
+         * throughout (SECURITY.md). Named access is probed
+         * first, before contentWindow can hook the child. */
+        'window.__isoEarly = () => {' +
+        ' const out = {};' +
+        ' const probe = (label, setup) => {' +
+        '  const el = document.createElement("iframe");' +
+        '  el.name = "isoEarly" + label; setup(el);' +
+        '  document.body.append(el); const r = {};' +
+        '  const t = (n, f) => { try { r[n] = String(f()); }' +
+        '   catch (e) { r[n] = "ERR " + e.name; } };' +
+        '  t("namedDoc", () => window[el.name].document.title);' +
+        '  t("bareDoc", () => eval(el.name).document.title);' +
+        '  t("framesDoc", () =>' +
+        '   frames[frames.length - 1].document.title);' +
+        '  t("cwDoc", () => el.contentWindow.document.title);' +
+        '  t("cdTitle", () => el.contentDocument.title);' +
+        '  t("namedWrite", () => { const d = window[el.name].document;' +
+        '   d.body.innerHTML = "<p>written</p>";' +
+        '   return d.body.innerHTML; });' +
+        '  t("namedLS", () => { const ls = window[el.name].localStorage;' +
+        '   ls.setItem("iso-early-" + label, label);' +
+        '   return ls.getItem("iso-early-" + label); });' +
+        '  t("indexDoc", () =>' +
+        '   window[window.length - 1].document.title);' +
+        '  out[label] = r; };' +
+        ' probe("Sand", (el) => {' +
+        '  el.setAttribute("sandbox", "allow-scripts");' +
+        '  el.src = "/iso-child?v=earlySand"; });' +
+        ' probe("SandSrcdoc", (el) => {' +
+        '  el.setAttribute("sandbox", "allow-scripts");' +
+        '  el.srcdoc = "<title>Early Srcdoc</title>hi"; });' +
+        ' probe("SandBlank", (el) => {' +
+        '  el.setAttribute("sandbox", "allow-scripts"); });' +
+        ' probe("Blank", () => {});' +
+        ' probe("Cross", (el) => {' +
+        '  el.src = B + "/iso-child?v=earlyCross"; });' +
+        ' return out; };' +
+        /* Window-boundary probe: named child access after the
+         * page claims and releases the name, replaceable
+         * properties on this window and on a cross-origin
+         * facade, immediate named-accessor removal on every
+         * removal route, and attribute-name coercion. Run last:
+         * the own-window replaceable section deletes native
+         * accessors, as a browser page can. */
+        'window.__isoWindowProbe = async () => {' +
+        ' const out = {};' +
+        ' const t = (n, f) => { try { out[n] = String(f()); }' +
+        '  catch (e) { out[n] = "ERR " + e.name + ": " + e.message; } };' +
+        ' const desc = (o, k) => { try {' +
+        '  const d = Object.getOwnPropertyDescriptor(o, k);' +
+        '  if (!d) return "none";' +
+        '  return JSON.stringify({ get: d.get && d.get.name,' +
+        '   set: d.set && d.set.name, enum: d.enumerable,' +
+        '   conf: d.configurable, writ: d.writable,' +
+        '   hasValue: "value" in d,' +
+        '   val: "value" in d ? String(d.value) : undefined }); }' +
+        '  catch (e) { return "ERR " + e.name; } };' +
+        ' const mkCross = (name) => new Promise((resolve) => {' +
+        '  const el = document.createElement("iframe");' +
+        '  el.name = name; el.src = B + "/iso-child?v=" + name;' +
+        '  el.onload = () => resolve(el);' +
+        '  document.body.append(el);' +
+        '  setTimeout(() => resolve(el), 4000); });' +
+        ' const mkSame = (name) => new Promise((resolve) => {' +
+        '  const el = document.createElement("iframe");' +
+        '  el.name = name; el.src = "/iso-child?v=" + name;' +
+        '  el.onload = () => resolve(el);' +
+        '  document.body.append(el);' +
+        '  setTimeout(() => resolve(el), 4000); });' +
+        ' const xb = await mkCross("xbname");' +
+        ' t("namedDoc", () => window.xbname.document.title);' +
+        ' t("namedAssign", () => { window.xbname = 123;' +
+        '  return window.xbname; });' +
+        ' t("namedDelete", () => delete window.xbname);' +
+        ' t("namedAfterDeleteDoc",' +
+        '  () => window.xbname.document.title);' +
+        ' t("namedAfterDeleteSame",' +
+        '  () => window.xbname === xb.contentWindow);' +
+        ' t("namedDefine", () => { Object.defineProperty(window,' +
+        '  "xbname", { configurable: true, enumerable: true,' +
+        '  writable: true, value: 456 }); return window.xbname; });' +
+        ' t("namedDefineDelete", () => delete window.xbname);' +
+        ' t("namedAfterDefineDeleteDoc",' +
+        '  () => window.xbname.document.title);' +
+        ' t("namedGetter", () => { Object.defineProperty(window,' +
+        '  "xbname", { configurable: true,' +
+        '  get: () => "GETTER" }); return window.xbname; });' +
+        ' t("namedGetterDelete", () => delete window.xbname);' +
+        ' t("namedAfterGetterDeleteDoc",' +
+        '  () => window.xbname.document.title);' +
+        ' t("namedDefineProps", () => {' +
+        '  Object.defineProperties(window, { xbname:' +
+        '  { configurable: true, value: 789 } });' +
+        '  return window.xbname; });' +
+        ' t("namedDefinePropsDelete", () => delete window.xbname);' +
+        ' t("namedAfterDefinePropsDeleteDoc",' +
+        '  () => window.xbname.document.title);' +
+        ' t("namedNonconf", () => { Object.defineProperty(window,' +
+        '  "xbname", { configurable: false, value: 111 });' +
+        '  return window.xbname; });' +
+        ' t("namedNonconfDelete", () => delete window.xbname);' +
+        ' t("namedNonconfAfter", () => window.xbname);' +
+        ' xb.remove();' +
+        ' t("namedNonconfAfterRemove", () => window.xbname);' +
+        /* Removal routes: the named value drops in the same
+         * task, so typeof answers undefined and Object.keys
+         * omits the name; `in` still answers true, the
+         * non-configurable accessor's cost. */
+        ' const mkSand = (name, host) => {' +
+        '  const el = document.createElement("iframe");' +
+        '  el.name = name;' +
+        '  el.setAttribute("sandbox", "allow-scripts");' +
+        '  (host || document.body).append(el); return el; };' +
+        ' const gone = (name) => typeof window[name] + "/" +' +
+        '  (name in window) + "/" +' +
+        '  Object.keys(window).includes(name);' +
+        ' const rmHost = document.createElement("div");' +
+        ' document.body.append(rmHost);' +
+        ' let rmEl = mkSand("rmRemove");' +
+        ' t("rmRemoveBefore", () => gone("rmRemove"));' +
+        ' rmEl.remove();' +
+        ' t("rmRemove", () => gone("rmRemove"));' +
+        ' rmEl = mkSand("rmChild", rmHost);' +
+        ' rmHost.removeChild(rmEl);' +
+        ' t("rmChild", () => gone("rmChild"));' +
+        ' rmEl = mkSand("rmText", rmHost);' +
+        ' rmHost.textContent = "";' +
+        ' t("rmText", () => gone("rmText"));' +
+        ' rmEl = mkSand("rmInner", rmHost);' +
+        ' rmHost.innerHTML = "";' +
+        ' t("rmInner", () => gone("rmInner"));' +
+        ' rmEl = mkSand("rmReplace", rmHost);' +
+        ' rmHost.replaceChildren();' +
+        ' t("rmReplace", () => gone("rmReplace"));' +
+        ' rmEl = mkSand("rmWith", rmHost);' +
+        ' rmEl.replaceWith(document.createElement("span"));' +
+        ' t("rmWith", () => gone("rmWith"));' +
+        ' rmEl = mkSand("rmOuter", rmHost);' +
+        ' rmEl.outerHTML = "<span>x</span>";' +
+        ' t("rmOuter", () => gone("rmOuter"));' +
+        ' rmEl = mkSand("rmAncestor", rmHost);' +
+        ' rmHost.remove();' +
+        ' t("rmAncestor", () => gone("rmAncestor"));' +
+        ' document.body.append(rmHost);' +
+        ' t("rmAncestorReadd", () => gone("rmAncestor"));' +
+        ' rmEl.removeAttribute("name");' +
+        ' rmEl.setAttribute("name", "rmRenamed");' +
+        ' t("rmRenamed", () => gone("rmRenamed"));' +
+        ' rmEl.name = "";' +
+        ' t("rmNameEmpty", () => gone("rmRenamed"));' +
+        ' rmHost.remove();' +
+        /* Attribute-name coercion and fake-node validation. */
+        ' const div = document.createElement("div");' +
+        ' t("setAttrObj", () => {' +
+        '  div.setAttribute({ toString: () => "data-x" }, "1");' +
+        '  return div.getAttribute("data-x"); });' +
+        ' t("getAttrObj",' +
+        '  () => div.getAttribute({ toString: () => "data-x" }));' +
+        ' t("hasAttrObj",' +
+        '  () => div.hasAttribute({ toString: () => "data-x" }));' +
+        ' t("removeAttrObj", () => {' +
+        '  div.removeAttribute({ toString: () => "data-x" });' +
+        '  return div.hasAttribute("data-x"); });' +
+        ' t("setAttrNSObj", () => { div.setAttributeNS(null,' +
+        '  { toString: () => "data-y" }, "2");' +
+        '  return div.getAttribute("data-y"); });' +
+        ' t("getAttrNSObj", () => div.getAttributeNS(null,' +
+        '  { toString: () => "data-y" }));' +
+        ' t("appendFake", () => { div.appendChild({ nodeType: 1,' +
+        '  get localName() { throw new Error("getter-boom"); } });' +
+        '  return "ok"; });' +
+        ' t("innerObj", () => { const host =' +
+        '  document.createElement("div"); document.body.append(host);' +
+        '  host.innerHTML = { toString: () =>' +
+        '   "<iframe name=\\"objFrame\\" sandbox=\\"allow-scripts\\">' +
+        '   </iframe>" };' +
+        '  const doc = (() => { try {' +
+        '   return String(window.objFrame.document.title); }' +
+        '   catch (e) { return "ERR " + e.name; } })();' +
+        '  const same = window.objFrame ===' +
+        '   host.querySelector("iframe").contentWindow;' +
+        '  host.remove(); return doc + "/" + same; });' +
+        /* A cross-origin facade: assignment, strict assignment,
+         * delete and defineProperty answer as a browser answers
+         * for a cross-origin window. */
+        ' const fc = await mkCross("xbfacade");' +
+        ' const cw = fc.contentWindow;' +
+        ' for (const k of ["parent", "top", "frames", "self",' +
+        '  "window", "opener", "length", "closed"]) {' +
+        '  t("cwAssign_" + k, () => { cw[k] = "MARK";' +
+        '   return cw[k]; });' +
+        '  t("cwStrict_" + k, () => { "use strict";' +
+        '   cw[k] = "MARK"; return cw[k]; });' +
+        '  t("cwDelete_" + k, () => delete cw[k]);' +
+        '  t("cwDefine_" + k, () => { Object.defineProperty(cw, k,' +
+        '   { configurable: true, value: "DEF" }); return cw[k]; });' +
+        ' }' +
+        ' t("cwLocationHrefDesc",' +
+        '  () => desc(cw.location, "href"));' +
+        ' t("cwSelfDesc", () => desc(cw, "self"));' +
+        ' t("cwNameDesc", () => desc(cw, "name"));' +
+        ' fc.remove();' +
+        /* Plain-object and same-origin-child rewritten routes:
+         * a claimed value reads back, deleting it answers
+         * undefined, and a getter-only top/history refusal
+         * names the raw property. */
+        ' const obj = {};' +
+        ' t("objParentAssign", () => { obj.parent = "MARK";' +
+        '  return obj.parent; });' +
+        ' t("objParentDelete", () => { const d = delete obj.parent;' +
+        '  return d + "/" + obj.parent; });' +
+        ' t("objTopAssign", () => { obj.top = "MARK";' +
+        '  return obj.top; });' +
+        ' t("objFramesAssign", () => { obj.frames = "MARK";' +
+        '  return obj.frames; });' +
+        ' t("objHistoryAssign", () => { obj.history = "MARK";' +
+        '  return obj.history; });' +
+        ' const obj2 = {};' +
+        ' t("objDefineParent", () => {' +
+        '  Object.defineProperty(obj2, "parent",' +
+        '   { configurable: true, value: "DEF" });' +
+        '  return obj2.parent; });' +
+        ' t("objDefineParentDelete", () => {' +
+        '  const d = delete obj2.parent;' +
+        '  return d + "/" + obj2.parent; });' +
+        ' const sameEl = await mkSame("xbsame");' +
+        ' const sw = sameEl.contentWindow;' +
+        ' t("sameParentAssign", () => { sw.parent = "MARK";' +
+        '  return sw.parent; });' +
+        ' t("sameParentDelete", () => { const d = delete sw.parent;' +
+        '  return d + "/" + sw.parent; });' +
+        ' t("sameFramesAssign", () => { sw.frames = "MARK";' +
+        '  return sw.frames; });' +
+        ' t("sameFramesDelete", () => { const d = delete sw.frames;' +
+        '  return d + "/" + sw.frames; });' +
+        ' t("sameTopAssign", () => { sw.top = "MARK";' +
+        '  return typeof sw.top; });' +
+        ' t("sameTopDelete", () => delete sw.top);' +
+        ' t("sameHistoryDelete", () => {' +
+        '  const d = delete sw.history;' +
+        '  return d + "/" + typeof sw.history; });' +
+        ' t("sameSelfAssign", () => { sw.self = "MARK";' +
+        '  return sw.self; });' +
+        ' t("sameDefineParent", () => {' +
+        '  Object.defineProperty(sw, "parent",' +
+        '   { configurable: true, value: "DEF" });' +
+        '  return sw.parent; });' +
+        ' t("sameDefineParentDelete", () => {' +
+        '  const d = delete sw.parent;' +
+        '  return d + "/" + sw.parent; });' +
+        ' sameEl.remove();' +
+        /* Own-window replaceable properties, literal and
+         * computed, sloppy and strict. Destructive: last. */
+        ' t("ownParentAssign", () => { window.parent = "MARK";' +
+        '  return window.parent; });' +
+        ' t("ownParentDelete", () => delete window.parent);' +
+        ' t("ownParentAfterDelete", () => typeof window.parent);' +
+        ' t("ownParentStrict", () => { "use strict";' +
+        '  window.parent = "MARK2"; return window.parent; });' +
+        ' t("ownParentStrictDelete", () => delete window.parent);' +
+        ' t("ownFramesAssign", () => { window.frames = "MARK";' +
+        '  return window.frames; });' +
+        ' t("ownFramesDelete", () => delete window.frames);' +
+        ' t("ownFramesAfterDelete", () => typeof window.frames);' +
+        ' t("ownTopAssign", () => { window.top = "MARK";' +
+        '  return window.top === window; });' +
+        ' t("ownTopStrict", () => { "use strict";' +
+        '  window.top = "MARK"; return window.top; });' +
+        ' t("ownTopDelete", () => delete window.top);' +
+        ' for (const k of ["self", "opener", "length"]) {' +
+        '  t("ownAssign_" + k, () => { window[k] = "MARK";' +
+        '   return window[k]; });' +
+        '  t("ownDelete_" + k, () => delete window[k]);' +
+        '  t("ownAfterDelete_" + k, () => typeof window[k]);' +
+        ' }' +
+        ' t("ownWindowStrict", () => { "use strict";' +
+        '  window.window = "MARK"; return window.window; });' +
+        ' t("ownComputedParentAssign", () => {' +
+        '  window["par" + "ent"] = "CMARK";' +
+        '  return window.parent + "/" + parent; });' +
+        ' t("ownComputedParentDelete", () => {' +
+        '  const d = delete window["par" + "ent"];' +
+        '  return d + "/" + typeof window.parent; });' +
+        ' t("ownBareParentAssign", () => { parent = "BMARK";' +
+        '  return parent + "/" + window.parent; });' +
+        ' t("ownHistoryAssign", () => { window.history = "MARK";' +
+        '  return typeof window.history; });' +
+        ' t("ownHistoryDelete", () => {' +
+        '  const d = delete window.history;' +
+        '  return d + "/" + typeof window.history; });' +
+        ' t("ownHistoryReassign", () => {' +
+        '  window.history = "MARK"; return window.history; });' +
+        ' t("ownLocationDelete", () => delete window.location);' +
+        ' t("ownFramesComputedAssign", () => {' +
+        '  window["fram" + "es"] = "MARK";' +
+        '  return window.frames + "/" + frames; });' +
+        ' t("ownEvalAssign", () => { window.eval = "MARK";' +
+        '  return window.eval; });' +
+        ' return out; };' +
+        '</script>'
     )
   );
 }

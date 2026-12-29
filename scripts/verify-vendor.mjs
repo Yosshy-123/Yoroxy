@@ -14,12 +14,25 @@
  * `npm run check`, and as its own CI step, so a vendored change whose
  * checksums were not re-recorded fails locally before it can fail CI.
  *
+ * A regular file is recorded by the bare SHA-256 of its bytes; a
+ * symlink or a special file (FIFO, socket, device) is recorded by a
+ * type-tagged hash (`symlink:<sha256>`, `special:<sha256>`), so
+ * changing an entry's type can never produce the recorded value of
+ * another type - in particular a regular file whose bytes happen to
+ * spell `symlink:<target>` does not verify as a symlink to that
+ * target, or the other way round. File modes (including the
+ * executable bit) and empty directories are not recorded: the
+ * vendored files are served as static files or imported as modules,
+ * never executed directly, and an empty directory serves nothing,
+ * so neither can change what runs. A symlinked directory is not an
+ * empty directory here; it is recorded as a symlink entry.
+ *
  * Where each file comes from, and what local patches it carries, is written
  * in vendor/scramjet/UPSTREAM.md.
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
+import crypto, { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -48,9 +61,9 @@ function measureFile(full, rel) {
   try {
     stat = fs.lstatSync(full);
   } catch (err) {
-    throw new Error(`cannot stat ${rel} (${err.code || err.message})`);
+    throw new Error(`cannot stat ${rel} (${err.code || err.message})`, { cause: err });
   }
-  if (stat.isSymbolicLink()) return sha256('symlink:' + fs.readlinkSync(full));
+  if (stat.isSymbolicLink()) return 'symlink:' + sha256('symlink:' + fs.readlinkSync(full));
   if (!stat.isFile()) {
     // A FIFO, socket or device is recorded by kind, never opened:
     // reading one could block forever, and replacing a vendored file
@@ -60,12 +73,12 @@ function measureFile(full, rel) {
       : stat.isBlockDevice() ? 'block-device'
       : stat.isCharacterDevice() ? 'character-device'
       : 'special';
-    return sha256('special:' + kind);
+    return 'special:' + sha256('special:' + kind);
   }
   try {
     return sha256(fs.readFileSync(full));
   } catch (err) {
-    throw new Error(`cannot read ${rel} (${err.code || err.message})`);
+    throw new Error(`cannot read ${rel} (${err.code || err.message})`, { cause: err });
   }
 }
 
@@ -73,11 +86,26 @@ function measureFile(full, rel) {
 function measure() {
   const files = {};
   for (const dir of VENDORED_DIRS) {
+    // The vendored directory itself is an entry too: replaced by
+    // a symlink (or a file), listing through it would measure
+    // whatever it points at and could pass against the baseline,
+    // so it is recorded by type like any nested symlink and its
+    // contents are not followed.
+    let stat;
+    try {
+      stat = fs.lstatSync(path.join(ROOT, dir));
+    } catch (err) {
+      throw new Error(`cannot list ${dir}/ (${err.code || err.message})`, { cause: err });
+    }
+    if (!stat.isDirectory()) {
+      files[dir] = measureFile(path.join(ROOT, dir), dir);
+      continue;
+    }
     let rels;
     try {
       rels = listFiles(path.join(ROOT, dir));
     } catch (err) {
-      throw new Error(`cannot list ${dir}/ (${err.code || err.message})`);
+      throw new Error(`cannot list ${dir}/ (${err.code || err.message})`, { cause: err });
     }
     for (const rel of rels) {
       files[`${dir}/${rel}`] = measureFile(path.join(ROOT, dir, rel), `${dir}/${rel}`);
@@ -99,22 +127,22 @@ function readRecord() {
     text = fs.readFileSync(RECORD, 'utf8');
   } catch (err) {
     if (err.code === 'ENOENT') return null;
-    throw new Error(`cannot read vendor/scramjet/checksums.json (${err.code || err.message})`);
+    throw new Error(`cannot read vendor/scramjet/checksums.json (${err.code || err.message})`, { cause: err });
   }
   let record;
   try {
     record = JSON.parse(text);
-  } catch {
-    throw new Error('vendor/scramjet/checksums.json is not valid JSON');
+  } catch (err) {
+    throw new Error('vendor/scramjet/checksums.json is not valid JSON', { cause: err });
   }
   if (!record || typeof record.files !== 'object' || record.files === null
       || Array.isArray(record.files)) {
     throw new Error('vendor/scramjet/checksums.json has no files map');
   }
   for (const [name, hash] of Object.entries(record.files)) {
-    const vendored = VENDORED_DIRS.some((dir) => name.startsWith(dir + '/'))
+    const vendored = VENDORED_DIRS.some((dir) => name === dir || name.startsWith(dir + '/'))
       && !name.split('/').includes('..');
-    if (!vendored || !/^[0-9a-f]{64}$/.test(hash)) {
+    if (!vendored || !/^(?:[0-9a-f]{64}|(?:symlink|special):[0-9a-f]{64})$/.test(hash)) {
       throw new Error(`vendor/scramjet/checksums.json has a malformed entry: ${name}`);
     }
   }
@@ -134,6 +162,31 @@ function diffRecord(record, files) {
 }
 
 function update() {
+  fs.mkdirSync(path.dirname(RECORD), { recursive: true });
+  // Sweep temp remnants a killed --update left beside the record:
+  // the temp name carries its process's pid, and a remnant is
+  // dropped only when that pid is dead, or is this process's pid
+  // before this process has written anything (a pid-reuse
+  // leftover). A live pid's remnant is an update still running
+  // beside this one. Verification alone never sweeps: it writes
+  // nothing. Swept before the no-change return below, so an
+  // update that changes nothing still cleans a killed one's
+  // remnant.
+  const remnant = /^checksums\.json\.tmp-(\d+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  for (const entry of fs.readdirSync(path.dirname(RECORD), { withFileTypes: true })) {
+    const match = entry.isFile() && remnant.exec(entry.name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    let alive = pid !== process.pid;
+    if (alive) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        alive = err.code !== 'ESRCH';
+      }
+    }
+    if (!alive) fs.rmSync(path.join(path.dirname(RECORD), entry.name));
+  }
   const files = measure();
   let previous = null;
   try {
@@ -153,12 +206,15 @@ function update() {
     note: 'Baseline of the vendored Scramjet / Wisp files (see vendor/scramjet/UPSTREAM.md). Regenerate with: node scripts/verify-vendor.mjs --update',
     files,
   };
-  fs.mkdirSync(path.dirname(RECORD), { recursive: true });
   // Written beside the record and renamed over it, so an interrupted
-  // update never leaves a truncated baseline behind.
-  const tmp = `${RECORD}.tmp-${process.pid}`;
+  // update never leaves a truncated baseline behind. A random name
+  // opened with wx, as in build-assets.mjs: a leftover or planted
+  // file (or symlink) at a predictable temp path is never followed
+  // or overwritten. The name is held before the write, so a write
+  // that fails partway still has its temp removed below.
+  const tmp = `${RECORD}.tmp-${process.pid}-${randomUUID()}`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + '\n');
+    fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + '\n', { flag: 'wx' });
     fs.renameSync(tmp, RECORD);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch { /* nothing written yet */ }
@@ -199,15 +255,41 @@ function verify() {
   console.log(`vendored Scramjet / Wisp files match vendor/scramjet/checksums.json (${Object.keys(files).length} files)`);
 }
 
-const args = process.argv.slice(2);
-try {
-  if (args.length === 0) verify();
-  else if (args.length === 1 && args[0] === '--update') update();
-  else {
-    console.error(`usage: node scripts/verify-vendor.mjs [--update] (got: ${args.join(' ')})`);
-    process.exit(2);
+/* Run only when invoked directly, including through a symlink to this
+ * file: argv[1] is the path as invoked, import.meta.url the resolved
+ * module, so both sides are realpath-resolved before comparing. If
+ * resolution fails but the invoked name is this file's name, it
+ * looks like a direct invocation that cannot be confirmed, so it
+ * fails loudly instead of exiting 0 having verified nothing; an
+ * unrelated argv[1] is an import, and simply does not run.
+ * This check is duplicated in build-assets.mjs rather than shared:
+ * each script must stand alone when copied by itself into a scratch
+ * tree (the structure spec does exactly that), where an import of a
+ * shared helper would not resolve. */
+const invokedDirectly = (() => {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch (err) {
+    if (path.basename(process.argv[1]) === path.basename(fileURLToPath(import.meta.url))) {
+      console.error(`cannot resolve the invoked script path ${process.argv[1]}: ${err.message}`);
+      process.exit(1);
+    }
+    return false;
   }
-} catch (err) {
-  console.error('FAIL: ' + err.message);
-  process.exit(1);
+})();
+
+if (invokedDirectly) {
+  const args = process.argv.slice(2);
+  try {
+    if (args.length === 0) verify();
+    else if (args.length === 1 && args[0] === '--update') update();
+    else {
+      console.error(`usage: node scripts/verify-vendor.mjs [--update] (got ${args.length} argument(s))`);
+      process.exit(2);
+    }
+  } catch (err) {
+    console.error('FAIL: ' + err.message);
+    process.exit(1);
+  }
 }

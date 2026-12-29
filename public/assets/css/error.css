@@ -9,23 +9,16 @@ body {
 }
 .panel {
   width: 100%;
+  /* As a grid item its automatic minimum is its min-content
+   * (the search field's), which held the page at 323px wide
+   * however narrow the window; the contents wrap instead. */
+  min-width: 0;
   max-width: 520px;
   padding: clamp(20px, 4vw, 32px);
   border-radius: calc(var(--radius) + 2px);
   background: var(--color-glass-bg);
   border: 1px solid var(--color-border);
   box-shadow: var(--shadow-soft);
-}
-.code {
-  display: inline-block;
-  margin-bottom: 12px;
-  padding: 2px 10px;
-  border-radius: 999px;
-  background: var(--color-selected);
-  color: var(--color-accent-text-on-tint);
-  font-size: 0.75rem;
-  font-weight: 600;
-  letter-spacing: 0.02em;
 }
 h1 {
   margin: 0 0 8px;
@@ -63,11 +56,15 @@ button:hover {
 button.primary:hover {
   background: var(--color-accent-solid);
   color: #fff;
-  filter: brightness(1.12);
+  filter: brightness(1.08);
 }
 .action-error {
   color: var(--color-danger);
   font-size: 0.875rem;
+}
+/* The success colour the shell's success toasts use. */
+.action-error.is-success {
+  color: var(--color-accent-strong);
 }
 .action-error[hidden],
 button[hidden] {
@@ -96,14 +93,6 @@ button[hidden] {
 
 .destination[hidden] {
   display: none;
-}
-
-.destination-label {
-  color: var(--color-text-secondary);
-  font-size: 0.75rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
 
 .destination-text {
@@ -139,38 +128,27 @@ button {
   font-size: 1rem;
 }
 
-.page-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 16px;
-}
-
-.page-nav a {
-  display: inline-flex;
-  align-items: center;
-  min-height: 36px;
-  padding: 6px 12px;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
-  color: var(--color-text-primary);
-  font-size: 0.875rem;
-  text-decoration: none;
-}
-
-.page-nav a:hover {
-  background: var(--color-hover);
-}
-
-.visually-hidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
+/* Secondary text colour, unfaded (some engines fade placeholders). */
+.search-form input::placeholder {
+  color: var(--color-text-secondary);
+  opacity: 1;
 }
 
 h1:focus {
   outline: none;
+}
+
+@media (pointer: coarse) {
+  button {
+    min-height: 44px;
+  }
+}
+
+/* After the placeholder rule above, which it overrides in forced
+ * colors: full-strength GrayText stands out over entered text. */
+@media (forced-colors: active) {
+  .search-form input::placeholder {
+    color: GrayText;
+    opacity: 0.6;
+  }
 }

@@ -25,6 +25,15 @@ async function rectOf(target, selector) {
   });
 }
 
+// An axis other than 'x' or 'y' is a caller bug, not a third axis:
+// silently treating it as one of the two would assert the wrong
+// geometry and pass or fail for the wrong reason.
+function checkAxis(axis) {
+  if (axis !== 'x' && axis !== 'y') {
+    throw new Error(`axis must be 'x' or 'y', got ${JSON.stringify(axis)}`);
+  }
+}
+
 function centerY(r) {
   return (r.top + r.bottom) / 2;
 }
@@ -34,6 +43,7 @@ function centerX(r) {
 
 /** Asserts two elements' centers line up on the given axis, within `tolerance` px. */
 export async function assertCentered(a, b, axis = 'y', tolerance = 0.5, message = '') {
+  checkAxis(axis);
   const ra = await rectOf(a);
   const rb = await rectOf(b);
   const fn = axis === 'y' ? centerY : centerX;
@@ -49,6 +59,7 @@ export async function assertCentered(a, b, axis = 'y', tolerance = 0.5, message 
  * equal, within `tolerance` px. Use axis 'x' for left/right, 'y' for top/bottom.
  */
 export async function assertSymmetricPadding(container, child, axis = 'x', tolerance = 0, message = '') {
+  checkAxis(axis);
   const rc = await rectOf(container);
   const rch = await rectOf(child);
   const [gapStart, gapEnd] =

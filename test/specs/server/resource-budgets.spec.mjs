@@ -5,18 +5,18 @@
  * never becomes a client identity, and the anycast ranges stay
  * refused by the destination allow-list.
  */
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { covers } from '../../support/traceability.mjs';
-import { LookupSlotPool, NodeTCPSocket } from '../../../src/server/wisp/server/net.js';
+import { listenLoopback } from '../../support/in-process-server.mjs';
+import { LookupSlotPool, NodeTCPSocket, evict_dns_cache, lookup_ip } from '../../../src/server/wisp/server/net.js';
 import { is_ip_blocked } from '../../../src/server/wisp/server/filter.js';
 import { clientIp, clientKey } from '../../../src/server/request-guard.js';
 import { normalizeIp } from '../../../src/server/ip-address.js';
+import { metricsSnapshot, resetMetrics } from '../../../src/server/metrics.js';
 
 describe('server: DNS lookup slots', () => {
   it('SEC-T6o: one client cannot hold every resolver slot or fill the wait queue', async () => {
-    covers('SEC-T6o', ['SECURITY-WISP-GUARD']);
     const pool = new LookupSlotPool({
       max_concurrent: 6,
       max_per_client: 3,
@@ -69,50 +69,224 @@ describe('server: connecting budget', () => {
       socket.on('error', () => {});
       socket.end('hi');
     });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    return { server, port: server.address().port };
+    return { server, port: await listenLoopback(server) };
   }
 
-  it('SEC-T6p: attempts beyond the first spend connecting-budget units', async () => {
-    covers('SEC-T6p', ['SECURITY-WISP-GUARD']);
+  it('SEC-T6p: simultaneous attempts beyond the first spend connecting-budget units; sequential ones do not', async () => {
     const { server, port } = await listen();
     try {
-      // Budget exhausted: the second address is never attempted,
-      // even though it would have connected.
+      // Sequential fallback spends nothing: the first attempt is
+      // refused at once (nothing listens on 127.0.0.2:<port>), so
+      // the second starts with no attempt in flight and holds no
+      // extra socket. Even an exhausted budget cannot block it -
+      // the stream's own unit already covers it.
       let acquireCalls = 0;
-      const refused = new NodeTCPSocket(port);
-      refused.acquire_attempt = () => { acquireCalls += 1; return false; };
-      refused.release_attempt = () => {};
-      // The first attempt dials the same port on 127.0.0.2, where
-      // nothing listens, and is refused at once; the budget then
-      // refuses the second attempt, so the connect fails.
-      await assert.rejects(refused.connect(['127.0.0.2', '127.0.0.1']));
-      assert.equal(acquireCalls, 1, 'the extra attempt asked the budget once');
-      refused.close();
-
-      // Budget available: the second attempt runs, wins, and its
-      // unit is returned when the connecting phase ends.
-      let acquired = 0;
-      let released = 0;
-      const socket = new NodeTCPSocket(port);
-      socket.acquire_attempt = () => { acquired += 1; return true; };
-      socket.release_attempt = () => { released += 1; };
-      // 127.0.0.2:<port> is refused (nothing listens there), then
-      // 127.0.0.1:<port> connects.
-      await socket.connect(['127.0.0.2', '127.0.0.1']);
-      assert.equal(acquired, 1);
-      assert.equal(released, 1, 'the winning extra attempt returns its unit');
-      socket.close();
-      assert.equal(released, 1, 'closing does not return the unit twice');
+      const sequential = new NodeTCPSocket(port);
+      sequential.acquire_attempt = () => { acquireCalls += 1; return false; };
+      sequential.release_attempt = () => {};
+      await sequential.connect(['127.0.0.2', '127.0.0.1']);
+      assert.equal(acquireCalls, 0, 'a sequential attempt asks the budget for nothing');
+      sequential.close();
     } finally {
       await new Promise((resolve) => server.close(resolve));
+    }
+
+    // Simultaneous attempts are staged with fake attempts whose
+    // promises settle by hand, so "still in flight when the
+    // stagger fires" is exact, not a timing race against a real
+    // blackholed address.
+    function stagedSocket(acquire) {
+      const socket = new NodeTCPSocket(80);
+      const attempts = [];
+      socket.acquire_attempt = acquire;
+      let released = 0;
+      socket.release_attempt = () => { released += 1; };
+      socket.connect_one = (address) => {
+        let settle;
+        const attempt = {
+          address,
+          socket: { destroyed: false, destroy() { this.destroyed = true; } },
+          data_queue: { discard() {} },
+          budget_acquired: false,
+          promise: new Promise((resolve, reject) => { settle = { resolve, reject }; }),
+        };
+        attempt.settle = settle;
+        attempts.push(attempt);
+        return attempt;
+      };
+      return { socket, attempts, released: () => released };
+    }
+
+    // Budget available: the staggered second attempt runs while
+    // the first is still in flight, spends one unit, wins, and
+    // returns the unit when the connecting phase ends.
+    {
+      let acquired = 0;
+      const { socket, attempts, released } = stagedSocket(() => { acquired += 1; return true; });
+      const connecting = socket.connect(['192.0.2.1', '192.0.2.2']);
+      assert.equal(attempts.length, 1, 'the first attempt starts at once');
+      assert.equal(acquired, 0, 'and spends no extra unit');
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.equal(attempts.length, 2, 'the stagger starts the second attempt');
+      assert.equal(acquired, 1, 'the simultaneous attempt spends one unit');
+      attempts[1].settle.resolve();
+      await connecting;
+      assert.equal(released(), 1, 'the winning extra attempt returns its unit');
+      socket.close();
+      assert.equal(released(), 1, 'closing does not return the unit twice');
+      attempts[0].settle.reject(new Error('late failure'));
+    }
+
+    // Budget exhausted at the stagger moment: the second
+    // address is not abandoned, it waits. When the running
+    // attempt fails, the walk resumes - now sequential, so it
+    // spends no extra unit - and only every address having
+    // been attempted ends it. Whether an address is tried must
+    // not depend on the budget's timing at the stagger.
+    {
+      let acquireCalls = 0;
+      const { socket, attempts } = stagedSocket(() => { acquireCalls += 1; return false; });
+      const connecting = socket.connect(['192.0.2.1', '192.0.2.2']);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.equal(acquireCalls, 1, 'the simultaneous attempt asked the budget once');
+      assert.equal(attempts.length, 1, 'and was not started without a unit');
+      attempts[0].settle.reject(new Error('refused'));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(attempts.length, 2, 'the blocked address is attempted once the first fails');
+      assert.equal(acquireCalls, 1, 'sequentially, so no second budget ask');
+      attempts[1].settle.reject(new Error('refused again'));
+      await assert.rejects(connecting, (error) => {
+        assert.match(error.message, /refused again/);
+        assert.equal(error.all_addresses_failed, true,
+          'every address started and none is still running, so the failure is evidence about the whole set');
+        return true;
+      });
+      socket.close();
+    }
+
+    // Budget exhausted and the running attempt never settles:
+    // the walk deadline ends the walk with the second address
+    // never started, and the rejection says so. That bit is
+    // what keeps the caller from evicting the cached DNS
+    // answer on a walk that never tried it (connection.js).
+    // Mock timers run the stagger and the walk deadline
+    // (stagger plus one connect timeout) without waiting
+    // either out.
+    {
+      const { socket, attempts } = stagedSocket(() => false);
+      mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        const connecting = socket.connect(['192.0.2.1', '192.0.2.2']);
+        const rejected = assert.rejects(connecting, (error) => {
+          assert.equal(error.all_addresses_failed, false,
+            'the deadline cut the walk short behind the blocked budget');
+          return true;
+        });
+        mock.timers.tick(300);
+        assert.equal(attempts.length, 1, 'the second address is budget-blocked');
+        mock.timers.tick(20_000);
+        await rejected;
+        assert.equal(attempts.length, 1, 'and was never started');
+        assert.equal(attempts[0].socket.destroyed, true,
+          'the running attempt is destroyed at the deadline');
+      } finally {
+        mock.timers.reset();
+      }
+      socket.close();
+    }
+
+    // Blocked, then resumed late enough that every address
+    // has started but attempts are still running when the
+    // walk deadline (armed at the block) ends them: starting
+    // them all is not showing them all failed, so the
+    // rejection must not carry the eviction evidence either.
+    // The deadline destroyed those attempts; it did not
+    // observe their failure.
+    {
+      const grants = [false, true];
+      const { socket, attempts } = stagedSocket(() => grants.shift());
+      mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        const connecting = socket.connect(['192.0.2.1', '192.0.2.2', '192.0.2.3']);
+        const rejected = assert.rejects(connecting, (error) => {
+          assert.equal(error.all_addresses_failed, false,
+            'the deadline ended still-running attempts after every address had started');
+          return true;
+        });
+        mock.timers.tick(300);
+        assert.equal(attempts.length, 1, 'the second address is budget-blocked');
+        attempts[0].settle.reject(new Error('refused'));
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(attempts.length, 2, 'the walk resumes sequentially once the first fails');
+        mock.timers.tick(300);
+        assert.equal(attempts.length, 3, 'the stagger starts the last address on a unit');
+        mock.timers.tick(20_000);
+        await rejected;
+        assert.equal(attempts[1].socket.destroyed, true,
+          'a still-running attempt is destroyed at the deadline');
+        assert.equal(attempts[2].socket.destroyed, true,
+          'and so is the last-started one');
+      } finally {
+        mock.timers.reset();
+      }
+      socket.close();
+    }
+
+    // Blocked while another attempt is still in flight: the
+    // failure that frees a unit resumes the walk into a
+    // simultaneous attempt spending that unit.
+    {
+      const grants = [true, false, true];
+      const { socket, attempts, released } = stagedSocket(() => grants.shift());
+      const connecting = socket.connect(['192.0.2.1', '192.0.2.2', '192.0.2.3']);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.equal(attempts.length, 2, 'the staggered second attempt runs on a unit');
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.equal(attempts.length, 2, 'the third is budget-blocked, not abandoned');
+      attempts[1].settle.reject(new Error('refused'));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(attempts.length, 3, 'the freed unit resumes the walk while the first still runs');
+      attempts[2].settle.resolve();
+      await connecting;
+      assert.equal(released(), 2, 'both extra attempts return their units');
+      socket.close();
+      attempts[0].settle.reject(new Error('late failure'));
+    }
+  });
+
+  it('SEC-T6o3: a failed stream evicts only the DNS answer it used, not a newer cached one', async () => {
+    resetMetrics();
+    try {
+      const first = await lookup_ip('localhost');
+      assert.ok(first.length > 0);
+      // A stale answer (not the cached one) evicts nothing: the
+      // next lookup is still a cache hit.
+      evict_dns_cache('localhost', ['192.0.2.1']);
+      await lookup_ip('localhost');
+      assert.equal(metricsSnapshot().dns_cache_hit, 1, 'the newer answer survives a stale eviction');
+      // An attempted subset of the cached set evicts nothing
+      // either: the addresses never tried (filtered out, or cut
+      // by the attempt cap) have not been shown stale.
+      evict_dns_cache('localhost', first.slice(1));
+      await lookup_ip('localhost');
+      assert.equal(metricsSnapshot().dns_cache_hit, 2, 'a subset failure leaves the cache alone');
+      // The whole set attempted evicts, in whatever order the
+      // attempts ran: the next lookup resolves afresh instead
+      // of hitting the cache.
+      evict_dns_cache('localhost', [...first].reverse());
+      await lookup_ip('localhost');
+      const counters = metricsSnapshot();
+      assert.equal(counters.dns_cache_hit, 2, 'no cache hit after evicting the whole attempted set');
+      assert.equal(counters.dns_lookup, 2, 'the name was resolved again');
+    } finally {
+      resetMetrics();
     }
   });
 });
 
 describe('server: client identity', () => {
   it('SEC-T6q: a forwarded-for entry that is not an address keys by the socket address', () => {
-    covers('SEC-T6q', ['SECURITY-WISP-GUARD']);
     const req = (forwarded) => ({
       socket: { remoteAddress: '203.0.113.7' },
       headers: { 'x-forwarded-for': forwarded },
@@ -134,7 +308,6 @@ describe('server: client identity', () => {
 
 describe('server: destination allow-list', () => {
   it('SEC-T6r: the anycast ranges are refused for everyone', () => {
-    covers('SEC-T6r', ['SECURITY-WISP-GUARD', 'SECURITY-SSRF-ALLOWLIST']);
     // Globally routable, but classified separately by ipaddr.js and
     // not web destinations: no exception from the allow-list, with
     // or without local permission.
@@ -149,5 +322,12 @@ describe('server: destination allow-list', () => {
       assert.equal(is_ip_blocked(address, true), true, `${address} even with local permission`);
     }
     assert.equal(is_ip_blocked('8.8.8.8', false), false, 'ordinary unicast stays reachable');
+    // 192.12.109.0/24 is AS112 anycast too, but ipaddr.js
+    // classifies it as ordinary unicast, and the guard follows
+    // the library's classification (filter.js): reachable, as
+    // SECURITY.md states. If the library learns the range, this
+    // fails and the statement is revisited with it.
+    assert.equal(is_ip_blocked('192.12.109.1', false), false,
+      'an anycast range ipaddr.js calls unicast is treated as unicast');
   });
 });

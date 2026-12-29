@@ -19,9 +19,11 @@
   P.initUndo();
 
   var query = '';
+  var queryText = '';
   var getQuery = P.initListSearch('history-search',
-    'history-search-clear', function (q) {
+    'history-search-clear', function (q, text) {
       query = q;
+      queryText = text;
       renderSaved();
       renderHistory(true);
     });
@@ -31,30 +33,55 @@
   var historyFetchAt = -Infinity;
   var historyLoaded = false;
   var historyTabs = null;
+  var historyFetchSeq = 0; // only the newest fetch may render
 
   function renderHistoryList() {
     var list = $('history-list');
     var status = $('history-status');
+    /* A rebuild (a search, a refetch after a settings change)
+     * puts focus back on the same entry's Go button, by the
+     * identity each row carries below, instead of dropping it
+     * to the page body. */
+    var capturedFocus = P.captureSavedFocus(list);
     list.textContent = '';
     if (!historyTabs) return;
     var shown = 0;
-    var total = 0;
     historyTabs.forEach(function (tab) {
-      total += tab.entries.length;
       var entries = tab.entries.filter(function (entry) {
         return P.matchesQuery(query,
           [entry.title, entry.url, tab.title, tab.url]);
       });
-      if (query && !entries.length) return;
+      /* The shell searched the tab's whole history for the
+       * query and sent the most recent matches: a tab with no
+       * match in its full history vanishes, and one whose
+       * matches were capped still says how many were left out. */
+      if (query && !entries.length &&
+          !tab.omittedBefore && !tab.omittedAfter) return;
       shown += entries.length;
-      var heading = el('h3', 'history-tab-title',
-        (tab.title || tab.url) + (tab.active ? ' (active tab)' : ''));
-      list.appendChild(heading);
-      if (!entries.length) {
+      if (historyTabs.length > 1) {
+        list.appendChild(el('h3', 'history-tab-title',
+          (tab.title || tab.url) + (tab.active ? ' (active tab)' : '')));
+      }
+      if (!entries.length && !query) {
         list.appendChild(el('p', 'row-desc', 'No history entries.'));
+      }
+      /* The list runs newest first, so the entries left out
+       * after the window stand above it and the ones before it
+       * below. The window always holds the current page. */
+      if (tab.omittedAfter) {
+        list.appendChild(el('p', 'row-desc',
+          plural(tab.omittedAfter,
+            query ? 'later matching entry' : 'later entry',
+            query ? 'later matching entries' : 'later entries') +
+          ' not shown.'));
       }
       entries.slice().reverse().forEach(function (entry) {
         var row = el('div', 'saved-row');
+        /* The entry's identity across a rebuild: its tab, its
+         * place in that tab's history, and its address - the
+         * same name the Go action itself is verified by. */
+        row.__savedIdentity = JSON.stringify(
+          [tab.id, entry.index, entry.url]);
         var main = el('div', 'saved-main');
         var host = '';
         try { host = new URL(entry.url).hostname; } catch (err) { /* shown as-is */ }
@@ -73,36 +100,39 @@
         if (!entry.current && !entry.truncated) {
           var go = el('button', 'btn btn-small', 'Go');
           go.type = 'button';
+          go.setAttribute('data-focus-control', 'go');
           go.setAttribute('aria-label', 'Go to ' + entry.url +
             ' in the tab "' + (tab.title || tab.url) + '"');
           go.addEventListener('click', function () {
-            Y.shellClient.openHistory(tab.id, entry.delta);
+            /* The entry is named by its place and address: the
+             * tab may have moved since the list was fetched, and
+             * the shell recomputes the step from where it stands. */
+            if (!Y.shellClient.openHistory(tab.id, entry.index,
+                entry.url)) {
+              P.showStatus($('history-status'),
+                'That history entry could not be opened from here.',
+                true);
+            }
           });
           actions.appendChild(go);
         }
-        var copy = el('button', 'btn btn-small', 'Copy');
-        copy.type = 'button';
-        copy.setAttribute('aria-label', 'Copy address ' + entry.url);
-        copy.addEventListener('click', function () {
-          P.copyText(entry.url).then(function (copied) {
-            P.showStatus(status, copied
-              ? 'Address copied.'
-              : 'Copying was refused. The address is shown in the row.');
-          });
-        });
-        actions.appendChild(copy);
         row.appendChild(actions);
         list.appendChild(row);
       });
+      if (tab.omittedBefore) {
+        list.appendChild(el('p', 'row-desc',
+          plural(tab.omittedBefore,
+            query ? 'earlier matching entry' : 'earlier entry',
+            query ? 'earlier matching entries' : 'earlier entries') +
+          ' not shown.'));
+      }
     });
     if (query && !shown) {
       list.appendChild(el('p', 'row-desc',
-        'No history entry matches "' + query + '".'));
+        'No history entry matches "' + queryText + '".'));
     }
-    P.showStatus(status, plural(historyTabs.length, 'open tab', 'open tabs') +
-      ', ' + plural(total, 'history entry', 'history entries') +
-      ' shown (most recent 50 per tab)' +
-      (query ? ', ' + shown + ' matching.' : '.'));
+    P.showStatus(status, '');
+    P.restoreSavedFocus(list, capturedFocus);
   }
 
   function renderHistory(force) {
@@ -111,20 +141,24 @@
     historyFetchAt = now;
     var list = $('history-list');
     var status = $('history-status');
-    if (!Y.shellClient || !Y.shellClient.historyList ||
-        !Y.shellClient.inShell()) {
+    if (!Y.shellClient.inShell()) {
       list.textContent = '';
       P.showStatus(status,
-        'History is available inside the shell, where the open tabs are.');
+        'History is available inside the shell.', true);
       return;
     }
     if (force || !historyLoaded) P.showStatus(status, 'Loading history…');
-    Y.shellClient.historyList().then(function (tabs) {
+    var fetchSeq = ++historyFetchSeq;
+    /* The query goes to the shell, which searches every open
+     * tab's whole history: the entries sent back are the most
+     * recent matches, not a window searched only here. */
+    Y.shellClient.historyList(query).then(function (tabs) {
+      if (fetchSeq !== historyFetchSeq) return;
       historyLoaded = true;
       if (!Array.isArray(tabs)) {
         list.textContent = '';
         P.showStatus(status,
-          'History could not be read from the shell. Refresh to try again.');
+          'History could not be read from the shell.', true);
         return;
       }
       historyTabs = tabs;
@@ -136,11 +170,22 @@
       renderHistoryList();
     });
   }
-  $('history-refresh').addEventListener('click', function () {
-    renderHistory(true);
-  });
 
   /* ------------------------------------------- closed tabs and session */
+
+  /* Opening a closed-tab or saved-session row: an entry closed
+   * under sandbox restrictions reopens under them, in a new tab
+   * through the session-restore path that carries them - never
+   * by navigating this tab to the address alone, which would
+   * drop the isolation and let the page read the site's cookies
+   * and storage. Standalone, with no shell to carry them, it
+   * does not open at all. An unrestricted entry opens as any
+   * saved address does. */
+  function openSaved(item, newTab) {
+    if (!item.sandboxRestrictions) return P.openAddress(item.url, newTab);
+    if (!Y.shellClient.inShell()) return false;
+    return Y.shellClient.restoreSession([item], 0);
+  }
 
   function filtered(items) {
     return items.filter(function (item) {
@@ -151,107 +196,158 @@
   function renderSaved() {
     query = getQuery();
     var features = S.getFeatures();
+    /* The non-row controls this render can hide or replace:
+     * each section's Turn on (rebuilt with its empty list) and
+     * its clear / restore buttons. The search box is never
+     * hidden on this page, so it needs no entry. */
+    var capturedControl = P.captureControlFocus([
+      [$('closed-list').querySelector('.saved-empty button'),
+        'closed-tabs'],
+      [$('closed-clear'), 'closed-tabs'],
+      [$('session-list').querySelector('.saved-empty button'),
+        'session'],
+      [$('session-restore'), 'session'],
+      [$('session-clear'), 'session']
+    ]);
 
     var closed = features.closedTabs ? S.getClosedTabs() : [];
-    $('closed-count').textContent = features.closedTabs
-      ? plural(closed.length, 'closed tab', 'closed tabs') + ' of ' +
-        S.limits.closedTabs + ' kept, newest first.'
-      : 'Restoring closed tabs is off; nothing is stored.';
     P.renderSavedList('closed-list', filtered(closed), {
       emptyText: query && closed.length
-        ? 'No closed tab matches "' + query + '".'
+        ? 'No closed tab matches "' + queryText + '".'
         : features.closedTabs
-          ? 'No closed tabs recorded. Tabs you close from now on appear here.'
-          : 'Restoring closed tabs is off. Turn it on to keep the last ' +
-            S.limits.closedTabs + ' tabs you close.',
+          ? 'No closed tabs recorded.'
+          : P.FEATURE_NAMES.closedTabs + ' is off.',
       turnOnFeature: features.closedTabs || query ? null : 'closedTabs',
+      onOpen: function (item, _index, newTab) {
+        return openSaved(item, newTab);
+      },
       onStatus: P.savedStatus('closed-tabs'),
-      onDelete: function (item) {
-        var index = S.getClosedTabs().findIndex(function (t) {
-          return t.url === item.url && t.at === item.at;
-        });
-        var snapshot = S.snapshotData();
-        var kept = S.getClosedTabs().filter(function (t, i) {
-          return i !== index;
-        });
-        S.restoreData({
-          settings: snapshot.settings,
-          closedTabs: kept
-        });
-        P.showUndo('Closed tab "' + (item.title || item.url) + '" deleted.',
-          function () { S.restoreData(snapshot); });
-        P.focusAfterDelete($('closed-list'),
-          Math.max(0, index), 'closed-tabs');
+      onOpenFailed: function () {
+        P.savedStatus('closed-tabs')(
+          'That closed tab could not be opened from here.', true);
+      },
+      onDelete: function (item, shownIndex) {
+        var blocked = P.listBlockedText('closedTabs');
+        if (blocked) {
+          P.savedStatus('closed-tabs')(blocked, true);
+          return;
+        }
+        var index = S.removeClosedTab(item.url, item.at);
+        P.showUndo('Closed tab "' + (item.title || item.url) +
+          '" deleted.' + (S.isPersistent() ? '' :
+            ' The deletion could not be saved to storage, so ' +
+            'it may return when this window closes.'),
+          function () {
+            if (!S.restoreClosedTab(item, index)) {
+              P.savedStatus('closed-tabs')('Closed tab "' +
+                (item.title || item.url) + '" could not be restored.',
+                true);
+            }
+          });
+        P.focusAfterDelete($('closed-list'), shownIndex, 'closed-tabs');
       }
     });
 
     var session = features.sessionRestore ? S.getSession() : null;
-    $('session-count').textContent = !features.sessionRestore
-      ? 'Session restore is off; no session is stored.'
-      : session
-        ? plural(session.tabs.length, 'tab', 'tabs') + ' saved' +
-          (session.at ? ' on ' + P.formatWhen(session.at) : '') +
-          '. Restoring opens them in new tabs; this History tab stays.'
-        : 'No saved session yet. Open web tabs are saved as they change.';
+    /* The rows shown, each with its place in the saved session:
+     * identical tabs are told apart by that place (pinned, active),
+     * not by value, so deleting a row deletes the tab it showed. */
+    var sessionRows = session ? session.tabs.map(function (item, index) {
+      return { item: item, index: index };
+    }).filter(function (row) {
+      return P.matchesQuery(query, [row.item.title, row.item.url]);
+    }) : [];
     P.renderSavedList('session-list',
-      session ? filtered(session.tabs) : [], {
+      sessionRows.map(function (row) { return row.item; }), {
         emptyText: query && session && session.tabs.length
-          ? 'No saved session tab matches "' + query + '".'
+          ? 'No saved session tab matches "' + queryText + '".'
           : features.sessionRestore
-            ? 'No saved session. It is written as web tabs open, close and navigate.'
-            : 'Session restore is off. Turn it on to save the open web tabs.',
+            ? 'No saved session.'
+            : P.FEATURE_NAMES.sessionRestore + ' is off.',
         turnOnFeature: features.sessionRestore || query
           ? null : 'sessionRestore',
-        meta: function (item) {
+        meta: function (item, shownIndex) {
           if (!session) return '';
-          var index = session.tabs.indexOf(item);
           var marks = [];
           if (item.pinned) marks.push('Pinned');
-          if (index === session.activeIndex) marks.push('Active when saved');
+          if (sessionRows[shownIndex] &&
+              sessionRows[shownIndex].index === session.activeIndex) {
+            marks.push('Active when saved');
+          }
           return marks.join(' · ');
         },
+        /* Focus identity by the tab's place in the saved
+         * session, not by its value: identical tabs are told
+         * apart by place, and a filter or a deletion elsewhere
+         * does not rename the row focus stands on. */
+        identity: function (item, shownIndex) {
+          return 'session:' + sessionRows[shownIndex].index;
+        },
+        onOpen: function (item, _index, newTab) {
+          return openSaved(item, newTab);
+        },
         onStatus: P.savedStatus('session'),
-        onDelete: function (item) {
+        onOpenFailed: function () {
+          P.savedStatus('session')(
+            'That saved session tab could not be opened from here.',
+            true);
+        },
+        onDelete: function (item, shownIndex) {
+          var blocked = P.listBlockedText('sessionRestore');
+          if (blocked) {
+            P.savedStatus('session')(blocked, true);
+            return;
+          }
           var current = S.getSession();
           if (!current) return;
-          var index = current.tabs.indexOf(item);
-          if (index === -1) {
-            index = current.tabs.findIndex(function (t) {
-              return t.url === item.url && t.title === item.title;
-            });
+          /* The row's own place first: current holds fresh objects,
+           * and identical tabs differ only by place. If the session
+           * moved under the page, fall back to the first tab that
+           * matches in full, pin included. */
+          var rendered = sessionRows[shownIndex];
+          var index = rendered ? rendered.index : -1;
+          function same(t) {
+            return t && t.url === item.url && t.title === item.title &&
+              !!t.pinned === !!item.pinned &&
+              JSON.stringify(t.sandboxRestrictions || null) ===
+                JSON.stringify(item.sandboxRestrictions || null);
+          }
+          if (!same(current.tabs[index])) {
+            index = current.tabs.findIndex(same);
           }
           if (index === -1) return;
-          var snapshot = S.snapshotData();
-          var kept = current.tabs.filter(function (t, i) {
-            return i !== index;
-          });
-          var activeIndex = current.activeIndex;
-          if (index < activeIndex) activeIndex--;
-          if (activeIndex >= kept.length) activeIndex = kept.length - 1;
-          S.restoreData({
-            settings: snapshot.settings,
-            session: kept.length
-              ? { tabs: kept, activeIndex: Math.max(0, activeIndex),
-                  at: current.at }
-              : null
-          });
+          var wasActive = index === current.activeIndex;
+          var removedTab = S.removeSessionTab(index);
           P.showUndo('Removed "' + (item.title || item.url) +
-            '" from the saved session.', function () {
-            S.restoreData(snapshot);
+            '" from the saved session.' +
+            (removedTab && removedTab.persisted === false
+              ? ' The removal could not be saved to storage, ' +
+                'so it may return when this window closes.'
+              : ''), function () {
+            if (!S.restoreSessionTab(item, index, wasActive)) {
+              P.savedStatus('session')('"' + (item.title || item.url) +
+                '" could not be restored to the saved session.', true);
+            }
           });
-          P.focusAfterDelete($('session-list'), index, 'session');
+          P.focusAfterDelete($('session-list'), shownIndex, 'session');
         }
       });
-    $('closed-clear').disabled = !closed.length;
+    $('closed-clear').hidden = !closed.length;
+    $('closed-clear').parentElement.hidden = !closed.length;
     $('closed-clear').textContent = closed.length
       ? 'Delete all closed tabs (' + closed.length + ')'
       : 'Delete all closed tabs';
-    $('session-clear').disabled = !session;
+    $('session-clear').hidden = !session;
+    $('session-clear').textContent = session
+      ? 'Delete saved session (' + session.tabs.length + ')'
+      : 'Delete saved session';
     var restoreBtn = $('session-restore');
-    restoreBtn.disabled = !session;
+    restoreBtn.hidden = !session;
+    restoreBtn.parentElement.hidden = !session;
     restoreBtn.textContent = session
       ? 'Restore all ' + plural(session.tabs.length, 'tab', 'tabs')
       : 'Restore session';
+    P.restoreControlFocus(capturedControl);
   }
 
   $('closed-clear').addEventListener('click', function () {
@@ -259,12 +355,16 @@
     if (!count) return;
     P.confirmClearAll({
       title: 'Delete all closed tabs?',
-      text: 'Delete the list of ' + plural(count, 'closed tab',
-        'closed tabs') + '? Open tabs are not affected.',
+      text: function () {
+        return 'Delete the list of ' +
+          plural(S.getClosedTabs().length, 'closed tab', 'closed tabs') +
+          '? Open tabs are not affected.';
+      },
       confirmLabel: 'Delete all',
       doneText: 'Closed-tab list deleted.',
       sectionId: 'closed-tabs',
-      clear: function () { S.clearClosedTabs(); }
+      feature: 'closedTabs',
+      clear: function () { return S.clearClosedTabs(); }
     });
   });
   $('session-clear').addEventListener('click', function () {
@@ -272,29 +372,60 @@
     if (!session) return;
     P.confirmClearAll({
       title: 'Delete the saved session?',
-      text: 'Delete the saved session of ' +
-        plural(session.tabs.length, 'tab', 'tabs') +
-        '? Open tabs are not affected, and the session is saved again ' +
-        'as tabs change while session restore is on.',
+      text: function () {
+        var current = S.getSession();
+        return 'Delete the saved session of ' +
+          plural(current ? current.tabs.length : 0, 'tab', 'tabs') +
+          '? Open tabs are not affected, and the session is saved again ' +
+          'as tabs change while session restore is on.';
+      },
       confirmLabel: 'Delete saved session',
       doneText: 'Saved session deleted.',
       sectionId: 'session',
-      clear: function () { S.clearSession(); }
+      feature: 'sessionRestore',
+      clear: function () { return S.clearSession(); }
     });
   });
   $('session-restore').addEventListener('click', function () {
-    var session = S.getSession();
-    if (!session) return;
-    if (Y.shellClient && Y.shellClient.restoreSession(
-        session.tabs, session.activeIndex)) {
-      P.showStatus($('session-status'),
-        'Restoring ' + plural(session.tabs.length, 'tab', 'tabs') +
-        ' in new tabs.');
-      return;
-    }
-    P.showStatus($('session-status'),
-      'Restoring needs the shell. Open Yoroxy from its start page, ' +
-      'then restore the session from the History page there.');
+    if (!S.getSession()) return;
+    P.openConfirm({
+      danger: false,
+      title: 'Restore the saved session?',
+      text: function () {
+        var current = S.getSession();
+        return current
+          ? 'Restore all ' +
+            plural(current.tabs.length, 'saved tab', 'saved tabs') +
+            '? They open alongside the tabs already open, so a ' +
+            'saved tab that is already open opens again as a ' +
+            'duplicate; the tab limit may stop some from opening.'
+          : 'The saved session is no longer available.';
+      },
+      confirmLabel: 'Restore all',
+      onConfirm: function () {
+        /* The session as it stands at confirmation, not as it
+         * stood when the dialog was asked for. */
+        var session = S.getSession();
+        if (!session) {
+          P.showStatus($('session-status'),
+            'The saved session is no longer available.', true);
+          return;
+        }
+        if (Y.shellClient.restoreSession(
+            session.tabs, session.activeIndex)) {
+          /* Sent, not restored: the shell reports how many tabs
+           * actually opened (the tab limit may stop some). */
+          P.showStatus($('session-status'),
+            'Restore request sent for ' +
+            plural(session.tabs.length, 'tab', 'tabs') + '.');
+          return;
+        }
+        P.showStatus($('session-status'),
+          'Restoring needs the shell. Open Yoroxy from its start ' +
+          'page, then restore the session from the History page ' +
+          'there.', true);
+      }
+    });
   });
 
   function scrollToHash() {
@@ -307,6 +438,7 @@
   }
 
   function render() {
+    P.renderStorageWarning();
     renderSaved();
     renderHistory(false);
   }

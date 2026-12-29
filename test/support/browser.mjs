@@ -25,9 +25,14 @@ const ENGINES = { chromium, firefox };
 
 function engine() {
   const name = process.env.YOROXY_TEST_BROWSER || 'chromium';
-  const found = ENGINES[name];
-  if (!found) throw new Error(`YOROXY_TEST_BROWSER must be "chromium" or "firefox", got "${name}"`);
-  return { name, type: found };
+  // hasOwn, not a plain lookup: ENGINES['constructor'] is inherited
+  // from Object.prototype and truthy, so a plain lookup would accept
+  // YOROXY_TEST_BROWSER=constructor and fail later on a missing
+  // launch method instead of naming the bad value here.
+  if (!Object.hasOwn(ENGINES, name)) {
+    throw new Error(`YOROXY_TEST_BROWSER must be "chromium" or "firefox", got "${name}"`);
+  }
+  return { name, type: ENGINES[name] };
 }
 
 /*
@@ -41,7 +46,12 @@ function engine() {
  *                                  the real network. Observe such a
  *                                  navigation with page.on('request').
  */
-function launchOptions({ blockExternalNetwork = false, args: extraArgs = [] } = {}) {
+function launchOptions({ blockExternalNetwork = false, args: extraArgs = [], ...unknownOptions } = {}) {
+  // An option not read here is a typo, not a no-op (see withShellTest).
+  const unknown = Object.keys(unknownOptions);
+  if (unknown.length > 0) {
+    throw new Error(`unknown launch option(s): ${unknown.join(', ')}`);
+  }
   const { name } = engine();
   if (name === 'chromium') {
     const args = ['--no-sandbox', ...extraArgs];
@@ -49,6 +59,13 @@ function launchOptions({ blockExternalNetwork = false, args: extraArgs = [] } = 
       args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1');
     }
     return { headless: true, args, timeout: 60000 };
+  }
+  // args are Chromium launch arguments; on Firefox they would be
+  // silently dropped, running the test without the shape the
+  // caller asked for (a fake-device flag, say), so a non-empty
+  // list is refused here instead of ignored.
+  if (extraArgs.length > 0) {
+    throw new Error(`launch args are Chromium-only and cannot be used with Firefox: ${extraArgs.join(', ')}`);
   }
   const options = {
     headless: true,
@@ -113,3 +130,41 @@ export function browserEngineName() {
   return engine().name;
 }
 
+
+/**
+ * Closes a browser without masking the failure that came
+ * first. A close() that throws in a finally block replaces
+ * whatever the test body threw, so the reported failure is
+ * the teardown's and the real one is lost; here the body's
+ * error (passed as primaryError) wins and the close error is
+ * dropped, while a close error with no failure before it is
+ * itself the failure and is thrown. withBrowser is the one
+ * capture-and-close shape; a caller closing by hand passes
+ * the body's error the same way.
+ */
+export async function closeBrowser(browser, primaryError = null) {
+  try {
+    await browser.close();
+  } catch (err) {
+    if (!primaryError) throw err;
+  }
+}
+
+/**
+ * Runs fn with the browser a launch promise resolves to and
+ * closes it after, the body's failure winning over a close
+ * failure (closeBrowser). A launch that rejects propagates
+ * with nothing to close.
+ */
+export async function withBrowser(launch, fn) {
+  const browser = await launch;
+  let primaryError = null;
+  try {
+    return await fn(browser);
+  } catch (err) {
+    primaryError = err ?? new Error('the test body threw a falsy value');
+    throw err;
+  } finally {
+    await closeBrowser(browser, primaryError);
+  }
+}

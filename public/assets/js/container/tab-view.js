@@ -5,9 +5,9 @@
  * data:image/ URL of a sane size is dropped. ui-messages.js validates the same
  * limits again on the way out.
  *
- *   Y.tabView.viewOf(tab) -> { id, url, title, favicon, faviconId, loading,
+ *   Y.tabView.viewOf(tab) -> { id, url, title, favicon, faviconId, loadState,
  *                              canGoBack, canGoForward, address, bookmarked,
- *                              permissionWaiting, pinned, muted, audible, zoom }
+ *                              permissionWaiting, pinned, muted, audible, audibleUnknown, zoom }
  *
  * permissionWaiting (requests held for this tab) is likewise filled
  * in by the container, which holds the queue; here it is 0.
@@ -34,11 +34,10 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
   var C = Y.config;
   var truncate = Y.text.truncate;
-  /* url-utils.js loads before this file in the container bundle; the
-   * identity fallback is for a load of this file on its own. */
-  var stripPassword = Y.url && Y.url.stripPassword
-    ? Y.url.stripPassword
-    : function (url) { return url; };
+  /* url-utils.js loads before this file in the container bundle.
+   * No fallback: without it this file does not load, rather than
+   * show an address with its password still in it. */
+  var stripPassword = Y.url.stripPassword;
 
   /* Tab icons are data: URLs (see tab-favicon.js); anything else is not shown. */
   function iconFor(tab) {
@@ -92,10 +91,10 @@
       title: truncate(tab.title, C.MAX_TAB_TITLE),
       favicon: sendIcon ? icon : null,
       faviconId: tab.faviconId || null,
-      loading: !!tab.loading,
-      loadState: tab.loading ? 'loading'
-        : (tab.internalName === 'error' ? 'failed'
-          : (tab.loadState && tab.loadState !== 'loading' ? tab.loadState : 'idle')),
+      /* An error page reads as failed however its load ended;
+       * a load still in flight reads as loading. */
+      loadState: tab.loadState === 'loading' ? 'loading'
+        : (tab.internalName === 'error' ? 'failed' : tab.loadState),
       canGoBack: !!tab.canGoBack,
       canGoForward: !!tab.canGoForward,
       address: tab.kind === 'internal' && tab.internalName === 'newtab' ? '' : url,
@@ -104,6 +103,7 @@
       pinned: !!tab.pinned,
       muted: !!tab.muted,
       audible: !!tab.audible,
+      audibleUnknown: !!tab.audibleUnknown,
       /* exactly a zoom level, whatever the tab record holds */
       zoom: Y.zoom && Y.zoom.isLevel(tab.zoom) ? tab.zoom : 100
     };

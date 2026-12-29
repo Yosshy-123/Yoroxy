@@ -1,12 +1,20 @@
 /* =========================
    Browser shell
    One tab bar element; html[data-tab-layout] switches horizontal / vertical.
+   Sizes are in rem, so the shell follows the root font size the
+   user set in their browser, as the internal pages do; at the
+   default root size they are the sizes they read as.
 ========================= */
 
 :root {
-  --toolbar-h: 42px;
-  --tabbar-h: 38px;
-  --vtab-w: 220px;
+  --toolbar-h: 3rem;
+  --tabbar-h: 2.5625rem;
+  /* Capped to half the window: at a high interface zoom
+   * 15rem alone is wider than the screen, and the main area
+   * beside it would stand off screen or squeezed to a sliver
+   * its toolbar cannot stand in. (The drawer, an overlay,
+   * keeps its wider 85vw cap.) */
+  --vtab-w: min(15rem, 50vw);
 }
 
 html,
@@ -54,7 +62,6 @@ html[data-tab-layout="vertical"] #app {
 }
 
 .main {
-  position: relative;
   grid-area: main;
   display: flex;
   flex-direction: column;
@@ -87,9 +94,14 @@ html[data-tab-layout="vertical"] #app {
   stroke-linejoin: round;
 }
 
+.tab-close svg {
+  width: .875rem;
+  height: .875rem;
+}
+
 .icon svg {
-  width: 18px;
-  height: 18px;
+  width: 1.25rem;
+  height: 1.25rem;
 }
 
 /* =========================
@@ -97,9 +109,20 @@ html[data-tab-layout="vertical"] #app {
 ========================= */
 
 html[data-tab-layout="horizontal"] .tabbar {
-  align-items: flex-end;
-  gap: 4px;
-  padding: 6px 8px 0;
+  /* From the top, not flex-end: under the height cap below,
+   * flex-end overflow stands above the scroll origin, where
+   * no scrolling reaches it. At the usual size the tab and
+   * the padding fill the bar exactly, so nothing moves. */
+  align-items: flex-start;
+  gap: min(.25rem, 4px);
+  height: var(--tabbar-h);
+  /* At a high interface zoom the tab bar alone would take a
+   * large share of a low screen and push the toolbar and the
+   * bars under it off screen; capped to a share of the screen,
+   * it scrolls inside itself instead, as the toolbar does. */
+  max-height: 25dvh;
+  overflow-y: auto;
+  padding: min(.4375rem, 7px) min(.5rem, 8px) 0;
 }
 
 html[data-tab-layout="horizontal"] .tablist {
@@ -109,7 +132,7 @@ html[data-tab-layout="horizontal"] .tablist {
      no longer fit, keeping "+" visible. */
   flex: 0 1 auto;
   align-items: flex-end;
-  gap: 2px;
+  gap: .125rem;
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
@@ -123,20 +146,19 @@ html[data-tab-layout="horizontal"] .tablist::-webkit-scrollbar {
 html[data-tab-layout="horizontal"] .tab {
   /* A definite width (not flex-basis) is what the content-sized tablist
      measures its tabs by; they still shrink to min-width when crowded. */
-  width: 220px;
+  width: 14.5rem;
   flex: 0 1 auto;
-  min-width: 56px;
-  height: 34px;
-  border-radius: 10px 10px 0 0;
+  min-width: 3.5rem;
+  height: 2.125rem;
+  border-radius: var(--radius) var(--radius) 0 0;
 }
 
 html[data-tab-layout="horizontal"] .new-tab-btn {
   flex: 0 0 auto;
-  width: 30px;
-  height: 30px;
-  margin-bottom: 2px;
+  width: 2.125rem;
+  height: 2.125rem;
   justify-content: center;
-  border-radius: var(--radius-sm);
+  border-radius: 50%;
 }
 
 html[data-tab-layout="horizontal"] .new-tab-label {
@@ -149,12 +171,16 @@ html[data-tab-layout="horizontal"] .new-tab-label {
 
 html[data-tab-layout="vertical"] .tabbar {
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 8px;
+  gap: .25rem;
+  /* The new-tab button under the list keeps its zoomed height;
+   * on a low screen the column scrolls rather than pushing it
+   * past the bottom edge. */
+  overflow-y: auto;
+  padding: min(.5rem, 8px);
   /* box-shadow instead of border-right: a real border is inside the
-     border-box and eats 1px of content width, throwing off the left/right
+     border-box and eats .0625rem of content width, throwing off the left/right
      padding symmetry of everything inside (new-tab button, tabs). */
-  box-shadow: inset -1px 0 0 var(--color-border);
+  box-shadow: inset -.0625rem 0 0 var(--color-border);
 }
 
 html[data-tab-layout="vertical"] .new-tab-btn {
@@ -162,12 +188,12 @@ html[data-tab-layout="vertical"] .new-tab-btn {
      tabs overflow */
   flex: 0 0 auto;
   width: 100%;
-  height: 36px;
-  padding: 0 10px;
+  height: 2.25rem;
+  padding: 0 .75rem;
   justify-content: flex-start;
-  gap: 8px;
-  border: 1px solid var(--color-border);
-  border-radius: 10px;
+  gap: .625rem;
+  border: .0625rem solid var(--color-border);
+  border-radius: var(--radius-pill);
   background: var(--color-bg-elevated);
 }
 
@@ -175,7 +201,7 @@ html[data-tab-layout="vertical"] .tablist {
   display: flex;
   flex-direction: column;
   flex: 0 1 auto;
-  gap: 2px;
+  gap: .125rem;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
@@ -183,8 +209,9 @@ html[data-tab-layout="vertical"] .tablist {
 
 html[data-tab-layout="vertical"] .tab {
   flex: 0 0 auto;
-  height: 36px;
-  border-radius: 10px;
+  height: 2.25rem;
+  padding: 0 .5rem 0 .75rem;
+  border-radius: var(--radius-pill);
 }
 
 /* =========================
@@ -196,13 +223,15 @@ html[data-tab-layout="vertical"] .tab {
   container-type: inline-size;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 6px 0 10px;
+  gap: .5rem;
+  padding: 0 .375rem 0 .625rem;
   color: var(--color-text-secondary);
-  font-size: 12.5px;
+  font-size: .8125rem;
   cursor: default;
   user-select: none;
   -webkit-user-select: none;
+  /* A long press opens the tab menu (tab-bar.js); no callout over it. */
+  -webkit-touch-callout: none;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
@@ -211,20 +240,27 @@ html[data-tab-layout="vertical"] .tab {
 .tab-hit {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: .5rem;
   flex: 1;
   min-width: 0;
-  border-radius: 4px;
+  /* The whole tab height, not only the title's line: the hit
+   * area and its focus ring stand as tall as the tab itself. */
+  align-self: stretch;
+  border-radius: .25rem;
 }
 
 /* Inside the tab, so the scrolling tablist cannot clip the ring. */
 .tab-hit:focus-visible {
   outline: var(--focus-ring);
-  outline-offset: -2px;
+  outline-offset: -.125rem;
 }
 
-.tab:hover {
+.tab:hover:not(.is-active) {
   background: var(--color-hover);
+}
+
+.tab:active:not(.is-active) {
+  background: var(--color-pressed);
 }
 
 .tab.is-active {
@@ -236,40 +272,40 @@ html[data-tab-layout="vertical"] .tab.is-active {
   background: var(--color-selected);
 }
 
-html[data-tab-layout="vertical"] .tab.is-active::before {
+.tab.is-active::before {
   content: "";
   position: absolute;
-  left: 10px;
-  right: 10px;
+  left: .625rem;
+  right: .625rem;
   top: 0;
-  height: 2px;
-  border-radius: 0 0 2px 2px;
+  height: .125rem;
+  border-radius: 0 0 .125rem .125rem;
   background: var(--color-accent-strong);
 }
 
 html[data-tab-layout="vertical"] .tab.is-active::before {
-  left: 0;
+  left: .3125rem;
   right: auto;
-  top: 8px;
-  bottom: 8px;
-  width: 3px;
+  top: .5625rem;
+  bottom: .5625rem;
+  width: .1875rem;
   height: auto;
-  border-radius: 0 3px 3px 0;
+  border-radius: .1875rem;
 }
 
 .tab.dragging {
   opacity: 0.45;
 }
 
-html[data-tab-layout="horizontal"] .tab.drop-before { box-shadow: inset 3px 0 0 var(--color-accent-strong); background: var(--color-selected); }
-html[data-tab-layout="horizontal"] .tab.drop-after { box-shadow: inset -3px 0 0 var(--color-accent-strong); background: var(--color-selected); }
-html[data-tab-layout="vertical"] .tab.drop-before { box-shadow: inset 0 3px 0 var(--color-accent-strong); background: var(--color-selected); }
-html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -3px 0 var(--color-accent-strong); background: var(--color-selected); }
+html[data-tab-layout="horizontal"] .tab.drop-before { box-shadow: inset .1875rem 0 0 var(--color-accent-strong); background: var(--color-selected); }
+html[data-tab-layout="horizontal"] .tab.drop-after { box-shadow: inset -.1875rem 0 0 var(--color-accent-strong); background: var(--color-selected); }
+html[data-tab-layout="vertical"] .tab.drop-before { box-shadow: inset 0 .1875rem 0 var(--color-accent-strong); background: var(--color-selected); }
+html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -.1875rem 0 var(--color-accent-strong); background: var(--color-selected); }
 
 .tab-favicon {
-  flex: 0 0 16px;
-  width: 16px;
-  height: 16px;
+  flex: 0 0 1rem;
+  width: 1rem;
+  height: 1rem;
   display: grid;
   place-items: center;
   color: var(--color-text-secondary);
@@ -278,18 +314,18 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -3px 0 va
 .tab-favicon > * {
   display: grid;
   place-items: center;
-  width: 16px;
-  height: 16px;
+  width: 1rem;
+  height: 1rem;
 }
 
 .tab-favicon img {
   object-fit: contain;
-  border-radius: 3px;
+  border-radius: .1875rem;
 }
 
 .tab-favicon svg {
-  width: 16px;
-  height: 16px;
+  width: 1rem;
+  height: 1rem;
   stroke-width: 1.8;
 }
 
@@ -312,14 +348,14 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -3px 0 va
 
 .tab-close {
   flex: 0 0 auto;
-  /* At least 24px in both directions: the smallest target size. */
-  width: 24px;
-  height: 24px;
+  /* At least 1.5rem in both directions: the smallest target size. */
+  width: 1.5rem;
+  height: 1.5rem;
   display: grid;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: inherit;
   cursor: pointer;
@@ -328,11 +364,6 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -3px 0 va
    * it becomes clickable exactly when it becomes visible. */
   pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
-}
-
-.tab-close svg {
-  width: 14px;
-  height: 14px;
 }
 
 .tab:hover .tab-close,
@@ -346,6 +377,10 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -3px 0 va
   background: var(--color-pressed);
 }
 
+.tab-close:active {
+  background: color-mix(in srgb, var(--color-text-primary) 22%, transparent);
+}
+
 @media (hover: none) {
   .tab-close { opacity: 1; pointer-events: auto; }
 }
@@ -354,13 +389,13 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -3px 0 va
  * muted, always visible then (it is the mute toggle). */
 .tab-audio {
   flex: 0 0 auto;
-  width: 24px;
-  height: 24px;
+  width: 1.5rem;
+  height: 1.5rem;
   display: grid;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: inherit;
   cursor: pointer;
@@ -371,12 +406,16 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -3px 0 va
 }
 
 .tab-audio svg {
-  width: 15px;
-  height: 15px;
+  width: .9375rem;
+  height: .9375rem;
 }
 
 .tab-audio:hover {
   background: var(--color-pressed);
+}
+
+.tab-audio:active {
+  background: color-mix(in srgb, var(--color-text-primary) 22%, transparent);
 }
 
 /* Pinned tabs: icon only, no title and no close button. In the
@@ -390,15 +429,15 @@ html[data-tab-layout="vertical"] .tab.drop-after { box-shadow: inset 0 -3px 0 va
 }
 
 html[data-tab-layout="horizontal"] .tab.is-pinned {
-  width: 40px;
-  min-width: 40px;
-  padding: 0 4px;
+  width: 2.5rem;
+  min-width: 2.5rem;
+  padding: 0 .25rem;
   justify-content: center;
 }
 
 html[data-tab-layout="vertical"] .tab.is-pinned {
   justify-content: center;
-  padding: 0 6px;
+  padding: 0 .375rem;
 }
 
 .tab.is-pinned .tab-hit {
@@ -410,11 +449,15 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   display: none;
 }
 
-/* very narrow tabs: favicon only, close button only on the active one */
-@container (max-width: 92px) {
+/* Narrow tabs drop the close button first (the active tab keeps it);
+   only the very narrowest fall back to the favicon alone. */
+@container (max-width: 5.75rem) {
+  .tab:not(.is-active) .tab-close { display: none; }
+}
+
+@container (max-width: 3.5rem) {
   .tab-title { display: none; }
   .tab-hit { justify-content: center; }
-  .tab:not(.is-active) .tab-close { display: none; }
 }
 
 /* =========================
@@ -427,7 +470,7 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   border: 0;
   background: transparent;
   color: var(--color-text-secondary);
-  font-size: 13px;
+  font-size: .8125rem;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
@@ -437,25 +480,42 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   color: var(--color-text-primary);
 }
 
+.new-tab-btn:active {
+  background: var(--color-pressed);
+  color: var(--color-text-primary);
+}
+
 /* =========================
    Toolbar
 ========================= */
 
 .toolbar {
-  flex: 0 0 var(--toolbar-h);
+  /* Shrinks and scrolls inside itself past a share of the
+   * screen: at interface zoom 500% on a 360x500 screen the
+   * wrapped toolbar stood 745px tall and the warning under it
+   * at top 960, off screen, and focusing the warning scrolled
+   * the whole shell. Capped, every bar under it stays in view
+   * and the toolbar's own controls scroll into view on focus.
+   * The spacing stops at its 100% size, as the permission
+   * prompt's does: zoom enlarges the controls, and spacing
+   * that grew with it would leave them no room. */
+  flex: 0 1 var(--toolbar-h);
+  min-height: 0;
+  max-height: 30dvh;
+  overflow-y: auto;
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 0 8px;
+  gap: .125rem;
+  padding: 0 min(.5rem, 8px);
   background: var(--color-bg-elevated);
-  border-bottom: 1px solid var(--color-border);
+  border-bottom: .0625rem solid var(--color-border);
 }
 
 .tool-btn {
   position: relative;
   flex: 0 0 auto;
-  width: 32px;
-  height: 32px;
+  width: 2.125rem;
+  height: 2.125rem;
   display: inline-grid;
   place-items: center;
   padding: 0;
@@ -498,15 +558,15 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
 .badge {
   position: absolute;
-  right: 1px;
-  bottom: 2px;
-  min-width: 15px;
-  padding: 0 4px;
-  border-radius: 8px;
+  right: .0625rem;
+  bottom: .125rem;
+  min-width: .9375rem;
+  padding: 0 .25rem;
+  border-radius: .5rem;
   background: var(--color-accent-solid);
   color: #fff;
-  font-size: 10px;
-  line-height: 15px;
+  font-size: .625rem;
+  line-height: .9375rem;
   font-weight: 600;
   text-align: center;
 }
@@ -514,46 +574,68 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 .address-form {
   flex: 1;
   min-width: 0;
-  height: 32px;
-  margin: 0 6px;
-  padding: 0 3px 0 0;
+  height: 2.125rem;
+  margin: 0 .375rem;
+  padding: 0 min(.1875rem, 3px);
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: min(.125rem, 2px);
   position: relative;
-  border: 1px solid transparent;
-  border-radius: 999px;
+  border: .0625rem solid var(--color-border);
+  border-radius: var(--radius-pill);
   background: var(--color-bg-subtle);
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
+.address-form:hover:not(:focus-within) {
+  background: color-mix(in srgb, var(--color-bg-subtle) 88%, var(--color-accent));
+}
+
+/* The border carries the focus indicator at the focus ring's
+ * colour (accent-strong, as the New Tab search bar); the halo
+ * alone would sit under 3:1 against the toolbar. */
 .address-form:focus-within {
-  border-color: var(--color-accent);
+  border-color: var(--color-accent-strong);
   background: var(--color-bg-elevated);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 25%, transparent);
+  box-shadow: 0 0 0 .1875rem color-mix(in srgb, var(--color-accent) 25%, transparent);
 }
 
 .address-form:has(.address[aria-invalid="true"]) {
   border-color: var(--color-danger);
 }
 
+/* The site icon and the star sit inside the pill, sized to it.
+ * Capped at a 44px target: uncapped at interface zoom 500%
+ * the pill's buttons alone were wider than the pill and the
+ * address field between them measured 0px wide. */
+.address-form .tool-btn {
+  width: min(1.75rem, 44px);
+  height: min(1.75rem, 44px);
+}
+
+.address-form .tool-btn:focus-visible {
+  outline-offset: -.125rem;
+}
+
+.address-form .tool-btn .icon svg {
+  width: min(1.25rem, 20px);
+  height: min(1.25rem, 20px);
+}
+
 .address {
   flex: 1;
   min-width: 0;
   height: 100%;
-  padding: 0 6px 0 14px;
+  padding: 0 .25rem;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: transparent;
   color: var(--color-text-primary);
   font: inherit;
-  font-size: 14px;
+  /* Touch browsers zoom on fields under 1rem; tokens.css raises the
+   * size on coarse pointers, so the desktop size can stay compact. */
+  font-size: .875rem;
   outline: none;
-}
-
-@media (pointer: coarse) {
-  /* 16px keeps touch browsers from zooming the page on focus. */
-  .address, .find-input { font-size: 16px; }
 }
 
 .address::placeholder {
@@ -561,10 +643,8 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   opacity: 1;
 }
 
-.address[aria-invalid="true"] {
-  border-color: var(--color-danger);
-}
-
+/* The pill carries the focus and invalid states (see .address-form);
+   the field itself stays bare inside it. */
 .address:focus {
   outline: none;
 }
@@ -575,8 +655,8 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
 .loadbar {
   position: relative;
-  flex: 0 0 2px;
-  height: 2px;
+  flex: 0 0 .125rem;
+  height: .125rem;
   overflow: hidden;
   background: var(--color-bg-elevated);
 }
@@ -620,12 +700,18 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 ========================= */
 
 .find-bar {
-  flex: 0 0 auto;
+  /* As the toolbar: a share of the screen at most, scrolling
+   * inside itself, so the bars under it stay in view at a
+   * high interface zoom. */
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 25dvh;
+  overflow-y: auto;
   display: flex;
   justify-content: flex-end;
-  padding: 4px 8px;
+  padding: min(.375rem, 6px) min(.75rem, 12px);
   background: var(--color-bg-elevated);
-  border-bottom: 1px solid var(--color-border);
+  border-bottom: .0625rem solid var(--color-border);
 }
 
 .find-bar[hidden] {
@@ -634,32 +720,38 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
 .find-box {
   display: flex;
+  /* The count and the buttons wrap under the field instead of
+   * standing past the right edge at a high interface zoom. */
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
+  gap: .125rem;
   max-width: 100%;
-  padding: 2px 4px 2px 12px;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
+  padding: .25rem .375rem .25rem min(.875rem, 14px);
+  border: .0625rem solid var(--color-border);
+  border-radius: var(--radius);
   background: var(--color-bg-subtle);
   box-shadow: var(--shadow-soft);
 }
 
+/* As the address pill: the border is the indicator, at the
+ * focus ring's colour. */
 .find-box:focus-within {
-  border-color: var(--color-accent);
+  border-color: var(--color-accent-strong);
   background: var(--color-bg-elevated);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 25%, transparent);
+  box-shadow: 0 0 0 .1875rem color-mix(in srgb, var(--color-accent) 25%, transparent);
 }
 
 .find-input {
-  flex: 0 1 220px;
+  flex: 0 1 13.75rem;
   min-width: 0;
-  height: 30px;
+  height: 1.875rem;
   padding: 0;
   border: 0;
   background: transparent;
   color: var(--color-text-primary);
   font: inherit;
-  font-size: 14px;
+  /* Raised to 1rem on coarse pointers by tokens.css. */
+  font-size: .875rem;
   outline: none;
 }
 
@@ -676,10 +768,10 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
 .find-count {
   flex: 0 0 auto;
-  min-width: 44px;
-  padding: 0 4px;
+  min-width: 2.75rem;
+  padding: 0 .25rem;
   color: var(--color-text-secondary);
-  font-size: 13px;
+  font-size: .8125rem;
   text-align: right;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -691,8 +783,8 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
 .find-btn {
   flex: 0 0 auto;
-  width: 30px;
-  height: 30px;
+  width: 1.875rem;
+  height: 1.875rem;
   display: inline-grid;
   place-items: center;
   padding: 0;
@@ -720,7 +812,7 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
 .find-btn:focus-visible {
   outline: var(--focus-ring);
-  outline-offset: 1px;
+  outline-offset: .0625rem;
 }
 
 /* =========================
@@ -736,19 +828,6 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   min-height: 0;
 }
 
-/* Read by assistive technology, never shown. */
-.visually-hidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
-}
-
 /*
  * Boot fallback: present in the markup, invisible while the interface
  * starts normally (shell-ui.js hides it), and revealed by this delayed
@@ -757,11 +836,14 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
  */
 .boot-fallback {
   position: fixed;
-  inset: auto 16px 16px 16px;
+  inset: auto min(1rem, 16px) min(1rem, 16px) min(1rem, 16px);
   z-index: 90;
-  padding: 16px;
-  border: 1px solid var(--color-border);
-  border-radius: 12px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: min(1rem, 16px);
+  border: .0625rem solid var(--color-border);
+  border-radius: var(--radius);
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
   box-shadow: var(--shadow-pop);
@@ -776,7 +858,7 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 }
 
 .boot-fallback p {
-  margin: 0 0 8px;
+  margin: 0 0 .5rem;
 }
 
 .boot-fallback a {
@@ -796,18 +878,19 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 ========================= */
 
 .toasts {
+  /* A bar between the toolbar and the page area: it takes room from the pages
+     instead of covering them, and is not there when there is no toast.
+     min-height: 0 lets the stacked bars share a low screen by
+     shrinking, instead of this one collapsing to its border
+     while the toolbar above it kept its full height. */
   flex: 0 1 auto;
+  min-height: 0;
   max-height: 35dvh;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  align-items: center;
   background: var(--color-bg-elevated);
-  border-bottom: 1px solid var(--color-border);
-}
-
-.toast {
-  width: min(640px, 100%);
+  border-bottom: .0625rem solid var(--color-border);
 }
 
 .toasts:empty {
@@ -815,17 +898,18 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 }
 
 .toast {
+  border-left: min(.25rem, 4px) solid var(--color-accent-strong);
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 8px 8px 8px 16px;
+  gap: min(.75rem, 12px);
+  padding: min(.5rem, 8px) min(.5rem, 8px) min(.5rem, 8px) min(1rem, 16px);
   color: var(--color-text-primary);
-  font-size: 13px;
+  font-size: .8125rem;
   line-height: 1.4;
 }
 
 .toast + .toast {
-  border-top: 1px solid var(--color-border);
+  border-top: .0625rem solid var(--color-border);
 }
 
 .toast-text {
@@ -835,10 +919,13 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 }
 
 .toast-action {
-  flex: 0 0 auto;
-  padding: 4px 10px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding: min(.25rem, 4px) min(.625rem, 10px);
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--color-selected);
   color: var(--color-accent-text-on-tint);
   font-weight: 600;
@@ -853,14 +940,14 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   flex: 0 0 auto;
   display: inline-grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: min(1.75rem, 44px);
+  height: min(1.75rem, 44px);
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-secondary);
-  font-size: 18px;
+  font-size: min(1.125rem, 18px);
   line-height: 1;
   cursor: pointer;
 }
@@ -872,41 +959,71 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 .toast-close:focus-visible {
   background: var(--color-hover);
   outline: var(--focus-ring);
-  outline-offset: -2px;
+  outline-offset: -.125rem;
 }
 
 .ctxmenu {
   position: fixed;
   z-index: 70;
-  min-width: min(200px, calc(100vw - 8px));
-  max-width: calc(100vw - 8px);
-  max-height: calc(100dvh - 8px);
+  min-width: min(12.5rem, calc(100vw - .5rem));
+  max-width: calc(100vw - .5rem);
+  max-height: calc(100dvh - .5rem);
   overflow-y: auto;
-  padding: 6px;
-  border: 1px solid var(--color-border);
-  border-radius: 12px;
-  background: var(--color-bg-elevated);
+  padding: min(.375rem, 6px);
+  border: .0625rem solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-bg-elevated);
+  /* Scroll shadows: a shadow stands at an edge while more items
+   * lie that way, and the local cover hides it at the end of the
+   * scroll, so a menu that continues past the screen reads as
+   * scrollable even where the last visible item ends flush with
+   * the menu's edge. */
+  background-image:
+    linear-gradient(var(--color-bg-elevated), transparent),
+    linear-gradient(transparent, var(--color-bg-elevated)),
+    radial-gradient(farthest-side at 50% 0,
+      color-mix(in srgb, var(--color-text-primary) 45%, transparent),
+      transparent),
+    radial-gradient(farthest-side at 50% 100%,
+      color-mix(in srgb, var(--color-text-primary) 45%, transparent),
+      transparent);
+  background-position: center top, center bottom, center top, center bottom;
+  background-repeat: no-repeat;
+  background-size: 100% 2.5rem, 100% 2.5rem, 100% 1.25rem, 100% 1.25rem;
+  background-attachment: local, local, scroll, scroll;
   box-shadow: var(--shadow-pop);
+  animation: menu-in var(--dur-fast) var(--ease);
+}
+
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-.25rem);
+  }
 }
 
 .ctxmenu button {
   display: flex;
+  /* The hint wraps under the label instead of standing past
+   * the menu's right edge at a high interface zoom. */
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: .375rem;
   width: 100%;
-  max-width: min(420px, calc(100vw - 20px));
-  padding: 8px 10px;
+  max-width: min(26.25rem, calc(100vw - 1.25rem));
+  min-height: 2rem;
+  padding: .375rem .75rem;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: inherit;
   text-align: left;
-  font-size: 13px;
+  font-size: .8125rem;
   cursor: pointer;
 }
 
 .ctx-check {
-  flex: 0 0 14px;
+  flex: 0 0 .875rem;
   text-align: center;
 }
 
@@ -919,31 +1036,40 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 }
 
 .ctx-hint {
-  flex: 0 0 auto;
-  margin-left: 18px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  margin-left: min(1.125rem, 18px);
   color: var(--color-text-secondary);
-  font-size: 12px;
+  font-size: .75rem;
 }
 
 .ctx-separator {
-  height: 1px;
-  margin: 5px 4px;
+  height: .0625rem;
+  margin: .375rem .25rem;
   background: var(--color-border);
+}
+
+/* Rows without an icon line up with the labels of rows that have one. */
+.ctxmenu button:not(:has(> .ctx-icon)) .ctx-label {
+  margin-left: min(1.375rem, 22px);
 }
 
 /* The menu's Zoom row: label, current percent, minus / plus. */
 .ctx-zoom {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  max-width: min(420px, calc(100vw - 20px));
-  padding: 4px 10px;
-  font-size: 13px;
+  gap: .375rem;
+  max-width: min(26.25rem, calc(100vw - 1.25rem));
+  padding: .25rem .625rem;
+  font-size: .8125rem;
 }
 
 .ctx-zoom-percent {
-  flex: 0 0 auto;
-  min-width: 44px;
+  flex: 0 1 auto;
+  min-width: min(2.75rem, 44px);
+  overflow-wrap: anywhere;
   text-align: right;
   color: var(--color-text-secondary);
   font-variant-numeric: tabular-nums;
@@ -951,14 +1077,14 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
 .ctxmenu .ctx-zoom-btn {
   flex: 0 0 auto;
-  width: 32px;
-  height: 32px;
+  width: 2rem;
+  height: 2rem;
   display: grid;
   place-items: center;
   padding: 0;
-  border: 1px solid var(--color-border);
+  border: .0625rem solid var(--color-border);
   border-radius: 50%;
-  font-size: 16px;
+  font-size: 1rem;
   line-height: 1;
 }
 
@@ -966,14 +1092,22 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   background: var(--color-hover);
 }
 
+.ctxmenu button:active:not(:disabled) {
+  background: var(--color-pressed);
+}
+
 .ctxmenu button:focus-visible {
   background: var(--color-hover);
   outline: var(--focus-ring);
-  outline-offset: -2px;
+  outline-offset: -.125rem;
 }
 
+/* Disabled items stay readable - the hint is information, not
+ * decoration - so they take the secondary text colour (checked
+ * at 4.5:1 in the contrast spec) instead of a fade that left
+ * the hint under 2:1. */
 .ctxmenu button:disabled {
-  opacity: 0.4;
+  color: var(--color-text-secondary);
   cursor: default;
 }
 
@@ -983,13 +1117,13 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
 /* =========================
    Narrow viewports
-   The 639px breakpoint is shared with shell-ui.js (its matchMedia query
+   The 39.9375rem breakpoint is shared with shell-ui.js (its matchMedia query
    decides whether the drawer exists); keep the two in sync.
 ========================= */
 
-@media (max-width: 639px) {
+@media (max-width: 39.9375rem) {
   .toolbar {
-    padding: 0 4px;
+    padding: 0 .25rem;
     gap: 0;
   }
 
@@ -1000,7 +1134,7 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   }
 
   .address-form {
-    margin: 0 4px;
+    margin: 0 .25rem;
   }
 
   html[data-tab-layout="vertical"] .tabs-btn {
@@ -1019,7 +1153,7 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
     top: 0;
     bottom: 0;
     left: 0;
-    width: min(280px, 85vw);
+    width: min(17.5rem, 85vw);
     background: var(--color-bg-subtle);
     box-shadow: var(--shadow-pop);
     transform: translateX(-100%);
@@ -1041,34 +1175,41 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
     background: rgba(0, 0, 0, 0.35);
   }
 
-  .permission-actions {
+  .permission-dialog .permission-actions {
     flex-direction: column;
+    flex-wrap: nowrap;
     align-items: stretch;
+    /* From the top: the base row's flex-end would overflow a
+     * capped column upward, where no scrolling reaches it. */
+    justify-content: flex-start;
   }
 
+  /* In the column the answers keep their height and the row
+   * scrolls; shrinking them would clip their labels. */
   .permission-btn {
-    min-height: 44px;
+    flex: 0 0 auto;
+    min-height: min(2.75rem, 44px);
   }
 
   .toast {
     flex-wrap: wrap;
-    padding-left: 12px;
+    padding-left: .75rem;
   }
 }
 
 /* Very narrow: the address bar keeps the room; Home gives way first. */
-@media (max-width: 420px) {
+@media (max-width: 26.25rem) {
   #home-btn,
   #bookmark-btn {
     display: none;
   }
 
   .tool-btn {
-    width: 32px;
+    width: min(2rem, 32px);
   }
 
-  .address {
-    padding: 0 12px;
+  .address-form .tool-btn {
+    width: min(1.75rem, 28px);
   }
 }
 
@@ -1080,16 +1221,25 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
 @media (forced-colors: active) {
   .tab.is-active {
-    outline: 1px solid Highlight;
-    outline-offset: -1px;
+    outline: .0625rem solid Highlight;
+    outline-offset: -.0625rem;
   }
 
   .tab-close,
   .badge,
-  .address,
+  .tab-permission-badge,
+  .address-form,
   .ctxmenu,
   .toast-action {
-    border: 1px solid ButtonText;
+    border: .0625rem solid ButtonText;
+  }
+
+  /* The address pill and the find box carry focus with a border colour
+   * and a shadow, both replaced here; an outline keeps focus visible. */
+  .address-form:focus-within,
+  .find-box:focus-within {
+    outline: .125rem solid Highlight;
+    outline-offset: .0625rem;
   }
 
   .loadbar::after {
@@ -1103,20 +1253,35 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   .tab:hover,
   .new-tab-btn:hover,
   .tool-btn:hover:not(:disabled) {
-    outline: 1px solid ButtonText;
-    outline-offset: -1px;
+    outline: .0625rem solid ButtonText;
+    outline-offset: -.0625rem;
   }
 
   .tool-btn:disabled {
     color: GrayText;
   }
 
+  /* A disabled menu item is forced to GrayText at full strength,
+   * which stands out over the enabled items' CanvasText; faded, it
+   * reads as unavailable while its hint stays readable. The address
+   * and find placeholders take the same fade for the same reason. */
+  .ctxmenu button:disabled {
+    color: GrayText;
+    opacity: 0.6;
+  }
+
+  .address::placeholder,
+  .find-input::placeholder {
+    color: GrayText;
+    opacity: 0.6;
+  }
+
   .toast {
-    border-top: 1px solid CanvasText;
+    border-top: .0625rem solid CanvasText;
   }
 
   .boot-fallback {
-    border: 1px solid CanvasText;
+    border: .0625rem solid CanvasText;
   }
 }
 
@@ -1128,29 +1293,71 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 ========================= */
 
 .permission-backdrop {
+  /* A size container, so the answer row's cap below is half
+   * the room the backdrop actually has; its own size comes
+   * from the inset, never from the dialog inside it. */
+  container-type: size;
   position: fixed;
   inset: 0;
   z-index: 80;
   display: grid;
   place-items: center;
-  padding: 16px;
+  padding: min(1rem, 16px);
   background: rgba(0, 0, 0, 0.4);
 }
 
-.permission-backdrop[hidden] {
+.permission-backdrop[hidden],
+.permission-dialog[hidden] {
   display: none;
 }
 
+/* The permission backdrop leaves the tab bar uncovered, so tabs
+   stay switchable while a prompt is shown. */
+html[data-tab-layout="horizontal"] .permission-backdrop {
+  top: var(--tabbar-h);
+}
+
+html[data-tab-layout="vertical"] .permission-backdrop {
+  left: var(--vtab-w);
+}
+
 .permission-dialog {
-  width: min(420px, 100%);
-  max-height: calc(100dvh - 32px);
-  overflow-y: auto;
-  padding: 20px;
-  border: 1px solid var(--color-border);
-  border-radius: 16px;
+  width: min(26.25rem, 100%);
+  /* The backdrop's own box, not the viewport: the backdrop is
+   * offset by the tab bar / toolbar, so a viewport-sized cap
+   * would centre a taller dialog over both edges and cut the
+   * title off on a low screen. Capped to the backdrop, the
+   * dialog's text scrolls inside it from its title, while the
+   * answer row stands below the scrolling text. The row takes
+   * at most half the dialog and scrolls itself past that, so
+   * neither the text nor the answers can push the other off
+   * screen at a high interface zoom or on a low screen. The
+   * prompt's spacing stops at its 100% size (the min() caps
+   * below): zoom enlarges the text, and spacing that grew
+   * with it would leave the text no room to stand in. */
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: .0625rem solid var(--color-border);
+  border-radius: var(--radius-lg);
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
   box-shadow: var(--shadow-pop);
+}
+
+.permission-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: min(1.25rem, 20px) min(1.25rem, 20px) 0;
+}
+
+/* A Tab stop only while the text overflows (permission-dialog.js);
+ * the ring stands inside the region, where the dialog's own
+ * clipping cannot cut it. */
+.permission-scroll:focus-visible {
+  outline-offset: -2px;
 }
 
 .permission-title {
@@ -1166,24 +1373,39 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 }
 
 .permission-desc {
-  margin: 8px 0 0;
+  margin: .5rem 0 0;
   color: var(--color-text-secondary);
   font-size: 0.875rem;
   line-height: 1.5;
+  /* A long word at a high interface zoom breaks instead of
+   * widening the scrolling text past the dialog. */
+  overflow-wrap: anywhere;
+}
+
+/* A Tab stop only while the answers overflow
+ * (permission-dialog.js); the ring stands inside the row. */
+.permission-actions:focus-visible {
+  outline-offset: -2px;
 }
 
 .permission-actions {
+  flex: 0 0 auto;
+  max-height: 50cqh;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 8px;
-  margin-top: 18px;
+  gap: min(.5rem, 8px);
+  padding: min(1.125rem, 18px) min(1.25rem, 20px) min(1.25rem, 20px);
 }
 
 .permission-btn {
-  padding: 7px 14px;
-  border: 1px solid var(--color-border);
-  border-radius: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: min(.4375rem, 7px) min(.875rem, 14px);
+  border: .0625rem solid var(--color-border);
+  border-radius: .625rem;
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
   font-size: 0.875rem;
@@ -1205,17 +1427,23 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 .permission-btn-primary:hover {
   background: var(--color-accent-solid);
   color: #fff;
-  filter: brightness(1.15);
+  filter: brightness(1.08);
 }
 
 /* Allow / Always allow during the guard interval after the prompt
- * appears: visibly not yet available, still focusable. */
+ * appears: visibly not yet available, still focusable. They are
+ * aria-disabled, not disabled, so their text keeps the checked
+ * contrast: secondary text on the subtle background, not a fade
+ * of the whole button. */
 .permission-btn-guarded {
-  opacity: 0.45;
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
   cursor: default;
 }
 
 .permission-btn-guarded:hover {
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
   filter: none;
 }
 
@@ -1226,12 +1454,13 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 
   .permission-dialog,
   .permission-btn {
-    border: 1px solid ButtonText;
+    border: .0625rem solid ButtonText;
   }
 
   .permission-btn-guarded {
     color: GrayText;
     border-color: GrayText;
+    opacity: 0.6;
   }
 }
 
@@ -1242,7 +1471,7 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 ========================= */
 
 .site-btn.is-http {
-  color: var(--color-danger, #c0392b);
+  color: var(--color-danger);
 }
 
 /* The address carries a fragment, which stands readable in the
@@ -1254,29 +1483,25 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 .site-btn.has-fragment::after {
   content: "";
   position: absolute;
-  right: 4px;
-  bottom: 4px;
-  width: 6px;
-  height: 6px;
+  right: .125rem;
+  bottom: .125rem;
+  width: .375rem;
+  height: .375rem;
   border-radius: 50%;
-  background: var(--color-warning, #b7791f);
+  background: var(--color-warning);
 }
 
 .site-panel {
-  position: absolute;
-  z-index: 60;
-  top: calc(var(--toolbar-h) + 6px);
-  left: 12px;
-  width: min(380px, calc(100% - 24px));
+  flex: 0 1 auto;
+  min-height: 0;
   max-height: 45dvh;
   overflow-y: auto;
-  padding: 14px 16px;
+  overflow-wrap: anywhere;
+  padding: min(.625rem, 10px) min(1rem, 16px);
   background: var(--color-bg-elevated);
-  border: 1px solid var(--color-border);
-  border-radius: 12px;
-  box-shadow: var(--shadow-pop);
+  border-bottom: .0625rem solid var(--color-border);
   color: var(--color-text-primary);
-  font-size: 13px;
+  font-size: .8125rem;
 }
 
 .site-panel[hidden] {
@@ -1290,25 +1515,27 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 }
 
 .site-panel-note {
-  margin: 4px 0 0;
+  margin: .25rem 0 0;
   color: var(--color-text-secondary);
 }
 
 .site-panel-note.is-warning {
-  color: var(--color-danger, #c0392b);
+  color: var(--color-danger);
 }
 
 .site-panel-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
+  gap: .5rem;
+  margin-top: .625rem;
 }
 
 .site-panel-btn {
-  padding: 6px 12px;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding: .375rem .75rem;
+  border: .0625rem solid var(--color-border);
+  border-radius: var(--radius-pill);
   background: var(--color-bg-subtle);
   color: var(--color-text-primary);
   font: inherit;
@@ -1319,90 +1546,36 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   background: var(--color-hover);
 }
 
+/* The list's rows stand in suggestions.css; the shell's list is a
+ * strip under the toolbar, its source label leading the row. */
 .suggestions {
-  position: absolute;
-  z-index: 60;
-  top: calc(var(--toolbar-h) + 4px);
-  left: 12px;
-  right: 12px;
+  flex: 0 1 auto;
+  min-height: 0;
   max-height: 45dvh;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  padding: 6px;
+  padding: min(.375rem, 6px);
   background: var(--color-bg-elevated);
-  border: 1px solid var(--color-border);
-  border-radius: 14px;
-  box-shadow: var(--shadow-pop);
-}
-
-.suggestions[hidden] {
-  display: none;
+  border-bottom: .0625rem solid var(--color-border);
 }
 
 .suggestion {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  border: 0;
-  border-radius: 8px;
+  min-height: 2.25rem;
+  padding: min(.375rem, 6px) min(.75rem, 12px);
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--color-text-primary);
-  font: inherit;
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-  min-width: 0;
-}
-
-.suggestion:hover,
-.suggestion.is-active {
-  background: var(--color-hover);
-}
-
-.suggestion-text {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.suggestion-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.suggestion-url {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--color-text-secondary);
-  font-size: 12px;
 }
 
 .suggestion-source {
-  flex: 0 0 auto;
-  color: var(--color-text-secondary);
-  font-size: 11px;
-}
-
-/* The permission backdrop leaves the tab bar uncovered, so tabs
-   stay switchable while a prompt is shown. */
-html[data-tab-layout="horizontal"] .permission-backdrop {
-  top: var(--tabbar-h);
-}
-
-html[data-tab-layout="vertical"] .permission-backdrop {
-  left: var(--vtab-w);
+  order: -1;
 }
 
 .permission-features {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-top: 12px;
+  gap: .375rem;
+  margin-top: .75rem;
 }
 
 .permission-features:empty {
@@ -1411,44 +1584,33 @@ html[data-tab-layout="vertical"] .permission-backdrop {
 
 .permission-feature-choice {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
-  gap: 6px;
+  gap: .375rem;
   font-size: 0.875rem;
   cursor: pointer;
 }
 
 /* =========================
-   Toolbar folding by main width, warnings, draft state
+   Warnings, draft state
+   (Toolbar folding by main width stands after the coarse-pointer
+   block below, so its widths win there.)
 ========================= */
-
-@container main (max-width: 760px) {
-  #settings-btn { display: none; }
-}
-
-@container main (max-width: 620px) {
-  #home-btn { display: none; }
-}
-
-@container main (max-width: 520px) {
-  #bookmark-btn { display: none; }
-}
-
-@container main (max-width: 440px) {
-  .tool-btn { width: 32px; }
-  .address { padding: 0 10px; }
-}
 
 .site-warning,
 .address-error {
   flex: 0 1 auto;
+  min-height: 0;
   max-height: 25dvh;
   overflow-y: auto;
+  overflow-wrap: anywhere;
   margin: 0;
-  padding: 6px 16px;
+  padding: min(.375rem, 6px) min(1rem, 16px);
   background: var(--color-bg-elevated);
-  border-bottom: 1px solid var(--color-border);
+  border-bottom: .0625rem solid var(--color-border);
   color: var(--color-danger);
-  font-size: 12.5px;
+  font-size: .78125rem;
   line-height: 1.4;
 }
 
@@ -1457,25 +1619,20 @@ html[data-tab-layout="vertical"] .permission-backdrop {
   display: none;
 }
 
-.address-draft {
-  flex: 0 0 auto;
-  padding: 2px 8px;
-  border: 1px solid var(--color-warning);
-  border-radius: 999px;
-  color: var(--color-warning);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.address-draft[hidden] {
-  display: none;
+/* A Tab stop only while the text overflows (toolbar.js);
+ * the ring stands inside the bar, as the permission
+ * prompt's scrolling text has it. */
+.site-warning:focus-visible,
+.address-error:focus-visible,
+.site-panel:focus-visible,
+.toasts:focus-visible {
+  outline-offset: -2px;
 }
 
 .address-clear {
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: min(1.75rem, 44px);
+  height: min(1.75rem, 44px);
   display: inline-grid;
   place-items: center;
   padding: 0;
@@ -1496,15 +1653,15 @@ html[data-tab-layout="vertical"] .permission-backdrop {
 }
 
 .address-clear .icon svg {
-  width: 14px;
-  height: 14px;
+  width: min(.875rem, 14px);
+  height: min(.875rem, 14px);
 }
 
 /* The zoom button in the address bar, shown off 100% only. */
 .zoom-btn {
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: min(1.75rem, 44px);
+  height: min(1.75rem, 44px);
   display: inline-grid;
   place-items: center;
   padding: 0;
@@ -1525,8 +1682,8 @@ html[data-tab-layout="vertical"] .permission-backdrop {
 }
 
 .zoom-btn .icon svg {
-  width: 16px;
-  height: 16px;
+  width: min(1rem, 16px);
+  height: min(1rem, 16px);
 }
 
 /* Tab strip overflow fades (tab-bar.js toggles the classes). */
@@ -1536,7 +1693,7 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 28px;
+  width: 1.75rem;
   pointer-events: none;
   z-index: 2;
 }
@@ -1554,19 +1711,22 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 /* Boot spinner: shown at once, hidden by the interface bundle. */
 .boot-spinner {
   position: fixed;
-  left: 16px;
-  bottom: 16px;
+  left: min(1rem, 16px);
+  bottom: min(1rem, 16px);
+  max-width: calc(100vw - 32px);
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   z-index: 89;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
+  gap: .625rem;
+  padding: .625rem .875rem;
+  border: .0625rem solid var(--color-border);
+  border-radius: var(--radius-pill);
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
   box-shadow: var(--shadow-pop);
-  font-size: 13px;
+  font-size: .8125rem;
 }
 
 .boot-spinner[hidden] {
@@ -1574,32 +1734,31 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 }
 
 .boot-spinner-ring {
-  width: 16px;
-  height: 16px;
-  border: 2px solid var(--color-border);
+  width: 1rem;
+  height: 1rem;
+  border: .125rem solid var(--color-border);
   border-top-color: var(--color-accent-strong);
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }
 
 /* Toast kinds */
-.toast {
-  border-left: 4px solid var(--color-accent-strong);
-}
-
 .toast-success { border-left-color: var(--color-accent-strong); }
 .toast-warning { border-left-color: var(--color-warning); }
 .toast-error { border-left-color: var(--color-danger); }
 
 .toast-kind {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
-  font-size: 11px;
+  gap: min(.3125rem, 5px);
+  padding: min(.125rem, 2px) min(.5rem, 8px);
+  border: .0625rem solid var(--color-border);
+  border-radius: var(--radius-pill);
+  font-size: .6875rem;
   font-weight: 700;
   letter-spacing: 0.02em;
   text-transform: uppercase;
@@ -1615,8 +1774,8 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 }
 
 .toast-kind-icon svg {
-  width: 13px;
-  height: 13px;
+  width: min(.8125rem, 13px);
+  height: min(.8125rem, 13px);
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
@@ -1626,17 +1785,17 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 
 /* Context menu detail lines and icons */
 .ctx-icon {
-  flex: 0 0 16px;
-  width: 16px;
-  height: 16px;
+  flex: 0 0 1rem;
+  width: 1rem;
+  height: 1rem;
   display: grid;
   place-items: center;
   color: var(--color-text-secondary);
 }
 
 .ctx-icon svg {
-  width: 16px;
-  height: 16px;
+  width: 1rem;
+  height: 1rem;
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
@@ -1645,10 +1804,10 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 }
 
 .ctx-icon img {
-  width: 16px;
-  height: 16px;
+  width: 1rem;
+  height: 1rem;
   object-fit: contain;
-  border-radius: 3px;
+  border-radius: .1875rem;
 }
 
 .ctx-text {
@@ -1663,28 +1822,7 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--color-text-secondary);
-  font-size: 11.5px;
-}
-
-.suggestion-source {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.suggestion-source-icon {
-  display: inline-grid;
-  place-items: center;
-}
-
-.suggestion-source-icon svg {
-  width: 13px;
-  height: 13px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  font-size: .71875rem;
 }
 
 /* Site panel header */
@@ -1692,8 +1830,8 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 6px;
+  gap: .75rem;
+  margin-bottom: .375rem;
 }
 
 .site-panel-title {
@@ -1702,13 +1840,13 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 
 .site-panel-close {
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: min(1.75rem, 44px);
+  height: min(1.75rem, 44px);
   display: inline-grid;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-secondary);
   cursor: pointer;
@@ -1720,45 +1858,40 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 }
 
 .site-panel-close svg {
-  width: 15px;
-  height: 15px;
+  width: min(.9375rem, 15px);
+  height: min(.9375rem, 15px);
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
   stroke-linecap: round;
 }
 
-/* Permission prompt consequences, guard and queue notes */
+/* Permission prompt consequences and guard note */
 .permission-consequences {
-  margin: 10px 0 0;
-  padding-left: 18px;
+  overflow-wrap: anywhere;
+  margin: .625rem 0 0;
+  padding-left: 1.125rem;
   color: var(--color-text-secondary);
   font-size: 0.8125rem;
   line-height: 1.5;
 }
 
-.permission-guard,
-.permission-queue {
-  margin: 10px 0 0;
+.permission-guard {
+  overflow-wrap: anywhere;
+  margin: .625rem 0 0;
   color: var(--color-warning);
   font-size: 0.8125rem;
   line-height: 1.5;
 }
 
-.permission-queue {
-  color: var(--color-text-secondary);
-  font-weight: 600;
-}
-
-.permission-guard[hidden],
-.permission-queue[hidden] {
+.permission-guard[hidden] {
   display: none;
 }
 
 /* The prompt covers the main area only in the vertical layout, but
  * on a narrow screen the tab bar is a drawer: the prompt takes the
  * whole width instead of being squeezed against the right edge. */
-@media (max-width: 639px) {
+@media (max-width: 39.9375rem) {
   html[data-tab-layout="vertical"] .permission-backdrop {
     left: 0;
   }
@@ -1771,89 +1904,286 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 /* Touch targets */
 @media (pointer: coarse) {
   :root {
-    --toolbar-h: 54px;
+    --toolbar-h: 3.375rem;
+    /* .4375rem of top padding over the 2.75rem coarse tab. */
+    --tabbar-h: 3.1875rem;
   }
 
   .tool-btn {
-    width: 42px;
-    height: 44px;
+    width: 2.75rem;
+    height: 2.75rem;
   }
 
-  .address {
-    height: 44px;
+  /* Tall enough for the 2.75rem buttons inside it. */
+  .address-form {
+    height: 3rem;
   }
 
-  .address-clear {
-    width: 40px;
-    height: 44px;
+  .address-form .tool-btn,
+  .address-clear,
+  .zoom-btn {
+    width: min(2.75rem, 44px);
+    height: min(2.75rem, 44px);
   }
 
   html[data-tab-layout="horizontal"] .tab {
-    height: 42px;
+    height: 2.75rem;
   }
 
   html[data-tab-layout="vertical"] .tab {
-    height: 44px;
+    height: 2.75rem;
   }
 
+  /* The buttons keep their layout size inside the tab (a wider
+   * one would push the favicon out of a narrow tab); the hit
+   * area reaches 2.75rem through the pseudo-element instead. */
   .tab-close,
   .tab-audio {
-    width: 34px;
-    height: 34px;
+    position: relative;
+    width: 2.125rem;
+    height: 2.125rem;
+  }
+
+  .tab-close::after,
+  .tab-audio::after {
+    content: "";
+    position: absolute;
+    inset: -.3125rem;
   }
 
   html[data-tab-layout="horizontal"] .tab.is-pinned {
-    width: 48px;
-    min-width: 48px;
+    width: 3rem;
+    min-width: 3rem;
   }
 
   html[data-tab-layout="horizontal"] .new-tab-btn {
-    width: 44px;
-    height: 42px;
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+
+  .find-btn {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+
+  .find-input {
+    height: 2.75rem;
+  }
+
+  .ctxmenu .ctx-zoom-btn {
+    width: 2.75rem;
   }
 
   html[data-tab-layout="vertical"] .new-tab-btn {
-    height: 44px;
+    height: 2.75rem;
   }
 
   .ctxmenu button {
-    min-height: 44px;
+    min-height: 2.75rem;
   }
 
   .suggestion {
-    min-height: 48px;
+    min-height: 3rem;
   }
 
   .site-panel-btn,
-  .site-panel-close,
-  .toast-action,
-  .toast-close,
-  .permission-btn {
-    min-height: 44px;
+  .toast-action {
+    min-height: 2.75rem;
   }
 
   .site-panel-close,
   .toast-close {
-    min-width: 44px;
+    min-height: min(2.75rem, 44px);
+  }
+
+  .permission-btn {
+    min-height: min(2.75rem, 44px);
+  }
+
+  .site-panel-close,
+  .toast-close {
+    min-width: min(2.75rem, 44px);
   }
 
   .permission-feature-choice {
-    min-height: 40px;
+    min-height: 2.75rem;
   }
 
   .permission-feature-choice input {
-    width: 20px;
-    height: 20px;
+    width: 1.25rem;
+    height: 1.25rem;
   }
 }
 
-/* Low screens: the stacked bars scroll instead of overflowing. */
-@media (max-height: 480px) {
+/* Toolbar folding by main width. After the coarse-pointer block
+ * on purpose: at a narrow width the folded button widths win
+ * over the coarse widths (the address bar keeps its room), while
+ * the coarse heights stand, so the tap target stays full height
+ * and only narrows. A coarse pointer narrows less than a fine
+ * one - 2.5rem, then 2.25rem at the narrowest phone widths,
+ * with the buttons inside the address pill a step behind -
+ * because the width a tap target loses is the width it is
+ * missed by; the address field gives up that room instead, and
+ * stays wide enough to read and edit at 320px. */
+@container main (max-width: 47.5rem) {
+  #settings-btn { display: none; }
+}
+
+@container main (max-width: 38.75rem) {
+  #home-btn { display: none; }
+}
+
+@container main (max-width: 32.5rem) {
+  #bookmark-btn { display: none; }
+}
+
+/* The folded widths stop at their 100% size, as the pill
+ * buttons' do: at a high interface zoom an uncapped folded
+ * width is wider than the row it folds into. */
+@container main (max-width: 27.5rem) {
+  .tool-btn { width: min(2rem, 32px); }
+  .address-form .tool-btn,
+  .address-clear,
+  .zoom-btn { width: min(1.75rem, 28px); }
+  .address-form { margin: 0 .125rem; }
+}
+
+@media (pointer: coarse) {
+  @container main (max-width: 27.5rem) {
+    .tool-btn { width: min(2.5rem, 40px); }
+    .address-form .tool-btn,
+    .address-clear,
+    .zoom-btn { width: min(2.25rem, 36px); }
+  }
+
+  @container main (max-width: 22.5rem) {
+    .tool-btn { width: min(2.25rem, 36px); }
+    .address-form .tool-btn,
+    .address-clear,
+    .zoom-btn { width: min(2rem, 32px); }
+  }
+}
+
+/* Too narrow for the buttons and the address bar in one row:
+ * the address bar takes a second row of its own, full width,
+ * instead of being squeezed to a sliver between the buttons.
+ * The fold stands at 20rem, not lower: below it the field in
+ * one row measured 46px at a 280px window and 16px at 250px
+ * (touch targets beside it), narrower than the full row it
+ * gets once folded, so a narrower window read better than a
+ * wider one. The cost is the second toolbar row (the toolbar
+ * roughly doubles in height) for main widths up to 20rem. */
+@container main (max-width: 20rem) {
+  .toolbar {
+    flex-basis: auto;
+    flex-wrap: wrap;
+    padding-top: .25rem;
+    padding-bottom: .25rem;
+  }
+
+  .address-form {
+    order: 10;
+    flex: 1 1 100%;
+    margin: .25rem 0 0;
+  }
+
+  #menu-btn {
+    margin-left: auto;
+  }
+
+  /* The find box takes the whole width and its count gives up
+   * its reserved room, so the query field keeps a usable width
+   * beside its three buttons. */
+  .find-bar {
+    padding: min(.25rem, 4px);
+  }
+
+  .find-box {
+    flex: 1;
+    padding-left: min(.5rem, 8px);
+  }
+
+  .find-count {
+    min-width: 0;
+  }
+
+  .find-btn {
+    width: 2.25rem;
+  }
+}
+
+/* Low screens: the stacked bars scroll instead of overflowing.
+ * The permission prompt's answer row, stacked in a column on a
+ * narrow screen, stands in a wrapping row instead, so the
+ * always-visible answers do not take the whole dialog height
+ * from the text they answer. */
+@media (max-height: 30rem) {
   .suggestions { max-height: 38dvh; }
   .site-panel { max-height: 38dvh; }
   .toasts { max-height: 30dvh; }
   .site-warning,
   .address-error { max-height: 18dvh; }
+  .permission-backdrop { padding: 8px; }
+  /* One row that shrinks, never a stack: the three answers
+   * wrapping onto their own rows took 160px of a 240px screen
+   * (209px at interface zoom 150%) and left the scrolling text
+   * 12px, so what was being asked could not be read before
+   * answering, and at 200x200 the last answer stood off
+   * screen. Shrinking lets the longest label wrap inside its
+   * button instead; the text keeps the rest of the height. */
+  .permission-dialog .permission-actions {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 8px 12px;
+  }
+  .permission-scroll {
+    padding: 12px 12px 0;
+  }
+  /* The answer size in physical pixels, not rem: interface
+   * zoom enlarges the prompt's text, and a rem size would
+   * enlarge the always-visible row with it until the text it
+   * answers has no room left on a low screen. 44px is the tap
+   * target either way. */
+  .permission-btn {
+    flex: 0 1 auto;
+    min-height: 44px;
+    padding: 6px 10px;
+    font-size: 14px;
+    line-height: 1.25;
+  }
+}
+
+/* Low and narrow together: the prompt takes the whole screen,
+ * tab bar and toolbar included. Leaving them uncovered cost
+ * the dialog over 50px of a 240px height, which is the room
+ * the title needs; switching tabs by keyboard still works,
+ * and the answers and the text are what a screen this size
+ * can show. The 8px backdrop edge stays, so a press outside
+ * the dialog still dismisses it. */
+@media (max-height: 30rem) and (max-width: 39.9375rem) {
+  html[data-tab-layout="horizontal"] .permission-backdrop,
+  html[data-tab-layout="vertical"] .permission-backdrop {
+    top: 0;
+    left: 0;
+  }
+
+  /* The parenthetical leaves the Always label: the
+   * consequences list above the answers still states the
+   * 90 days (or that an http answer is not saved), and the
+   * shorter label is what lets the three answers stand in
+   * one row at 200px instead of wrapping into a stack. */
+  .permission-always-note {
+    display: none;
+  }
+
+  .permission-btn {
+    padding-left: 6px;
+    padding-right: 6px;
+    font-size: 13px;
+  }
 }
 
 @media (forced-colors: active) {
@@ -1863,41 +2193,36 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
   .suggestions,
   .site-warning,
   .address-error,
-  .address-draft,
   .permission-consequences,
   .boot-spinner {
-    border: 1px solid CanvasText;
+    border: .0625rem solid CanvasText;
   }
 
-  .toast-error { border-left: 4px solid Highlight; }
-  .toast-warning { border-left: 4px solid CanvasText; }
+  .toast-error { border-left: .25rem solid Highlight; }
+  .toast-warning { border-left: .25rem solid CanvasText; }
 
   .suggestion.is-active,
   .ctxmenu button[aria-checked="true"] {
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
+    outline: .125rem solid Highlight;
+    outline-offset: -.125rem;
   }
 
   #bookmark-btn.is-bookmarked,
   .site-btn.is-http,
   .site-btn.has-fragment {
-    outline: 1px solid Highlight;
-    outline-offset: -1px;
+    outline: .0625rem solid Highlight;
+    outline-offset: -.0625rem;
   }
 
   .tab.drop-before,
   .tab.drop-after {
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
+    outline: .125rem solid Highlight;
+    outline-offset: -.125rem;
   }
 
-  .loadbar::after {
-    background: Highlight;
-  }
-
-  .address[aria-invalid="true"] {
-    outline: 2px solid Highlight;
-    outline-offset: 1px;
+  .address-form:has(.address[aria-invalid="true"]) {
+    outline: .125rem solid Highlight;
+    outline-offset: .0625rem;
   }
 
   .tool-btn.is-disabled {
@@ -1908,15 +2233,15 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 /* Permission requests waiting for a background tab. */
 .tab-permission-badge {
   flex: 0 0 auto;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--color-warning);
+  min-width: 1.125rem;
+  height: 1.125rem;
+  padding: 0 .3125rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-warning-solid);
   color: #1a1200;
-  font-size: 11px;
+  font-size: .6875rem;
   font-weight: 700;
-  line-height: 18px;
+  line-height: 1.125rem;
   text-align: center;
 }
 .tab-permission-badge[hidden] {

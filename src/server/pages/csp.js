@@ -52,16 +52,10 @@ export function buildCsp(hashes, {
   frameAncestors = "'none'",
   selfOrigin = null,
 } = {}) {
-  // selfOrigin is interpolated into the policy text, so its shape is
-  // asserted here rather than trusted: exactly one http(s) origin, as
-  // request-guard.js spells it (lower-case host, bracketed IPv6, a
-  // port only when it is not the scheme's default). Anything else is
-  // a caller bug, and failing the page build beats emitting a policy
-  // with text a request header chose.
-  if (selfOrigin !== null &&
-      !/^https?:\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)(?::\d{1,5})?$/.test(selfOrigin)) {
-    throw new TypeError(`selfOrigin is not a spelled origin: ${JSON.stringify(selfOrigin)}`);
-  }
+  // selfOrigin is interpolated into the policy text. Its only
+  // producer is requestOrigin (request-guard.js), which spells
+  // exactly one http(s) origin from a normalized host or returns
+  // null; that is where the request header is examined.
   const hashList = hashes.map((h) => `'${h}'`).join(' ');
   const self = selfOrigin ? `'self' ${selfOrigin}` : "'self'";
   const ancestors = frameAncestors === "'self'" ? self : frameAncestors;

@@ -8,10 +8,25 @@
  * then one line per refill interval. Suppressed lines are counted and
  * the count rides along on the next line that does go out, so the
  * volume stays visible without printing every occurrence.
+ *
+ * Every line that goes out carries a UTC timestamp and its level,
+ * formatted here and nowhere else, so a warning from the Wisp
+ * server and one from the HTTP server read the same way and the
+ * level is in the line itself, not only in which stream it landed
+ * on. The start-up, metrics, shutdown and start-up-warning lines
+ * (start.js, lifecycle.js) and the entry points' usage error
+ * (index.js, scripts/start-local.mjs) are not rate-limited - no
+ * client can trigger them at will - but they carry the same
+ * timestamp, formatted by timestamp() below, so a log kept
+ * without a supervisor's own timestamps still says when the
+ * process started, when a snapshot was taken and when it shut
+ * down;
+ * warnings among them carry the warn level and go to stderr
+ * like the rate-limited ones, not to stdout with the
+ * informational lines.
  */
 const BURST = 10;
 const REFILL_MS = 6_000; // one line per 6 s per key after the burst
-const MAX_KEYS = 256;
 
 function createLogLimiter({ now = () => performance.now() } = {}) {
   const buckets = new Map(); // key -> { tokens, updated, suppressed }
@@ -22,14 +37,11 @@ function createLogLimiter({ now = () => performance.now() } = {}) {
     const t = now();
     let b = buckets.get(key);
     if (!b) {
-      if (buckets.size >= MAX_KEYS) buckets.delete(buckets.keys().next().value);
       b = { tokens: BURST, updated: t, suppressed: 0 };
       buckets.set(key, b);
     } else {
       b.tokens = Math.min(BURST, b.tokens + (t - b.updated) / REFILL_MS);
       b.updated = t;
-      buckets.delete(key); // re-insert: Map order stays least recently used first
-      buckets.set(key, b);
     }
     if (b.tokens < 1) {
       b.suppressed += 1;
@@ -45,15 +57,30 @@ function createLogLimiter({ now = () => performance.now() } = {}) {
 }
 
 // One limiter for the whole process: the point is bounding total log
-// volume per event kind, whoever triggers it.
+// volume per event kind, whoever triggers it. Keys are event-kind
+// literals in the source, with one built key: the Wisp gateway's
+// `forwarded-chain-<chain>-<status>`, where the chain is one of
+// the forwarding headers (or 'source') and the status one of the
+// values forwardedChainStatus returns (request-guard.js). No key
+// is ever client input, so the bucket table is bounded by the
+// number of call sites plus those combinations and needs no cap
+// of its own.
 const shared = createLogLimiter();
+
+// toJSON is UTC; the trailing Z says so, so the line is not
+// read as local time. Exported for the un-rate-limited lines
+// above, so every log line's timestamp is this one format.
+export function timestamp() {
+  const [date, time] = new Date().toJSON().split('T');
+  return `[${date.replaceAll('-', '/')} - ${time.split('.')[0]}Z]`;
+}
 
 /** console.warn, capped per key. Extra args are passed through. */
 export function warnLimited(key, ...args) {
   const suppressed = shared.take(key);
   if (suppressed < 0) return;
   if (suppressed > 0) args.push(`(${suppressed} similar suppressed)`);
-  console.warn(...args);
+  console.warn(`${timestamp()} warn:`, ...args);
 }
 
 /** console.error, capped per key. Extra args are passed through. */
@@ -61,5 +88,5 @@ export function errorLimited(key, ...args) {
   const suppressed = shared.take(key);
   if (suppressed < 0) return;
   if (suppressed > 0) args.push(`(${suppressed} similar suppressed)`);
-  console.error(...args);
+  console.error(`${timestamp()} error:`, ...args);
 }

@@ -7,13 +7,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
   frameOf,
   loadFixturePath,
   tabsInfo,
   typeAddress,
   waitForTabCount,
+  waitForTabOrder,
   withShellTest,
 } from '../support/shell.mjs';
 
@@ -29,6 +29,9 @@ async function menuItem(page, label) {
  * added: the audible state must come from the element, and muting
  * must reach it. */
 async function startTone(frame) {
+  // Audible playback waits for an interaction with the site, as
+  // in a browser: click in the page first, as a user would.
+  await frame.locator('body').click({ position: { x: 5, y: 5 } });
   await frame.evaluate(async () => {
     const rate = 8000;
     const samples = rate; // one second, looped
@@ -59,7 +62,6 @@ const AUTOPLAY = { browserArgs: ['--autoplay-policy=no-user-gesture-required'] }
 
 describe('pinned tabs', () => {
   it('T-91: Pin tab moves the tab to the front, icon-only; Alt+Arrow and drag stop at the boundary', async () => {
-    covers('T-91', ['FR-TAB-17', 'FR-TAB-13']);
     await withShellTest({ loadPath: '/p2', extraTabs: 2 }, async (page) => {
       await withFailureArtifacts('T-91', page, async () => {
         const before = await tabsInfo(page);
@@ -91,6 +93,7 @@ describe('pinned tabs', () => {
 
         // Dragging the last tab to the front stops after the pin.
         await page.locator('.tab').nth(2).dragTo(page.locator('.tab').nth(0));
+        await waitForTabOrder(page, [bId, cId, aId]);
         tabs = await tabsInfo(page);
         assert.deepEqual(tabs.map((t) => t.id), [bId, cId, aId]);
 
@@ -114,7 +117,7 @@ describe('pinned tabs', () => {
         await menuItem(page, 'Pin tab');
         await page.evaluate(() => window.Yoroxy.settings.setTabLayout('vertical'));
         await page.ui.waitForFunction(() =>
-          document.documentElement.getAttribute('data-tab-layout') === 'vertical');
+          document.documentElement.getAttribute('data-tab-layout') === 'vertical', null, { polling: 100 });
         tabs = await tabsInfo(page);
         assert.ok(tabs[0].pinned);
         assert.equal(
@@ -126,7 +129,6 @@ describe('pinned tabs', () => {
   });
 
   it('T-92: Alt+W, Delete and middle-click spare a pinned tab; the menu Close and bulk closes behave', async () => {
-    covers('T-92', ['FR-TAB-17']);
     await withShellTest({ loadPath: '/p2', extraTabs: 2 }, async (page) => {
       await withFailureArtifacts('T-92', page, async () => {
         await openMenuOn(page, 1);
@@ -141,7 +143,7 @@ describe('pinned tabs', () => {
         // Alt+W acts on the tab the interface believes is active.
         await page.ui.waitForFunction(() =>
           document.querySelector('.tab.is-pinned .tab-hit')
-            .getAttribute('aria-selected') === 'true');
+            .getAttribute('aria-selected') === 'true', null, { polling: 100 });
         await page.keyboard.press('Alt+w');
         assert.equal((await tabsInfo(page)).length, 3, 'Alt+W spares it');
         await page.locator('.tab-hit').nth(0).focus();
@@ -172,7 +174,6 @@ describe('pinned tabs', () => {
   });
 
   it('T-93: duplicating a pinned tab gives an unpinned copy; the saved session records the pin', async () => {
-    covers('T-93', ['FR-TAB-17', 'FR-SAVED-PAGES']);
     await withShellTest(
       {
         loadPath: '/p2',
@@ -206,7 +207,7 @@ describe('pinned tabs', () => {
               }
             },
             null,
-            { timeout: 15000, polling: 200 }
+            { timeout: 15000, polling: 100 }
           );
         });
       }
@@ -216,7 +217,6 @@ describe('pinned tabs', () => {
 
 describe('site mute', () => {
   it('T-94: a playing tab shows the speaker; clicking it mutes the media, including later and nested media', async () => {
-    covers('T-94', ['FR-TAB-18']);
     await withShellTest({ loadPath: '/p2', ...AUTOPLAY }, async (page) => {
       await withFailureArtifacts('T-94', page, async () => {
         const tabs = await tabsInfo(page);
@@ -284,7 +284,6 @@ describe('site mute', () => {
   });
 
   it('T-95: the mute belongs to the site: copies start muted, leaving the site unmutes, returning re-mutes', async () => {
-    covers('T-95', ['FR-TAB-18']);
     await withShellTest(
       { loadPath: '/p2', ...AUTOPLAY },
       async (page, { fixtureBase }) => {
@@ -320,7 +319,7 @@ describe('site mute', () => {
           await page.waitForFunction(
             () => {
               const tab = window.Yoroxy.shell.tabs.getActive();
-              return tab && !tab.loading && tab.muted === false;
+              return tab && tab.loadState !== 'loading' && tab.muted === false;
             },
             null,
             { timeout: 15000, polling: 100 }

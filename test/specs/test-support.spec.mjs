@@ -1,55 +1,71 @@
 /*
- * TST-T1: the traceability log only counts passing tests.
  * TST-T2: the two browser launch helpers differ exactly in CSP handling.
+ * TST-T3: the run tally counts a spec file that exits without
+ *         completing its tests as a failure, and the JUnit report
+ *         carries no XML-forbidden characters.
+ * TST-T4: harness child output is bounded to its tail, a server
+ *         child dying after readiness is recorded and logged with
+ *         its output while an exit stop() asked for is not,
+ *         killAndWait escalates past an ignored SIGTERM and returns
+ *         at once for a child already dead by signal, runSync
+ *         separates a timeout kill from an ordinary failure exit,
+ *         the readiness marker read is bounded to a prefix, and a
+ *         browser close failure does not mask the body's error.
+ * TST-T5: a screenshot name outside slug form is refused, so two
+ *         names cannot share one baseline by slugifying alike.
+ * TST-T6: the stability guards reject what they exist to catch -
+ *         a state that changes inside the window, a first read that
+ *         is not the expected value, a change after a late first
+ *         success (the proof runs a full window from that success,
+ *         not from the call), a pollUntil predicate that
+ *         throws (at once, not at the timeout), timing options
+ *         that are not finite and positive or past the timer
+ *         limit, a read that hangs past the deadline, and a value
+ *         whose comparison or formatting throws; a read that
+ *         throws an AssertionError is retried like any other.
+ * TST-T7: the pageerror gate rejects an uncaught page error, and
+ *         an allowPageErrors substring excuses only the errors it
+ *         matches.
+ * TST-T8: unknown options, contradictory or mistyped options,
+ *         prototype-named values, and stray script arguments are
+ *         refused instead of silently ignored or accepted
+ *         through Object.prototype.
+ * TST-T9: a second run-all in this checkout refuses at once
+ *         while the first run's lock stands, naming the shared
+ *         reports as the reason.
+ * TST-T10: the comment scanner the static guards read code through
+ *         blanks comments without eating code after a comment
+ *         marker inside a string, template or regex literal, and
+ *         reports literal spans at their source indices.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { covers } from '../support/traceability.mjs';
-import { launchBrowser, launchBrowserStrictCsp } from '../support/browser.mjs';
+import { scanSource, withoutComments } from '../support/repo-files.mjs';
+import { browserEngineName, launchBrowser, launchBrowserStrictCsp, closeBrowser, withBrowser } from '../support/browser.mjs';
+import { createSummary, recordEvent, toJUnitXml } from '../support/run-report.mjs';
+import { spawnServer, killAndWait, readBodyPrefix, runSync, watchForUnexpectedExit } from '../support/harness.mjs';
+import { assertScreenshotMatches } from '../support/visual.mjs';
+import { assertStable, pollUntil } from '../support/stable.mjs';
+import { guardPageErrors, openShell, typeAddress, withShellTest } from '../support/shell.mjs';
+import { wispAttempt } from '../support/wisp-client.mjs';
+import { decide } from '../support/permission-dialog.mjs';
+import { EventEmitter } from 'node:events';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const traceabilityModule = path.resolve(here, '../support/traceability.mjs');
 
 describe('test support', () => {
-  it('TST-T1: a failing test leaves its requirement uncovered, a passing one covers it', (t) => {
-    covers('TST-T1', ['TEST-TRACEABILITY']);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-trace-'));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const coverage = path.join(dir, 'coverage.ndjson');
-    const spec = path.join(dir, 'sample.spec.mjs');
-    fs.writeFileSync(
-      spec,
-      `import { it } from 'node:test';
-       import { covers } from ${JSON.stringify(traceabilityModule)};
-       it('passes', () => { covers('SAMPLE-PASS', ['REQ-PASS']); });
-       it('fails', () => { covers('SAMPLE-FAIL', ['REQ-FAIL']); throw new Error('boom'); });`
-    );
-    // NODE_TEST_CONTEXT is set while this very suite runs under node:test; left in the child it would make
-    // the child a nested reporter that always exits 0.
-    const env = { ...process.env, YOROXY_COVERAGE_FILE: coverage };
-    delete env.NODE_TEST_CONTEXT;
-    const run = spawnSync(process.execPath, ['--test', spec], { env, encoding: 'utf8', timeout: 60000 });
-    assert.notEqual(run.status, 0, 'the sample suite must fail overall');
-    const lines = fs.readFileSync(coverage, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.deepEqual(lines.map((l) => l.testId), ['SAMPLE-PASS']);
-    assert.ok(!lines.some((l) => l.frIds.includes('REQ-FAIL')), 'the failing test must not count');
-  });
-
   it('TST-T2: launchBrowser bypasses CSP by default, the strict helper enforces it', async () => {
-    covers('TST-T2', ['TEST-TRACEABILITY']);
     const csp = "default-src 'none'";
     const html = '<!doctype html><title>x</title><body>ok</body>';
     // page.evaluate() is exempt from the page's CSP (it comes from DevTools), so use a mechanism the page
     // owns: an inline <script> element, which a CSP without 'unsafe-inline' refuses.
     const viaScript = async (launch) => {
-      const browser = await launch();
-      try {
+      return withBrowser(launch(), async (browser) => {
         const context = await browser.newContext();
+        const pageErrors = guardPageErrors(context);
         const page = await context.newPage();
         await page.route('http://csp.test/', (route) =>
           route.fulfill({ status: 200, contentType: 'text/html', headers: { 'content-security-policy': csp }, body: html })
@@ -60,12 +76,550 @@ describe('test support', () => {
           s.textContent = 'window.__ran = 1';
           document.body.appendChild(s);
         });
-        return await page.evaluate(() => window.__ran === 1);
-      } finally {
-        await browser.close();
-      }
+        const ran = await page.evaluate(() => window.__ran === 1);
+        pageErrors.assertNoUnexpectedPageErrors();
+        return ran;
+      });
     };
     assert.equal(await viaScript(launchBrowser), true, 'default helper: CSP bypassed');
     assert.equal(await viaScript(launchBrowserStrictCsp), false, 'strict helper: CSP enforced');
   });
+
+  it('TST-T3: a file that exits without completing its tests fails the tally; JUnit drops forbidden characters', () => {
+    const summary = createSummary();
+    const relative = (file) => file.replace('/repo/', '');
+    // The file-level pass node:test reports for a worker that
+    // process.exit(0)s (or runs no tests): not a passing test.
+    recordEvent(summary, 'pass', {
+      name: '/repo/test/specs/x.spec.mjs',
+      file: '/repo/test/specs/x.spec.mjs',
+      details: { type: 'test', duration_ms: 5 },
+    }, relative);
+    assert.equal(summary.pass, 0);
+    assert.equal(summary.fail, 1);
+    assert.match(summary.failures[0].error, /exited without completing its tests/);
+    // A real pass and a real failure tally as themselves.
+    recordEvent(summary, 'pass', {
+      name: 'ok', file: '/repo/test/specs/x.spec.mjs',
+      details: { type: 'test', duration_ms: 1 },
+    }, relative);
+    recordEvent(summary, 'fail', {
+      name: 'bad\u0001name', file: '/repo/test/specs/x.spec.mjs',
+      details: { type: 'test', duration_ms: 2, error: new Error('boom\u0000<&\uD800') },
+    }, relative);
+    assert.equal(summary.pass, 1);
+    assert.equal(summary.fail, 2);
+    const xml = toJUnitXml(summary);
+    // eslint-disable-next-line no-control-regex -- matching them is the point
+    assert.doesNotMatch(xml, /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/);
+    assert.ok(xml.includes('bad\uFFFDname'), 'control character replaced');
+    assert.ok(xml.includes('boom\uFFFD&lt;&amp;\uFFFD'), 'error escaped, forbidden characters replaced');
+  });
+
+  it('TST-T4: harness output keeps only the tail; killAndWait escalates; runSync names a timeout kill', async () => {
+    const spewer = spawnServer(process.execPath, [
+      '-e', "process.stdout.write('a'.repeat(200000) + 'TAIL');",
+    ], {});
+    await new Promise((resolve) => spewer.once('close', resolve));
+    assert.ok(spewer.getOutput().length <= 64 * 1024, 'output is bounded');
+    assert.ok(spewer.getOutput().endsWith('TAIL'), 'the tail is kept');
+
+    const stubborn = spawnServer(process.execPath, [
+      '-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready');",
+    ], {});
+    await new Promise((resolve) => {
+      stubborn.stdout.once('data', resolve);
+    });
+    await killAndWait(stubborn, 100);
+    assert.equal(stubborn.signalCode, 'SIGKILL', 'an ignored SIGTERM escalates to SIGKILL');
+    // Already dead by signal: returns instead of waiting for an
+    // 'exit' event that already fired.
+    await killAndWait(stubborn, 100);
+
+    // A child that loaded parent-death.mjs exits when the stdin
+    // pipe its parent holds reaches EOF - the parent-death signal
+    // a SIGKILLed run leaves behind, where no teardown handler
+    // runs. Closing the pipe here stands in for that death.
+    const orphan = spawnServer(process.execPath, [
+      '--import', path.resolve(here, '../support/parent-death.mjs'),
+      '-e', "setInterval(() => {}, 1000); console.log('ready');",
+    ], {});
+    await new Promise((resolve) => {
+      orphan.stdout.once('data', resolve);
+    });
+    const orphanExited = new Promise((resolve) => orphan.once('exit', resolve));
+    orphan.stdin.end();
+    const orphanCode = await Promise.race([
+      orphanExited,
+      new Promise((resolve) => setTimeout(() => resolve('still running'), 10000)),
+    ]);
+    assert.equal(orphanCode, 0, 'the child exits on stdin EOF instead of orphaning');
+
+    // A server child dying after readiness is recorded with its
+    // output (and logged), so stop() can fail the file with the
+    // cause instead of the death surfacing only as a later
+    // test's connection refused; an exit stop() asked for is not
+    // recorded.
+    {
+      const dying = spawnServer(process.execPath, [
+        '-e', "console.error('boom'); process.exit(3);",
+      ], {});
+      const logged = [];
+      const originalError = console.error;
+      console.error = (...args) => logged.push(args.join(' '));
+      let record;
+      try {
+        record = watchForUnexpectedExit(dying, 'app server', () => false);
+        await new Promise((resolve) => dying.once('close', resolve));
+        // The exit listener runs before close; give it its turn.
+        await new Promise((resolve) => setImmediate(resolve));
+      } finally {
+        console.error = originalError;
+      }
+      assert.equal(record.exit.code, 3, 'the unexpected exit is recorded');
+      assert.ok(record.exit.output.includes('boom'), 'with the child output attached');
+      assert.ok(logged.some((line) => line.includes('exited unexpectedly')),
+        'and logged at once, not only at stop()');
+
+      const stopping = spawnServer(process.execPath, [
+        '-e', 'setInterval(() => {}, 1000);',
+      ], {});
+      const stopRecord = watchForUnexpectedExit(stopping, 'app server', () => true);
+      await killAndWait(stopping, 100);
+      assert.equal(stopRecord.exit, null, 'an exit stop() asked for is not unexpected');
+    }
+
+    // An ordinary failure exit returns its status; a child killed
+    // by the timeout throws, naming the timeout, so the two cannot
+    // be read as each other where a failure is the expected outcome.
+    const failed = runSync(process.execPath, ['-e', 'process.exit(3)'], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(failed.status, 3, 'an ordinary failure exit returns');
+    assert.throws(
+      () => runSync(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { encoding: 'utf8', timeout: 100 }),
+      /timed out after 100ms and was killed/,
+      'a timeout kill is named as one'
+    );
+
+    // The readiness marker read takes a prefix, however much
+    // body follows it: a foreign process on the port cannot
+    // make the worker buffer its whole stream.
+    const prefix = await readBodyPrefix(new Response('x'.repeat(1024 * 1024)), 1024);
+    assert.equal(prefix.length, 1024, 'only the prefix is read');
+    assert.equal(await readBodyPrefix(new Response('short')), 'short');
+
+    // A browser close that throws does not mask the body's
+    // error, and is itself the failure when there is none.
+    const failingClose = { close: async () => { throw new Error('close failed'); } };
+    await closeBrowser(failingClose, new Error('the real failure'));
+    await assert.rejects(() => closeBrowser(failingClose), /close failed/);
+    await closeBrowser({ close: async () => {} }, new Error('the real failure'));
+    // withBrowser carries the body's result out and its error
+    // past a failing close, falsy throws included.
+    assert.equal(await withBrowser(
+      Promise.resolve({ close: async () => {} }), async () => 'done'), 'done');
+    await assert.rejects(
+      () => withBrowser(Promise.resolve(failingClose), async () => 'done'),
+      /close failed/);
+    await assert.rejects(
+      () => withBrowser(Promise.resolve(failingClose), async () => { throw null; }),
+      (err) => err === null);
+  });
+
+  it('TST-T5: a screenshot name outside slug form is refused before any page work', async () => {
+    await assert.rejects(
+      () => assertScreenshotMatches(null, 'New Tab'),
+      /not in slug form/
+    );
+    await assert.rejects(
+      () => assertScreenshotMatches(null, 'new--tab '),
+      /not in slug form/
+    );
+  });
+
+  it('TST-T6: assertStable rejects a change and an expected mismatch; pollUntil fails at once on a throwing predicate', async () => {
+    // A value that changes inside the window, after agreeing reads.
+    let reads = 0;
+    await assert.rejects(
+      () => assertStable(() => (++reads < 3 ? 'a' : 'b'), { windowMs: 1000, pollMs: 5 }),
+      /changed from "a" to "b"/
+    );
+    // The first read is not the expected value.
+    await assert.rejects(
+      () => assertStable(() => 'y', { windowMs: 1000, pollMs: 5, expected: 'x' }),
+      /got "y", expected "x"/
+    );
+    // Positive control: an unchanged value passes the whole window.
+    assert.equal(
+      await assertStable(() => 'x', { windowMs: 60, pollMs: 5, expected: 'x' }),
+      'x'
+    );
+    // Reads that start succeeding late (a frame mid-navigation):
+    // the proof is a full window from the first success, not
+    // whatever is left of a window counted from the call, so the
+    // check takes the failing stretch plus the whole window.
+    const lateStarted = Date.now();
+    assert.equal(
+      await assertStable(
+        () => {
+          if (Date.now() - lateStarted < 150) throw new Error('frame navigating');
+          return 'x';
+        },
+        { windowMs: 200, pollMs: 5 }
+      ),
+      'x'
+    );
+    assert.ok(
+      Date.now() - lateStarted >= 330,
+      'a late first success does not shorten the proof'
+    );
+    // And a change that lands after the call-counted window but
+    // inside the window from the first success is still caught:
+    // counted from the call, this check would already have passed
+    // at 200ms, before the change at 300ms.
+    const changeStarted = Date.now();
+    await assert.rejects(
+      () => assertStable(
+        () => {
+          const elapsed = Date.now() - changeStarted;
+          if (elapsed < 150) throw new Error('frame navigating');
+          return elapsed < 300 ? 'a' : 'b';
+        },
+        { windowMs: 200, pollMs: 5 }
+      ),
+      /changed from "a" to "b"/
+    );
+    // A throwing predicate is the check's own bug: it fails at
+    // once, named as the predicate's failure, not after timeoutMs
+    // as the condition not being met.
+    const started = Date.now();
+    await assert.rejects(
+      () => pollUntil(() => 42, () => { throw new Error('bad predicate'); }, { timeoutMs: 30000, pollMs: 5 }),
+      /the predicate threw for value 42: bad predicate/
+    );
+    assert.ok(Date.now() - started < 5000, 'a throwing predicate must not wait out the timeout');
+    // Timing options that cannot mean anything are refused up
+    // front: a NaN timeout would make every deadline comparison
+    // false and poll forever, a zero/NaN poll interval a busy
+    // poll for the whole window.
+    await assert.rejects(
+      () => pollUntil(() => true, (v) => v, { timeoutMs: NaN }),
+      /pollUntil timeoutMs must be a finite positive number/
+    );
+    await assert.rejects(
+      () => pollUntil(() => true, (v) => v, { pollMs: 0 }),
+      /pollUntil pollMs must be a finite positive number/
+    );
+    await assert.rejects(
+      () => assertStable(() => 'x', { windowMs: 10, pollMs: Infinity }),
+      /assertStable pollMs must be a finite positive number/
+    );
+    // A read that hangs does not hold the check past its
+    // deadline: pollUntil fails at timeoutMs, and the abandoned
+    // read's late rejection is swallowed, not unhandled.
+    const hangStarted = Date.now();
+    await assert.rejects(
+      () => pollUntil(
+        () => new Promise((_, reject) => setTimeout(() => reject(new Error('late')), 200)),
+        () => true,
+        { timeoutMs: 60, pollMs: 5 }
+      ),
+      /a read did not return within 60ms/
+    );
+    assert.ok(Date.now() - hangStarted < 1000, 'a hung read fails at the deadline, not when it settles');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    // A timing option past Node's timer limit is refused, not
+    // clamped by setTimeout to a 1ms wait nobody named.
+    await assert.rejects(
+      () => pollUntil(() => true, (v) => v, { timeoutMs: 2 ** 31 }),
+      /pollUntil timeoutMs must be a finite positive number no greater than 2147483647/
+    );
+    await assert.rejects(
+      () => assertStable(() => 'x', { windowMs: 2 ** 31 }),
+      /assertStable windowMs must be a finite positive number no greater than 2147483647/
+    );
+
+    // Values JSON cannot show still compare: a circular
+    // structure and a BigInt pass when they agree, and a value
+    // whose toJSON throws fails on the mismatch itself, with
+    // the formatting of the failure not replacing it (or being
+    // retried into a pass).
+    const circular = {};
+    circular.self = circular;
+    const circularTwin = {};
+    circularTwin.self = circularTwin;
+    assert.equal(
+      await assertStable(() => circular, { windowMs: 30, pollMs: 5, expected: circularTwin }),
+      circular
+    );
+    assert.equal(
+      await assertStable(() => 10n, { windowMs: 30, pollMs: 5, expected: 10n }),
+      10n
+    );
+    await assert.rejects(
+      () => assertStable(
+        () => ({ toJSON() { throw new Error('no json'); } }),
+        { windowMs: 30, pollMs: 5, expected: {} }
+      ),
+      /got \[object Object\], expected \{\}/
+    );
+    // A comparison that itself throws is the check's bug and
+    // fails at once; it is not a successful read, so it cannot
+    // pass as stable once the window elapses.
+    const throwingGetter = {};
+    Object.defineProperty(throwingGetter, 'x', {
+      enumerable: true,
+      get() { throw new Error('getter boom'); },
+    });
+    const getterStarted = Date.now();
+    await assert.rejects(
+      () => assertStable(() => throwingGetter, { windowMs: 30000, pollMs: 5, expected: { x: 1 } }),
+      /comparing .* threw: getter boom/
+    );
+    assert.ok(Date.now() - getterStarted < 5000, 'a throwing comparison must not wait out the window');
+    // A read that throws an AssertionError is a transient read
+    // failure like any other, retried until it can read.
+    let assertReads = 0;
+    assert.equal(
+      await assertStable(
+        () => {
+          if (++assertReads < 3) assert.fail('not ready yet');
+          return 'x';
+        },
+        { windowMs: 30, pollMs: 5, expected: 'x' }
+      ),
+      'x'
+    );
+  });
+
+  it('TST-T7: the pageerror gate rejects a thrown page error; only a matching substring is excused', () => {
+    // The gate's contract with Playwright is two event sources:
+    // context 'page', then each page's 'console' / 'pageerror'.
+    const fakeContext = () => {
+      const context = new EventEmitter();
+      const openPage = () => {
+        const page = new EventEmitter();
+        context.emit('page', page);
+        return page;
+      };
+      return { context, openPage };
+    };
+
+    const plain = fakeContext();
+    const plainGate = guardPageErrors(plain.context);
+    const page = plain.openPage();
+    page.emit('console', { type: () => 'error', text: () => 'a console error is not a pageerror' });
+    plainGate.assertNoUnexpectedPageErrors();
+    page.emit('pageerror', new Error('boom'));
+    assert.throws(() => plainGate.assertNoUnexpectedPageErrors(), /pageerror: boom/);
+
+    const allowed = fakeContext();
+    const allowedGate = guardPageErrors(allowed.context, ['expected boom']);
+    const allowedPage = allowed.openPage();
+    allowedPage.emit('pageerror', new Error('expected boom, provoked on purpose'));
+    allowedGate.assertNoUnexpectedPageErrors();
+    // A different error is not excused by the substring list.
+    allowedPage.emit('pageerror', new Error('other boom'));
+    assert.throws(() => allowedGate.assertNoUnexpectedPageErrors(), /pageerror: other boom/);
+
+    // The substring is matched against the message alone: one that
+    // only matches the "pageerror: " prefix excuses nothing.
+    const prefix = fakeContext();
+    const prefixGate = guardPageErrors(prefix.context, ['pageerror']);
+    prefix.openPage().emit('pageerror', new Error('boom'));
+    assert.throws(() => prefixGate.assertNoUnexpectedPageErrors(), /pageerror: boom/);
+
+    // An empty substring would match every message, and a
+    // non-string is a caller bug: both are refused when the gate
+    // is built, not treated as an excuse for everything.
+    assert.throws(() => guardPageErrors(fakeContext().context, ['']), /non-empty strings/);
+    assert.throws(() => guardPageErrors(fakeContext().context, [42]), /non-empty strings/);
+    assert.throws(() => guardPageErrors(fakeContext().context, [null]), /non-empty strings/);
+  });
+
+  it('TST-T8: unknown options, prototype-named values, and stray script arguments are refused', async () => {
+    // Unknown options throw before any server or browser starts,
+    // so these need neither.
+    await assert.rejects(
+      () => withShellTest({ bogusOption: true }, async () => {}),
+      /unknown withShellTest option\(s\): bogusOption/
+    );
+    // Contradictory or mistyped options are refused the same
+    // way, before any server or browser starts: overrides that
+    // seeding would drop, a launcher path nothing would visit,
+    // an explicit no-block the injected mode would override,
+    // and an extraTabs that is not a count of tabs.
+    for (const [opts, pattern] of [
+      [{ seed: false, settingsOverrides: { maxTabs: 5 } }, /settingsOverrides needs seeding/],
+      [{ disableStorage: true, settingsOverrides: {} }, /settingsOverrides needs seeding/],
+      [{ disableStorage: true, seed: true }, /cannot combine with seed: true/],
+      [{ launcherPath: '/index.html' }, /launcherPath needs injected: true/],
+      [{ injected: true, blockExternalNetwork: false }, /implies blockExternalNetwork/],
+      [{ extraTabs: 1.5 }, /extraTabs must be a non-negative integer/],
+      [{ extraTabs: -1 }, /extraTabs must be a non-negative integer/],
+      [{ extraTabs: '2' }, /extraTabs must be a non-negative integer/],
+      [{ seed: 'false' }, /seed must be a boolean/],
+      [{ allowPageErrors: 'boom' }, /allowPageErrors must be a boolean or a list/],
+    ]) {
+      await assert.rejects(() => withShellTest(opts, async () => {}), pattern);
+    }
+    await assert.rejects(
+      () => launchBrowser({ bogusOption: true }),
+      /unknown launch option\(s\): bogusOption/
+    );
+    // The same refusal in the option bags whose defaults a typo
+    // would silently restore: a mistyped wispAttempt host/path
+    // would attempt the default upgrade, a mistyped pollUntil /
+    // assertStable timing the default window, a mistyped
+    // openShell viaDom the default wait. Each refuses before any
+    // socket, timer, or page work, so these need none.
+    assert.throws(
+      () => wispAttempt(1, { bogusOption: true }),
+      /unknown wispAttempt option\(s\): bogusOption/
+    );
+    await assert.rejects(
+      () => pollUntil(() => true, (v) => v, { bogusOption: true }),
+      /unknown pollUntil option\(s\): bogusOption/
+    );
+    await assert.rejects(
+      () => assertStable(() => 'x', { windowMs: 10, bogusOption: true }),
+      /unknown assertStable option\(s\): bogusOption/
+    );
+    await assert.rejects(
+      () => openShell(null, 'http://127.0.0.1', '/container.html', { bogusOption: true }),
+      /unknown openShell option\(s\): bogusOption/
+    );
+    await assert.rejects(
+      () => typeAddress(null, 'x', { bogusOption: true }),
+      /unknown typeAddress option\(s\): bogusOption/
+    );
+    // Chromium launch args on Firefox would be silently dropped;
+    // a non-empty list is refused before any browser starts.
+    const savedEngine = process.env.YOROXY_TEST_BROWSER;
+    process.env.YOROXY_TEST_BROWSER = 'firefox';
+    try {
+      await assert.rejects(
+        () => launchBrowser({ args: ['--use-fake-device-for-media-stream'] }),
+        /launch args are Chromium-only/
+      );
+    } finally {
+      if (savedEngine === undefined) delete process.env.YOROXY_TEST_BROWSER;
+      else process.env.YOROXY_TEST_BROWSER = savedEngine;
+    }
+
+    // Values inherited from Object.prototype are not known values:
+    // 'constructor' is neither a browser engine nor a permission
+    // choice, and both refusals name it instead of accepting it
+    // and failing later on a missing method or selector.
+    const savedBrowser = process.env.YOROXY_TEST_BROWSER;
+    process.env.YOROXY_TEST_BROWSER = 'constructor';
+    try {
+      assert.throws(() => browserEngineName(), /must be "chromium" or "firefox", got "constructor"/);
+    } finally {
+      if (savedBrowser === undefined) delete process.env.YOROXY_TEST_BROWSER;
+      else process.env.YOROXY_TEST_BROWSER = savedBrowser;
+    }
+    await assert.rejects(() => decide(null, 'constructor'), /unknown permission choice "constructor"/);
+
+    // A script refuses an argument it does not define as a usage
+    // error (exit 2) instead of ignoring it and running anyway
+    // (verify-vendor defines only --update). The
+    // harness-spawned server entries (start-app, the fixture
+    // server) are in the list with the operator-invoked scripts:
+    // they define no arguments either, so a stray one is the same
+    // usage error rather than a server starting anyway.
+    const repoRoot = path.resolve(here, '../..');
+    for (const script of [
+      'scripts/build-assets.mjs',
+      'scripts/start-local.mjs',
+      'scripts/verify-vendor.mjs',
+      'test/support/start-app.mjs',
+      'test/fixtures/target-site/server.mjs',
+    ]) {
+      const run = runSync(process.execPath, [path.join(repoRoot, script), '--bogus'], {
+        encoding: 'utf8',
+        timeout: 60000,
+      });
+      assert.equal(run.status, 2, `${script} with an argument is a usage error`);
+      assert.match(run.stderr, /usage:/, `${script} prints its usage`);
+    }
+  });
+
+  it('TST-T9: a second run-all refuses while the lock stands', () => {
+    // Under run-all the parent run already holds the lock; run
+    // standalone, this test stands in for it with its own pid.
+    // Either way the child must refuse before it touches the
+    // shared reports: the filter matches no spec file, so a
+    // child that got past the lock would fail on the filter
+    // instead, and the message tells the two apart.
+    const lockPath = path.resolve(here, '../reports/.run-all.lock');
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    let ours = false;
+    for (;;) {
+      try {
+        fs.writeFileSync(lockPath, `${process.pid}\n`, { flag: 'wx' });
+        ours = true;
+        break;
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+      }
+      // A lock naming a dead pid is a killed run's leftover, which
+      // run-all itself drops; drop it here the same way and stand
+      // in. A lock naming a live pid (the parent run) stands.
+      const holder = fs.readFileSync(lockPath, 'utf8').trim();
+      const pid = /^\d+$/.test(holder) ? Number(holder) : NaN;
+      let alive = Number.isInteger(pid) && pid > 0 && pid !== process.pid;
+      if (alive) {
+        try {
+          process.kill(pid, 0);
+        } catch (err) {
+          alive = err.code !== 'ESRCH';
+        }
+      }
+      if (alive || !Number.isInteger(pid) || pid <= 0) break;
+      fs.rmSync(lockPath, { force: true });
+    }
+    try {
+      const run = runSync(
+        process.execPath,
+        [path.resolve(here, '../run-all.mjs'), 'no-spec-file-has-this-name'],
+        { encoding: 'utf8', timeout: 60000 }
+      );
+      assert.equal(run.status, 1, 'the second run refuses');
+      assert.match(run.stderr, /already running in this checkout/, 'the refusal names the running run');
+      assert.match(run.stderr, /share test\/reports\//, 'the refusal names the shared reports');
+      assert.doesNotMatch(run.stderr, /No spec files matched/, 'the lock is judged before the filter');
+    } finally {
+      if (ours) fs.rmSync(lockPath, { force: true });
+    }
+  });
+
+  it('TST-T10: the comment scanner blanks comments, not code after literal markers', () => {
+    const cases = [
+      ['const s = "/*"; evil(); // note\nok();',
+        'const s = "/*"; evil();        \nok();'],
+      ["const s = '//x'; evil();", "const s = '//x'; evil();"],
+      [String.raw`const r = /\/\*x/; evil(); /* note */ ok();`,
+        String.raw`const r = /\/\*x/; evil();            ok();`],
+      ['const t = `a /* b ${x} // c`; evil();',
+        'const t = `a /* b ${x} // c`; evil();'],
+      ['let a = b / c; /* note */ evil();',
+        'let a = b / c;            evil();'],
+      ['/* "quoted" */ evil();', '               evil();'],
+      ['const u = "https://example.com"; evil();',
+        'const u = "https://example.com"; evil();'],
+    ];
+    for (const [source, expected] of cases) {
+      assert.equal(withoutComments(source), expected, source);
+      assert.equal(withoutComments(source).length, source.length,
+        'indices are preserved: ' + source);
+    }
+    const { literals } = scanSource('a("foo(\'X\')"); foo(\'Y\', []);');
+    assert.equal(literals.length, 2, 'string literals are spanned');
+    assert.ok(literals.some(([from, to]) =>
+      'a("foo(\'X\')"); foo(\'Y\', []);'.slice(from, to) ===
+        '"foo(\'X\')"'),
+      'the quoted call stands inside a literal span');
+  });
+
 });

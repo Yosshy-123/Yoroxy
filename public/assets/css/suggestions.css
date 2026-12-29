@@ -1,0 +1,89 @@
+/* =========================
+   Address suggestions (shared by the shell address bar and the
+   New Tab search box; each page's container shape and row size
+   stand in its own stylesheet)
+========================= */
+
+.suggestions[hidden] {
+  display: none;
+}
+
+.suggestion {
+  display: flex;
+  align-items: center;
+  gap: min(.625rem, 10px);
+  border: 0;
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: .875rem;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+/* Hover and the keyboard's active row are different states and
+ * can stand on different rows at once, so they do not share a
+ * look: hover is the plainer wash, the active row the selected
+ * tint, which also wins on a row that is both. */
+.suggestion:hover {
+  background: var(--color-hover);
+}
+
+.suggestion.is-active {
+  background: var(--color-selected);
+}
+
+.suggestion:active {
+  background: var(--color-pressed);
+}
+
+.suggestion-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  gap: .5rem;
+}
+
+.suggestion-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.suggestion-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-secondary);
+  font-size: .75rem;
+}
+
+.suggestion-source {
+  display: inline-flex;
+  align-items: center;
+  gap: min(.3125rem, 5px);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--color-text-secondary);
+  font-size: .6875rem;
+}
+
+.suggestion-source-icon {
+  display: inline-grid;
+  place-items: center;
+}
+
+.suggestion-source-icon svg {
+  width: min(.8125rem, 13px);
+  height: min(.8125rem, 13px);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}

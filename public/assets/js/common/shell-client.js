@@ -9,18 +9,28 @@
  *                                    (or a new tab, with newTab)
  *   Y.shellClient.restoreSession(tabs, activeIndex)
  *                                    "open these saved-session tabs"
+ *   Y.shellClient.openAll(urls)      "open these bookmark addresses
+ *                                    in new tabs, in this order"
  *   Y.shellClient.newTab()           "open a new tab"
  *   Y.shellClient.settingsChanged()  "settings were saved, re-read them"
  *   Y.shellClient.suggestions(text)  Promise of address suggestions
  *                                    from bookmarks, closed tabs and
  *                                    open tabs' history (never sent
  *                                    anywhere else)
- *   Y.shellClient.historyList()      Promise of the open tabs and
- *                                    their history entries
- *   Y.shellClient.openHistory(tabId, delta)
+ *   Y.shellClient.historyList(query) Promise of the open tabs and
+ *                                    their history entries; a query
+ *                                    searches each tab's whole
+ *                                    history in the shell
+ *   Y.shellClient.openHistory(tabId, index, url)
  *                                    bring a tab forward and step it
- *                                    through its history
+ *                                    through its history to the entry
+ *                                    at `index` naming `url`
  *   Y.shellClient.back()             step this tab back (Error page)
+ *   Y.shellClient.deleteCookies(host) Promise of how many of the
+ *                                    host's cookies the shell's
+ *                                    controller held and deleted,
+ *                                    or null when no shell answered
+ *                                    (Settings site-data deletion)
  *
  * The shell's keyboard shortcuts and the mouse back / forward
  * buttons are forwarded to the shell while focus is in an internal
@@ -45,15 +55,9 @@
   'use strict';
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
-
-  /*
-   * The longest text submit() will send: config.MAX_BRIDGE_URL where the
-   * page loads config.js. The Error page does not, so the value is repeated
-   * here; the two must stay equal, because the shell drops longer texts.
-   */
-  function maxSubmitLength() {
-    return (Y.config && Y.config.MAX_BRIDGE_URL) || 32768;
-  }
+  /* Every bundle loads config.js before this file, as it does before
+   * every other module that reads the shared constants. */
+  var C = Y.config;
 
   /* Which internal pages may send each message (null: any internal page). */
   var SENDER = {
@@ -62,13 +66,15 @@
       '/internal/bookmarks.html', '/internal/downloads.html',
       '/internal/version.html'],
     'yoroxy:restoreSession': '/internal/history.html',
+    'yoroxy:openAll': '/internal/bookmarks.html',
     'yoroxy:newTab': '/internal/error.html',
     'yoroxy:settingsChanged': null,
-    'yoroxy:suggestions': ['/internal/newtab.html', '/internal/settings.html'],
+    'yoroxy:suggestions': '/internal/newtab.html',
     'yoroxy:historyList': '/internal/history.html',
     'yoroxy:openHistory': '/internal/history.html',
     'yoroxy:shortcut': null,
-    'yoroxy:back': '/internal/error.html'
+    'yoroxy:back': '/internal/error.html',
+    'yoroxy:deleteCookies': '/internal/settings.html'
   };
 
   function parentIsShell() {
@@ -149,7 +155,7 @@
     pending.resolve(msg.data === undefined ? null : msg.data);
   });
 
-  function request(type, fields) {
+  function request(type, fields, timeoutMs) {
     return new Promise(function (resolve) {
       var id = 'req-' + (++requestSeq);
       var message = fields || {};
@@ -160,7 +166,7 @@
         timer: setTimeout(function () {
           delete pendingRequests[id];
           resolve(null);
-        }, 2000)
+        }, timeoutMs || 2000)
       };
       if (!post(message)) {
         clearTimeout(pendingRequests[id].timer);
@@ -173,12 +179,12 @@
   Y.shellClient = {
     inShell: inShell,
     /* Exposed so a caller can tell "too long" apart from "no shell". */
-    get maxSubmitLength() { return maxSubmitLength(); },
+    get maxSubmitLength() { return C.MAX_BRIDGE_URL; },
     submit: function (text, newTab) {
       text = String(text);
       /* The shell drops over-long submissions; report that up front so the
        * caller can keep the input and say so instead of losing it. */
-      if (text.length > maxSubmitLength()) return false;
+      if (text.length > C.MAX_BRIDGE_URL) return false;
       return post({ type: 'yoroxy:submit', text: text, newTab: !!newTab });
     },
     restoreSession: function (tabs, activeIndex) {
@@ -186,21 +192,44 @@
         type: 'yoroxy:restoreSession',
         tabs: (tabs || []).map(function (tab) {
           return { url: String(tab.url), title: String(tab.title || ''),
-            pinned: !!tab.pinned };
+            pinned: !!tab.pinned,
+            sandboxRestrictions: Array.isArray(tab.sandboxRestrictions)
+              ? tab.sandboxRestrictions : null };
         }),
-        activeIndex: activeIndex || 0
+        activeIndex: typeof activeIndex === 'number' ? activeIndex : -1
+      });
+    },
+    openAll: function (urls) {
+      return post({
+        type: 'yoroxy:openAll',
+        urls: (urls || []).map(function (url) { return String(url); })
       });
     },
     newTab: function () { return post({ type: 'yoroxy:newTab' }); },
     settingsChanged: function () { return post({ type: 'yoroxy:settingsChanged' }); },
     suggestions: function (text) {
-      return request('yoroxy:suggestions', { text: String(text).slice(0, 512) });
+      return request('yoroxy:suggestions',
+        { text: String(text).slice(0, C.MAX_SUGGESTION_QUERY) });
     },
-    historyList: function () { return request('yoroxy:historyList', {}); },
-    openHistory: function (tabId, delta) {
-      return post({ type: 'yoroxy:openHistory', tabId: String(tabId), delta: delta });
+    historyList: function (query) {
+      return request('yoroxy:historyList',
+        { query: String(query || '').slice(0, C.MAX_HISTORY_QUERY) });
     },
-    back: function () { return post({ type: 'yoroxy:back' }); }
+    openHistory: function (tabId, index, url) {
+      return post({
+        type: 'yoroxy:openHistory', tabId: String(tabId),
+        index: index, url: String(url || '')
+      });
+    },
+    back: function () { return post({ type: 'yoroxy:back' }); },
+    /* No host deletes every site's cookies. The wait covers a
+     * controller start (the shell starts one when none has, so
+     * the deletion propagates either way), which the usual
+     * request wait would cut off and report as no answer. */
+    deleteCookies: function (host) {
+      return request('yoroxy:deleteCookies',
+        { host: host ? String(host) : '' }, 20000);
+    }
   };
 
   /* The chords of ui/shortcuts.js, forwarded from inside an internal
@@ -218,7 +247,7 @@
     };
     global.addEventListener('keydown', function (ev) {
       if (!ev.isTrusted || ev.isComposing || ev.keyCode === 229) return;
-      var action = null;
+      var action;
       var index = null;
       if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
           (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd' ||
@@ -231,6 +260,18 @@
             ev.code === 'NumpadAdd' ? 'zoomIn'
           : ev.key === '0' || ev.code === 'Numpad0' ? 'zoomReset'
           : 'zoomOut';
+      } else if (ev.altKey && !ev.ctrlKey && !ev.metaKey &&
+          (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd' ||
+           ev.key === '-' || ev.key === '_' ||
+           ev.code === 'NumpadSubtract' ||
+           ev.key === '0' || ev.code === 'Numpad0')) {
+        /* Interface zoom, the Alt form of the zoom chord above;
+         * a held key repeats. */
+        action = ev.key === '+' || ev.key === '=' ||
+            ev.code === 'NumpadAdd' ? 'interfaceZoomIn'
+          : ev.key === '0' || ev.code === 'Numpad0'
+            ? 'interfaceZoomReset'
+          : 'interfaceZoomOut';
       } else if (ev.code === 'F3' && !ev.ctrlKey && !ev.altKey &&
           !ev.metaKey) {
         /* Find next / previous; a held key repeats. */
@@ -248,36 +289,50 @@
         } else {
           action = ev.shiftKey ? 'findPrev' : 'findNext';
         }
+      } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey &&
+          ev.code === 'KeyP') {
+        if (ev.repeat) return;
+        action = 'print';
       } else if (ev.repeat) {
         return;
       } else if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
         action = 'reload';
       } else {
-        if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
-        if (ev.shiftKey && ev.code !== 'KeyT' && ev.code !== 'KeyB') return;
-        if (ev.code === 'KeyT') action = ev.shiftKey ? 'reopenClosed' : 'newTab';
-        else if (ev.code === 'KeyW') action = 'closeActive';
-        else if (ev.code === 'KeyL' || ev.code === 'KeyD') action = 'focusAddress';
-        else if (ev.code === 'KeyR') action = 'reload';
-        else if (ev.code === 'KeyB') action = ev.shiftKey ? 'bookmarkPage' : 'openBookmarks';
-        else if (ev.code === 'KeyH') action = 'openHistory';
-        else if (ev.code === 'KeyJ') action = 'openDownloads';
-        else if (ev.code === 'ArrowLeft') action = 'back';
-        else if (ev.code === 'ArrowRight') action = 'forward';
-        else if (ev.code === 'Home') action = 'home';
-        else if (ev.code === 'PageDown') action = 'nextTab';
-        else if (ev.code === 'PageUp') action = 'prevTab';
-        else if (/^Digit[1-9]$/.test(ev.code || '')) {
-          action = 'activateAt';
-          index = Number(ev.code.slice(5));
-        }
+        var alt = Y.shortcutKeys.altAction(ev);
+        if (!alt) return;
+        action = alt.action;
+        index = alt.index;
       }
       if (!action) return;
+      /* A confirmation dialog open in this page owns the keyboard:
+       * Alt+Z must not run a toast action (an Undo, say) behind a
+       * destructive-action prompt the user has not answered. The
+       * chord is left to the dialog, not forwarded. */
+      if (action === 'toastAction') {
+        var confirm = global.document &&
+          global.document.getElementById('confirm-dialog');
+        if (confirm && confirm.open) return;
+      }
       if (forwardShortcut(action, index)) {
         ev.preventDefault();
         ev.stopPropagation();
       }
     }, true);
+    /* Escape is this page's first, as in a proxied page: the
+     * bubble phase lets the page's own handlers claim it (a
+     * confirmation dialog open here owns it outright), and an
+     * unclaimed Escape closes the shell's layers - the drawer,
+     * the find bar, a panel, or stops loading. */
+    global.addEventListener('keydown', function (ev) {
+      if (!ev.isTrusted || ev.isComposing || ev.keyCode === 229 ||
+          ev.repeat || ev.defaultPrevented) return;
+      if (ev.key !== 'Escape' || ev.altKey || ev.ctrlKey ||
+          ev.metaKey || ev.shiftKey) return;
+      var confirm = global.document &&
+        global.document.getElementById('confirm-dialog');
+      if (confirm && confirm.open) return;
+      if (forwardShortcut('escape', null)) ev.preventDefault();
+    });
     global.addEventListener('mousedown', function (ev) {
       if (ev.isTrusted && (ev.button === 3 || ev.button === 4)) ev.preventDefault();
     }, true);

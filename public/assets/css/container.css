@@ -42,7 +42,14 @@ body {
   pointer-events: none;
 }
 
-/* Hidden with visibility, never display:none: pages keep their layout. */
+/*
+ * Hidden with visibility, never display:none: pages keep their layout.
+ * content-visibility:hidden on top of that stops the inactive page's
+ * rendering lifecycle (its requestAnimationFrame callbacks do not run,
+ * as in a background browser tab) while its layout, scroll position
+ * and media playback continue; visibility alone leaves the frame's
+ * document "visible" and its animation callbacks running at full rate.
+ */
 .tab-frame {
   position: absolute;
   inset: 0;
@@ -51,11 +58,13 @@ body {
   border: 0;
   background: var(--color-bg-base);
   visibility: hidden;
+  content-visibility: hidden;
   pointer-events: none;
 }
 
 .tab-frame.is-active {
   visibility: visible;
+  content-visibility: visible;
   pointer-events: auto;
 }
 
@@ -75,4 +84,14 @@ body {
 /* A context menu or the drawer is open: the interface covers the pages. */
 .ui-frame.is-modal {
   z-index: 3;
+}
+
+/* Tabbing between the interface and a page stops on the frame
+ * element itself at the boundary; the ring inside its edge is
+ * what shows where the keyboard stands there. Focus inside a
+ * frame's document is that document's own indicator, not this. */
+.tab-frame:focus-visible,
+.ui-frame:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
 }

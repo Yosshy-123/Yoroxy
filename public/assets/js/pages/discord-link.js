@@ -1,5 +1,5 @@
 /*
- * The Discord invite link shown on the New Tab and Settings pages.
+ * The Discord invite link shown on the New Tab and Version pages.
  *
  *   Y.pages.initDiscordLink(linkElement)   adds the icon
  *

@@ -26,14 +26,24 @@
  *   yoroxy:restoreSession { tabs, activeIndex }
  *                              only from History; the saved session's
  *                              tabs, at most MAX_TABS of them
+ *   yoroxy:openAll { urls }    only from Bookmarks; the addresses to
+ *                              open in new tabs, in order, at most
+ *                              MAX_BOOKMARKS of them
  *   yoroxy:newTab              only from /internal/error.html
- *   yoroxy:settingsChanged     from any internal page; the shell only re-reads
- *                              the saved settings
+ *   yoroxy:settingsChanged     from any internal page; the shell re-reads
+ *                              the saved settings and forwards a re-read
+ *                              notice to the other internal tabs, whose
+ *                              storage event a write that never reached
+ *                              storage (unavailable, full quota) does
+ *                              not fire
  *   yoroxy:suggestions { id, text }
- *                              from New Tab / Settings; answered with a
+ *                              from New Tab; answered with a
  *                              'yoroxy:response' naming the id
- *   yoroxy:historyList { id }  from History; answered the same way
- *   yoroxy:openHistory { tabId, delta }
+ *   yoroxy:historyList { id, query }
+ *                              from History; answered the same way.
+ *                              The query searches each open tab's
+ *                              whole history in the shell
+ *   yoroxy:openHistory { tabId, index, url }
  *                              from History; bring that tab forward and
  *                              step it through its history
  *   yoroxy:shortcut { action, index }
@@ -42,6 +52,11 @@
  *                              out only for the active tab
  *   yoroxy:back                only from /internal/error.html; step the
  *                              tab back to the page before the error
+ *   yoroxy:deleteCookies { id, host }
+ *                              only from Settings; answered with the
+ *                              number of the host's cookies the
+ *                              controller deleted (every site's,
+ *                              with an empty host), or null
  *
  * A source window may send at most MAX_MESSAGES_PER_SECOND messages (counted
  * before validation, so malformed floods are dropped as cheaply as valid
@@ -49,10 +64,11 @@
  * SETTINGS_COALESCE_MS, with a trailing one if more arrived meanwhile.
  *
  * deps: { tabs, submitText(text, tab, newTab), restoreSession?(tabs, activeIndex),
- *         newTab(), settingsChanged(),
- *         suggestions?(text) -> data, historyList?() -> data,
- *         openHistory?(tabId, delta), shortcut?(tab, action, index),
- *         back?(tab) }
+ *         openAll?(urls), newTab(), settingsChanged(tab),
+ *         suggestions?(text) -> data, historyList?(query) -> data,
+ *         openHistory?(tabId, index, url),
+ *         shortcut?(tab, action, index),
+ *         back?(tab), deleteCookies?(host) -> count | Promise<count> }
  */
 (function (global) {
   'use strict';
@@ -67,13 +83,15 @@
     'yoroxy:submit': ['newtab', 'error', 'settings', 'history',
       'bookmarks', 'downloads', 'version'],
     'yoroxy:restoreSession': 'history',
+    'yoroxy:openAll': 'bookmarks',
     'yoroxy:newTab': 'error',
     'yoroxy:settingsChanged': ANY_INTERNAL,
-    'yoroxy:suggestions': ['newtab', 'settings'],
+    'yoroxy:suggestions': 'newtab',
     'yoroxy:historyList': 'history',
     'yoroxy:openHistory': 'history',
     'yoroxy:shortcut': ANY_INTERNAL,
-    'yoroxy:back': 'error'
+    'yoroxy:back': 'error',
+    'yoroxy:deleteCookies': 'settings'
   };
   var REQUEST_ID = function (v) {
     return typeof v === 'string' && /^req-\d{1,9}$/.test(v)
@@ -87,32 +105,35 @@
     'yoroxy:submit': { text: V.str(C.MAX_BRIDGE_URL), newTab: V.bool },
     'yoroxy:restoreSession': {
       tabs: V.list(V.obj({
-        url: V.str(C.MAX_STORED_URL), title: V.str(200),
-        pinned: V.optional(V.bool)
+        url: V.str(C.MAX_STORED_URL), title: V.str(C.MAX_STORED_TITLE),
+        pinned: V.bool,
+        sandboxRestrictions: V.nullable(
+          V.list(V.list(V.str(64), 32), 32))
       }), C.MAX_TABS),
-      activeIndex: V.int(0, C.MAX_TABS - 1)
+      activeIndex: V.int(-1, C.MAX_TABS - 1) // -1: no saved tab was active
+    },
+    'yoroxy:openAll': {
+      urls: V.list(V.str(C.MAX_STORED_URL), C.MAX_BOOKMARKS)
     },
     'yoroxy:newTab': {},
     'yoroxy:settingsChanged': {},
-    'yoroxy:suggestions': { id: REQUEST_ID, text: V.str(512) },
-    'yoroxy:historyList': { id: REQUEST_ID },
-    'yoroxy:openHistory': { tabId: TAB_ID, delta: V.int(-200, 200) },
-    'yoroxy:shortcut': Y.validators.entry(
-      {
-        action: V.oneOf(['newTab', 'closeActive', 'focusAddress',
-          'activateAt', 'back', 'forward', 'reload', 'home',
-          'openHistory', 'openBookmarks', 'openDownloads', 'bookmarkPage',
-          'reopenClosed', 'nextTab', 'prevTab', 'zoomIn', 'zoomOut',
-          'zoomReset', 'find', 'findNext', 'findPrev']),
-        index: V.nullable(V.int(1, 9))
-      },
-      function (msg) {
-        return msg.action === 'activateAt'
-          ? msg.index !== null
-          : msg.index === null;
-      }
-    ),
-    'yoroxy:back': {}
+    'yoroxy:suggestions': { id: REQUEST_ID,
+      text: V.str(C.MAX_SUGGESTION_QUERY) },
+    'yoroxy:historyList': { id: REQUEST_ID,
+      query: V.str(C.MAX_HISTORY_QUERY) },
+    'yoroxy:openHistory': {
+      tabId: TAB_ID, index: V.int(0, C.MAX_TAB_HISTORY_ENTRIES - 1),
+      url: V.str(C.MAX_HISTORY_LIST_URL)
+    },
+    'yoroxy:shortcut': Y.uiMessages.SHORTCUT,
+    'yoroxy:back': {},
+    /* A host name as URL.hostname spells it (punycode, bracketed
+     * IPv6): at most 253 characters, no spaces or separators that
+     * would make it anything but a host. */
+    'yoroxy:deleteCookies': {
+      id: REQUEST_ID,
+      host: V.str(253)
+    }
   };
 
   var MAX_MESSAGES_PER_SECOND = 30;
@@ -139,17 +160,24 @@
       return bucket.count <= MAX_MESSAGES_PER_SECOND;
     }
 
-    function settingsChanged() {
+    /* The tab that reported the change has already rendered it;
+     * it is named so the shell forwards its re-read notice to
+     * the other internal tabs only. A coalesced report keeps
+     * the newest reporter: an earlier one getting the notice
+     * too is a re-read of the same state, not a wrong one. */
+    var settingsReporter = null;
+    function settingsChanged(tab) {
+      settingsReporter = tab || null;
       if (settingsTimer !== null) {
         settingsDirty = true;
         return;
       }
-      deps.settingsChanged();
+      deps.settingsChanged(settingsReporter);
       settingsTimer = setTimeout(function () {
         settingsTimer = null;
         if (settingsDirty) {
           settingsDirty = false;
-          settingsChanged();
+          settingsChanged(settingsReporter);
         }
       }, SETTINGS_COALESCE_MS);
     }
@@ -197,11 +225,14 @@
             deps.restoreSession(msg.tabs, msg.activeIndex);
           }
           break;
+        case 'yoroxy:openAll':
+          if (deps.openAll) deps.openAll(msg.urls);
+          break;
         case 'yoroxy:newTab':
           deps.newTab();
           break;
         case 'yoroxy:settingsChanged':
-          settingsChanged();
+          settingsChanged(tab);
           break;
         case 'yoroxy:suggestions':
         case 'yoroxy:historyList': {
@@ -209,7 +240,7 @@
           try {
             data = msg.type === 'yoroxy:suggestions'
               ? (deps.suggestions ? deps.suggestions(msg.text) : null)
-              : (deps.historyList ? deps.historyList() : null);
+              : (deps.historyList ? deps.historyList(msg.query) : null);
           } catch (err) { data = null; }
           try {
             ev.source.postMessage(
@@ -218,7 +249,9 @@
           break;
         }
         case 'yoroxy:openHistory':
-          if (deps.openHistory) deps.openHistory(msg.tabId, msg.delta);
+          if (deps.openHistory) {
+            deps.openHistory(msg.tabId, msg.index, msg.url);
+          }
           break;
         case 'yoroxy:shortcut':
           if (deps.shortcut) deps.shortcut(tab, msg.action, msg.index);
@@ -226,6 +259,27 @@
         case 'yoroxy:back':
           if (deps.back) deps.back(tab);
           break;
+        case 'yoroxy:deleteCookies': {
+          var answer = function (data) {
+            try {
+              ev.source.postMessage(
+                { type: 'yoroxy:response', id: msg.id, data: data },
+                appOrigin);
+            } catch (err) { /* the page went away */ }
+          };
+          if (!deps.deleteCookies ||
+              (msg.host !== '' &&
+                !/^[a-z0-9._[\]:-]+$/i.test(msg.host))) {
+            answer(null);
+            break;
+          }
+          Promise.resolve()
+            .then(function () { return deps.deleteCookies(msg.host); })
+            .then(function (count) {
+              answer(typeof count === 'number' ? count : null);
+            }, function () { answer(null); });
+          break;
+        }
       }
     }
 

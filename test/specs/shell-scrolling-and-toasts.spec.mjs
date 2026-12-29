@@ -13,9 +13,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import { activeFrame, tabsInfo, waitForTabCount, withShellTest } from '../support/shell.mjs';
-import { assertStable } from '../support/stable.mjs';
+import { assertStable, pollUntil } from '../support/stable.mjs';
 
 const LAYOUTS = ['horizontal', 'vertical'];
 
@@ -65,7 +64,6 @@ async function provokeToast(page) {
 describe('shell: scrolling the page area', () => {
   for (const layout of LAYOUTS) {
     it(`SCR-T1: the wheel scrolls the page in the ${layout} layout`, async () => {
-      covers(`SCR-T1-${layout}`, ['SHELL-SCROLL']);
       await withShellTest({ loadPath: '/tall', settingsOverrides: { tabLayout: layout } }, async (page) => {
         await withFailureArtifacts(`SCR-T1-${layout}`, page, async () => {
           assert.equal(await page.getAttribute('html', 'data-tab-layout'), layout);
@@ -75,14 +73,13 @@ describe('shell: scrolling the page area', () => {
     });
 
     it(`SCR-T2: ...also while a toast is shown (${layout})`, async () => {
-      covers(`SCR-T2-${layout}`, ['SHELL-SCROLL']);
       await withShellTest({ loadPath: '/', settingsOverrides: { tabLayout: layout } }, async (page, { fixtureBase }) => {
         await withFailureArtifacts(`SCR-T2-${layout}`, page, async () => {
           await page.evaluate((url) => window.Yoroxy.shell.tabs.navigate(window.Yoroxy.shell.tabs.getActive(), url), fixtureBase + '/tall');
-          await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().url.endsWith('/tall') && !window.Yoroxy.shell.tabs.getActive().loading);
+          await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().url.endsWith('/tall') && window.Yoroxy.shell.tabs.getActive().loadState !== 'loading', null, { polling: 100 });
           const before = await contentCenter(page);
           await provokeToast(page);
-          await page.waitForFunction((top) => window.Yoroxy.shell.tabs.getActive().iframe.getBoundingClientRect().y > top, before.top);
+          await page.waitForFunction((top) => window.Yoroxy.shell.tabs.getActive().iframe.getBoundingClientRect().y > top, before.top, { polling: 100 });
           assert.ok((await wheelOverPage(page)) > 0, 'the page did not scroll while a toast was shown');
         });
       });
@@ -90,7 +87,6 @@ describe('shell: scrolling the page area', () => {
   }
 
   it('SCR-T3: scrolling still works after a context menu was opened and closed', async () => {
-    covers('SCR-T3', ['SHELL-SCROLL']);
     await withShellTest({ loadPath: '/tall', settingsOverrides: { tabLayout: 'vertical' } }, async (page) => {
       await withFailureArtifacts('SCR-T3', page, async () => {
         await page.click('.tab', { button: 'right' });
@@ -103,55 +99,113 @@ describe('shell: scrolling the page area', () => {
   });
 });
 
+describe('shell: tab strip overflow fades', () => {
+  it('SCR-T4: the strip fades at the edge more tabs lie beyond', async () => {
+    await withShellTest({
+      extraTabs: 11,
+      contextOptions: { viewport: { width: 560, height: 700 } },
+      settingsOverrides: { tabLayout: 'horizontal' },
+    }, async (page) => {
+      await withFailureArtifacts('SCR-T4', page, async () => {
+        await waitForTabCount(page, 12);
+        const fade = () => page.ui.evaluate(() => {
+          const bar = document.getElementById('tabbar');
+          const list = document.getElementById('tablist');
+          const before = getComputedStyle(bar, '::before');
+          const after = getComputedStyle(bar, '::after');
+          return {
+            overflows: list.scrollWidth > list.clientWidth,
+            beforeClass: bar.classList.contains('has-overflow-before'),
+            afterClass: bar.classList.contains('has-overflow-after'),
+            beforeFade: before.backgroundImage,
+            afterFade: after.backgroundImage,
+            afterWidth: after.width,
+          };
+        });
+        /* The active tab is the last one, so the strip starts
+         * scrolled to its end: more tabs lie to the left. */
+        await pollUntil(fade,
+          (f) => f.overflows && f.beforeClass && !f.afterClass,
+          { timeoutMs: 10000,
+            message: 'the strip overflows towards the left' });
+        let state = await fade();
+        assert.match(state.beforeFade, /linear-gradient/,
+          'the left edge carries the fade');
+        // Scrolling to the start moves the fade to the right edge.
+        await page.ui.evaluate(() => {
+          document.getElementById('tablist').scrollLeft = 0;
+        });
+        await pollUntil(fade,
+          (f) => f.afterClass && !f.beforeClass,
+          { timeoutMs: 10000,
+            message: 'the strip overflows towards the right' });
+        state = await fade();
+        assert.match(state.afterFade, /linear-gradient/,
+          'the right edge carries the fade');
+        assert.notEqual(state.afterWidth, '0px',
+          'the right fade has width');
+      });
+    });
+  });
+});
+
 describe('shell: toasts', () => {
   it('TOAST-T1: a toast can be closed with its button and with Escape, and Open still works', async () => {
-    covers('TOAST-T1', ['TOAST-DISMISS']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('TOAST-T1', page, async () => {
         await provokeToast(page);
         const close = page.locator('#toasts .toast .toast-close');
         assert.equal(await close.count(), 1);
-        assert.match(await close.getAttribute('aria-label'), /^Dismiss notification: /);
+        assert.match(await close.getAttribute('aria-label'), /^\u00d7 Dismiss notification: /);
         await close.click();
-        await page.ui.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0);
+        await page.ui.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0, null, { polling: 100 });
         assert.equal((await tabsInfo(page)).length, 1, 'closing a toast must not run its action');
 
         await provokeToast(page);
         await page.focus('#toasts .toast .toast-close');
         await page.keyboard.press('Escape');
-        await page.ui.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0);
+        await page.ui.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0, null, { polling: 100 });
         assert.equal((await tabsInfo(page)).length, 1);
 
         await provokeToast(page);
         await page.click('.toast-action');
         await waitForTabCount(page, 2);
-        await page.ui.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0);
+        await page.ui.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0, null, { polling: 100 });
       });
     });
   });
 
   it('TOAST-T1b: a toast waits while the pointer is on it', async () => {
-    covers('TOAST-T1b', ['TOAST-DISMISS']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('TOAST-T1b', page, async () => {
-        await provokeToast(page);
+        // A short-lived toast made directly through the interface's
+        // own toast entry point: the provoked toast's default
+        // timeout (6000ms) outlasts any window worth waiting, so
+        // holding it proved nothing - it would have stayed anyway.
+        // At 1000ms, a 2000ms window spans the expiry twice over.
+        const made = await page.ui.evaluate(() =>
+          window.Yoroxy.ui.toast({ message: 'Hover hold probe', timeout: 1000 }) !== null);
+        assert.equal(made, true, 'the short-lived toast was made');
         await page.hover('#toasts .toast-text');
-        // A toast that is not hovered goes after its timeout; this one is
-        // held while the pointer is on it, so its count must stay at 1
-        // throughout the window.
         await assertStable(() => page.locator('#toasts .toast').count(), {
-          windowMs: 1500,
+          windowMs: 2000,
           expected: 1,
-          message: 'a hovered toast must stay',
+          message: 'a hovered toast must stay past its timeout',
         });
         assert.equal(await page.locator('#toasts .toast').count(), 1);
+
+        // And it is mortal: once the pointer leaves, the rest of
+        // its timeout runs out and it goes.
+        await page.mouse.move(0, 0);
+        await page.ui.waitForFunction(
+          () => document.querySelectorAll('#toasts .toast').length === 0,
+          null, { timeout: 5000, polling: 100 });
       });
     });
   });
 
   for (const layout of LAYOUTS) {
     it(`TOAST-T2: nothing of the interface paints over the page area (${layout})`, async () => {
-      covers(`TOAST-T2-${layout}`, ['TOAST-BACKGROUND']);
       await withShellTest({ loadPath: '/tall', settingsOverrides: { tabLayout: layout } }, async (page) => {
         await withFailureArtifacts(`TOAST-T2-${layout}`, page, async () => {
           await provokeToast(page);
@@ -184,34 +238,32 @@ describe('shell: toasts', () => {
 
 describe('shell: the interface covers the pages only while it has to', () => {
   it('MODAL-T1: context menu', async () => {
-    covers('MODAL-T1', ['SHELL-MODAL']);
     await withShellTest({ loadPath: '/tall' }, async (page) => {
       await withFailureArtifacts('MODAL-T1', page, async () => {
         const onTop = () => page.evaluate(() => document.getElementById('ui').classList.contains('is-modal'));
         assert.equal(await onTop(), false);
         await page.click('.tab', { button: 'right' });
         await page.waitForSelector('#ctxmenu:not([hidden])');
-        await page.waitForFunction(() => document.getElementById('ui').classList.contains('is-modal'));
+        await page.waitForFunction(() => document.getElementById('ui').classList.contains('is-modal'), null, { polling: 100 });
         // a click on the page area goes to the interface and closes the menu
         const c = await contentCenter(page);
         await page.mouse.click(c.x, c.y);
         await page.waitForSelector('#ctxmenu', { state: 'hidden' });
-        await page.waitForFunction(() => !document.getElementById('ui').classList.contains('is-modal'));
+        await page.waitForFunction(() => !document.getElementById('ui').classList.contains('is-modal'), null, { polling: 100 });
         assert.ok((await wheelOverPage(page)) > 0);
       });
     });
   });
 
   it('MODAL-T2: the drawer of the narrow vertical layout', async () => {
-    covers('MODAL-T2', ['SHELL-MODAL']);
     await withShellTest(
       { loadPath: '/tall', contextOptions: { viewport: { width: 420, height: 700 } }, settingsOverrides: { tabLayout: 'vertical' } },
       async (page) => {
         await withFailureArtifacts('MODAL-T2', page, async () => {
           await page.click('#tabs-btn');
-          await page.waitForFunction(() => document.getElementById('ui').classList.contains('is-modal'));
+          await page.waitForFunction(() => document.getElementById('ui').classList.contains('is-modal'), null, { polling: 100 });
           await page.mouse.click(400, 400); // on the backdrop
-          await page.waitForFunction(() => !document.getElementById('ui').classList.contains('is-modal'));
+          await page.waitForFunction(() => !document.getElementById('ui').classList.contains('is-modal'), null, { polling: 100 });
           assert.ok((await wheelOverPage(page)) > 0);
         });
       }

@@ -6,24 +6,16 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
+  openSettings,
   openShell,
-  tabsInfo,
   activeFrame,
   typeAddress,
   waitForActiveTab,
+  watchNextWebNavigation,
   readStoredSettings,
   withShellTest,
 } from '../support/shell.mjs';
-
-async function openSettings(page) {
-  await page.click('#settings-btn');
-  await page.waitForFunction(
-    () => window.Yoroxy.shell.tabs.getActive().internalName === 'settings' && !window.Yoroxy.shell.tabs.getActive().loading
-  );
-  return activeFrame(page);
-}
 
 async function addEngine(frame, name, template) {
   await frame.fill('#add-name', name);
@@ -52,22 +44,24 @@ async function fieldErrors(frame) {
 
 describe('settings: search engines', () => {
   it('T-13: choosing Google as default is reflected in the next search', async () => {
-    covers('T-13', ['FR-SET-21']);
     await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-13', page, async () => {
         const frame = await openSettings(page);
         await frame.click('#engine-list .engine[data-id="google"] input');
         await page.click('.tab:nth-child(1)');
+        // The generated search URL, recorded as the navigation
+        // starts: whether Google answers, redirects, or cannot be
+        // reached does not change what the chosen engine generated
+        // (watchNextWebNavigation).
+        const startedUrl = await watchNextWebNavigation(page);
         await typeAddress(page, 'some words');
-        await waitForActiveTab(page, (t) => t.kind === 'web');
-        const tabs = await tabsInfo(page);
-        assert.equal(tabs[0].url, 'https://www.google.com/search?q=some%20words');
+        assert.equal(await startedUrl(),
+          'https://www.google.com/search?q=some%20words');
       });
     });
   });
 
   it('T-14: adding a custom engine, selecting it as default, and using it to search', async () => {
-    covers('T-14', ['FR-SET-22']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-14', page, async () => {
         const frame = await openSettings(page);
@@ -87,7 +81,6 @@ describe('settings: search engines', () => {
   });
 
   it('T-15: validation errors for missing %s, non-http scheme, duplicate/empty/long names, and whitespace URLs', async () => {
-    covers('T-15', ['FR-SET-22']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-15', page, async () => {
         const frame = await openSettings(page);
@@ -114,7 +107,6 @@ describe('settings: search engines', () => {
   });
 
   it('SET-T3: %s in the host part of a search URL is refused; in the path, query or fragment it is allowed', async () => {
-    covers('SET-T3', ['SECURITY-ENGINE-TEMPLATE']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('SET-T3', page, async () => {
         const verdicts = await page.evaluate(() => {
@@ -149,7 +141,6 @@ describe('settings: search engines', () => {
   });
 
   it('SET-T4: the name limit is 40, and the input\'s maxlength says the same', async () => {
-    covers('SET-T4', ['SETTINGS-NAME-LIMIT']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('SET-T4', page, async () => {
         const frame = await openSettings(page);
@@ -171,7 +162,6 @@ describe('settings: search engines', () => {
   });
 
   it('T-16: deleting the currently-default custom engine falls back to Startpage, with a notice', async () => {
-    covers('T-16', ['FR-SET-23']);
     await withShellTest({ settingsOverrides: {
       search: { defaultEngineId: 'custom-aaaaaaaa', customEngines: [{ id: 'custom-aaaaaaaa', name: 'Temp', template: 'https://x.com/?q=%s' }] },
     } }, async (page) => {
@@ -185,7 +175,6 @@ describe('settings: search engines', () => {
   });
 
   it('T-17: settings persist to localStorage across a fresh shell load', async () => {
-    covers('T-17', ['FR-SET-40']);
     // seed: false - deliberately no settings seeding. Seeding uses
     // context.addInitScript, which re-runs on every new document including
     // the second page's navigation below. This test instead starts from a
@@ -208,7 +197,6 @@ describe('settings: search engines', () => {
   });
 
   it('T-68: a name of exactly 40 characters is accepted (boundary opposite T-15)', async () => {
-    covers('T-68', ['FR-SET-22']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-68', page, async () => {
         const frame = await openSettings(page);
@@ -221,7 +209,6 @@ describe('settings: search engines', () => {
   });
 
   it('T-69: a corrupted/partly-invalid stored settings blob is sanitized, not fatal', async () => {
-    covers('T-69', ['FR-SET-42']);
     await withShellTest({
       seed: false,
       beforeShell: async (context) => {
@@ -259,7 +246,6 @@ describe('settings: search engines', () => {
   });
 
   it('T-79: custom engine names with emoji / surrogate-pair characters round-trip correctly', async () => {
-    covers('T-79', ['I18N-CUSTOM-ENGINE']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-79', page, async () => {
         const frame = await openSettings(page);
@@ -278,7 +264,6 @@ describe('settings: search engines', () => {
   });
 
   it('RESET-DEFAULTS: reset to defaults clears custom engines and restores horizontal layout', async () => {
-    covers('RESET-DEFAULTS', ['FR-SET-30']);
     await withShellTest({ settingsOverrides: {
       tabLayout: 'vertical',
       search: { defaultEngineId: 'google', customEngines: [{ id: 'custom-cccccccc', name: 'C', template: 'https://c.com/?q=%s' }] },
@@ -290,7 +275,7 @@ describe('settings: search engines', () => {
         await page.ui.waitForFunction(
           () => document.documentElement.getAttribute('data-tab-layout') === 'horizontal',
           null,
-          { timeout: 15000 }
+          { timeout: 15000, polling: 100 }
         );
         const stored = await readStoredSettings(page);
         assert.equal(stored.tabLayout, 'horizontal');

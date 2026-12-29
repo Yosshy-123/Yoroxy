@@ -11,31 +11,84 @@
  * console.error (naming the source file) and does not stop the sources
  * after it, so the last source of every bundle, common/boot-seal.js,
  * runs even when an earlier source failed. A CSS bundle is its sources
- * concatenated in order and minified.
+ * concatenated in order and minified. Pages whose CSS source lists are
+ * identical share the one bundle built for that list (named for the
+ * first such page in the manifest), so the same stylesheet is one
+ * cache entry under one URL however many pages load it; JS bundles
+ * stay per page.
  *
  * Each page references its bundle as /assets/dist/<name>.js?v=<hash>,
  * where <hash> is the first 12 hex digits of the bundle's SHA-256. The
  * reference in the HTML is rewritten here, so a changed bundle always
- * gets a changed URL. Output is a pure function of the sources and the
- * pinned esbuild version: no timestamps, no hashes in the bundle text.
+ * gets a changed URL. The vendored scripts a page loads are referenced
+ * the same way, and the hashed URLs the controller host hands the
+ * controller (the injected scripts and the Scramjet wasm module) are
+ * generated into assets/js/container/vendored-urls.js, a source of the
+ * controller-host bundle, so every vendored body the browser loads is
+ * loaded by a URL naming its content and the server can answer it
+ * immutable (static-routes.js). Two hashed references live inside
+ * vendored files themselves - libcurl.js names its wasm module and
+ * sw.js imports the controller worker script - and those the build
+ * only checks: a mismatch fails the build naming the reference the
+ * file must carry, because rewriting a vendored file here would
+ * change the bytes its checksum records. A stale hash anywhere is
+ * not a stale body: the server answers immutable only when the hash
+ * matches the body it serves, and no-cache otherwise. Output is a
+ * pure function of the sources, the vendored files and the pinned
+ * esbuild version: no timestamps.
  *
  * The build fails, before writing anything, when the manifest or a page
  * does not match what the bundles assume: duplicate page names, page
  * paths or sources; a page under public/ missing from the manifest; a
  * .js/.css source in no bundle; a <script> or <link> tag in a page
- * (outside comments and <template> content) other than the manifest's
+ * (outside comments) other than the manifest's
  * bundle (or its source list), the page's vendored scripts and an
- * inline data: favicon; a prefetch that is not a manifest page; an
+ * inline data: favicon; a prefetch that is not a manifest page or
+ * bundle; a vendored hash reference inside a vendored file that does
+ * not name the file it loads; an
  * empty stylesheet list on a page that links a stylesheet; a reference
  * out of a stylesheet (url() to anything but a data: URL, @import,
- * image-set(), image(), cross-fade()); a load vector in the page
- * itself (a <base href>, a meta refresh, a form action, an external
- * subresource, an @import in a <style> element); a script source, or the
+ * image-set(), image(), cross-fade()); a script source, or the
  * generated bundle, that does not parse as a classic script
  * (import/export included); or any esbuild warning. Every page is
  * generated and checked in memory first, and outputs are staged to
- * temporary files and renamed into place, so a failed build leaves
- * the previous bundles and pages untouched.
+ * temporary files and renamed into place, so a failure while
+ * generating or staging leaves the previous bundles and pages
+ * untouched. A failure partway through the renames restores the
+ * outputs already renamed on a best-effort basis (a restore that
+ * itself fails is not reported separately), and dropping bundles
+ * no page produces any more happens after the renames and is
+ * outside that guarantee: a failure there fails the build with
+ * the new bundles and pages already in place.
+ *
+ * The bundle directory is created (mkdir, recursive) after
+ * generation and before staging, so a missing public/assets/dist/
+ * is not an error. Symlinks are not special-cased beyond what the
+ * filesystem operations do: a symlinked bundle directory is
+ * followed (bundles are written and dropped through the link), an
+ * output path that is a symlink is read through for the
+ * already-matching check and left alone when the bytes match, and
+ * otherwise the staged rename replaces the link itself, never its
+ * target; a restore after a failed rename recreates the link with
+ * its recorded target (a dangling link included), rather than
+ * writing the bytes it pointed at. An output path that is
+ * neither a regular file nor a symlink (a FIFO, say) is an
+ * explicit error before anything is staged: reading it for the
+ * already-matching check could block forever, and replacing it
+ * by rename would silently destroy something that is not build
+ * output. Dropping stale output removes
+ * only regular .js/.css files no page produces any more.
+ * Staging names carry the staging process's pid: a build removes
+ * its own staging files when staging or a rename fails, and
+ * before staging it sweeps staging remnants (in the bundle
+ * directory and beside the pages) whose pid is dead - a killed
+ * build's leftovers - or is this process's own pid before this
+ * process has staged anything (a pid-reuse leftover). A remnant
+ * whose pid is alive is another build's in-flight staging file
+ * and is never dropped; a dead build's remnant whose pid has
+ * been reused by an unrelated live process likewise stays until
+ * that pid dies. Anything else in those directories is left
+ * alone.
  *
  * Bundles carry no source map and no preserved function names; a load
  * failure names its source file.
@@ -52,6 +105,7 @@ import { fileURLToPath } from 'node:url';
 import { transformSync } from 'esbuild';
 import { randomUUID } from 'node:crypto';
 import { versionHashOf } from '../src/server/static-dirs.js';
+import { parseLiveTags } from '../src/server/pages/html-tags.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = path.join(ROOT, 'public');
@@ -67,16 +121,127 @@ const BOOT_SEAL = 'assets/js/common/boot-seal.js';
  * -webkit-backdrop-filter for Safari 16.2). */
 const BROWSER_TARGET = ['chrome111', 'firefox121', 'safari16.2'];
 
+/* The generated source carrying the vendored files' hashed URLs into
+ * the controller-host bundle (the header above). */
+const VENDORED_URL_SOURCE = 'assets/js/container/vendored-urls.js';
+
+/* The vendored files under public/scramjet/ by the content-hash URL
+ * each is loaded by: the scripts a page references (rewritten in the
+ * page), the injected scripts and wasm module the controller host
+ * hands the controller (generated into VENDORED_URL_SOURCE), and the
+ * two references inside vendored files the build only checks
+ * (assertVendoredHashReferences). The virtual wasm script the
+ * controller answers under each tab frame's prefix carries the
+ * module's hash as its query, so its immutable answer is keyed to
+ * the module it encodes. */
+function vendoredUrls() {
+  const hashed = (name) =>
+    `/scramjet/${name}?v=${versionHashOf(fs.readFileSync(path.join(PUBLIC, 'scramjet', name)))}`;
+  const scramjetWasm = hashed('scramjet.wasm');
+  return {
+    tags: new Map([
+      '/scramjet/scramjet.js',
+      '/scramjet/controller.api.js',
+      '/scramjet/libcurl.js',
+    ].map((url) => [url, hashed(url.slice('/scramjet/'.length))])),
+    generated: {
+      scramjet: hashed('scramjet.js'),
+      inject: hashed('controller.inject.js'),
+      scramjetWasm,
+      virtualWasm: `scramjet.wasm.js?v=${scramjetWasm.split('?v=')[1]}`,
+    },
+    libcurlWasm: hashed('libcurl.wasm'),
+    controllerSw: hashed('controller.sw.js'),
+  };
+}
+
+/* The generated source's exact text: a pure function of the vendored
+ * files, written by main() beside the bundles it feeds. */
+function vendoredUrlSource(urls) {
+  const entries = Object.entries(urls.generated)
+    .map(([name, url]) => `    ${name}: '${url}'`)
+    .join(',\n');
+  return `/*
+ * Generated by scripts/build-assets.mjs from the vendored files
+ * under public/scramjet/: the content-hash URLs the controller
+ * host loads them by, so the server can answer each immutable
+ * (static-routes.js). Do not edit by hand; run npm run build
+ * after a vendored file changes. A stale hash is not a stale
+ * body: the server answers immutable only when the hash matches
+ * the body it serves, and no-cache otherwise.
+ */
+(function (global) {
+  'use strict';
+
+  var Y = (global.Yoroxy = global.Yoroxy || {});
+
+  Y.vendoredUrls = Object.freeze({
+${entries}
+  });
+})(window);
+`;
+}
+
+/* The hashed references inside vendored files (the header above):
+ * libcurl.js resolves its wasm module against its own directory, so
+ * the reference there is the bare file name with the module's hash,
+ * and sw.js imports the controller worker script by its hashed URL.
+ * Either one stale fails the build naming the reference the file
+ * must carry; the file is then edited by hand and its checksum
+ * re-recorded (vendor/scramjet/UPSTREAM.md). */
+function assertVendoredHashReferences(urls) {
+  const libcurl = fs.readFileSync(path.join(PUBLIC, 'scramjet', 'libcurl.js'), 'utf8');
+  const wasmName = urls.libcurlWasm.slice('/scramjet/'.length);
+  if (!libcurl.includes(`wasmBinaryFile = "${wasmName}"`)) {
+    throw new Error(
+      `public/scramjet/libcurl.js: wasmBinaryFile must be "${wasmName}" ` +
+      '(the libcurl.wasm content hash); update the patch and re-record its checksum',
+    );
+  }
+  const sw = fs.readFileSync(path.join(PUBLIC, 'scramjet', 'sw.js'), 'utf8');
+  if (!sw.includes(`importScripts('${urls.controllerSw}')`)) {
+    throw new Error(
+      `public/scramjet/sw.js: the controller worker import must be ` +
+      `importScripts('${urls.controllerSw}') (the controller.sw.js content hash); ` +
+      'update it and re-record its checksum',
+    );
+  }
+}
+
 /* Page composition: the sources each page loads, in load order. Paths are
  * relative to public/. Vendored scripts (public/scramjet/) are not part
  * of a bundle; a page that loads them lists them under `vendored`, in
- * load order before its bundle; documents a page prefetches are listed
- * under `prefetch`; no other script or link tag may appear in the page.
+ * load order before its bundle; pages and bundles a page prefetches
+ * are listed under `prefetch`; no other script or link tag may appear
+ * in the page.
  * Exported, with the bundle builders below, so the tests can check the
  * manifest and that dist/ matches the sources without rewriting files.
- * The new-tab page loads url-utils.js without url-codec.js: it only
- * resolves address-bar input, which needs no codec (see the note in
- * common/url-utils.js). */
+ * Pages that hand a real URL to another page (error, new tab, and the
+ * list pages through internal-common.js) load url-codec.js so the URL
+ * travels encoded, never as plaintext in a query or fragment. */
+/* The internal pages (settings, history, bookmarks, downloads,
+ * version) share one stylesheet list and one source prefix, in
+ * this order; each entry below adds only its own page source.
+ * The shared CSS list is also why those pages share one CSS
+ * bundle (the header above). */
+const INTERNAL_PAGE_CSS = ['assets/css/tokens.css', 'assets/css/settings.css'];
+const INTERNAL_PAGE_JS = [
+  'assets/js/common/config.js',
+  'assets/js/common/permission-detail.js',
+  'assets/js/common/text.js',
+  'assets/js/common/icons.js',
+  'assets/js/common/shortcut-keys.js',
+  'assets/js/common/shell-client.js',
+  'assets/js/common/origin-display.js',
+  'assets/js/common/settings/schema.js',
+  'assets/js/common/settings/persistence.js',
+  'assets/js/common/settings/engines.js',
+  'assets/js/common/settings/store.js',
+  'assets/js/common/theme.js',
+  'assets/js/common/url-codec.js',
+  'assets/js/pages/internal-common.js',
+];
+
 export const PAGES = [
   {
     html: 'index.html',
@@ -98,18 +263,22 @@ export const PAGES = [
     css: ['assets/css/tokens.css', 'assets/css/container.css'],
     js: [
       'assets/js/common/config.js',
+      'assets/js/common/permission-detail.js',
       'assets/js/common/text.js',
       'assets/js/common/origin-display.js',
       'assets/js/common/settings/schema.js',
       'assets/js/common/settings/persistence.js',
       'assets/js/common/settings/engines.js',
       'assets/js/common/settings/store.js',
+      'assets/js/common/theme.js',
       'assets/js/common/url-codec.js',
       'assets/js/common/url-utils.js',
       'assets/js/common/sw-register.js',
       'assets/js/protocol/validators.js',
       'assets/js/protocol/ui-messages.js',
       'assets/js/protocol/ui-channel.js',
+      'assets/js/common/shortcut-keys.js',
+      'assets/js/ui/container-keys.js',
       'assets/js/container/tab-history.js',
       'assets/js/container/tab-model.js',
       'assets/js/container/tab-favicon.js',
@@ -134,14 +303,19 @@ export const PAGES = [
   {
     html: 'shell-ui.html',
     name: 'shell-ui',
-    css: ['assets/css/tokens.css', 'assets/css/shell.css'],
+    css: ['assets/css/tokens.css', 'assets/css/suggestions.css', 'assets/css/shell.css'],
     js: [
       'assets/js/common/config.js',
+      'assets/js/common/permission-detail.js',
+      'assets/js/common/text.js',
       'assets/js/common/icons.js',
+      'assets/js/common/address-suggestions.js',
       'assets/js/common/origin-display.js',
+      'assets/js/common/shortcut-keys.js',
       'assets/js/protocol/validators.js',
       'assets/js/protocol/ui-messages.js',
       'assets/js/protocol/ui-channel.js',
+      'assets/js/ui/overlay-state.js',
       'assets/js/ui/toast.js',
       'assets/js/ui/context-menu.js',
       'assets/js/ui/tab-bar.js',
@@ -167,6 +341,7 @@ export const PAGES = [
       'assets/js/common/sw-register.js',
       'assets/js/common/url-codec.js',
       'assets/js/container/scramjet-patch.js',
+      'assets/js/container/vendored-urls.js',
       'assets/js/container/controller-host.js',
       'assets/js/common/boot-seal.js',
     ],
@@ -174,10 +349,14 @@ export const PAGES = [
   {
     html: 'internal/newtab.html',
     name: 'newtab',
-    css: ['assets/css/tokens.css', 'assets/css/newtab.css'],
+    css: ['assets/css/tokens.css', 'assets/css/suggestions.css', 'assets/css/newtab.css'],
     js: [
       'assets/js/common/config.js',
+      'assets/js/common/permission-detail.js',
+      'assets/js/common/text.js',
       'assets/js/common/icons.js',
+      'assets/js/common/address-suggestions.js',
+      'assets/js/common/shortcut-keys.js',
       'assets/js/common/shell-client.js',
       'assets/js/common/origin-display.js',
       'assets/js/common/settings/schema.js',
@@ -185,6 +364,7 @@ export const PAGES = [
       'assets/js/common/settings/engines.js',
       'assets/js/common/settings/store.js',
       'assets/js/common/theme.js',
+      'assets/js/common/url-codec.js',
       'assets/js/common/url-utils.js',
       'assets/js/common/sw-register.js',
       'assets/js/pages/discord-link.js',
@@ -199,7 +379,9 @@ export const PAGES = [
     js: [
       'assets/js/common/config.js',
       'assets/js/common/theme.js',
+      'assets/js/common/shortcut-keys.js',
       'assets/js/common/shell-client.js',
+      'assets/js/common/url-codec.js',
       'assets/js/pages/error.js',
       'assets/js/common/boot-seal.js',
     ],
@@ -207,19 +389,9 @@ export const PAGES = [
   {
     html: 'internal/settings.html',
     name: 'settings',
-    css: ['assets/css/tokens.css', 'assets/css/settings.css'],
+    css: INTERNAL_PAGE_CSS,
     js: [
-      'assets/js/common/config.js',
-      'assets/js/common/icons.js',
-      'assets/js/common/shell-client.js',
-      'assets/js/common/origin-display.js',
-      'assets/js/common/settings/schema.js',
-      'assets/js/common/settings/persistence.js',
-      'assets/js/common/settings/engines.js',
-      'assets/js/common/settings/store.js',
-      'assets/js/common/theme.js',
-      'assets/js/common/url-codec.js',
-      'assets/js/pages/internal-common.js',
+      ...INTERNAL_PAGE_JS,
       'assets/js/pages/settings-engine-view.js',
       'assets/js/pages/settings.js',
       'assets/js/common/boot-seal.js',
@@ -228,18 +400,9 @@ export const PAGES = [
   {
     html: 'internal/history.html',
     name: 'history',
-    css: ['assets/css/tokens.css', 'assets/css/settings.css'],
+    css: INTERNAL_PAGE_CSS,
     js: [
-      'assets/js/common/config.js',
-      'assets/js/common/icons.js',
-      'assets/js/common/shell-client.js',
-      'assets/js/common/origin-display.js',
-      'assets/js/common/settings/schema.js',
-      'assets/js/common/settings/persistence.js',
-      'assets/js/common/settings/engines.js',
-      'assets/js/common/settings/store.js',
-      'assets/js/common/theme.js',
-      'assets/js/pages/internal-common.js',
+      ...INTERNAL_PAGE_JS,
       'assets/js/pages/history.js',
       'assets/js/common/boot-seal.js',
     ],
@@ -247,18 +410,9 @@ export const PAGES = [
   {
     html: 'internal/bookmarks.html',
     name: 'bookmarks',
-    css: ['assets/css/tokens.css', 'assets/css/settings.css'],
+    css: INTERNAL_PAGE_CSS,
     js: [
-      'assets/js/common/config.js',
-      'assets/js/common/icons.js',
-      'assets/js/common/shell-client.js',
-      'assets/js/common/origin-display.js',
-      'assets/js/common/settings/schema.js',
-      'assets/js/common/settings/persistence.js',
-      'assets/js/common/settings/engines.js',
-      'assets/js/common/settings/store.js',
-      'assets/js/common/theme.js',
-      'assets/js/pages/internal-common.js',
+      ...INTERNAL_PAGE_JS,
       'assets/js/pages/bookmarks.js',
       'assets/js/common/boot-seal.js',
     ],
@@ -266,18 +420,9 @@ export const PAGES = [
   {
     html: 'internal/downloads.html',
     name: 'downloads',
-    css: ['assets/css/tokens.css', 'assets/css/settings.css'],
+    css: INTERNAL_PAGE_CSS,
     js: [
-      'assets/js/common/config.js',
-      'assets/js/common/icons.js',
-      'assets/js/common/shell-client.js',
-      'assets/js/common/origin-display.js',
-      'assets/js/common/settings/schema.js',
-      'assets/js/common/settings/persistence.js',
-      'assets/js/common/settings/engines.js',
-      'assets/js/common/settings/store.js',
-      'assets/js/common/theme.js',
-      'assets/js/pages/internal-common.js',
+      ...INTERNAL_PAGE_JS,
       'assets/js/pages/downloads.js',
       'assets/js/common/boot-seal.js',
     ],
@@ -285,18 +430,9 @@ export const PAGES = [
   {
     html: 'internal/version.html',
     name: 'version',
-    css: ['assets/css/tokens.css', 'assets/css/settings.css'],
+    css: INTERNAL_PAGE_CSS,
     js: [
-      'assets/js/common/config.js',
-      'assets/js/common/icons.js',
-      'assets/js/common/shell-client.js',
-      'assets/js/common/origin-display.js',
-      'assets/js/common/settings/schema.js',
-      'assets/js/common/settings/persistence.js',
-      'assets/js/common/settings/engines.js',
-      'assets/js/common/settings/store.js',
-      'assets/js/common/theme.js',
-      'assets/js/pages/internal-common.js',
+      ...INTERNAL_PAGE_JS,
       'assets/js/pages/discord-link.js',
       'assets/js/pages/version.js',
       'assets/js/common/boot-seal.js',
@@ -304,8 +440,13 @@ export const PAGES = [
   },
 ];
 
-function readSources(files) {
-  return files.map((rel) => [rel, fs.readFileSync(path.join(PUBLIC, rel), 'utf8')]);
+function readSources(files, overrides = {}) {
+  return files.map((rel) => [
+    rel,
+    Object.hasOwn(overrides, rel)
+      ? overrides[rel]
+      : fs.readFileSync(path.join(PUBLIC, rel), 'utf8'),
+  ]);
 }
 
 /* esbuild passes import/export, import.meta and top-level await through
@@ -317,7 +458,7 @@ function assertClassicScript(code, label) {
   try {
     new vm.Script(code, { filename: label });
   } catch (err) {
-    throw new Error(`${label}: does not parse as a classic script (${err.message})`);
+    throw new Error(`${label}: does not parse as a classic script (${err.message})`, { cause: err });
   }
 }
 
@@ -332,14 +473,14 @@ function assertNoWarnings(result, label) {
   throw new Error(`${label}: esbuild warnings:\n${lines.join('\n')}`);
 }
 
-export function bundleJs(files) {
-  const joined = readSources(files).map(([rel, code]) => {
+export function bundleJs(files, overrides = {}) {
+  const joined = readSources(files, overrides).map(([rel, code]) => {
     assertClassicScript(code, rel);
     const label = JSON.stringify(`[yoroxy] ${rel} failed to load`);
     // The IIFE is the isolation: var and function declarations at a
     // source's top level hoist to the IIFE, never to the bundle
     // scope, so no source can collide with or leak into another.
-    return `(() => {\ntry {\n${code}\n} catch (error) {\n  console.error(${label}, error);\n}\n})();`;
+    return `(() => {\ntry {\n${code}\n} catch (error) {\n  console.error(${label}, error && error.name);\n}\n})();`;
   }).join('\n');
   const result = transformSync(joined, {
     loader: 'js',
@@ -355,12 +496,16 @@ export function bundleJs(files) {
 }
 
 /*
- * A reference out of the stylesheet: url() to anything but a data:
- * URL (a data: URL is self-contained by construction, so it is the
- * one reference a bundle may carry), @import, and the image
+ * A reference out of the stylesheet, by form: url() to anything but
+ * a data: URL (a data: URL is self-contained by construction, so it
+ * is the one reference a bundle may carry), @import, and the image
  * functions that take a URL without url() (image-set(), image(),
- * cross-fade()). The scan is a small tokenizer: comments and strings
- * are skipped as the CSS parser skips them - an unterminated
+ * cross-fade()). The last two kinds are refused as forms, whatever
+ * they name - a data: URL inside image-set() included - because
+ * their arguments are not inspected here; only a data: url() is
+ * read closely enough to be allowed. The scan is a small
+ * tokenizer: comments and strings are skipped as the CSS parser
+ * skips them - an unterminated
  * comment runs to the end of the file, an unterminated string to
  * the end of its line - so mentioning a reference in either is not
  * a reference, and neither can hide one after it. An escaped
@@ -408,13 +553,14 @@ function cssReference(code) {
 
 export function bundleCss(files) {
   const joined = readSources(files).map(([rel, code]) => {
-    /* The stylesheets are self-contained: a reference would name a
-     * file the bundle does not contain, or an external origin. */
+    /* The stylesheets are self-contained, by form (cssReference
+     * above): only a data: url() may appear, so @import and the
+     * image functions are refused whatever they name. */
     const reference = cssReference(code);
     if (reference) {
       throw new Error(
-        `${rel}: ${reference[0]} references a file outside the bundle; ` +
-        'stylesheets must be self-contained',
+        `${rel}: ${reference[0]} is not allowed in a stylesheet; ` +
+        'stylesheets must be self-contained (only a data: url() may appear)',
       );
     }
     return code;
@@ -433,190 +579,12 @@ export function bundleCss(files) {
   const reference = cssReference(result.code);
   if (reference) {
     throw new Error(
-      `CSS bundle of ${files.join(', ')}: ${reference[0]} references a file ` +
-      'outside the bundle; stylesheets must be self-contained',
+      `CSS bundle of ${files.join(', ')}: ${reference[0]} is not allowed ` +
+      'in a stylesheet; stylesheets must be self-contained ' +
+      '(only a data: url() may appear)',
     );
   }
   return Buffer.from(result.code, 'utf8');
-}
-
-/* The ?v= hash: the same computation the server verifies against
- * (static-dirs.js), shared so the two cannot drift apart. */
-export function hashOf(body) {
-  return versionHashOf(body);
-}
-
-/*
- * The live tags of a page, from a small HTML tokenizer rather than
- * regexes over masked text. Comments (including the abrupt
- * <!--> and <!---> forms and bogus comments), <template> content
- * and the raw text of <script>/<style>/<textarea>/<title> are inert
- * or text, never tags; attribute values are read with their quotes,
- * so a ">" inside a quoted value does not end the tag and a tag
- * spelled inside a value is not a tag. Each tag carries its
- * lower-cased name, its attributes (first spelling wins, as in
- * HTML), its raw text and its offsets in the original page, and
- * raw-text elements carry their content.
- */
-/*
- * Character references in an attribute value, decoded as the HTML
- * parser decodes them before any URL or keyword check reads the
- * value: numeric references (decimal and hex, semicolon or not) and
- * the named references that spell ASCII punctuation, whitespace and
- * controls - the ones a load vector can be spelled with
- * (https&#58;//..., &Tab;https://..., a meta refresh named
- * ref&#114;esh). A named reference without its semicolon is not
- * decoded in an attribute when an alphanumeric or '=' follows, as
- * in HTML; an unknown name is left as written.
- */
-const NAMED_ENTITIES = {
-  amp: '&', AMP: '&', lt: '<', LT: '<', gt: '>', GT: '>',
-  quot: '"', QUOT: '"', apos: "'", colon: ':', sol: '/', bsol: '\\',
-  Tab: '\t', NewLine: '\n', excl: '!', num: '#', dollar: '$',
-  percnt: '%', lpar: '(', rpar: ')', ast: '*', plus: '+',
-  comma: ',', hyphen: '-', period: '.', semi: ';', equals: '=',
-  quest: '?', commat: '@', lsqb: '[', rsqb: ']', Hat: '^',
-  lowbar: '_', grave: '`', lcub: '{', verbar: '|', rcub: '}',
-  tilde: '~', nbsp: '\u00a0',
-};
-function decodeEntities(value) {
-  return value.replace(
-    /&(?:#([0-9]+);?|#[xX]([0-9a-fA-F]+);?|([A-Za-z][A-Za-z0-9]+);|([A-Za-z][A-Za-z0-9]+)(?![A-Za-z0-9=]))/g,
-    (match, decimal, hex, named, bareNamed) => {
-      if (decimal !== undefined || hex !== undefined) {
-        const code = decimal !== undefined
-          ? parseInt(decimal, 10) : parseInt(hex, 16);
-        if (!code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
-          return '\ufffd';
-        }
-        return String.fromCodePoint(code);
-      }
-      const name = named ?? bareNamed;
-      return Object.hasOwn(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name] : match;
-    },
-  );
-}
-
-function parseLiveTags(html) {
-  const tags = [];
-  const RAW_TEXT = new Set(['script', 'style', 'textarea', 'title']);
-  let templateDepth = 0;
-  let i = 0;
-  const parseTag = (start) => {
-    // html[start] is '<' and html[start + 1] is a letter.
-    let j = start + 1;
-    while (j < html.length && /[a-zA-Z0-9-]/.test(html[j])) j += 1;
-    const name = html.slice(start + 1, j).toLowerCase();
-    const attrs = new Map();
-    let selfClosing = false;
-    while (j < html.length) {
-      while (j < html.length && /\s/.test(html[j])) j += 1;
-      if (html.startsWith('/>', j)) {
-        selfClosing = true;
-        j += 2;
-        break;
-      }
-      if (html[j] === '>') {
-        j += 1;
-        break;
-      }
-      if (j >= html.length) break;
-      const nameStart = j;
-      while (j < html.length && !/[\s=/>]/.test(html[j])) j += 1;
-      const attrName = html.slice(nameStart, j).toLowerCase();
-      let value = null;
-      let k = j;
-      while (k < html.length && /\s/.test(html[k])) k += 1;
-      if (html[k] === '=') {
-        k += 1;
-        while (k < html.length && /\s/.test(html[k])) k += 1;
-        const quote = html[k];
-        if (quote === '"' || quote === "'") {
-          const end = html.indexOf(quote, k + 1);
-          value = html.slice(k + 1, end === -1 ? html.length : end);
-          j = end === -1 ? html.length : end + 1;
-        } else {
-          const valueStart = k;
-          while (k < html.length && !/[\s>]/.test(html[k])) k += 1;
-          value = html.slice(valueStart, k);
-          j = k;
-        }
-      }
-      if (attrName && !attrs.has(attrName)) {
-        attrs.set(attrName, value === null ? null : decodeEntities(value));
-      }
-      if (j === nameStart) j += 1; // a stray character: never stall
-    }
-    return { name, attrs, selfClosing, index: start, end: j, raw: html.slice(start, j) };
-  };
-
-  while (i < html.length) {
-    const lt = html.indexOf('<', i);
-    if (lt === -1) break;
-    i = lt;
-    if (html.startsWith('<!--', i)) {
-      // Abruptly closed comments are complete comments in HTML.
-      if (html.startsWith('<!-->', i)) { i += 5; continue; }
-      if (html.startsWith('<!--->', i)) { i += 6; continue; }
-      const end = html.indexOf('-->', i + 4);
-      i = end === -1 ? html.length : end + 3;
-      continue;
-    }
-    if (html.startsWith('<!', i) || html.startsWith('<?', i)) {
-      // Bogus comment (doctype included): runs to the next '>'.
-      const end = html.indexOf('>', i + 2);
-      i = end === -1 ? html.length : end + 1;
-      continue;
-    }
-    if (html.startsWith('</', i)) {
-      const close = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>/.exec(html.slice(i));
-      if (close) {
-        if (close[1].toLowerCase() === 'template' && templateDepth > 0) templateDepth -= 1;
-        i += close[0].length;
-        continue;
-      }
-      // '</' not followed by a name is a bogus comment too.
-      const end = html.indexOf('>', i + 2);
-      i = end === -1 ? html.length : end + 1;
-      continue;
-    }
-    if (!/[a-zA-Z]/.test(html[i + 1] ?? '')) {
-      i += 1; // a lone '<' in text
-      continue;
-    }
-    const tag = parseTag(i);
-    i = tag.end;
-    if (templateDepth > 0) {
-      // Template content is inert; only nesting is tracked. A
-      // comment inside a template was handled above and cannot
-      // close it.
-      if (tag.name === 'template') templateDepth += 1;
-      continue;
-    }
-    if (tag.name === 'template') {
-      templateDepth = 1;
-      tags.push(tag);
-      continue;
-    }
-    if (RAW_TEXT.has(tag.name)) {
-      const closeRe = new RegExp(`</${tag.name}(?=[\\s/>])`, 'gi');
-      closeRe.lastIndex = i;
-      const close = closeRe.exec(html);
-      tag.content = close ? html.slice(i, close.index) : html.slice(i);
-      if (close) {
-        const gt = html.indexOf('>', close.index);
-        tag.end = gt === -1 ? html.length : gt + 1;
-        tag.raw = html.slice(tag.index, tag.end);
-        i = tag.end;
-      } else {
-        tag.end = html.length;
-        tag.raw = html.slice(tag.index);
-        i = html.length;
-      }
-    }
-    tags.push(tag);
-  }
-  return tags;
 }
 
 /*
@@ -668,6 +636,48 @@ function rewriteTags(html, page, kind, bundleUrl) {
   return html.slice(0, first.index) + tag + html.slice(last.end);
 }
 
+/* Points a page's prefetch of another page's bundle at the hashed
+ * URL, replacing the tag at its offsets like rewriteTags above, so
+ * any spelling assertKnownTags accepts (attribute order, quoting,
+ * spacing) is rewritten the same way. The input check has already
+ * established the tag is there exactly once, with this href or the
+ * same href carrying a previous ?v= hash. */
+function rewritePrefetch(html, page, url, hashed) {
+  const found = parseLiveTags(html).filter((tag) => {
+    if (tag.name !== 'link' || tag.attrs.get('rel') !== 'prefetch') return false;
+    const href = tag.attrs.get('href');
+    return href === url ||
+      (typeof href === 'string' && href.startsWith(`${url}?v=`) &&
+        /^[0-9a-f]+$/.test(href.slice(url.length + 3)));
+  });
+  if (found.length !== 1) {
+    throw new Error(`${page.html}: prefetch tag for ${url} not found exactly once`);
+  }
+  const tag = found[0];
+  return html.slice(0, tag.index) +
+    `<link rel="prefetch" href="${hashed}" />` + html.slice(tag.end);
+}
+
+/* Points a page's vendored script tag at the hashed URL, replacing
+ * the tag at its offsets like rewritePrefetch above. The input check
+ * has already established the tag is there exactly once, with this
+ * src or the same src carrying a previous ?v= hash. */
+function rewriteVendored(html, page, url, hashed) {
+  const found = parseLiveTags(html).filter((tag) => {
+    if (tag.name !== 'script') return false;
+    const src = tag.attrs.get('src');
+    return src === url ||
+      (typeof src === 'string' && src.startsWith(`${url}?v=`) &&
+        /^[0-9a-f]+$/.test(src.slice(url.length + 3)));
+  });
+  if (found.length !== 1) {
+    throw new Error(`${page.html}: vendored script tag for ${url} not found exactly once`);
+  }
+  const tag = found[0];
+  return html.slice(0, tag.index) +
+    `<script src="${hashed}"></script>` + html.slice(tag.end);
+}
+
 function walkFiles(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);
@@ -676,7 +686,7 @@ function walkFiles(dir) {
     // named dist anywhere else holds sources like any other.
     if (entry.isDirectory()) return rel === 'assets/dist' ? [] : walkFiles(full);
     return [rel];
-  });
+  }).sort();
 }
 
 function assertNoDuplicates(values, label) {
@@ -756,13 +766,15 @@ function assertManifest() {
 /* Every source file must belong to at least one bundle: an unlisted file
  * would ship unminified or not at all, and either way unnoticed. Only
  * .js/.css files are sources; anything else in those trees is not the
- * build's to judge. */
-function assertAllSourcesUsed() {
+ * build's to judge. `sources` (the candidate source paths present) is
+ * injectable so the structure spec can pin the refusal without a full
+ * build; by default the trees are walked. */
+export function assertAllSourcesUsed(sources = null) {
   const used = new Set(PAGES.flatMap((p) => [...p.js, ...p.css]));
-  const unused = [
+  const unused = (sources ?? [
     ...walkFiles(path.join(PUBLIC, 'assets', 'js')).filter((rel) => rel.toLowerCase().endsWith('.js')),
     ...walkFiles(path.join(PUBLIC, 'assets', 'css')).filter((rel) => rel.toLowerCase().endsWith('.css')),
-  ].filter((rel) => !used.has(rel));
+  ]).filter((rel) => !used.has(rel));
   if (unused.length > 0) {
     throw new Error(`sources in no bundle: ${unused.join(', ')} (add them to a page above)`);
   }
@@ -782,65 +794,12 @@ function assertAllSourcesUsed() {
  * reference before the rewrite, whose ?v= hash is whatever the last
  * build wrote, at whatever length it wrote it).
  *
- * The page's other load vectors are refused outright, not left to
- * the CSP: a <base href> (it would retarget every relative URL), a
- * meta refresh, a form action or a submitter's formaction, an
- * external subresource (img, iframe, embed, object, media and
- * their sources, a video poster, an SVG image or use reference;
- * data: and same-origin references are the page's own), and a
- * reference out of a <style> element, judged by the same rule as a
- * stylesheet's. The CSP is the second line for anything a future
- * element adds; these are the vectors that exist, checked where
- * the page is authored.
+ * Only <script> and <link> are judged: they are what the manifest
+ * owns. The rest of the page is the author's markup, and what it
+ * may load is governed by the page's CSP, not by this build.
  */
 export function assertKnownTags(html, page, expected) {
   const tags = parseLiveTags(html);
-  /* Judged as the URL parser reads the value: tabs and newlines are
-   * stripped anywhere in it, leading C0 controls and spaces too,
-   * and a backslash stands where a slash would in a special-scheme
-   * or protocol-relative reference. Attribute values arrive here
-   * with character references already decoded (parseLiveTags). */
-  const isExternal = (value) => {
-    if (typeof value !== 'string') return false;
-    let read = value.replace(/[\t\n\r]/g, '').replace(/\\/g, '/');
-    while (read && read.charCodeAt(0) <= 0x20) read = read.slice(1);
-    return /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(read) &&
-      !/^(?:data|blob):/i.test(read);
-  };
-  for (const tag of tags) {
-    if (tag.name === 'base' && tag.attrs.has('href')) {
-      throw new Error(`${page.html}: <base href> is not allowed in a shell page`);
-    }
-    if (
-      tag.name === 'meta' &&
-      (tag.attrs.get('http-equiv') ?? '').trim().toLowerCase() === 'refresh'
-    ) {
-      throw new Error(`${page.html}: meta refresh is not allowed in a shell page`);
-    }
-    if (tag.name === 'form' && tag.attrs.has('action')) {
-      throw new Error(`${page.html}: <form action> is not allowed in a shell page`);
-    }
-    if (tag.attrs.has('formaction')) {
-      throw new Error(`${page.html}: formaction is not allowed in a shell page`);
-    }
-    if (tag.name === 'style' && cssReference(tag.content ?? '')) {
-      throw new Error(`${page.html}: <style> references a file outside the page`);
-    }
-    const subresource =
-      (['img', 'image', 'iframe', 'embed', 'video', 'audio', 'source', 'track', 'input'].includes(tag.name) &&
-        tag.attrs.get('src')) ||
-      (tag.name === 'object' && tag.attrs.get('data')) ||
-      (tag.name === 'video' && tag.attrs.get('poster')) ||
-      ((tag.name === 'image' || tag.name === 'use') &&
-        (tag.attrs.get('href') ?? tag.attrs.get('xlink:href')));
-    if (subresource && isExternal(subresource)) {
-      throw new Error(`${page.html}: external subresource in <${tag.name}> is not allowed`);
-    }
-    const srcset = tag.name === 'img' ? tag.attrs.get('srcset') : null;
-    if (srcset && srcset.split(',').some((candidate) => isExternal(candidate.trim()))) {
-      throw new Error(`${page.html}: external subresource in <${tag.name}> is not allowed`);
-    }
-  }
   const scripts = [];
   const stylesheets = [];
   const prefetches = [];
@@ -886,13 +845,20 @@ export function assertKnownTags(html, page, expected) {
 /* The tag sequences a page may carry: before the rewrite its source
  * lists or its previous bundle tags, after it exactly the new bundle
  * tags (and no stylesheet tag for an empty CSS list). */
-function expectedTags(page, bundles, phase, bundlesByName = {}) {
-  const vendored = page.vendored ?? [];
+function expectedTags(page, bundles, phase, bundlesByName = {}, urls = null) {
+  /* Before the rewrite a vendored tag carries no hash or a previous
+   * build's; after it, exactly the current content hash. */
+  const vendored = (page.vendored ?? []).map((url) => {
+    if (phase === 'output') return urls.tags.get(url);
+    return new RegExp(`^${url.replaceAll('.', '\\.')}(\\?v=[0-9a-f]+)?$`);
+  });
   const sequence = (kind, files) => {
     if (files.length === 0) return [[]];
     if (phase === 'output') return [[bundles[kind].url]];
+    // The bundle's own file name, which for a shared CSS bundle is
+    // the first page with that source list, not this page.
     const previous = new RegExp(
-      `^/assets/dist/${page.name}\\.${kind}(\\?v=[0-9a-f]+)?$`,
+      `^/assets/dist/${bundles[kind].fileName.replace('.', '\\.')}(\\?v=[0-9a-f]+)?$`,
     );
     return [files.map((rel) => `/${rel}`), [previous]];
   };
@@ -913,6 +879,10 @@ function expectedTags(page, bundles, phase, bundlesByName = {}) {
 function main() {
   assertManifest();
   assertAllSourcesUsed();
+  const urls = vendoredUrls();
+  assertVendoredHashReferences(urls);
+  const generatedSource = vendoredUrlSource(urls);
+  const sourceOverrides = { [VENDORED_URL_SOURCE]: generatedSource };
   /* Generate and check every page in memory before writing any of it. */
   const bundleOutputs = [];
   const htmlOutputs = [];
@@ -920,6 +890,11 @@ function main() {
   /* Bundles first, all of them: a page may prefetch another page's
    * bundle, whose hashed URL the prefetch tag must carry. */
   const bundlesByName = {};
+  /* CSS bundles by source list: pages with an identical list share
+   * the bundle the first of them built (the header above), so it is
+   * built, logged and written once. JS bundles are per page and
+   * never looked up here. */
+  const cssBySourceList = new Map();
   for (const page of PAGES) {
     const bundles = {};
     for (const [kind, files, build] of [
@@ -927,45 +902,83 @@ function main() {
       ['css', page.css, bundleCss],
     ]) {
       if (files.length === 0) continue;
-      const body = build(files);
-      const fileName = `${page.name}.${kind}`;
-      bundles[kind] = { fileName, body, url: `/assets/dist/${fileName}?v=${hashOf(body)}` };
-      const sourceBytes = files.reduce(
-        (sum, rel) => sum + fs.statSync(path.join(PUBLIC, rel)).size, 0,
-      );
-      logs.push(`${fileName}: ${files.length} files, ${sourceBytes} -> ${body.length} bytes`);
+      const sourceList = kind === 'css' ? JSON.stringify(files) : null;
+      let bundle = sourceList === null ? undefined : cssBySourceList.get(sourceList);
+      if (!bundle) {
+        const body = kind === 'js' ? build(files, sourceOverrides) : build(files);
+        const fileName = `${page.name}.${kind}`;
+        bundle = { fileName, body, url: `/assets/dist/${fileName}?v=${versionHashOf(body)}` };
+        if (sourceList !== null) cssBySourceList.set(sourceList, bundle);
+        bundleOutputs.push(bundle);
+        const sourceBytes = files.reduce(
+          (sum, rel) => sum + (Object.hasOwn(sourceOverrides, rel)
+            ? Buffer.byteLength(sourceOverrides[rel])
+            : fs.statSync(path.join(PUBLIC, rel)).size),
+          0,
+        );
+        logs.push(`${fileName}: ${files.length} files, ${sourceBytes} -> ${body.length} bytes`);
+      }
+      bundles[kind] = bundle;
     }
     bundlesByName[page.name] = bundles;
-    for (const bundle of Object.values(bundles)) bundleOutputs.push(bundle);
   }
   for (const page of PAGES) {
     const html = fs.readFileSync(path.join(PUBLIC, page.html), 'utf8');
     const bundles = bundlesByName[page.name];
-    assertKnownTags(html, page, expectedTags(page, bundles, 'input', bundlesByName));
+    assertKnownTags(html, page, expectedTags(page, bundles, 'input', bundlesByName, urls));
     let rewritten = html;
     for (const kind of ['js', 'css']) {
       if (bundles[kind]) rewritten = rewriteTags(rewritten, page, kind, bundles[kind].url);
+    }
+    for (const url of page.vendored ?? []) {
+      rewritten = rewriteVendored(rewritten, page, url, urls.tags.get(url));
     }
     for (const url of page.prefetch ?? []) {
       const match = url.match(/^\/assets\/dist\/([a-z0-9-]+)\.(js|css)$/);
       if (!match) continue;
       const hashed = bundlesByName[match[1]][match[2]].url;
-      rewritten = rewritten.replace(
-        new RegExp(`<link rel="prefetch" href="${url.replaceAll('.', '\\.')}(\\?v=[0-9a-f]+)?" />`),
-        `<link rel="prefetch" href="${hashed}" />`,
-      );
+      rewritten = rewritePrefetch(rewritten, page, url, hashed);
     }
-    assertKnownTags(rewritten, page, expectedTags(page, bundles, 'output', bundlesByName));
+    assertKnownTags(rewritten, page, expectedTags(page, bundles, 'output', bundlesByName, urls));
     htmlOutputs.push({ html: page.html, body: rewritten });
   }
   fs.mkdirSync(DIST, { recursive: true });
+  /* Sweep staging remnants a killed build left beside its
+   * destinations (the bundle directory and the pages'
+   * directories). The staging name carries its process's pid: a
+   * remnant is dropped only when that pid is dead, or is this
+   * process's pid before this process has staged anything (a
+   * pid-reuse leftover). A live pid's remnant is a build still
+   * running beside this one and is left alone. */
+  const stagingRemnant = /\.yoroxy-build-(\d+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+  const sweepDirs = new Set([
+    DIST,
+    path.dirname(path.join(PUBLIC, VENDORED_URL_SOURCE)),
+    ...htmlOutputs.map((output) => path.dirname(path.join(PUBLIC, output.html))),
+  ]);
+  for (const dir of sweepDirs) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const match = entry.isFile() && stagingRemnant.exec(entry.name);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      let alive = pid !== process.pid;
+      if (alive) {
+        try {
+          process.kill(pid, 0);
+        } catch (err) {
+          alive = err.code !== 'ESRCH';
+        }
+      }
+      if (!alive) fs.rmSync(path.join(dir, entry.name));
+    }
+  }
   const written = new Set(bundleOutputs.map((bundle) => bundle.fileName));
   /* Outputs whose bytes already match are left alone (no mtime churn
    * on an unchanged build). The rest are staged to temporary files
    * beside their destinations and renamed into place only once every
-   * stage succeeded; a failure before or during the renames restores
-   * whatever was already renamed, so pages and bundles never mix old
-   * and new. */
+   * stage succeeded; a failure before the renames leaves every
+   * destination untouched, and a failure during them restores
+   * whatever was already renamed, best-effort. */
   const outputs = [
     ...bundleOutputs.map((bundle) => ({
       dest: path.join(DIST, bundle.fileName),
@@ -975,18 +988,57 @@ function main() {
       dest: path.join(PUBLIC, output.html),
       body: Buffer.from(output.body, 'utf8'),
     })),
-  ].map((output) => ({
-    ...output,
-    previous: fs.existsSync(output.dest) ? fs.readFileSync(output.dest) : null,
-  })).filter((output) => !output.previous?.equals(output.body));
+    {
+      dest: path.join(PUBLIC, VENDORED_URL_SOURCE),
+      body: Buffer.from(generatedSource, 'utf8'),
+    },
+  ].map((output) => {
+    /* What stands at the destination now, by kind: a restore after
+     * a failed rename must put back the same kind - a symlink is
+     * recreated as a link to its recorded target, not as a regular
+     * file holding the target's bytes, and a dangling link (which
+     * existsSync and readFileSync both miss) is not lost either.
+     * The already-matching check still reads through a link. */
+    let stat = null;
+    try {
+      stat = fs.lstatSync(output.dest);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    if (stat?.isSymbolicLink()) {
+      let previous = null;
+      try {
+        previous = fs.readFileSync(output.dest);
+      } catch { /* dangling or unreadable target: no bytes to match */ }
+      return { ...output, previous, linkTarget: fs.readlinkSync(output.dest) };
+    }
+    if (stat && !stat.isFile()) {
+      // Neither a regular file nor a symlink: reading it could
+      // block (a FIFO with no writer), and the staged rename
+      // would replace something that is not build output.
+      throw new Error(
+        `${path.relative(ROOT, output.dest)} exists and is not a regular file or a symlink; ` +
+        'refusing to read or replace it'
+      );
+    }
+    return {
+      ...output,
+      previous: stat ? fs.readFileSync(output.dest) : null,
+      linkTarget: null,
+    };
+  }).filter((output) => !output.previous?.equals(output.body));
   const staged = [];
   try {
     for (const output of outputs) {
       // A random name opened with wx: a leftover or planted file at
       // a predictable temp path is never followed or overwritten.
+      // Registered in `staged` before the write, so a write that
+      // fails partway still has its temp removed by the catch
+      // below instead of leaving a partial staging file behind.
       const temp = `${output.dest}.yoroxy-build-${process.pid}-${randomUUID()}.tmp`;
+      const entry = { ...output, temp, renamed: false };
+      staged.push(entry);
       fs.writeFileSync(temp, output.body, { flag: 'wx' });
-      staged.push({ ...output, temp, renamed: false });
     }
     for (const output of staged) {
       fs.renameSync(output.temp, output.dest);
@@ -1003,18 +1055,63 @@ function main() {
     for (const output of staged) {
       try {
         if (output.renamed) {
-          if (output.previous) fs.writeFileSync(output.dest, output.previous);
+          if (output.linkTarget !== null) {
+            fs.rmSync(output.dest, { force: true });
+            fs.symlinkSync(output.linkTarget, output.dest);
+          } else if (output.previous) fs.writeFileSync(output.dest, output.previous);
           else fs.rmSync(output.dest, { force: true });
         }
       } catch { /* the original failure is the one to report */ }
     }
     throw err;
   }
-  /* Drop bundles no page produces any more. */
-  for (const entry of fs.readdirSync(DIST)) {
-    if (!written.has(entry)) fs.rmSync(path.join(DIST, entry), { recursive: true });
+  /* Drop bundles no page produces any more. Only regular .js/.css
+   * files and .js/.css symlinks are dropped (a link is removed as
+   * a link, never followed to its target); anything else in the
+   * bundle directory (a subdirectory, another name, a live
+   * build's staging file) is not this build's output and is left
+   * alone. Staging remnants are the sweep before staging, above. */
+  for (const entry of fs.readdirSync(DIST, { withFileTypes: true })) {
+    if (written.has(entry.name) || !(entry.isFile() || entry.isSymbolicLink())) continue;
+    if (/\.(?:js|css)$/.test(entry.name)) {
+      fs.rmSync(path.join(DIST, entry.name));
+    }
   }
   for (const line of logs) console.log(line);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) main();
+/* Run only when invoked directly, including through a symlink to this
+ * file: argv[1] is the path as invoked, import.meta.url the resolved
+ * module, so both sides are realpath-resolved before comparing. If
+ * resolution fails but the invoked name is this file's name, it
+ * looks like a direct invocation that cannot be confirmed, so it
+ * fails loudly instead of exiting 0 having built nothing; an
+ * unrelated argv[1] is an import, and simply does not run.
+ * This check is duplicated in verify-vendor.mjs rather than shared:
+ * each script must stand alone when copied by itself into a scratch
+ * tree (the structure spec does exactly that), where an import of a
+ * shared helper would not resolve. */
+const invokedDirectly = (() => {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch (err) {
+    if (path.basename(process.argv[1]) === path.basename(fileURLToPath(import.meta.url))) {
+      console.error(`cannot resolve the invoked script path ${process.argv[1]}: ${err.message}`);
+      process.exit(1);
+    }
+    return false;
+  }
+})();
+
+if (invokedDirectly) {
+  // No arguments are defined; one passed anyway (a typo'd flag, a
+  // stale invocation) is a usage error, not silently ignored - the
+  // same shape verify-vendor.mjs uses for its one optional flag.
+  const args = process.argv.slice(2);
+  if (args.length > 0) {
+    console.error(`usage: node scripts/build-assets.mjs (got ${args.length} argument(s))`);
+    process.exit(2);
+  }
+  main();
+}

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Settings</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/settings.css?v=078c02b17214" />
+  <link rel="stylesheet" href="/assets/dist/settings.css?v=787cd87a367c" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -31,22 +31,13 @@
         <a href="#export">Export and import</a>
         <a href="#reset" data-settings-section="reset">Reset</a>
       </nav>
+      <p id="toc-status" class="notice" role="status" hidden></p>
     </header>
-    <p id="settings-no-results" class="banner" role="status" hidden>
-      No settings match that search.
-      <button type="button" id="settings-no-results-clear" class="btn btn-small">Clear search</button>
-    </p>
+    <p id="settings-no-results" class="row-desc" role="status" hidden></p>
 
-    <div id="storage-warning" class="banner" role="alert" hidden>
-      Settings can't be saved in this browser session. Changes apply now
-      but will be lost when you close the shell.
-    </div>
 
     <div id="settings-broken" class="banner" role="alert" hidden>
-      <p>Your saved settings could not be read, so defaults are in use. The
-      unreadable value is untouched until you save a setting, which
-      replaces it. Copy it out first if you want to keep or inspect it,
-      or discard it to start from the defaults shown here.</p>
+      <p id="settings-broken-text">Saved settings could not be read. Defaults are in use, and the unreadable value is kept until it is copied or discarded. Changing a setting asks first.</p>
       <div class="actions">
         <button type="button" id="broken-copy" class="btn btn-small">Copy unreadable value</button>
         <button type="button" id="broken-discard" class="btn btn-small btn-danger">Discard unreadable value</button>
@@ -57,6 +48,7 @@
         <textarea id="broken-text" readonly rows="4"></textarea>
       </div>
     </div>
+    <div id="lists-broken"></div>
 
     <main class="sections">
       <section id="appearance" class="section" tabindex="-1" aria-labelledby="appearance-title">
@@ -79,10 +71,6 @@
             </label>
           </div>
         </div>
-        <p class="row-desc">System follows your operating system's
-          light or dark preference. Light and Dark keep that palette
-          whatever the system says. The choice applies to the shell and
-          the internal pages, not to proxied sites.</p>
 
         <div class="row">
           <div class="row-title" id="layout-label">Tab layout</div>
@@ -97,31 +85,22 @@
             </label>
           </div>
         </div>
-        <p class="row-desc">Horizontal puts the tabs in a strip across
-          the top. Vertical puts them in a sidebar; on a narrow window
-          the sidebar becomes a drawer opened from the tab-count
-          button.</p>
 
         <div class="row">
           <div class="row-title" id="max-tabs-label">Maximum open tabs</div>
           <div class="max-tabs-control">
             <input id="max-tabs" type="number" min="5" max="100" step="1"
-              aria-labelledby="max-tabs-label" aria-describedby="max-tabs-help max-tabs-notice" />
+              aria-labelledby="max-tabs-label" aria-describedby="max-tabs-notice" />
           </div>
         </div>
-        <p class="row-desc" id="max-tabs-help">Between 5 and 100; the
-          default is 50. Open tabs stay loaded in the background, so a
-          higher limit uses more memory. Lowering it closes nothing; it
-          only stops new tabs until enough are closed.</p>
         <p id="max-tabs-notice" class="notice" role="status" hidden></p>
       </section>
 
       <section id="search" class="section" tabindex="-1" aria-labelledby="search-title">
         <h2 id="search-title">Search</h2>
 
-        <div class="subhead" id="engine-label">Default search engine</div>
-        <p id="engine-notice" class="notice" role="status" aria-live="polite" hidden></p>
-        <div id="engine-list" class="engine-list" role="group" aria-labelledby="engine-label"></div>
+        <p id="engine-notice" class="notice" role="status" hidden></p>
+        <div id="engine-list" class="engine-list" role="group" aria-labelledby="search-title"></div>
         <p id="engine-cap-notice" class="notice" role="status" hidden></p>
 
         <form id="add-form" class="add-form" novalidate autocomplete="off">
@@ -135,8 +114,7 @@
 
           <div class="field">
             <label for="add-url">Search URL</label>
-            <input id="add-url" name="template" type="text" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="https://example.com/search?q=%s" aria-describedby="add-url-help add-url-warning add-url-error" />
-            <p class="field-help" id="add-url-help">Use %s where the search terms should go. Example: https://example.com/search?q=%s</p>
+            <input id="add-url" name="template" type="text" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="https://example.com/search?q=%s" aria-describedby="add-url-warning add-url-error" />
             <p class="field-warning" id="add-url-warning" role="status" hidden></p>
             <p class="field-error" id="add-url-error" role="alert" hidden></p>
           </div>
@@ -144,18 +122,12 @@
           <p class="field-error" id="add-general-error" role="alert" tabindex="-1" hidden></p>
           <div class="actions">
             <button type="submit" class="btn btn-primary">Add</button>
-            <button type="button" id="add-clear" class="btn">Clear</button>
           </div>
         </form>
       </section>
 
       <section id="features" class="section" tabindex="-1" aria-labelledby="features-title">
         <h2 id="features-title">Saved pages</h2>
-        <p class="row-desc">These are off until you turn them on. Nothing
-          is stored for a feature that is off, turning one off deletes
-          what it stored (you are asked first, and can undo), and
-          addresses with credentials or longer than 8192 characters are
-          never stored.</p>
         <p id="feature-status" class="notice" role="status" hidden></p>
         <div class="feature-block">
           <div class="row">
@@ -163,12 +135,7 @@
               <input type="checkbox" id="feature-bookmarks" />
               <span>Bookmarks</span>
             </label>
-            <span id="feature-bookmarks-state" class="feature-state"></span>
           </div>
-          <p class="row-desc">Save pages with the star in the toolbar
-            (or Alt+Shift+B), up to 200. They appear on the Bookmarks
-            page (Alt+B) and on the New Tab page, and feed address
-            suggestions. Open one from either list.</p>
         </div>
         <div class="feature-block">
           <div class="row">
@@ -176,28 +143,15 @@
               <input type="checkbox" id="feature-closed-tabs" />
               <span>Restore closed tabs</span>
             </label>
-            <span id="feature-closed-tabs-state" class="feature-state"></span>
           </div>
-          <p class="row-desc">Keep the last 25 tabs you close, listed
-            on the History page (Alt+H) and on the New Tab page.
-            While the shell is open, Alt+Shift+T reopens the most
-            recent one; after the shell restarts, open them from the
-            list with Open. Opening one keeps it in the list.</p>
         </div>
         <div class="feature-block">
           <div class="row">
             <label class="feature-toggle">
               <input type="checkbox" id="feature-session-restore" />
-              <span>Restore the previous session's tabs</span>
+              <span>Session restore</span>
             </label>
-            <span id="feature-session-restore-state" class="feature-state"></span>
           </div>
-          <p class="row-desc">Save the open web tabs as they change (and
-            at once when you turn this on), so a later shell can reopen
-            them. Only web tabs are saved: internal pages and addresses
-            with credentials are left out. They
-            are not reopened by themselves; use Restore on the
-            History page.</p>
         </div>
         <div class="feature-block">
           <div class="row">
@@ -205,14 +159,7 @@
               <input type="checkbox" id="feature-downloads" />
               <span>Download list</span>
             </label>
-            <span id="feature-downloads-state" class="feature-state"></span>
           </div>
-          <p class="row-desc">Keep a list of downloads you start, on
-            the Downloads page (Alt+J), up to 200. The file name, the
-            site it came from, when it started, and - for a download
-            from a same-site address - that address are kept, so it
-            can be fetched again. Nothing is kept while this is
-            off.</p>
         </div>
       </section>
 
@@ -225,11 +172,7 @@
       <section id="share" class="section" tabindex="-1" aria-labelledby="share-title" hidden>
         <h2 id="share-title">Share link</h2>
         <p id="share-destination" class="row-desc"></p>
-        <p class="row-desc">Anyone with this link opens the page in
-          Yoroxy. The address inside it is obfuscated, not encrypted:
-          anyone who has the link can recover the address, the link
-          does not expire, and it cannot be revoked. Credentials are
-          left out of it.</p>
+        <p class="row-desc">Obfuscated, not encrypted. Anyone with the link can recover the address. It does not expire and cannot be revoked.</p>
         <div class="field">
           <label for="share-link">Link</label>
           <input id="share-link" type="text" readonly />
@@ -237,7 +180,7 @@
         <div class="actions">
           <button type="button" id="share-copy" class="btn btn-primary">Copy link</button>
         </div>
-        <p id="share-status" class="notice" role="status" aria-live="polite" hidden></p>
+        <p id="share-status" class="notice" role="status" hidden></p>
         <div class="field" id="share-fallback" hidden>
           <label for="share-fallback-text">Copy the link from here</label>
           <textarea id="share-fallback-text" readonly rows="3"></textarea>
@@ -246,49 +189,40 @@
 
       <section id="shortcuts" class="section" tabindex="-1" aria-labelledby="shortcuts-title">
         <h2 id="shortcuts-title">Keyboard shortcuts</h2>
-        <p class="row-desc">Ctrl+T and its relatives belong to the
-          browser, so the shell uses Alt-based keys, with the zoom
-          and find chords on Ctrl as in a browser. They work while
-          focus is in the interface, in a proxied page, and on the
-          internal pages. A page that claims a key with an
-          accesskey keeps it, held keys do not repeat a shortcut
-          (zoom and find-next / find-previous excepted), and keys
-          in an IME composition are left to the composition. While
-          a menu is open the menu owns the keyboard and shell
-          shortcuts do not run, zoom excepted; while a
-          site-permission prompt is open, only opening, closing
-          and switching tabs and zoom run.</p>
 
         <h3>Everywhere</h3>
         <dl class="shortcut-list">
           <div><dt><kbd>Alt+T</kbd></dt><dd>New tab</dd></div>
-          <div><dt><kbd>Alt+W</kbd></dt><dd>Close the active tab (a pinned tab stays)</dd></div>
+          <div><dt><kbd>Alt+W</kbd></dt><dd>Close the active tab</dd></div>
           <div><dt><kbd>Alt+Shift+T</kbd></dt><dd>Reopen the last closed tab</dd></div>
           <div><dt><kbd>Alt+L</kbd> / <kbd>Alt+D</kbd></dt><dd>Focus the address bar</dd></div>
-          <div><dt><kbd>Alt+1</kbd>–<kbd>Alt+8</kbd>, <kbd>Alt+9</kbd></dt><dd>Tab by position; Alt+9 is the last tab</dd></div>
+          <div><dt><kbd>Alt+1</kbd>–<kbd>Alt+8</kbd>, <kbd>Alt+9</kbd></dt><dd>Tab by position</dd></div>
           <div><dt><kbd>Alt+PageDown</kbd> / <kbd>Alt+PageUp</kbd></dt><dd>Next / previous tab</dd></div>
           <div><dt><kbd>Alt+Left</kbd> / <kbd>Alt+Right</kbd></dt><dd>Back / forward</dd></div>
           <div><dt><kbd>Alt+R</kbd> / <kbd>F5</kbd></dt><dd>Reload</dd></div>
-          <div><dt><kbd>Alt+Home</kbd></dt><dd>Home (the New Tab page in this tab)</dd></div>
-          <div><dt><kbd>Alt+B</kbd></dt><dd>Bookmarks</dd></div>
+          <div><dt><kbd>Alt+Home</kbd></dt><dd>Home</dd></div>
+          <div><dt><kbd>Alt+B</kbd></dt><dd>Bookmarks (opens or switches to its tab)</dd></div>
           <div><dt><kbd>Alt+Shift+B</kbd></dt><dd>Bookmark this page / remove bookmark</dd></div>
-          <div><dt><kbd>Alt+H</kbd></dt><dd>History</dd></div>
-          <div><dt><kbd>Alt+J</kbd></dt><dd>Downloads</dd></div>
-          <div><dt><kbd>Alt+Z</kbd></dt><dd>Use the newest notification action (such as Undo)</dd></div>
-          <div><dt><kbd>Ctrl+Plus</kbd> / <kbd>Ctrl+Minus</kbd></dt><dd>Zoom the page in / out (Ctrl+= is Plus; the level is remembered per site while the shell is open, and the main menu's Zoom row steps it too)</dd></div>
+          <div><dt><kbd>Alt+H</kbd></dt><dd>History (opens or switches to its tab)</dd></div>
+          <div><dt><kbd>Alt+J</kbd></dt><dd>Downloads (opens or switches to its tab)</dd></div>
+          <div><dt><kbd>Alt+Z</kbd></dt><dd>Use the newest notification action</dd></div>
+          <div><dt><kbd>Ctrl+Plus</kbd> / <kbd>Ctrl+Minus</kbd></dt><dd>Zoom the page in / out</dd></div>
+          <div><dt><kbd>Alt+Plus</kbd> / <kbd>Alt+Minus</kbd></dt><dd>Zoom the interface in / out (until this window closes)</dd></div>
+          <div><dt><kbd>Alt+0</kbd></dt><dd>Reset the interface zoom to 100%</dd></div>
           <div><dt><kbd>Ctrl+0</kbd></dt><dd>Reset the page zoom to 100%</dd></div>
-          <div><dt><kbd>Ctrl+F</kbd></dt><dd>Find in page (the bar belongs to the tab; selected text seeds it, and the main menu's Find item opens it too)</dd></div>
+          <div><dt><kbd>Ctrl+F</kbd></dt><dd>Find in page</dd></div>
           <div><dt><kbd>Ctrl+G</kbd> / <kbd>Ctrl+Shift+G</kbd></dt><dd>Next / previous match</dd></div>
+          <div><dt><kbd>Ctrl+P</kbd></dt><dd>Print the page</dd></div>
           <div><dt><kbd>F3</kbd> / <kbd>Shift+F3</kbd></dt><dd>Next / previous match</dd></div>
           <div><dt>Mouse back / forward</dt><dd>Back / forward in the active tab</dd></div>
-          <div><dt><kbd>Escape</kbd></dt><dd>Close the tab drawer, the find bar or a panel, discard the address draft, or stop loading, in that order. In a proxied page Escape is the page's first (it leaves fullscreen, for example); the shell acts on the press the page does not claim</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Close the frontmost layer: the tab drawer, else whichever of the site panel and the find bar holds the focus, else the other, else stop loading (in a page, Escape is the page's first; unclaimed, it does the same)</dd></div>
         </dl>
 
         <h3>Find bar</h3>
         <dl class="shortcut-list">
           <div><dt><kbd>Enter</kbd></dt><dd>Next match</dd></div>
           <div><dt><kbd>Shift+Enter</kbd></dt><dd>Previous match</dd></div>
-          <div><dt><kbd>Escape</kbd></dt><dd>Close the find bar and return focus to the page</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Close the find bar and return focus to the page (to the address bar on the New Tab page)</dd></div>
         </dl>
 
         <h3>Address bar and New Tab search</h3>
@@ -298,18 +232,20 @@
           <div><dt><kbd>Ctrl+Enter</kbd></dt><dd>Complete a single word to www.word.com</dd></div>
           <div><dt><kbd>Shift+Enter</kbd></dt><dd>Complete a single word to www.word.net</dd></div>
           <div><dt><kbd>Ctrl+Shift+Enter</kbd></dt><dd>Complete a single word to www.word.org</dd></div>
-          <div><dt><kbd>ArrowUp</kbd> / <kbd>ArrowDown</kbd></dt><dd>Move through address suggestions; past either end returns to the typed text</dd></div>
+          <div><dt><kbd>ArrowUp</kbd> / <kbd>ArrowDown</kbd></dt><dd>Move through suggestions</dd></div>
+          <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>First / last suggestion</dd></div>
+          <div><dt><kbd>PageUp</kbd> / <kbd>PageDown</kbd></dt><dd>Move through suggestions by ten</dd></div>
           <div><dt><kbd>Escape</kbd></dt><dd>Close the suggestions, then discard the draft</dd></div>
         </dl>
 
         <h3>Tab strip</h3>
         <dl class="shortcut-list">
-          <div><dt><kbd>ArrowLeft</kbd> / <kbd>ArrowRight</kbd></dt><dd>Previous / next tab (ArrowUp / ArrowDown in vertical layout); in the drawer they only move focus until Enter or Space chooses</dd></div>
+          <div><dt><kbd>ArrowLeft</kbd> / <kbd>ArrowRight</kbd></dt><dd>Previous / next tab</dd></div>
           <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>First / last tab</dd></div>
-          <div><dt><kbd>Alt+Arrow</kbd></dt><dd>Move the focused tab (never across the pinned tabs)</dd></div>
-          <div><dt><kbd>Delete</kbd></dt><dd>Close the focused tab (a pinned tab stays)</dd></div>
+          <div><dt><kbd>Alt+Arrow</kbd></dt><dd>Move the focused tab</dd></div>
+          <div><dt><kbd>Delete</kbd></dt><dd>Close the focused tab (unpinned tabs only)</dd></div>
           <div><dt><kbd>Shift+F10</kbd> / Menu key</dt><dd>Open the focused tab's menu</dd></div>
-          <div><dt>Middle-click</dt><dd>Close a tab (a pinned tab stays); on the empty strip, open a new tab</dd></div>
+          <div><dt>Middle-click</dt><dd>Close a tab / new tab</dd></div>
         </dl>
 
         <h3>Menus and dialogs</h3>
@@ -317,19 +253,18 @@
           <div><dt><kbd>ArrowUp</kbd> / <kbd>ArrowDown</kbd></dt><dd>Move through menu items</dd></div>
           <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>First / last menu item</dd></div>
           <div><dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt><dd>Choose the menu item or press the focused button</dd></div>
-          <div><dt><kbd>Escape</kbd></dt><dd>Close the menu or dialog without choosing; a permission prompt dismissed this way refuses the request with no cooldown</dd></div>
-          <div><dt><kbd>Ctrl+Z</kbd></dt><dd>Undo the newest deletion on this page</dd></div>
+          <div><dt><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></dt><dd>Move through the menu items, wrapping at the ends; the menu stays open</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Close, returning focus to the control that opened it</dd></div>
+        </dl>
+
+        <h3>History, Bookmarks, Downloads and Settings pages</h3>
+        <dl class="shortcut-list">
+          <div><dt><kbd>Ctrl+Z</kbd> / <kbd>Cmd+Z</kbd></dt><dd>Undo the newest undoable change on that page (outside a text field, where it is the field's own undo)</dd></div>
         </dl>
       </section>
 
       <section id="export" class="section" tabindex="-1" aria-labelledby="export-title">
         <h2 id="export-title">Export and import</h2>
-        <p class="row-desc">Export downloads one JSON file with your
-          settings and saved pages. A search engine whose URL
-          contains a username or password is left out, and saved
-          addresses never contain credentials. Import replaces the
-          current settings and saved pages with the file's; you see
-          what it holds and confirm first, and can undo.</p>
         <div class="actions">
           <button type="button" id="export-btn" class="btn">Export settings and saved pages</button>
           <label class="btn" for="import-file">Import from a file</label>
@@ -340,7 +275,6 @@
 
       <section id="reset" class="section" tabindex="-1" aria-labelledby="reset-title">
         <h2 id="reset-title">Reset</h2>
-        <p id="reset-summary" class="row-desc"></p>
         <div class="actions actions-end">
           <button type="button" id="reset-btn" class="btn btn-danger">Reset to defaults</button>
         </div>
@@ -356,8 +290,10 @@
 
   <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-text">
     <form method="dialog">
-      <h2 id="confirm-dialog-title" class="dialog-title">Are you sure?</h2>
-      <p id="confirm-text"></p>
+      <div class="dialog-scroll" role="region" aria-label="Confirmation details">
+        <h2 id="confirm-dialog-title" class="dialog-title">Are you sure?</h2>
+        <p id="confirm-text"></p>
+      </div>
       <div class="actions actions-end">
         <button type="submit" value="cancel" class="btn">Cancel</button>
         <button type="submit" value="confirm" class="btn btn-danger-solid">Confirm</button>
@@ -365,6 +301,6 @@
     </form>
   </dialog>
 
-  <script src="/assets/dist/settings.js?v=32e858f198d9"></script>
+  <script src="/assets/dist/settings.js?v=cbff33406c14"></script>
 </body>
 </html>

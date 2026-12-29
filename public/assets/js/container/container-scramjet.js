@@ -16,6 +16,12 @@
  *     ensureFrame(tab): string|null    the tab frame's proxied-URL prefix,
  *                                      synchronously when possible (a POST
  *                                      form target cannot wait)
+ *     fetchProxied(path, signal): Promise|null
+ *                                      fetch a proxied address from the
+ *                                      host document, which the worker
+ *                                      controls (this document may not
+ *                                      be controlled); null when no host
+ *                                      can take it
  *     reconnect(): Promise<void>       discard the current host and
  *                                      build a fresh controller (the
  *                                      transport connection is gone:
@@ -25,6 +31,14 @@
  *                                      the new controller
  *     connectionState(): string        'ready' when a controller has
  *                                      started, 'none' otherwise
+ *     deleteCookies(host): Promise<number>
+ *                                      delete the host's cookies (or
+ *                                      every site's, with no host),
+ *                                      starting the controller first
+ *                                      when none has started, so the
+ *                                      deletion propagates to open
+ *                                      pages and other shell windows
+ *                                      either way
  *   }
  *
  * One budget governs a controller start, wherever it is spent: loading the
@@ -57,31 +71,18 @@
   /* How many hosts one call may go through when the host it waited on is
    * discarded under it. The deadline bounds the total either way. */
   var MAX_HOST_ATTEMPTS = 3;
-  /* Loading the transient document registerSW() registers through. */
-  var REGISTER_FRAME_TIMEOUT_MS = 10000;
-
   /*
    * No powerful feature for the shell's own hidden documents (the
    * controller host and the transient registration document): every
    * Permissions-Policy feature the tab delegation names
-   * (tab-manager.js TAB_ALLOW) is denied here, spelled out because the
-   * injected shell document has no Permissions-Policy header for these
-   * frames to inherit.
+   * (tab-model.js TAB_ALLOW_ENTRIES, loaded before this file in
+   * the container bundle) is denied here, spelled out because the
+   * injected shell document has no Permissions-Policy header for
+   * these frames to inherit.
    */
-  var DENY_ALLOW = [
-    'accelerometer', 'ambient-light-sensor', 'attribution-reporting',
-    'autoplay', 'bluetooth', 'browsing-topics', 'camera',
-    'clipboard-read', 'clipboard-write', 'compute-pressure',
-    'display-capture', 'encrypted-media', 'fullscreen', 'gamepad',
-    'geolocation', 'gyroscope', 'hid', 'identity-credentials-get',
-    'idle-detection', 'interest-cohort', 'join-ad-interest-group',
-    'keyboard-map', 'local-fonts', 'magnetometer', 'microphone', 'midi',
-    'otp-credentials', 'payment', 'picture-in-picture',
-    'publickey-credentials-create', 'publickey-credentials-get',
-    'run-ad-auction', 'screen-wake-lock', 'serial', 'shared-storage',
-    'shared-storage-select-url', 'speaker-selection', 'storage-access',
-    'usb', 'web-share', 'window-management', 'xr-spatial-tracking'
-  ].map(function (feature) { return feature + " 'none'"; }).join('; ');
+  var DENY_ALLOW = Y.tabModel.TAB_POLICY_FEATURES.map(function (feature) {
+    return feature + " 'none'";
+  }).join('; ');
 
   function remaining(deadline) {
     return deadline - performance.now();
@@ -90,12 +91,20 @@
   /* `promise`, rejected with `message` once `ms` passes. The timer is
    * cleared however the promise settles. */
   function withTimeout(promise, ms, message) {
-    if (!(ms > 0)) return Promise.reject(new Error(message));
+    if (!(ms > 0)) {
+      var err = new Error(message);
+      err.isTimeout = true;
+      return Promise.reject(err);
+    }
     var timer = null;
     return Promise.race([
       promise,
       new Promise(function (_resolve, reject) {
-        timer = setTimeout(function () { reject(new Error(message)); }, ms);
+        timer = setTimeout(function () {
+          var err = new Error(message);
+          err.isTimeout = true;
+          reject(err);
+        }, ms);
       })
     ]).then(function (value) {
       clearTimeout(timer);
@@ -108,7 +117,7 @@
 
   function create(deps) {
     /* The current host: { frame, promise, settled, resolve, reject,
-     * discarded, discardError, discard, timer, onLoad, onError }.
+     * discarded, discard, timer, onLoad, onError }.
      * `promise` settles with { api, frame, state } once the host document
      * has loaded; `discarded` rejects if the host is dropped while a call
      * is waiting on it, so no waiter is left pending on a dead document. */
@@ -133,11 +142,18 @@
       frame.removeEventListener('load', state.onLoad);
       frame.removeEventListener('error', state.onError);
       if (frame.parentNode) frame.parentNode.removeChild(frame);
+      /* The discard error is made here, not held on the state for
+       * the host's life: an Error kept standing keeps its stack
+       * frames, and with them the scope of the call that created
+       * the host - the first tab that navigated, and through its
+       * record that tab's document, for as long as the host
+       * stands. */
+      var discardError = new Error('Controller host was discarded');
       if (!state.settled) {
         state.settled = true;
-        state.reject(state.discardError);
+        state.reject(discardError);
       }
-      state.discard(state.discardError);
+      state.discard(discardError);
       if (state.controllerReady && !state.deliberateDrop && deps.onHostLost) {
         try { deps.onHostLost(); } catch (err) { /* the notice must not break the drop */ }
       }
@@ -154,8 +170,7 @@
       var state = {
         frame: frame,
         settled: false,
-        timer: null,
-        discardError: new Error('Controller host was discarded')
+        timer: null
       };
       state.promise = new Promise(function (resolve, reject) {
         state.resolve = resolve;
@@ -224,10 +239,8 @@
      * about:blank document, which has no service-worker client, so a
      * registration attempted from the shell document itself always fails
      * there. The window handed to the registrar is therefore the host
-     * document's when a host exists, this document's when the shell is
-     * the real container page, and otherwise a transient hidden New Tab
-     * document's (a real page whose policy allows registering), removed
-     * once the registration settles.
+     * document's when a host exists, and otherwise this document's; the
+     * only caller is the boot registration on the real container page.
      */
     function registerSW() {
       if (registering) return registering;
@@ -239,13 +252,7 @@
       } catch (err) {
         hostWin = null;
       }
-      if (hostWin) {
-        attempt = Y.sw.register(hostWin);
-      } else if (global.location.pathname === '/container.html') {
-        attempt = Y.sw.register(global);
-      } else {
-        attempt = registerViaTransientFrame();
-      }
+      attempt = Y.sw.register(hostWin || global);
       registering = attempt.then(function () {}, function (err) {
         registering = null;
         throw err;
@@ -254,54 +261,6 @@
        * registers again and re-checks the worker, as in sw-register.js. */
       registering.then(function () { registering = null; }, function () {});
       return registering;
-    }
-
-    function registerViaTransientFrame() {
-      return new Promise(function (resolve, reject) {
-        if (!document.body) {
-          reject(new Error('No document to register the service worker from'));
-          return;
-        }
-        var frame = document.createElement('iframe');
-        var settled = false;
-        var timer = setTimeout(function () {
-          settle(reject, new Error('Service worker registration document timed out'));
-        }, REGISTER_FRAME_TIMEOUT_MS);
-        function settle(fn, arg) {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          frame.removeEventListener('load', onLoad);
-          frame.removeEventListener('error', onError);
-          if (frame.parentNode) frame.parentNode.removeChild(frame);
-          fn(arg);
-        }
-        function onLoad() {
-          var win = null;
-          try { win = frame.contentWindow; } catch (err) { /* settle below */ }
-          if (!win) {
-            settle(reject, new Error('Service worker registration document failed'));
-            return;
-          }
-          /* The frame stays until the registration settles: removing its
-           * document first could take the registration's waiters with it. */
-          Y.sw.register(win).then(function () { settle(resolve); }, function (err) {
-            settle(reject, err);
-          });
-        }
-        function onError() {
-          settle(reject, new Error('Service worker registration document failed to load'));
-        }
-        frame.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;border:0;visibility:hidden';
-        frame.tabIndex = -1;
-        frame.title = 'Service worker registration';
-        frame.setAttribute('aria-hidden', 'true');
-        frame.setAttribute('allow', DENY_ALLOW);
-        frame.addEventListener('load', onLoad);
-        frame.addEventListener('error', onError);
-        frame.src = Y.url.abs('/internal/newtab.html');
-        document.body.appendChild(frame);
-      });
     }
 
     /*
@@ -325,13 +284,23 @@
         }
         var budget = remaining(deadline) - HOST_BUDGET_MARGIN_MS;
         if (budget <= 0) {
-          dropHost(hostRef.frame);
-          throw new Error('Controller start timed out');
+          /* This call's budget is spent; the host may be healthy
+           * or starting for another caller, and dropping it would
+           * strand every tab on it for one call's deadline. */
+          var spent = new Error('Controller start timed out');
+          spent.isTimeout = true;
+          throw spent;
         }
+        /* Callers sharing this host's start: one caller's
+         * deadline expiring must not discard the host under the
+         * others still waiting within theirs. */
+        hostRef.state.activeAttempts =
+          (hostRef.state.activeAttempts || 0) + 1;
         return withTimeout(
           Promise.race([work(hostRef, budget), hostRef.state.discarded]),
           remaining(deadline), 'Controller start timed out'
         ).then(function (value) {
+          hostRef.state.activeAttempts--;
           if (hostRef.state !== hostState) {
             /* Discarded after the work reported success: its controller
              * is gone, so the result cannot be trusted. Retry on the
@@ -341,15 +310,35 @@
             }
             throw new Error('Controller host was replaced while starting');
           }
-          hostRef.state.controllerReady = true;
+          /* Ready means a controller actually started: work that
+           * was superseded before ensuring one reports so and
+           * does not mark the host ready ahead of the fact. */
+          if (!value || value.controllerReady !== false) {
+            hostRef.state.controllerReady = true;
+          }
           return value;
         }, function (err) {
-          /* A host that failed to start is poisoned (its wasm modules
-           * cannot be retried in place), and a start that timed out has
-           * poisoned it the same way: discard the whole iframe. Only
-           * when it is still the current host; a newer host is not this
-           * failure's to drop. With attempts and budget left, the call
-           * retries on a fresh host instead of failing. */
+          hostRef.state.activeAttempts--;
+          /* Only a failure that condemns the host discards it: the
+           * host poisoned itself starting (its wasm modules cannot
+           * be retried in place), it was discarded under this call,
+           * or the call timed out with the host's state unknown.
+           * A failure belonging to the one navigation (its frame
+           * would not load) leaves the controller serving every
+           * other tab, and retrying it on a fresh host would only
+           * repeat the navigation. Only when it is still the
+           * current host; a newer host is not this failure's to
+           * drop. With attempts and budget left, a condemned host
+           * is retried on a fresh one within the same deadline. */
+          var poisoned;
+          try {
+            poisoned = !!(hostRef.api.isPoisoned &&
+              hostRef.api.isPoisoned());
+          } catch (ignore) { poisoned = true; }
+          var condemned = poisoned ||
+            ((err && err.isTimeout) && !hostRef.state.activeAttempts) ||
+            hostRef.state !== hostState;
+          if (!condemned) throw err;
           dropHost(hostRef.frame);
           if (attemptsLeft > 1 && remaining(deadline) > HOST_BUDGET_MARGIN_MS) {
             return attempt(deadline, attemptsLeft - 1, work);
@@ -374,19 +363,25 @@
       }).then(function () {});
     }
 
-    function navigate(tab, url, isValid) {
+    function navigate(tab, url, isValid, initiatorOrigin, referrer) {
       var deadline = performance.now() + CONTROLLER_TIMEOUT_MS;
       return attempt(deadline, MAX_HOST_ATTEMPTS, function (hostRef, budget) {
         var generation = hostGeneration;
         /* A navigation the caller has already superseded does not even
-         * wait for the controller, let alone load. */
-        if (isValid && !isValid()) return null;
-        return hostRef.api.navigate(tab.iframe, url, deps.getShell, isValid, budget)
+         * wait for the controller, let alone load - and does not
+         * mark the host ready for a controller it never started. */
+        if (isValid && !isValid()) return { controllerReady: false };
+        return hostRef.api.navigate(tab.iframe, url, deps.getShell, isValid, budget, initiatorOrigin, referrer)
           .then(function () {
-            var prefix = hostRef.api.ensureFrame(tab.iframe, deps.getShell);
-            if (prefix && generation === hostGeneration) {
-              prefixes.set(tab, { prefix: prefix, generation: generation });
-            }
+            /* Caching the prefix is bookkeeping after a load that
+             * already started: its failure must not fail (or
+             * repeat) the navigation. */
+            try {
+              var prefix = hostRef.api.ensureFrame(tab.iframe, deps.getShell);
+              if (prefix && generation === hostGeneration) {
+                prefixes.set(tab, { prefix: prefix, generation: generation });
+              }
+            } catch (err) { /* ensureFrame re-derives it on use */ }
           });
       }).catch(function (err) {
         prefixes.delete(tab);
@@ -406,11 +401,12 @@
         api = null;
       }
       if (!api) {
-        /* The host document is gone or was replaced without a load event
-         * the shell saw: a cached prefix belongs to a dead controller
-         * and must not be handed out. Discard the host and report no
-         * prefix, so the caller abandons the load it was planning. */
-        if (known) dropHost(state.frame);
+        /* A host that had loaded and now offers no api is gone or
+         * was replaced without a load event the shell saw: discard
+         * it, cached prefix or not, and report no prefix, so the
+         * caller abandons the load it was planning. A host still
+         * loading has no api yet and is left to finish. */
+        if (state.settled || known) dropHost(state.frame);
         return null;
       }
       try {
@@ -427,16 +423,42 @@
          * not trusted on its own. */
         var prefix = api.ensureFrame(tab.iframe, deps.getShell);
         if (!prefix) {
-          /* No prefix from a host that already produced one means its
-           * controller is gone; without a cached prefix the controller
-           * may simply not be ready yet, which is not a failure. */
-          if (known) dropHost(state.frame);
+          /* No prefix from a host whose controller had started
+           * means the controller is gone; from one that has not,
+           * it may simply not be ready yet, which is not a
+           * failure. */
+          if (known || state.controllerReady) dropHost(state.frame);
           return null;
         }
         prefixes.set(tab, { prefix: prefix, generation: hostGeneration });
         return prefix;
       } catch (err) {
-        if (known) dropHost(state.frame);
+        /* The host answered with a throw: a loaded host that
+         * cannot be asked is dead, whatever was cached. */
+        if (state.settled || known) dropHost(state.frame);
+        return null;
+      }
+    }
+
+    /* Fetches a proxied address through the host document: the
+     * worker intercepts requests from documents it controls, and
+     * the host is one, where the shell document in the launcher's
+     * about:blank window is not. Null when no host stands. */
+    function fetchProxied(path, signal, credentials) {
+      var state = hostState;
+      if (!state) return null;
+      var api;
+      try {
+        api = state.frame.contentWindow &&
+          state.frame.contentWindow.__yoroxyControllerHost;
+      } catch (err) {
+        api = null;
+      }
+      if (!api || !api.fetchProxied) return null;
+      try {
+        if (api.isPoisoned && api.isPoisoned()) return null;
+        return api.fetchProxied(path, signal, credentials);
+      } catch (err) {
         return null;
       }
     }
@@ -449,11 +471,23 @@
       return ensure();
     }
 
+    function deleteCookies(host) {
+      /* Through attempt(), as ensure() is: a host that has not
+       * started is started, and one whose worker is gone is
+       * discarded and replaced, so the answer never depends on
+       * whether this shell happened to have navigated yet. */
+      var deadline = performance.now() + CONTROLLER_TIMEOUT_MS;
+      return attempt(deadline, MAX_HOST_ATTEMPTS,
+        function (hostRef) {
+          return hostRef.api.deleteCookies(host);
+        });
+    }
+
     function connectionState() {
       return hostState && hostState.controllerReady ? 'ready' : 'none';
     }
 
-    return { registerSW: registerSW, ensure: ensure, navigate: navigate, ensureFrame: ensureFrame, reconnect: reconnect, connectionState: connectionState };
+    return { registerSW: registerSW, ensure: ensure, navigate: navigate, ensureFrame: ensureFrame, fetchProxied: fetchProxied, reconnect: reconnect, connectionState: connectionState, deleteCookies: deleteCookies };
   }
 
   Y.containerScramjet = { create: create, CONTROLLER_TIMEOUT_MS: CONTROLLER_TIMEOUT_MS };
