@@ -788,7 +788,7 @@ describe('proxied-page behaviour', () => {
           assert.equal(same.referrer,
             fixtureBase + '/importmap-integrity-probe',
             'a same-origin same-frame navigation names its referrer');
-          const cross = await navigate(originB + '/p2');
+          const cross = await navigate(originB + '/p3');
           assert.equal(cross.referrer, fixtureBase + '/',
             'a cross-origin navigation truncates to the origin');
           const suppressed = await navigate(fixtureBase + '/', 'noreferrer');

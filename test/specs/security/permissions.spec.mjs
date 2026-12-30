@@ -1,6 +1,6 @@
 /*
- * Site-permission prompt hardening, part 1 of 2 (the spec
- * is split across two files so each fits the runner's
+ * Site-permission prompt hardening, part 1 of 4 (the spec
+ * is split across four files so each fits the runner's
  * per-file budget), beyond the basic prompt / Always
  * allow / Settings-removal flow in SEC-T7d:
  *

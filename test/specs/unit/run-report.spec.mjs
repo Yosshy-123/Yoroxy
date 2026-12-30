@@ -264,6 +264,14 @@ describe('run report', () => {
     // to the event shape the runner actually emits: the
     // skipped suite's inner test emits no event of its own,
     // so the suite mark is the one counted for it.
+    // expectFailure itself arrived after the Node 22 line
+    // (v24.14.0, v25.5.0): on Node 22 the option is ignored,
+    // so the ef-one body failure is an ordinary fail event
+    // and the tally counts it as that, with no mark to bind.
+    // The synthetic marked events above cover the mark's
+    // counting on every line; here the expectation follows
+    // the runner in use, exactly either way.
+    const expectFailureSupported = typeof it.expectFailure === 'function';
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-run-report-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const file = path.join(dir, 'marked.spec.mjs');
@@ -306,7 +314,7 @@ describe('run report', () => {
     assert.equal(summary.fail, 4);
     assert.equal(summary.skipped, 2);
     assert.equal(summary.todo, 1);
-    assert.equal(summary.expectFailure, 1);
+    assert.equal(summary.expectFailure, expectFailureSupported ? 1 : 0);
     assert.deepEqual(
       summary.failures.map((f) => [f.name, f.error]),
       [
@@ -314,8 +322,9 @@ describe('run report', () => {
           'skipped test: skipped, todo, and expectFailure tests fail the run'],
         ['todo-one',
           'todo test: skipped, todo, and expectFailure tests fail the run'],
-        ['ef-one',
-          'expectFailure test: skipped, todo, and expectFailure tests fail the run'],
+        ['ef-one', expectFailureSupported
+          ? 'expectFailure test: skipped, todo, and expectFailure tests fail the run'
+          : 'expected'],
         ['skipped-suite',
           'skipped suite: skipped, todo, and expectFailure tests fail the run'],
       ]);

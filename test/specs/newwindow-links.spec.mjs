@@ -399,7 +399,7 @@ describe('new-window: links', () => {
         await waitForTabCount(page, 2);
         await waitForTabTitle(page, 'Page 2');
         frame = await activeFrame(page);
-        // window.opener stands as a cross-origin WindowProxy:
+        // window.opener stands as the full handle facade:
         // name readable, location/focus/close present, and a
         // named reuse of the opener answers that same object.
         const shape = await frame.evaluate(() => ({

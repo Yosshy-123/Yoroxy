@@ -121,6 +121,24 @@ describe('server: DNS slot failure isolation', () => {
     return { pool, resolver, calls, fillClient, settle };
   }
 
+  // The staged resolver settles by hand and the queue and
+  // lookup deadlines under test are unref'd timers (net.js),
+  // so a test awaiting only a deadline holds nothing that
+  // keeps the event loop alive. In production the listening
+  // and connection sockets and the real resolver work hold
+  // it, which is what the unref'd deadlines rely on; the
+  // Node 22 test runner does not hold it either, and cancels
+  // such a test as the loop drains, with every later test in
+  // the file. Hold the loop for the wait, as production does.
+  async function holdingEventLoop(body) {
+    const held = setInterval(() => {}, 1000);
+    try {
+      return await body();
+    } finally {
+      clearInterval(held);
+    }
+  }
+
   it('SEC-T6o4: a queue-full failure is not cached and does not refuse other clients', async () => {
     const { pool, resolver, calls, fillClient, settle } = stagedResolver();
     const a = fillClient('a');
@@ -203,7 +221,7 @@ describe('server: DNS slot failure isolation', () => {
     assert.equal(pool.waiters.length, 0);
   });
 
-  it('SEC-T6o7: a queue deadline is a slot failure, not a resolver timeout', async () => {
+  it('SEC-T6o7: a queue deadline is a slot failure, not a resolver timeout', async () => holdingEventLoop(async () => {
     const { resolver, calls, settle } = stagedResolver({ queueTimeoutMs: 30 });
     const aBlocker = resolver.lookup('blocker-a.example', 'a');
     // A second name from client a queues at a\'s cap and its
@@ -225,7 +243,7 @@ describe('server: DNS slot failure isolation', () => {
       'only the retry reached the resolver');
     settle('blocker-a.example', ['192.0.2.2']);
     assert.deepEqual(await aBlocker, ['192.0.2.2']);
-  });
+  }));
 
   it('SEC-T6o9: a many-address answer is bounded per family before caching', async () => {
     // The cache counts entries, not addresses, and every CONNECT
@@ -245,7 +263,7 @@ describe('server: DNS slot failure isolation', () => {
       'the cached answer is the bounded one');
   });
 
-  it('SEC-T6o6: a resolver timeout is shared by joiners and cached briefly', async () => {
+  it('SEC-T6o6: a resolver timeout is shared by joiners and cached briefly', async () => holdingEventLoop(async () => {
     const { resolver, calls } = stagedResolver({ lookupTimeoutMs: 30 });
     // The name holds a slot and does not answer: that is the
     // name and resolver, not a client\'s queue position, so a
@@ -270,7 +288,7 @@ describe('server: DNS slot failure isolation', () => {
     } finally {
       resetMetrics();
     }
-  });
+  }));
 });
 
 describe('server: connecting budget', () => {

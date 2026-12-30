@@ -1012,7 +1012,7 @@
      * this tab as its holder and no requested address, so no
      * new postMessage trust is named by asking. The patch
      * wraps it in the page-realm facade window.opener stands
-     * as, in a browser's cross-origin WindowProxy shape. Only
+     * as, in a window.open result's shape. Only
      * that top document may ask, and only while the opener
      * tab it was opened from still exists; a tab opened with
      * noopener, by the user, or whose opener has closed has

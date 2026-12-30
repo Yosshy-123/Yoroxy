@@ -51,12 +51,10 @@ async function wheelOverPage(page) {
 /** A script-initiated window.open() without user activation: blocked, with a toast. */
 async function provokeToast(page) {
   const frame = await activeFrame(page);
+  // No gesture has stood in this document, so the script
+  // open has no activation to claim and is blocked.
   await frame.evaluate(() => {
-    const proto = Object.getPrototypeOf(navigator.userActivation);
-    const original = Object.getOwnPropertyDescriptor(proto, 'isActive');
-    Object.defineProperty(proto, 'isActive', { get: () => false, configurable: true });
     window.open('/p2');
-    Object.defineProperty(proto, 'isActive', original);
   });
   await page.waitForSelector('#toasts .toast');
 }

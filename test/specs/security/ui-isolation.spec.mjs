@@ -241,7 +241,7 @@ describe('security: interface isolation', () => {
           const Y = window.Yoroxy;
           const U = { validate: Y.validators.validate, FROM_UI: Y.uiMessages.FROM_UI, FROM_CONTAINER: Y.uiMessages.FROM_CONTAINER };
           const ok = (table, m) => U.validate(table, m) !== null;
-          const tab = { id: 'tab-1', url: 'https://a/', title: 't', favicon: null, faviconId: null, canGoBack: false, canGoForward: true, address: 'https://a/', bookmarked: false, loadState: 'idle', permissionWaiting: 0, pinned: false, muted: false, audible: false, audibleUnknown: false, zoom: 100 };
+          const tab = { id: 'tab-1', url: 'https://a/', title: 't', favicon: null, faviconId: null, canGoBack: false, canGoForward: true, address: 'https://a/', bookmarked: false, loadState: 'idle', permissionWaiting: 0, pinned: false, muted: false, audible: false, audibleUnknown: false, zoom: 100, truncated: false };
           const iconTab = { ...tab, id: 'tab-2', favicon: 'data:image/png;base64,AAAA', faviconId: '4-abc' };
           const original = { type: 'ui:submit', text: 'x', newTab: false };
           const copy = U.validate(U.FROM_UI, original);
@@ -256,7 +256,7 @@ describe('security: interface isolation', () => {
             duplicateTabIds: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: [tab, tab], activeId: 'tab-1', reopenCount: 0 }),
             tabExtraField: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, extra: 1 }, activeId: null }),
             tabMissingField: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { id: 'tab-1' }, activeId: null }),
-            badLayout: ok(U.FROM_CONTAINER, { type: 'ui:layout', layout: 'diagonal' }),
+            badLayout: ok(U.FROM_CONTAINER, { type: 'ui:layout', layout: 'diagonal', theme: 'system' }),
             wrongDirection: ok(U.FROM_CONTAINER, { type: 'ui:new' }),
             wrongDirection2: ok(U.FROM_UI, { type: 'ui:tabs', tabs: [], activeId: null, reopenCount: 0 }),
             isCopy: copy !== null && copy !== original && copy.text === 'x',

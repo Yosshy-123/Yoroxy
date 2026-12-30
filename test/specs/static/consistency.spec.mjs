@@ -2527,6 +2527,8 @@ describe('consistency', () => {
       'test/specs/security/csp.spec.mjs',
       'test/specs/security/exposure.spec.mjs',
       'test/specs/security/permissions-2.spec.mjs',
+      'test/specs/security/permissions-3.spec.mjs',
+      'test/specs/security/permissions-4.spec.mjs',
       'test/specs/security/permissions.spec.mjs',
       'test/specs/security/reach-paths.spec.mjs',
       'test/specs/security/sri.spec.mjs',

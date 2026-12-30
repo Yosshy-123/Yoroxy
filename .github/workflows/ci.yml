@@ -234,14 +234,14 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-firefox-${{ env.ImageOS }}-${{ steps.playwright-version.outputs.version }}
-      # The areas whose behaviour differs by engine, as 25 spec files:
+      # The areas whose behaviour differs by engine, as 27 spec files:
       # the launcher and its standalone fallback, window.open handle
       # modes, tab history (three files), browser-chrome behaviour,
       # page zoom, find in page, the Discord call to action,
       # settings (appearance, search engines, storage fallback),
       # the settings pages, and the internal pages, the English UI,
-      # address-bar resolution, and the eight security spec files
-      # (CSP, site permissions in two files, reach paths, exposure,
+      # address-bar resolution, and the ten security spec files
+      # (CSP, site permissions in four files, reach paths, exposure,
       # UI isolation, top isolation, script integrity). The full suite runs on
       # Chromium above. The spec list is test/firefox-subset.txt,
       # the same list README.md gives for a local run, so the two

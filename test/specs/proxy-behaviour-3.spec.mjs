@@ -1068,15 +1068,19 @@ describe('proxied-page behaviour', () => {
             await checkPopup(id, escaped);
           }
           if (!escaped) {
+            // No transient activation may stand: the clicks
+            // above left a gesture unclaimed (a link or form
+            // plan does not claim one), and a script open
+            // inside the activation window is a browser's
+            // allowed pop-up, not a blocked one. The patch
+            // reads activation through the captured native
+            // getter, so stubbing isActive cannot stand in
+            // for its lapse, and an evaluate itself runs
+            // with a user gesture that renews the window:
+            // the open is armed on a timer past the lapse
+            // instead, and fires with no gesture standing.
             await src.evaluate(() => {
-              const proto =
-                Object.getPrototypeOf(navigator.userActivation);
-              const original =
-                Object.getOwnPropertyDescriptor(proto, 'isActive');
-              Object.defineProperty(proto, 'isActive',
-                { get: () => false, configurable: true });
-              window.open('/p2', '_blank');
-              Object.defineProperty(proto, 'isActive', original);
+              setTimeout(() => window.open('/p2', '_blank'), 6000);
             });
             await page.waitForSelector('#toasts .toast-action');
             const before = (await tabsInfo(page)).length;

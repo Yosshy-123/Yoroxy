@@ -401,17 +401,30 @@ describe('failure and recovery', () => {
         // The tab must finish loading: reloading its document in
         // place would load the discarded controller's prefix
         // and hang in the loading state.
+        // The standing document already reads loaded with
+        // this title, so that alone cannot name the
+        // reconnected document: the wait stands on the
+        // address changing to the new controller's prefix
+        // beside it, or it can answer for the old document
+        // after its session entries have moved and before
+        // the new load lands.
+        const hrefA = await page.evaluate((id) =>
+          window.Yoroxy.shell.tabs.getTabs()
+            .find((tab) => tab.id === id)
+            .iframe.contentWindow.location.href, tabA);
         await page.evaluate(() =>
           window.dispatchEvent(new Event('offline')));
         await page.getByRole('button', { name: 'Reconnect' }).click();
         await page.waitForFunction(
-          (id) => {
+          ({ id, href }) => {
             const t = window.Yoroxy.shell.tabs.getTabs()
               .find((tab) => tab.id === id);
             return t && t.loadState === 'loaded' &&
-              t.title === 'Page 2';
+              t.title === 'Page 2' &&
+              t.iframe.contentWindow.location.href !== href;
           },
-          tabA, { timeout: 20000, polling: 100 });
+          { id: tabA, href: hrefA },
+          { timeout: 20000, polling: 100 });
         assert.deepEqual(
           await (await frameOf(page, tabA)).evaluate(() => ({
             cookie: document.cookie,
@@ -423,19 +436,25 @@ describe('failure and recovery', () => {
         // The background tab still stands on the discarded
         // controller's prefix: Reload navigates it afresh onto
         // the current one instead of reloading that prefix.
+        const hrefB = await page.evaluate((id) =>
+          window.Yoroxy.shell.tabs.getTabs()
+            .find((tab) => tab.id === id)
+            .iframe.contentWindow.location.href, tabB);
         await page.evaluate((id) => {
           const tabs = window.Yoroxy.shell.tabs;
           tabs.activate(id);
           tabs.reload(tabs.getActive());
         }, tabB);
         await page.waitForFunction(
-          (id) => {
+          ({ id, href }) => {
             const t = window.Yoroxy.shell.tabs.getTabs()
               .find((tab) => tab.id === id);
             return t && t.loadState === 'loaded' &&
-              t.title === 'Page 3';
+              t.title === 'Page 3' &&
+              t.iframe.contentWindow.location.href !== href;
           },
-          tabB, { timeout: 20000, polling: 100 });
+          { id: tabB, href: hrefB },
+          { timeout: 20000, polling: 100 });
         assert.deepEqual(
           await (await frameOf(page, tabB)).evaluate(() => ({
             cookie: document.cookie,

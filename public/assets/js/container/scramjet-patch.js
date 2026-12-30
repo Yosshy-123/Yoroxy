@@ -48,8 +48,8 @@
  *     (the tab's claimed name at the top), never a frame's internal
  *     name;
  *   - window.opener, when the bridge supplies an opener handle, is
- *     the handle facade for the opener tab, in a browser's
- *     cross-origin WindowProxy shape, and a window.open result is
+ *     the handle facade for the opener tab, in the same shape
+ *     a window.open result stands in, and a window.open result is
  *     a handle facade whose opener is the opening document; a
  *     message from either tab names that same
  *     facade as its source, and an exact targetOrigin naming the
@@ -597,12 +597,25 @@
     var headersGetFn = NativeHeaders && NativeHeaders.prototype.get;
     var urlSearchParamsAppendFn =
       NativeURLSearchParams.prototype.append;
+    /* The container's kind is judged by its toString tag, not
+     * instanceof: a container another realm made - the worker
+     * relay registry the plugin holds in the host realm and
+     * hands over in boot, a fetch response's Headers in an
+     * about: document - fails this realm's instanceof, and
+     * the Map method it then fell through to throws on the
+     * incompatible receiver. The tag names the kind across
+     * realms, and the captured prototype method still
+     * brand-checks the receiver it is called on. */
+    var objectToStringFn = o.Object.prototype.toString;
+    function stateTag(state) {
+      return callFn(objectToStringFn, state);
+    }
     function stateGet(state, key) {
-      if (isInstanceOf(state, NativeWeakMap)) {
+      var tag = stateTag(state);
+      if (tag === '[object WeakMap]') {
         return callFn(weakMapGetFn, state, key);
       }
-      if (headersGetFn &&
-          isInstanceOf(state, NativeHeaders)) {
+      if (headersGetFn && tag === '[object Headers]') {
         return callFn(headersGetFn, state, key);
       }
       return callFn(mapGetFn, state, key);
@@ -611,37 +624,39 @@
       if (arrayBufferIsView(state)) {
         return callFn(typedArraySetFn, state, key, value);
       }
-      if (isInstanceOf(state, NativeWeakMap)) {
+      if (stateTag(state) === '[object WeakMap]') {
         return callFn(weakMapSetFn, state, key, value);
       }
       return callFn(mapSetFn, state, key, value);
     }
     function stateHas(state, key) {
-      if (isInstanceOf(state, NativeWeakMap)) {
+      var tag = stateTag(state);
+      if (tag === '[object WeakMap]') {
         return callFn(weakMapHasFn, state, key);
       }
-      if (isInstanceOf(state, NativeWeakSet)) {
+      if (tag === '[object WeakSet]') {
         return callFn(weakSetHasFn, state, key);
       }
-      if (isInstanceOf(state, NativeSet)) {
+      if (tag === '[object Set]') {
         return callFn(setHasFn, state, key);
       }
       return callFn(mapHasFn, state, key);
     }
     function stateAdd(state, value) {
-      if (isInstanceOf(state, NativeWeakSet)) {
+      if (stateTag(state) === '[object WeakSet]') {
         return callFn(weakSetAddFn, state, value);
       }
       return callFn(setAddFn, state, value);
     }
     function stateDelete(state, key) {
-      if (isInstanceOf(state, NativeWeakMap)) {
+      var tag = stateTag(state);
+      if (tag === '[object WeakMap]') {
         return callFn(weakMapDeleteFn, state, key);
       }
-      if (isInstanceOf(state, NativeWeakSet)) {
+      if (tag === '[object WeakSet]') {
         return callFn(weakSetDeleteFn, state, key);
       }
-      if (isInstanceOf(state, NativeSet)) {
+      if (tag === '[object Set]') {
         return callFn(setDeleteFn, state, key);
       }
       return callFn(mapDeleteFn, state, key);
@@ -4592,9 +4607,12 @@
        * the toString tag is absent; readable, the tag is
        * 'Window' and the constructor and prototype are the
        * window's own where the caller can name them (a frame
-       * facade), a Window-named constructor of its own where
-       * it cannot (a shell handle, whose window's realm the
-       * page must not reach). The rest of the cross-origin
+       * facade), a Window-named constructor and a
+       * Window-tagged prototype of its own where it cannot
+       * (a shell handle, whose window's realm the page must
+       * not reach; the prototype stands on null, so
+       * instanceof Object stands false readable as it does
+       * natively). The rest of the cross-origin
        * shape - ownKeys and the Object.prototype members
        * throwing - stands as it was: the machinery reads those
        * routes itself, and refusing them there breaks the
@@ -4609,10 +4627,23 @@
         }
         return ownWindowCtor;
       }
+      var ownWindowProto = null;
       function shapeProto() {
         if (!canRead()) return null;
-        return shape && shape.proto
-          ? shape.proto() : nativeObjectPrototype;
+        if (shape && shape.proto) return shape.proto();
+        if (!ownWindowProto) {
+          ownWindowProto = objectCreate(null);
+          objectDefineProperty(ownWindowProto, symbolToStringTag,
+            { value: 'Window' });
+          objectDefineProperty(ownWindowProto, 'constructor',
+            { value: shapeCtor() });
+          objectDefineProperty(ownWindowProto, 'toString', {
+            value: facadeFunction(function () {
+              return '[object Window]';
+            }, 'toString')
+          });
+        }
+        return ownWindowProto;
       }
       function isShapeProp(prop) {
         return prop === 'constructor' || prop === '__proto__';
@@ -6061,8 +6092,8 @@
      * opener's opener is not this document), and a blank
      * opener document names no origin of this document's. The
      * shape is otherwise the handle's whole shape, as a
-     * browser's cross-origin WindowProxy stands for opener
-     * and open result alike, so the two are one object. */
+     * browser's WindowProxy stands for opener and open
+     * result alike, so the two are one object. */
     function wrapHandle(handle, asOpener) {
       var existing = stateGet(wrappedHandles, handle);
       if (existing) return existing;
@@ -18125,7 +18156,7 @@
      * When the bridge supplies an opener handle for this tab
      * (openerHandle(win) -> handle | null), window.opener is
      * the handle facade over it (wrapHandle), in the whole
-     * shape a browser's cross-origin WindowProxy stands in:
+     * shape a window.open result stands in:
      * postMessage and closed, the name readable and writable,
      * the location setter navigating the opener, focus and
      * close as a script-closable tab allows, and document,
