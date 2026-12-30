@@ -1480,7 +1480,12 @@ describe('proxied-page behaviour', () => {
 
         // Closing one creating port in the remaining document
         // is the same shape: its sockets close and the next
-        // one relays through the port that stands.
+        // one relays through the port that stands. The count
+        // reply is the barrier the first two creations use:
+        // the new relay registers with the worker over this
+        // port, ahead of the message the count answers, so a
+        // socket opened after the reply relays through the
+        // new port, not the one that stood before it.
         await firstFrame.evaluate(() => {
           const script = document.createElement('script');
           script.textContent =
@@ -1488,9 +1493,11 @@ describe('proxied-page behaviour', () => {
             '  "/shared-counter.js", { name: "relay-107" });' +
             'window.__shared2.port.onmessage = function (e) {' +
             '  window.__sharedEvents.push(e.data); };' +
-            'window.__shared2.port.start();';
+            'window.__shared2.port.start();' +
+            'window.__shared2.port.postMessage("hi");';
           document.body.appendChild(script);
         });
+        await waitEvent(firstFrame, 3);
         await post(firstFrame, 'open:ws3');
         await waitEvent(firstFrame, 'ws3:open');
         await firstFrame.evaluate(() => window.__shared2.port.close());
