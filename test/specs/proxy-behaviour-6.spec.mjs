@@ -143,11 +143,7 @@ describe('proxied-page behaviour', () => {
     await withShellTest({ loadPath: '/p3' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('NEW-T76', page, async () => {
         const otherBase = fixtureBase.replace('127.0.0.1', 'localhost');
-        const direct = [];
-        page.on('request', (req) => {
-          if (req.url().startsWith(otherBase) ||
-              req.url().startsWith(fixtureBase)) direct.push(req.url());
-        });
+        const direct = watchDirect(page, fixtureBase);
         await fetch(fixtureBase + '/compat-reset');
         const frame = await activeFrame(page);
         const out = await frame.evaluate(async (other) => {
@@ -303,11 +299,7 @@ describe('proxied-page behaviour', () => {
     await withShellTest({ loadPath: '/p3' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('NEW-T78', page, async () => {
         const otherBase = fixtureBase.replace('127.0.0.1', 'localhost');
-        const direct = [];
-        page.on('request', (req) => {
-          if (req.url().startsWith(otherBase) ||
-              req.url().startsWith(fixtureBase)) direct.push(req.url());
-        });
+        const direct = watchDirect(page, fixtureBase);
         await fetch(fixtureBase + '/compat-reset');
         const frame = await activeFrame(page);
         const out = await frame.evaluate(async (other) => {
@@ -1207,10 +1199,7 @@ describe('proxied-page behaviour', () => {
   it('NEW-T81: disconnect and preventSilentAccess stand gated, query names answer from the shell, MathML href links plan', async () => {
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('NEW-T81', page, async () => {
-        const direct = [];
-        page.on('request', (req) => {
-          if (req.url().startsWith(fixtureBase)) direct.push(req.url());
-        });
+        const direct = watchDirect(page, fixtureBase);
         const frame = await activeFrame(page);
         const out = await frame.evaluate(async () => {
           const res = {};
@@ -1939,16 +1928,32 @@ describe('proxied-page behaviour', () => {
           };
           const supported = await arm('t87-same');
           await typeAddress(page, fixtureBase + '/p3');
-          await page.waitForTimeout(1500);
-          const sameRaw = await read('t87-same');
-          if (supported !== 'function' || sameRaw === null) {
-            /* A browser with no pageswap (or no cross-document
-             * view transition) hands the old page nothing. */
-            assert.equal(sameRaw, null,
-              'no pageswap record stands where the event ' +
-              'does not fire: ' + sameRaw);
+          await atUrl(page, fixtureBase + '/p3');
+          if (browserEngineName() !== 'chromium') {
+            /* Only an engine without pageswap may stand
+             * empty here, and it must stand empty for the
+             * whole window, not at one read: the null is
+             * that engine's stated shape, named as such. */
+            await assertStable(() => read('t87-same'), {
+              windowMs: 1500,
+              expected: null,
+              message: 'no pageswap record stands on ' +
+                browserEngineName() +
+                ', which does not fire the event',
+            });
             return;
           }
+          /* Chromium fires pageswap on a same-site
+           * cross-document navigation, so the record must
+           * arrive: an empty read is a failure, not a pass. */
+          assert.equal(supported, 'function',
+            'Chromium carries PageSwapEvent');
+          const sameRaw = await pollUntil(
+            () => read('t87-same'),
+            (value) => value !== null,
+            { timeoutMs: 10000,
+              message: 'a same-site pageswap record arrives ' +
+                'on Chromium' });
           const same = JSON.parse(sameRaw);
           assert.ok(same, 'a same-site activation stands: ' + sameRaw);
           assert.equal(same.from, fixtureBase + '/',
@@ -1960,7 +1965,12 @@ describe('proxied-page behaviour', () => {
           await atUrl(page, otherBase + '/p3');
           await typeAddress(page, fixtureBase + '/p3');
           await atUrl(page, fixtureBase + '/p3');
-          const crossRaw = await read('t87-cross');
+          const crossRaw = await pollUntil(
+            () => read('t87-cross'),
+            (value) => value !== null,
+            { timeoutMs: 10000,
+              message: 'a cross-site pageswap record arrives ' +
+                'on Chromium' });
           assert.equal(crossRaw, 'null',
             'a cross-site activation stands null, naming no ' +
             'destination: ' + crossRaw);

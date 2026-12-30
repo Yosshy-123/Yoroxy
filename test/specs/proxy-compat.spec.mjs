@@ -122,6 +122,7 @@ import {
   withShellTest,
 } from '../support/shell.mjs';
 import { pollUntil } from '../support/stable.mjs';
+import { watchDirect } from '../support/proxy-behaviour.mjs';
 
 describe('proxied-page compatibility', () => {
   it('NEW-T27: plain http offers no h2c upgrade to a server with an upgrade listener', async () => {
@@ -710,6 +711,11 @@ describe('proxied-page compatibility', () => {
          * are discarded with the stream, and a later upload in
          * the same controller still arrives whole. */
         const realRequests = [];
+        // realRequests judges the real host standing in plain
+        // form in a request's text; watchDirect judges the
+        // connection itself, either loopback spelling,
+        // sockets and pop-ups included.
+        const direct = watchDirect(page, fixtureBase);
         page.on('request', (req) => {
           if (req.url().includes(new URL(fixtureBase).host)) {
             realRequests.push(req.url());
@@ -740,6 +746,8 @@ describe('proxied-page compatibility', () => {
           'arrives whole');
         assert.deepEqual(realRequests, [],
           'no request went to the real fixture address');
+        assert.deepEqual(direct, [],
+          'no connection went to the fixture server directly');
       });
     });
   });
@@ -751,6 +759,7 @@ describe('proxied-page compatibility', () => {
         const crossOrigin = fixtureBase.replace('127.0.0.1', 'localhost');
         const requestUrls = [];
         page.on('request', (req) => requestUrls.push(req.url()));
+        const direct = watchDirect(page, fixtureBase);
         const reset = () => fetch(`${fixtureBase}/compat-reset`);
         const waitHit = (label) => pollUntil(
           async () => {
@@ -1092,6 +1101,8 @@ describe('proxied-page compatibility', () => {
           assert.ok(!url.includes(encodeURIComponent(crossOrigin)),
             `no encoded real origin in a request URL: ${url}`);
         }
+        assert.deepEqual(direct, [],
+          'no connection went to the fixture server directly');
       });
     });
   });
@@ -1102,6 +1113,7 @@ describe('proxied-page compatibility', () => {
         const crossOrigin = fixtureBase.replace('127.0.0.1', 'localhost');
         const requestUrls = [];
         page.on('request', (req) => requestUrls.push(req.url()));
+        const direct = watchDirect(page, fixtureBase);
         await fetch(`${fixtureBase}/compat-reset`);
         await loadFixturePath(page, fixtureBase, '/compat');
         const frame = await activeFrame(page);
@@ -1172,13 +1184,11 @@ describe('proxied-page compatibility', () => {
         // every about-child load and navigation above rode the
         // proxied address.
         for (const url of requestUrls) {
-          assert.ok(!url.startsWith(fixtureBase + '/'),
-            `no direct request to the fixture site: ${url}`);
-          assert.ok(!url.startsWith(crossOrigin + '/'),
-            `no direct request to the cross site: ${url}`);
           assert.ok(!url.includes('localhost'),
             `no plain real host in a request URL: ${url}`);
         }
+        assert.deepEqual(direct, [],
+          'no connection went to the fixture server directly');
       });
     });
   });
@@ -1192,6 +1202,7 @@ describe('proxied-page compatibility', () => {
           requestUrls.push(req.url());
           requestTypes.push(req.resourceType());
         });
+        const direct = watchDirect(page, fixtureBase);
         await loadFixturePath(page, fixtureBase, '/compat');
         const frame = await activeFrame(page);
         await frame.evaluate((b) => {
@@ -1622,13 +1633,11 @@ describe('proxied-page compatibility', () => {
             { timeoutMs: 10000, message: `${selector} ping is sent` });
         }
         for (const url of requestUrls) {
-          assert.ok(!url.startsWith(fixtureBase + '/'),
-            `no direct request to the fixture site: ${url}`);
-          assert.ok(!url.startsWith(crossOrigin + '/'),
-            `no direct request to the cross site: ${url}`);
           assert.ok(!url.includes('localhost'),
             `no plain real host in a request URL: ${url}`);
         }
+        assert.deepEqual(direct, [],
+          'no connection went to the fixture server directly');
       });
     });
   });

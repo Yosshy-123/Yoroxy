@@ -46,16 +46,46 @@ export const assertNoRealPage = (opened) => assertStable(opened, {
   message: 'no real browser tab/window should ever open',
 });
 
-/* Requests that reach the fixture origin directly, bypassing
- * the proxy: the list a paste, drop or copy must leave empty. */
+/* Connections that reach the fixture server directly,
+ * bypassing the proxy: the list a paste, drop or copy must
+ * leave empty. The watch stands on the page's whole context,
+ * not the one page, so a pop-up or any later page is judged
+ * as the shell page is, and it reads WebSocket openings as
+ * well as requests (a socket is no request event), on the
+ * pages already open and on each page the context opens
+ * after. The fixture stands at one port under both loopback
+ * spellings, 127.0.0.1 and localhost, and a connection to
+ * either at that port is direct, whatever scheme spells it.
+ * Proxied fixture traffic stands on the app origin - the
+ * same loopback host at the app's port, the fixture address
+ * riding encoded in its path - so it is not recorded here;
+ * a proxied address naming the fixture in plain form is
+ * exposure, judged where the request text is read, not a
+ * direct connection. */
 export const watchDirect = (page, fixtureBase) => {
   const direct = [];
-  page.on('request', (req) => {
+  const fixturePort = new URL(fixtureBase).port;
+  const isFixture = (raw) => {
     try {
-      if (new URL(req.url()).origin ===
-          new URL(fixtureBase).origin) direct.push(req.url());
-    } catch { /* not a URL the fixture could own */ }
+      const url = new URL(raw);
+      return (url.hostname === '127.0.0.1' ||
+        url.hostname === 'localhost') && url.port === fixturePort;
+    } catch { return false; /* not a URL the fixture could own */ }
+  };
+  const context = page.context();
+  context.on('request', (req) => {
+    if (isFixture(req.url())) direct.push(req.url());
   });
+  const watched = new WeakSet();
+  const watchSockets = (anyPage) => {
+    if (watched.has(anyPage)) return;
+    watched.add(anyPage);
+    anyPage.on('websocket', (socket) => {
+      if (isFixture(socket.url())) direct.push(socket.url());
+    });
+  };
+  for (const open of context.pages()) watchSockets(open);
+  context.on('page', watchSockets);
   return direct;
 };
 

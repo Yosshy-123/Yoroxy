@@ -95,9 +95,11 @@
  * STRUCT-T6    The build's page check refuses script/link tags outside
  *              the manifest forms (external or inline script, extra
  *              attributes, an unknown link relation, a second favicon),
- *              a meta refresh, an anchor or area href or any
- *              xlink:href outside the fragment, root-relative
- *              and stated external forms (a real address in
+ *              a meta refresh, an anchor or area href outside
+ *              the fragment, root-relative and stated external
+ *              forms, any xlink:href outside the fragment and
+ *              root-relative forms, the stated external links
+ *              spelled in xlink:href included (a real address in
  *              the query or fragment, plain or
  *              percent-encoded, included), and a SMIL
  *              animate/set of href or xlink:href, and accepts
@@ -1453,6 +1455,17 @@ describe('structure', () => {
       '<svg><a xlink:href="//evil.example/">x</a></svg>',
       '<a xlink:href="/internal/history.html" ' +
         'xlink:href="https://evil.example/">x</a>',
+      // The stated external links stand in a navigation
+      // href alone: spelled in xlink:href - on an anchor
+      // carrying the target and rel, on an image, on a use -
+      // each is refused as any other external xlink:href.
+      '<svg><a xlink:href="https://discord.gg/QcrEzNtgVc" ' +
+        'target="_blank" rel="noopener noreferrer">' +
+        '<text>x</text></a></svg>',
+      '<a xlink:href="https://github.com/Yosshy-123/Yoroxy" ' +
+        'target="_blank" rel="noopener noreferrer">x</a>',
+      '<svg><image xlink:href="https://discord.gg/QcrEzNtgVc" /></svg>',
+      '<svg><use xlink:href="https://github.com/Yosshy-123/Yoroxy" /></svg>',
       // SMIL animating href or xlink:href rewrites the
       // judged address after the check, whatever values it
       // carries - a fragment value included.
@@ -1545,6 +1558,13 @@ describe('structure', () => {
       '<a id="placeholder">x</a>',
       '<a href="https://discord.gg/QcrEzNtgVc" target="_blank" rel="noopener noreferrer">x</a>',
       '<a href="https://github.com/Yosshy-123/Yoroxy" target="_blank" rel="noopener noreferrer">x</a>',
+      // An SVG anchor's navigation href and an area href
+      // carry the stated external links as an anchor's does.
+      '<svg><a href="https://discord.gg/QcrEzNtgVc" ' +
+        'target="_blank" rel="noopener noreferrer">' +
+        '<text>x</text></a></svg>',
+      '<area href="https://discord.gg/QcrEzNtgVc" ' +
+        'target="_blank" rel="noopener noreferrer" />',
       // The target and rel keywords are ASCII
       // case-insensitive in HTML, so their other-case
       // spellings stand as the lower-case ones do, a

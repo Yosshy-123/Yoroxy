@@ -178,6 +178,20 @@
  *            frame counts its own entries, not the closed
  *            tab's. No case reaches the fixture origin
  *            directly.
+ *   NEW-T119 HTML-in-Canvas (drawElementImage on both 2D
+ *            contexts, captureElementImage), remote playback
+ *            (the RemotePlayback constructor, a medium's
+ *            remote, the WebKit playback target picker) and
+ *            the shell origin's installed-app state
+ *            (getInstalledRelatedApps, launchQueue,
+ *            crashReport) stand removed, while ordinary
+ *            canvas drawing and media stand and the
+ *            fingerprint surface answers natively. An SVG
+ *            link's ping and an image's lowsrc set through
+ *            their properties stand taken off / proxied at
+ *            once, reading back as written, and the ping
+ *            still goes through the proxy on click. No case
+ *            reaches the fixture origin directly.
   */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -2582,10 +2596,7 @@ describe('proxied-page behaviour', () => {
   it('NEW-T103: deep cssText overflows synchronously, Notification conversion throws, DownloadURL comes off', async () => {
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('NEW-T103', page, async () => {
-        const direct = [];
-        page.on('request', (req) => {
-          if (req.url().startsWith(fixtureBase)) direct.push(req.url());
-        });
+        const direct = watchDirect(page, fixtureBase);
         const frame = await activeFrame(page);
         const out = await frame.evaluate(async (fixture) => {
           const res = {};
@@ -3294,6 +3305,227 @@ describe('proxied-page behaviour', () => {
           'no NEW-T112 case reaches the fixture origin directly');
       });
     });
+  });
+
+  it('NEW-T119: HTML-in-Canvas, remote playback and shell-origin app state removed, SVG ping and lowsrc properties scrubbed at once', async () => {
+    await withShellTest({ loadPath: '/' },
+      async (page, { fixtureBase, context }) => {
+        await withFailureArtifacts('NEW-T119', page, async () => {
+          const direct = watchDirect(page, fixtureBase);
+          const requests = [];
+          page.on('request', (req) => requests.push({
+            method: req.method(), url: req.url(),
+          }));
+          const frame = await activeFrame(page);
+          const out = await frame.evaluate((fixture) => {
+            const res = {
+              drawElementImage:
+                typeof CanvasRenderingContext2D.prototype
+                  .drawElementImage,
+              drawElementImageOffscreen:
+                typeof OffscreenCanvasRenderingContext2D
+                  .prototype.drawElementImage,
+              captureElementImage:
+                typeof HTMLCanvasElement.prototype
+                  .captureElementImage,
+              remotePlayback: typeof window.RemotePlayback,
+              webkitPickerMedia:
+                typeof HTMLMediaElement.prototype
+                  .webkitShowPlaybackTargetPicker,
+              webkitPickerVideo:
+                typeof HTMLVideoElement.prototype
+                  .webkitShowPlaybackTargetPicker,
+              getInstalledRelatedApps:
+                typeof navigator.getInstalledRelatedApps,
+              launchQueue: typeof window.launchQueue,
+              crashReport: typeof window.crashReport,
+              cpuPerformance: typeof navigator.cpuPerformance,
+              devicePosture: typeof navigator.devicePosture,
+              devicePostureType: navigator.devicePosture
+                ? typeof navigator.devicePosture.type : null,
+              connection: typeof navigator.connection,
+              deviceMemory: typeof navigator.deviceMemory,
+              userAgentData: typeof navigator.userAgentData,
+            };
+            const video = document.createElement('video');
+            res.videoRemote = typeof video.remote;
+            res.canPlayType = typeof video.canPlayType('video/mp4');
+            /* Ordinary drawing stands: a filled canvas and an
+             * offscreen one read back their own pixels. */
+            const canvas = document.createElement('canvas');
+            canvas.width = 4;
+            canvas.height = 4;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = 'rgb(255, 0, 0)';
+            ctx.fillRect(0, 0, 4, 4);
+            res.pixel = [...ctx.getImageData(0, 0, 1, 1).data];
+            const off = new OffscreenCanvas(2, 2)
+              .getContext('2d');
+            off.fillStyle = 'rgb(0, 0, 255)';
+            off.fillRect(0, 0, 2, 2);
+            res.offscreenPixel =
+              [...off.getImageData(0, 0, 1, 1).data];
+            /* The two property setters, read back at once. */
+            const svg = document.createElementNS(
+              'http://www.w3.org/2000/svg', 'svg');
+            const link = document.createElementNS(
+              'http://www.w3.org/2000/svg', 'a');
+            link.id = 't119-svg-a';
+            link.setAttribute('href', fixture + '/p2');
+            const rect = document.createElementNS(
+              'http://www.w3.org/2000/svg', 'rect');
+            rect.setAttribute('width', '40');
+            rect.setAttribute('height', '40');
+            link.append(rect);
+            svg.append(link);
+            document.body.append(svg);
+            link.ping = fixture + '/ping-target';
+            res.pingReadback = link.ping;
+            res.pingAttrReadback = link.getAttribute('ping');
+            link.ping = '';
+            res.pingCleared = link.ping;
+            link.ping = fixture + '/ping-target';
+            res.pingReset = link.ping;
+            const img = document.createElement('img');
+            img.id = 't119-lowsrc';
+            document.body.append(img);
+            img.lowsrc = fixture + '/icon.png?t119=lowsrc';
+            res.lowsrcReadback = img.lowsrc;
+            res.lowsrcAttrReadback = img.getAttribute('lowsrc');
+            img.lowsrc = '/icon.png';
+            res.lowsrcRelative = img.lowsrc;
+            img.lowsrc = '';
+            res.lowsrcCleared = img.lowsrc;
+            img.lowsrc = fixture + '/icon.png?t119=lowsrc';
+            res.lowsrcReset = img.lowsrc;
+            /* A wrong receiver is refused as natively. */
+            const pingDesc = Object.getOwnPropertyDescriptor(
+              SVGAElement.prototype, 'ping');
+            try {
+              pingDesc.get.call({});
+              res.pingIllegal = 'no-throw';
+            } catch (err) {
+              res.pingIllegal = err.name;
+            }
+            const lowsrcDesc = Object.getOwnPropertyDescriptor(
+              HTMLImageElement.prototype, 'lowsrc');
+            try {
+              lowsrcDesc.set.call({}, fixture + '/icon.png');
+              res.lowsrcIllegal = 'no-throw';
+            } catch (err) {
+              res.lowsrcIllegal = err.name;
+            }
+            return res;
+          }, fixtureBase);
+
+          for (const name of ['drawElementImage',
+            'drawElementImageOffscreen', 'captureElementImage',
+            'remotePlayback', 'videoRemote', 'webkitPickerMedia',
+            'webkitPickerVideo', 'getInstalledRelatedApps',
+            'launchQueue', 'crashReport']) {
+            assert.equal(out[name], 'undefined',
+              name + ' stands removed in a proxied page');
+          }
+          assert.deepEqual(out.pixel, [255, 0, 0, 255],
+            'ordinary canvas drawing stands');
+          assert.deepEqual(out.offscreenPixel, [0, 0, 255, 255],
+            'ordinary offscreen drawing stands');
+          assert.equal(out.canPlayType, 'string',
+            'ordinary media stands');
+          /* Fingerprint surface is not spoofed (SECURITY.md):
+           * each value answers as the browser answers, present
+           * or absent by the browser, never removed here. */
+          assert.ok(['number', 'undefined']
+            .includes(out.cpuPerformance),
+            'cpuPerformance answers natively: ' +
+            out.cpuPerformance);
+          assert.ok(['object', 'undefined']
+            .includes(out.devicePosture),
+            'devicePosture answers natively: ' +
+            out.devicePosture);
+          if (out.devicePosture === 'object') {
+            assert.equal(out.devicePostureType, 'string',
+              'devicePosture.type answers natively');
+          }
+          assert.ok(['object', 'undefined']
+            .includes(out.connection),
+            'connection answers natively: ' + out.connection);
+          assert.ok(['number', 'undefined']
+            .includes(out.deviceMemory),
+            'deviceMemory answers natively: ' +
+            out.deviceMemory);
+          assert.ok(['object', 'undefined']
+            .includes(out.userAgentData),
+            'userAgentData answers natively: ' +
+            out.userAgentData);
+          assert.equal(out.pingReadback,
+            fixtureBase + '/ping-target',
+            'the SVG ping reads back as written');
+          assert.equal(out.pingAttrReadback,
+            fixtureBase + '/ping-target',
+            'the SVG ping attribute reads back as written');
+          assert.equal(out.pingCleared, '',
+            'a cleared SVG ping reads back empty, not stale');
+          assert.equal(out.pingReset,
+            fixtureBase + '/ping-target',
+            'a reset SVG ping reads back as written');
+          assert.equal(out.lowsrcReadback,
+            fixtureBase + '/icon.png?t119=lowsrc',
+            'the lowsrc reads back as written');
+          assert.equal(out.lowsrcAttrReadback,
+            fixtureBase + '/icon.png?t119=lowsrc',
+            'the lowsrc attribute reads back as written');
+          assert.equal(out.lowsrcRelative, '/icon.png',
+            'a relative lowsrc stands as written');
+          assert.equal(out.lowsrcCleared, '',
+            'a cleared lowsrc reads back empty, not stale');
+          assert.equal(out.lowsrcReset,
+            fixtureBase + '/icon.png?t119=lowsrc',
+            'a reset lowsrc reads back as written');
+          assert.equal(out.pingIllegal, 'TypeError',
+            'the ping getter refuses a wrong receiver');
+          assert.equal(out.lowsrcIllegal, 'TypeError',
+            'the lowsrc setter refuses a wrong receiver');
+
+          /* Raw, as the browser holds them: no plain ping
+           * attribute, no plain real address in the lowsrc. */
+          const raw = await rawAttrEntries(page, context);
+          if (raw) {
+            const link = raw.find((item) =>
+              item.attrs.id === 't119-svg-a');
+            assert.ok(link, 'the SVG link stands in the raw DOM');
+            assert.equal(link.attrs.ping, undefined,
+              'no ping attribute stands on the SVG link');
+            assert.ok(link.attrs['scramjet-attr-ping'],
+              'the ping stands in its stash');
+            const img = raw.find((item) =>
+              item.attrs.id === 't119-lowsrc');
+            assert.ok(img, 'the image stands in the raw DOM');
+            assert.ok(img.attrs.lowsrc &&
+              !img.attrs.lowsrc.includes(fixtureBase),
+              'the raw lowsrc names no real address: ' +
+              img.attrs.lowsrc);
+            assert.ok(img.attrs['scramjet-attr-lowsrc'],
+              'the lowsrc stands in its stash');
+          }
+
+          /* The ping still goes, through the proxy: clicking
+           * the SVG link navigates and the ping request lands
+           * on the app origin in proxied form. */
+          await frame.click('#t119-svg-a');
+          await pollUntil(
+            () => requests.filter((req) =>
+              req.method === 'POST'),
+            (posts) => posts.some((req) =>
+              req.url.includes('/sj/') &&
+              !req.url.includes(fixtureBase)),
+            { timeoutMs: 15000,
+              message: 'the SVG ping is sent through the proxy' });
+          await assertNoDirect(direct, 600,
+            'no NEW-T119 case reaches the fixture origin ' +
+            'directly');
+        });
+      });
   });
 
 });

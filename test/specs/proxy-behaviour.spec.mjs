@@ -66,6 +66,7 @@ import {
   clickBack,
   clickForward,
   assertNoRealPage,
+  watchDirect,
 } from '../support/proxy-behaviour.mjs';
 
 describe('proxied-page behaviour', () => {
@@ -463,6 +464,7 @@ describe('proxied-page behaviour', () => {
         page.on('request', (req) => requests.push({
           method: req.method(), type: req.resourceType(), url: req.url(),
         }));
+        const direct = watchDirect(page, fixtureBase);
         // Console output is a surface too: no message the page
         // load produces may name a readable part of a real URL.
         const consoleTexts = [];
@@ -1086,6 +1088,8 @@ describe('proxied-page behaviour', () => {
 
         // Every request collected across all of it.
         assert.ok(requests.length > 20, `requests were collected (${requests.length})`);
+        assert.deepEqual(direct, [],
+          'no connection went to the fixture server directly');
         for (const req of requests) {
           if (!/^https?:/.test(req.url)) {
             for (const word of words) {
@@ -1094,8 +1098,6 @@ describe('proxied-page behaviour', () => {
             }
             continue;
           }
-          assert.notEqual(new URL(req.url).origin, new URL(fixtureBase).origin,
-            `${req.method} ${req.type} must not go to the real origin directly: ${req.url}`);
           assertOpaque(req.url, `${req.method} ${req.type} request`, { encoded: false });
         }
       });

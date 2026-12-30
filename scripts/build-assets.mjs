@@ -47,10 +47,11 @@
  * (outside comments) other than the manifest's
  * bundle (or its source list), the page's vendored scripts and an
  * inline data: favicon; a meta refresh, an anchor or area
- * href or any xlink:href other than a fragment, a
- * root-relative path, or one of the stated external links
- * carrying target="_blank" and rel="noopener noreferrer",
- * or a SMIL animate/set of href or xlink:href
+ * href other than a fragment, a root-relative path, or one
+ * of the stated external links carrying target="_blank" and
+ * rel="noopener noreferrer", any xlink:href other than a
+ * fragment or a root-relative path, or a SMIL animate/set
+ * of href or xlink:href
  * (assertKnownTags); a prefetch
  * that is not a manifest page or
  * a bundle file (a shared CSS bundle is prefetched by its own
@@ -901,16 +902,21 @@ export function assertAllSourcesUsed(sources = null) {
  * sends the page, so a real address standing in one of
  * those positions would ship unchecked behind the CSP
  * claim. A meta refresh stands in no page and is refused
- * outright, delayed or not. An anchor or area href, and
- * an xlink:href on any element (an SVG anchor navigates
- * by it as by href), is a fragment, a root-relative path
- * carrying no real address in its query or fragment -
+ * outright, delayed or not. An anchor or area href (an SVG
+ * anchor's href included) is a fragment, a root-relative
+ * path carrying no real address in its query or fragment -
  * plain or percent-encoded, judged as written and once
  * percent-decoded - or one of the two stated external links
  * below - the Discord invite and the Corresponding Source
  * repository, each opening a real browser tab with
- * target="_blank" and rel="noopener noreferrer" - and
- * nothing else: a relative, protocol-relative, script or
+ * target="_blank" and rel="noopener noreferrer". An
+ * xlink:href on any element (an SVG anchor navigates by it
+ * as by href, and an image or use loads by it) is a
+ * fragment or such a root-relative path alone: the stated
+ * external links stand in a navigation href only, so one
+ * spelled in xlink:href is refused as any other external
+ * xlink:href is. Nothing else stands: a relative,
+ * protocol-relative, script or
  * other external href, an external link without that
  * target and rel, a ping attribute (a load the click
  * sends), and a SMIL animate or set whose attributeName
@@ -948,10 +954,11 @@ export function assertKnownTags(html, page, expected) {
   const stylesheets = [];
   const prefetches = [];
   let icons = 0;
-  // One navigation address judged, wherever it stands: an
-  // anchor or area href, and an xlink:href on any element
-  // (an SVG anchor navigates by it exactly as by href, and
-  // an image loads by it). A fragment or a root-relative
+  // One address judged, wherever it stands: an anchor or
+  // area href, which alone may carry a stated external
+  // link, and an xlink:href on any element (an SVG anchor
+  // navigates by it exactly as by href, and an image loads
+  // by it), which may not. A fragment or a root-relative
   // path stands only carrying no real address in its query
   // or fragment, plain or percent-encoded: the value is
   // judged as written and once percent-decoded, so
@@ -966,7 +973,7 @@ export function assertKnownTags(html, page, expected) {
   // ones alone, so an ordinary colon value (?t=12:30)
   // stands. A malformed percent escape decodes to nothing
   // here and the value is judged as written.
-  const judgeHref = (tag, attr, href) => {
+  const judgeHref = (tag, attr, href, allowExternal) => {
     if (typeof href !== 'string' || href === '') return;
     let decoded = href;
     try {
@@ -988,7 +995,7 @@ export function assertKnownTags(html, page, expected) {
         `${page.html}: ${tag.name} ${attr} carries an entity or a ` +
         `tab/newline: ${tag.raw.slice(0, 80)}`);
     }
-    if (EXTERNAL_ANCHORS.has(href)) {
+    if (allowExternal && EXTERNAL_ANCHORS.has(href)) {
       const rel = (tag.attrs.get('rel') ?? '').toLowerCase().split(/\s+/);
       if ((tag.attrs.get('target') ?? '').toLowerCase() !== '_blank' ||
           !rel.includes('noopener') || !rel.includes('noreferrer')) {
@@ -1001,8 +1008,10 @@ export function assertKnownTags(html, page, expected) {
     if (/^\/(?![/\\])/.test(href) &&
         !carriesRealAddress(href) && !carriesRealAddress(decoded)) return;
     throw new Error(
-      `${page.html}: ${tag.name} ${attr} is not a fragment, a root-relative ` +
-      `path, or a stated external link: ${tag.raw.slice(0, 80)}`);
+      `${page.html}: ${tag.name} ${attr} is not a fragment or a ` +
+      `root-relative path` +
+      (allowExternal ? ', or a stated external link' : '') +
+      `: ${tag.raw.slice(0, 80)}`);
   };
   for (const tag of tags) {
     // A repeated judged attribute is refused as on a script
@@ -1064,10 +1073,10 @@ export function assertKnownTags(html, page, expected) {
         `${page.html}: ${tag.name} tag carries ping: ${tag.raw.slice(0, 80)}`);
     }
     if (tag.name === 'a' || tag.name === 'area') {
-      judgeHref(tag, 'href', tag.attrs.get('href'));
+      judgeHref(tag, 'href', tag.attrs.get('href'), true);
     }
     if (tag.attrs.has('xlink:href')) {
-      judgeHref(tag, 'xlink:href', tag.attrs.get('xlink:href'));
+      judgeHref(tag, 'xlink:href', tag.attrs.get('xlink:href'), false);
     }
     if (tag.name !== 'script' && tag.name !== 'link') continue;
     const keys = tag.attrList.map((attr) => attr.name);

@@ -10679,6 +10679,100 @@
       });
     });
 
+    /* The three removals below share one form: delete the
+     * member, and where deletion leaves it standing (an
+     * inherited or non-configurable form), shadow it with
+     * undefined. A member the browser does not have is left
+     * absent, never defined into being. */
+    function removeMember(target, key) {
+      if (!target) return;
+      try { delete target[key]; } catch (err) {
+        /* defined below */
+      }
+      if (typeof target[key] !== 'undefined') {
+        try {
+          objectDefineProperty(target, key, {
+            value: undefined, writable: true, configurable: true
+          });
+        } catch (err) {
+          /* neither deletable nor definable */
+        }
+      }
+    }
+
+    /* HTML-in-Canvas (drawElementImage on both 2D contexts,
+     * captureElementImage on the canvas): the methods paint a
+     * live element into a canvas the page reads back, a nested
+     * frame included. A nested frame here is physically
+     * same-origin with its embedder - both stand on the proxy
+     * origin - however unrelated the sites they name, so the
+     * painting is not tainted by the logical cross-site
+     * boundary and the embedder reads the nested site's pixels
+     * outright. No scrubbing of the element argument can tell
+     * the page's own subtree from a nested document's, so the
+     * methods are removed, as EyeDropper stands removed
+     * above: they are absent in Firefox and Safari, so feature
+     * detection reads as it does there; the price is that a
+     * page painting its own elements into a canvas does not
+     * get that in a proxied page. The layoutsubtree attribute
+     * alone paints nothing a page can read once the methods
+     * stand removed, and stands as written. */
+    install(function () {
+      removeMember(o.CanvasRenderingContext2D &&
+        o.CanvasRenderingContext2D.prototype, 'drawElementImage');
+      removeMember(o.OffscreenCanvasRenderingContext2D &&
+        o.OffscreenCanvasRenderingContext2D.prototype,
+        'drawElementImage');
+      removeMember(o.HTMLCanvasElement &&
+        o.HTMLCanvasElement.prototype, 'captureElementImage');
+    });
+
+    /* Remote playback: video.remote.prompt() opens the
+     * browser's device picker under the shared proxy origin,
+     * naming no site, and hands the media to a remote device;
+     * watchAvailability reports the devices around the user
+     * the same way, and webkitShowPlaybackTargetPicker is the
+     * same picker under its WebKit name. There is no
+     * permission feature in the shell's list to confirm any
+     * of it under, as there is none for the Presentation API,
+     * which stands removed the same way. The constructor, the
+     * remote accessor and the picker are removed: all are
+     * absent in Firefox, so feature detection reads as it
+     * does there; the price is that a page cannot send its
+     * media to a remote device from a proxied page. */
+    install(function () {
+      removeMember(o, 'RemotePlayback');
+      removeMember(o.HTMLMediaElement &&
+        o.HTMLMediaElement.prototype, 'remote');
+      removeMember(o.HTMLMediaElement &&
+        o.HTMLMediaElement.prototype,
+        'webkitShowPlaybackTargetPicker');
+      removeMember(o.HTMLVideoElement &&
+        o.HTMLVideoElement.prototype,
+        'webkitShowPlaybackTargetPicker');
+    });
+
+    /* Installed-app state of the shell origin:
+     * getInstalledRelatedApps answers which related apps are
+     * installed for this origin, launchQueue hands over the
+     * launches and files an installed app for this origin is
+     * opened with, and crashReport writes report data stored
+     * under this origin. Here that origin is the shell,
+     * shared by every site and naming none of them, so a
+     * proxied page would read and write the shell's own
+     * installed-app state, with no permission feature in the
+     * shell's list to confirm it under. All three are
+     * removed, as navigator.managed stands removed above:
+     * they are absent in Firefox, so feature detection reads
+     * as it does there; the price is that a page built on
+     * any of them does not get it in a proxied page. */
+    install(function () {
+      removeMember(o.Navigator && o.Navigator.prototype,
+        'getInstalledRelatedApps');
+      removeMember(o, 'launchQueue');
+      removeMember(o, 'crashReport');
+    });
+
     /* Device pickers: a shell denial is the picker being cancelled
      * (NotFoundError). The getDevices / getPorts lists are gated
      * too: they hand back usable devices a previous grant made
@@ -14685,6 +14779,97 @@
           scrubAttr(el, 'content');
         } catch (err) { /* ignore */ }
       }
+      /* Two property setters the vendor table leaves standing
+       * plain where their attribute forms stand rewritten: an
+       * SVG link's ping and an image's lowsrc. The ping is
+       * live - the browser POSTs it to the address as written
+       * when the link is clicked - so it is taken off the
+       * element at once, in the vendor's own form for an HTML
+       * link (the attribute removed, the original in its
+       * scramjet-attr-ping stash, sendPings reading it back
+       * through getAttribute), instead of standing plain
+       * until the click capture takes it. A lowsrc loads
+       * nothing in a current browser, but it stands in a load
+       * position's name like the attributes above, so an
+       * absolute address in it is scrubbed at once the same
+       * way. Both getters answer the attribute as
+       * getAttribute answers it - the page's own value, the
+       * stash decoded - as an HTML link's ping and an image's
+       * longDesc already read. A value the scrub leaves
+       * standing (empty, relative) clears any stash an
+       * earlier value left, so the readback is the value as
+       * written, never the earlier one. */
+      /* Removing through the native, not the page's
+       * removeAttribute: the vendor trap on removing a
+       * rewritten attribute takes its stash off with it,
+       * which would undo the stash written just before. */
+      function removeRawAttr(el, name) {
+        if (nativeRemoveAttr) nativeRemoveAttr(el, name);
+        else callFn(removeAttr, el, name);
+      }
+      function hookUrlProperty(ctorName, prop, attr, settle) {
+        var ctor = o[ctorName];
+        var proto = ctor && ctor.prototype;
+        if (!proto) return;
+        var desc = objectGetOwnPropertyDescriptor(proto, prop);
+        if (!desc || typeof desc.get !== 'function' ||
+            typeof desc.set !== 'function' ||
+            !desc.configurable) return;
+        var nativeSet = desc.set;
+        try {
+          objectDefineProperty(proto, prop, {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: facadeFunction(function () {
+              if (!isInstance(this, ctor)) {
+                throw new NativeTypeError('Illegal invocation');
+              }
+              return callFn(getAttr, this, attr) || '';
+            }, 'get ' + prop),
+            set: facadeFunction(function (value) {
+              if (!isInstance(this, ctor)) {
+                throw new NativeTypeError('Illegal invocation');
+              }
+              callFn(nativeSet, this, value);
+              settle(this);
+            }, 'set ' + prop)
+          });
+        } catch (err) { /* the plain form stands until the click */ }
+      }
+      hookUrlProperty('SVGAElement', 'ping', 'ping', function (el) {
+        try {
+          var value = nativeGetAttr
+            ? nativeGetAttr(el, 'ping') : callFn(getAttr, el, 'ping');
+          var write = nativeSetAttr || function (target, name, v) {
+            callFn(setAttr, target, name, v);
+          };
+          if (!value) {
+            removeRawAttr(el, 'scramjet-attr-ping');
+            return;
+          }
+          /* The stash stands first, the attribute off after:
+           * a failure between the writes leaves the ping
+           * readable for sendPings, and the click capture's
+           * takePing still takes a plain attribute off before
+           * the browser can POST it. */
+          write(el, 'scramjet-attr-ping', stashEncode(value));
+          removeRawAttr(el, 'ping');
+          stateDelete(pingValues, el);
+        } catch (err) { /* takePing at the click stands */ }
+      });
+      hookUrlProperty('HTMLImageElement', 'lowsrc', 'lowsrc',
+        function (el) {
+          try {
+            var value = nativeGetAttr
+              ? nativeGetAttr(el, 'lowsrc')
+              : callFn(getAttr, el, 'lowsrc');
+            if (!value || insertUrlKind(value) !== 'absolute') {
+              removeRawAttr(el, 'scramjet-attr-lowsrc');
+              return;
+            }
+            scrubAttr(el, 'lowsrc');
+          } catch (err) { /* ignore */ }
+        });
       /* The element-specific forms: src is a load position
        * only on these inert elements here (a live element's
        * src stands rewritten by the table), preload only on

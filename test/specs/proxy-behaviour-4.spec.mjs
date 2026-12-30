@@ -97,13 +97,7 @@ describe('proxied-page behaviour', () => {
       async (page, { fixtureBase, appBase }) => {
         await withFailureArtifacts('NEW-T62', page, async () => {
           const originB = fixtureBase.replace('127.0.0.1', 'localhost');
-          const direct = [];
-          page.on('request', (req) => {
-            if (req.url().startsWith(fixtureBase) ||
-                req.url().startsWith(originB)) {
-              direct.push(req.url());
-            }
-          });
+          const direct = watchDirect(page, fixtureBase);
           const frame = await activeFrame(page);
           const out = await frame.evaluate(async ({ fixture, other }) => {
             const res = { pageIdle: typeof window.IdleDetector };
@@ -318,10 +312,7 @@ describe('proxied-page behaviour', () => {
   it('NEW-T63: CSS declaration and Typed OM readback answers the real address', async () => {
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('NEW-T63', page, async () => {
-        const direct = [];
-        page.on('request', (req) => {
-          if (req.url().startsWith(fixtureBase)) direct.push(req.url());
-        });
+        const direct = watchDirect(page, fixtureBase);
         const frame = await activeFrame(page);
         const out = await frame.evaluate(async (fixture) => {
           const res = {};

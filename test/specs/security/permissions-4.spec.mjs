@@ -44,6 +44,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
+import { watchDirect } from '../../support/proxy-behaviour.mjs';
 import { assertStable } from '../../support/stable.mjs';
 import {
   decideChecked,
@@ -717,10 +718,7 @@ describe('security: site permissions', () => {
         const crossBase = fixtureBase.includes('127.0.0.1')
           ? fixtureBase.replace('127.0.0.1', 'localhost')
           : fixtureBase.replace('localhost', '127.0.0.1');
-        const direct = [];
-        page.on('request', (req) => {
-          if (req.url().startsWith(crossBase)) direct.push(req.url());
-        });
+        const direct = watchDirect(page, fixtureBase);
         const inserted = await frame.evaluate((cross) => {
           const ed = document.createElement('div');
           ed.id = 'intrinsic-editor';

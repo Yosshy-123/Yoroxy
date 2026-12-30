@@ -117,6 +117,7 @@ import {
   atUrl,
   clickBack,
   clickForward,
+  watchDirect,
 } from '../support/proxy-behaviour.mjs';
 import { browserEngineName } from '../support/browser.mjs';
 import { pollUntil } from '../support/stable.mjs';
@@ -495,6 +496,11 @@ describe('proxied-page behaviour', () => {
         const originB = new URL(fixtureBase).origin;
         const originC = originB.replace('127.0.0.1', 'localhost');
         const realRequests = [];
+        // realRequests judges the real address standing in
+        // plain form in a request's text; watchDirect judges
+        // the connection itself, either loopback spelling,
+        // sockets and pop-ups included.
+        const direct = watchDirect(page, fixtureBase);
         page.on('request', (req) => {
           if (req.url().startsWith(originC) ||
               req.url().includes(encodeURIComponent(originC)) ||
@@ -1159,6 +1165,8 @@ describe('proxied-page behaviour', () => {
 
         assert.deepEqual(realRequests, [],
           'no request went to the real cross-site address');
+        assert.deepEqual(direct, [],
+          'no connection went to the fixture server directly');
       });
     });
   });
@@ -1648,6 +1656,11 @@ describe('proxied-page behaviour', () => {
         const originA = new URL(fixtureBase).origin;
         const originB = originA.replace('127.0.0.1', 'localhost');
         const realRequests = [];
+        // realRequests judges the real address standing in
+        // plain form in a request's text; watchDirect judges
+        // the connection itself, either loopback spelling,
+        // sockets and pop-ups included.
+        const direct = watchDirect(page, fixtureBase);
         page.on('request', (req) => {
           if (req.url().startsWith(originB) ||
               req.url().includes(new URL(originB).host)) {
@@ -1951,6 +1964,8 @@ describe('proxied-page behaviour', () => {
          * and no request below left the app origin. */
         assert.deepEqual(realRequests, [],
           'no request went to the real cross-site address');
+        assert.deepEqual(direct, [],
+          'no connection went to the fixture server directly');
       });
     });
   });
@@ -2812,8 +2827,7 @@ describe('proxied-page behaviour', () => {
         page.on('request', (req) => requests.push(req.url()));
         const proxiedCount = () =>
           requests.filter((u) => u.includes('/sj/')).length;
-        const direct = () =>
-          requests.filter((u) => u.startsWith(fixtureBase));
+        const direct = watchDirect(page, fixtureBase);
 
         // The SVG document at the top: its stylesheet
         // instruction, style @import, both images, external
@@ -2834,7 +2848,7 @@ describe('proxied-page behaviour', () => {
         assert.ok(proxiedCount() >= before + 6,
           `SVG subresources issued proxied requests: ` +
           `${proxiedCount() - before}`);
-        assert.deepEqual(direct(), [],
+        assert.deepEqual(direct, [],
           'no SVG request went to the real address');
 
         // The XHTML document at the top, the same way.
@@ -2854,7 +2868,7 @@ describe('proxied-page behaviour', () => {
         assert.ok(proxiedCount() >= before + 5,
           `XHTML subresources issued proxied requests: ` +
           `${proxiedCount() - before}`);
-        assert.deepEqual(direct(), [],
+        assert.deepEqual(direct, [],
           'no XHTML request went to the real address');
 
         // Both documents in nested frames run their inline
@@ -2882,7 +2896,7 @@ describe('proxied-page behaviour', () => {
           'nested SVG and XHTML documents ran and fetched');
         assert.ok(proxiedCount() > before,
           'nested documents issued proxied requests');
-        assert.deepEqual(direct(), [],
+        assert.deepEqual(direct, [],
           'no nested request went to the real address');
 
         // A Link header's imagesrcset candidates preload
@@ -2929,7 +2943,7 @@ describe('proxied-page behaviour', () => {
         assert.ok(preloaded,
           `Link preload issued a proxied request: ` +
           `${proxiedCount() - before}`);
-        assert.deepEqual(direct(), [],
+        assert.deepEqual(direct, [],
           'no Link preload went to the real address');
       });
     });

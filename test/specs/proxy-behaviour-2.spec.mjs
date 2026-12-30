@@ -1028,6 +1028,7 @@ describe('proxied-page behaviour', () => {
       await withFailureArtifacts('NEW-T20', page, async () => {
         const requests = [];
         page.on('request', (req) => requests.push(req.url()));
+        const direct = watchDirect(page, fixtureBase);
         await loadFixturePath(page, fixtureBase, '/worker-probe');
         const frame = await activeFrame(page);
         await frame.waitForFunction(() => window.__worker !== null, null, {
@@ -1406,10 +1407,10 @@ describe('proxied-page behaviour', () => {
         // And no request the page or worker issued went to the
         // real origin or named the worker script readably.
         assert.ok(requests.length > 0, 'requests were collected');
+        assert.deepEqual(direct, [],
+          'no connection went to the fixture server directly');
         for (const url of requests) {
           if (!/^https?:/.test(url)) continue;
-          assert.notEqual(new URL(url).origin, new URL(fixtureBase).origin,
-            `no request goes to the real origin directly: ${url}`);
           assert.ok(!url.includes('worker-probe'),
             `the worker script is not named readably: ${url}`);
         }

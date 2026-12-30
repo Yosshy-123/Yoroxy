@@ -12,7 +12,7 @@
     "src/server/wisp/logging.js": "838f7704032282265b8686ad061a3c6ed3277cb9a18bb4a1f43f902df9702dc7",
     "src/server/wisp/packet.js": "9bdf88dfcdcf8db902a3cb5e34c85c88674975fdd2b6951b62b577b4cc1c6dfe",
     "src/server/wisp/server/connection.js": "9a38c853efda8e9c2277a93b7f1a8d5ac75831f5c84dd2072e3e739e21a84aad",
-    "src/server/wisp/server/filter.js": "00db0af95119d91028ea285421d5f4a52817f32ac1af70b75ecc8bd9f240276f",
+    "src/server/wisp/server/filter.js": "336e9c2ef39f8d17b6e3d6b3d9c5fe504ec02f9629f92c0d0de7ace37fed3c75",
     "src/server/wisp/server/http.js": "016c69e5ad36e2ffdb46bfbafc6c483140a8cf64f82f0c9cfacd08058582e5c7",
     "src/server/wisp/server/net.js": "73deaad007e871145d8522fb451357d909cf8f9901e1034e168041784d83466a",
     "src/server/wisp/server/options.js": "8b5cf9762ec7c3462da2b6557e08a0c2a866d13ad9a736034538f052df8c3f9c",

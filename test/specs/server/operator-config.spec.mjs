@@ -327,6 +327,9 @@ describe('server: operator configuration', () => {
     });
     assert.deepEqual(builtinOnly.destinationPorts, { allowed: [], blocked: null },
       'an allow list emptied by the built-in set stays [], a block list emptied by it is null');
+    assert.deepEqual(
+      readConfig({ ALLOWED_DESTINATION_PORTS: '9222' }).destinationPorts.allowed, [],
+      'the Chrome DevTools Protocol default cannot be unblocked by the allow list');
 
     const resolved = resolveLimits('small', { maxWispConnectionsTotal: 64 });
     assert.equal(resolved.maxWispConnectionsTotal, 64);
@@ -560,7 +563,7 @@ describe('server: operator configuration', () => {
     // Ports: the built-in blocked set, the operator block list, and
     // an allow list that cannot unblock the built-in set.
     const tcp = 1;
-    for (const port of [22, 23, 25, 53, 111, 135, 139, 161, 389, 445, 465, 587, 636, 1433, 2049, 2375, 2379, 3268, 3306, 3389, 5432, 5900, 5985, 6379, 9200, 9229, 10250, 11211, 27017]) {
+    for (const port of [22, 23, 25, 53, 111, 135, 139, 161, 389, 445, 465, 587, 636, 1433, 2049, 2375, 2379, 3268, 3306, 3389, 5432, 5900, 5985, 6379, 9200, 9222, 9229, 10250, 11211, 27017]) {
       assert.notEqual(check_stream_request(tcp, 'example.com', port), 0, `port ${port} is blocked`);
     }
     for (const port of [80, 443, 8080, 8443]) {
@@ -572,6 +575,8 @@ describe('server: operator configuration', () => {
       'outside the allow list');
     assert.notEqual(check_stream_request(tcp, 'example.com', 22, { allowed: [22, 443], blocked: null }), 0,
       'the allow list cannot unblock a built-in blocked port');
+    assert.notEqual(check_stream_request(tcp, 'example.com', 9222, { allowed: [9222], blocked: null }), 0,
+      'the allow list cannot unblock the Chrome DevTools Protocol default');
 
     // Destination shape: a hostname, an IPv4 literal and an
     // IPv6 literal (mapped included) may proceed to lookup;

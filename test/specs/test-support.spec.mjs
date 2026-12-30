@@ -42,6 +42,11 @@
  *         blanks comments without eating code after a comment
  *         marker inside a string, template or regex literal, and
  *         reports literal spans at their source indices.
+ * TST-T13: watchDirect records a direct connection however it is
+ *         made - an HTTP request or a WebSocket, from the page, a
+ *         worker or a pop-up opened after the watch stands, to
+ *         the fixture port under either loopback spelling - and
+ *         records no proxied-form traffic on the app origin.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -60,6 +65,9 @@ import { SETTINGS_OVERRIDE_KEYS, withSettings } from '../support/settings.mjs';
 import { wispAttempt } from '../support/wisp-client.mjs';
 import { decide } from '../support/permission-dialog.mjs';
 import { EventEmitter } from 'node:events';
+import http from 'node:http';
+import { WebSocketServer } from 'ws';
+import { watchDirect } from '../support/proxy-behaviour.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -959,6 +967,103 @@ try {
         scanSource(source).literals.map(([from, to]) =>
           source.slice(from, to)),
         [span], source);
+    }
+  });
+
+  it('TST-T13: watchDirect records direct HTTP, WebSocket, worker and pop-up connections to either loopback spelling, and no proxied-form traffic', async () => {
+    const listen = (server) => new Promise((resolve) => {
+      server.listen(0, '127.0.0.1', () =>
+        resolve(`http://127.0.0.1:${server.address().port}`));
+    });
+    const fixture = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><title>fixture</title>ok');
+    });
+    const sockets = new WebSocketServer({ server: fixture });
+    const app = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><title>app</title>ok');
+    });
+    const fixtureBase = await listen(fixture);
+    const appBase = await listen(app);
+    const otherBase = fixtureBase.replace('127.0.0.1', 'localhost');
+    try {
+      await withBrowser(launchBrowser(), async (browser) => {
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        await page.goto(appBase + '/');
+        const direct = watchDirect(page, fixtureBase);
+        await page.evaluate(async ({ fixture, other, app }) => {
+          // Proxied-form traffic stands on the app origin, the
+          // fixture address riding in its query: not direct.
+          await fetch(app + '/sj/x?next=' +
+            encodeURIComponent(fixture + '/p')).catch(() => {});
+          await fetch(fixture + '/direct-http-127').catch(() => {});
+          await fetch(other + '/direct-http-localhost')
+            .catch(() => {});
+          const socket = (url) => new Promise((resolve) => {
+            const ws = new WebSocket(url);
+            ws.onopen = () => { ws.close(); resolve('open'); };
+            ws.onerror = () => resolve('error');
+            setTimeout(() => resolve('timeout'), 5000);
+          });
+          await socket(fixture.replace('http', 'ws') +
+            '/direct-ws-127');
+          await socket(other.replace('http', 'ws') +
+            '/direct-ws-localhost');
+          await new Promise((resolve) => {
+            const code = 'const ws = new WebSocket(' +
+              JSON.stringify(fixture.replace('http', 'ws') +
+                '/direct-ws-worker') +
+              '); ws.onopen = () => postMessage("open");' +
+              ' ws.onerror = () => postMessage("error");' +
+              ' setTimeout(() => postMessage("timeout"), 5000);';
+            const worker = new Worker(URL.createObjectURL(
+              new Blob([code], { type: 'text/javascript' })));
+            worker.onmessage = () => resolve();
+            worker.onerror = () => resolve();
+            setTimeout(resolve, 8000);
+          });
+          const button = document.createElement('button');
+          button.id = 'open-popup';
+          button.textContent = 'open';
+          button.onclick = () => window.open(other + '/direct-popup');
+          document.body.appendChild(button);
+        }, { fixture: fixtureBase, other: otherBase, app: appBase });
+        const popupPromise = context.waitForEvent('page');
+        await page.click('#open-popup');
+        const popup = await popupPromise;
+        await popup.waitForLoadState('load');
+        await popup.evaluate((url) => new Promise((resolve) => {
+          const ws = new WebSocket(url);
+          ws.onopen = () => { ws.close(); resolve('open'); };
+          ws.onerror = () => resolve('error');
+          setTimeout(() => resolve('timeout'), 5000);
+        }), otherBase.replace('http', 'ws') + '/direct-ws-popup');
+        const expected = [
+          fixtureBase + '/direct-http-127',
+          otherBase + '/direct-http-localhost',
+          fixtureBase.replace('http', 'ws') + '/direct-ws-127',
+          otherBase.replace('http', 'ws') + '/direct-ws-localhost',
+          fixtureBase.replace('http', 'ws') + '/direct-ws-worker',
+          otherBase + '/direct-popup',
+          otherBase.replace('http', 'ws') + '/direct-ws-popup',
+        ].sort();
+        await pollUntil(() => [...direct].sort(),
+          (seen) => JSON.stringify(seen) === JSON.stringify(expected),
+          { timeoutMs: 10000,
+            message: 'every direct connection is recorded, and ' +
+              'the proxied-form fetch is not: ' +
+              JSON.stringify(direct) });
+      });
+    } finally {
+      sockets.close();
+      fixture.closeAllConnections();
+      app.closeAllConnections();
+      await Promise.all([
+        new Promise((resolve) => fixture.close(resolve)),
+        new Promise((resolve) => app.close(resolve)),
+      ]);
     }
   });
 

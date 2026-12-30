@@ -135,10 +135,7 @@ describe('proxied-page behaviour', () => {
   it('NEW-T67: Attr and Text textContent, javascript: URLs and canvas filter stay rewritten', async () => {
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('NEW-T67', page, async () => {
-        const direct = [];
-        page.on('request', (req) => {
-          if (req.url().startsWith(fixtureBase)) direct.push(req.url());
-        });
+        const direct = watchDirect(page, fixtureBase);
         const frame = await activeFrame(page);
         const out = await frame.evaluate(async (fixture) => {
           const res = {};
@@ -2528,12 +2525,7 @@ describe('proxied-page behaviour', () => {
   it('NEW-T75: data: documents load through the proxy and keep the gates', async () => {
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('NEW-T75', page, async () => {
-        const otherBase = fixtureBase.replace('127.0.0.1', 'localhost');
-        const direct = [];
-        page.on('request', (req) => {
-          if (req.url().startsWith(otherBase) ||
-              req.url().startsWith(fixtureBase)) direct.push(req.url());
-        });
+        const direct = watchDirect(page, fixtureBase);
         const headers = async () =>
           (await (await fetch(fixtureBase + '/compat-state')).json()).headers;
         const cases = async () => (await headers()).map((h) =>
