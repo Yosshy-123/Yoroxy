@@ -775,7 +775,7 @@ describe('browser units', () => {
       type: 'ui:permissionDecision', id: 'perm-1', decision: 'allow',
       features: ['web-share'],
     }), 'only confirmed features');
-    assert.equal(Y.config.PERMISSION_FEATURES.length, 30, 'thirty confirmed features');
+    assert.equal(Y.config.PERMISSION_FEATURES.length, 31, 'thirty-one confirmed features');
     assert.ok(ok(FROM_UI, {
       type: 'ui:permissionFocusReturn', id: 'perm-1',
     }), 'a focus return names its prompt');

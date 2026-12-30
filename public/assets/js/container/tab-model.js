@@ -40,10 +40,11 @@
    * ask; whether a given site may actually use one is decided per
    * request by the shell's permission prompt (the patch intercepts the
    * APIs and asks through the bridge; see container.js), and the
-   * browser's own prompt or picker may still follow. Six of the
+   * browser's own prompt or picker may still follow. Seven of the
    * intercepted features have no Permissions-Policy name -
    * notifications, credential-management, device-motion,
-   * device-orientation, persistent-storage and device-enumeration -
+   * device-orientation, persistent-storage, device-enumeration and
+   * file-system-access -
    * so they are not written here at all and are controlled by the
    * patch's prompt alone. Fullscreen, clipboard-write,
    * picture-in-picture, autoplay and web-share are ordinary page

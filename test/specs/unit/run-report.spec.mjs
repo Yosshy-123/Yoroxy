@@ -21,7 +21,9 @@ import { createSummary, finishSummary, recordEvent, toJUnitXml } from '../../sup
 describe('run report', () => {
   it('TST-T3: a file that exits without completing its tests, or ran none, or a suite failing on its own, fails the tally; JUnit drops forbidden characters', () => {
     // A flag that changes what the run executes or how it is
-    // judged - filtering, force-exit, isolation, a preload -
+    // judged - filtering, a rerun replay, a snapshot rewrite,
+    // a shuffled order, force-exit, isolation, a global setup
+    // or reporter module, a preload -
     // leaves no event the tally can count, so createSummary
     // refuses it by name in either source and in each spelling
     // node accepts: plain, underscore (--test_skip_pattern),
@@ -33,7 +35,18 @@ describe('run report', () => {
         '--test-skip-pattern=x', '--test_skip_pattern=x',
         '--test_name_pattern=x', '--test_only', '--test_shard=1/2',
         '--test-force-exit', '--test_force_exit',
+        '--test-rerun-failures=state.json',
+        '--test_rerun_failures=state.json',
+        '--test-update-snapshots', '--test_update_snapshots',
+        '--test-randomize', '--test_randomize',
+        '--test-random-seed=1', '--test_random_seed=1',
+        '--test-global-setup=./setup.mjs',
+        '--test_global_setup=./setup.mjs',
+        '--test-reporter=./reporter.mjs',
+        '--test_reporter=./reporter.mjs',
         '--test-isolation=none', '--test_isolation none',
+        '--experimental-test-isolation=none',
+        '--experimental_test_isolation none',
         '--import=./preload.mjs', '--require=./preload.cjs',
         '-r ./preload.cjs',
         '"--test-skip-pattern=alpha beta"',
@@ -47,10 +60,19 @@ describe('run report', () => {
       process.env.NODE_OPTIONS = '--max-old-space-size=512';
       assert.doesNotThrow(() => createSummary(),
         'an unrelated NODE_OPTIONS flag stands');
+      // A reporter destination alone stands: the runner
+      // itself refuses it for want of a reporter, and the
+      // reporter it would pair with is refused above.
+      process.env.NODE_OPTIONS = '--test-reporter-destination=out.txt';
+      assert.doesNotThrow(() => createSummary(),
+        'a reporter destination alone stands');
       // The default isolation, which node:test itself puts in
-      // every worker's arguments, stands in either spelling.
+      // every worker's arguments, stands in either spelling
+      // and under either of its names.
       for (const value of ['--test-isolation=process',
-        '--test_isolation process']) {
+        '--test_isolation process',
+        '--experimental-test-isolation=process',
+        '--experimental_test_isolation process']) {
         process.env.NODE_OPTIONS = value;
         assert.doesNotThrow(() => createSummary(),
           `NODE_OPTIONS=${value} stands`);

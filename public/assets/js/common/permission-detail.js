@@ -23,6 +23,7 @@
  *   all                boolean        storage-access
  *   keyboardLock       true           window-management
  *   fileSystemAccess   'read' | 'readwrite'   persistent-storage
+ *   filePickerAccess   'read' | 'readwrite'   file-system-access
  *   applePay           true           payment
  *   paymentMethods     origin list    payment
  *   identityProviders  origin list    identity-credentials-get
@@ -75,6 +76,7 @@
     all: 'storage-access',
     keyboardLock: 'window-management',
     fileSystemAccess: 'persistent-storage',
+    filePickerAccess: 'file-system-access',
     applePay: 'payment',
     paymentMethods: 'payment',
     identityProviders: 'identity-credentials-get'
@@ -173,7 +175,8 @@
           if (!originOk) return undefined;
         }
         out[key] = value;
-      } else if (key === 'fileSystemAccess') {
+      } else if (key === 'fileSystemAccess' ||
+          key === 'filePickerAccess') {
         if (value !== 'read' && value !== 'readwrite') return undefined;
         out[key] = value;
       }

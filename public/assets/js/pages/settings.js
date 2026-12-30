@@ -389,7 +389,7 @@
    * sits before Site settings and data, under
    * yoroxy://settings/content.
    */
-  /* Labels for the 30 permission features defined in common/config.js
+  /* Labels for the 31 permission features defined in common/config.js
    * (PERMISSION_FEATURES); ui/permission-dialog.js phrases the same
    * names for the prompt. */
   var FEATURE_LABELS = {
@@ -419,6 +419,7 @@
     'encrypted-media': 'Protected media (DRM)',
     'speaker-selection': 'Speaker selection',
     'persistent-storage': 'Persistent storage',
+    'file-system-access': 'File picker access',
     'gamepad': 'Gamepads',
     'otp-credentials': 'One-time codes',
     'identity-credentials-get': 'Federated sign-in',
@@ -450,6 +451,10 @@
     if ('fileSystemAccess' in detail) {
       parts.push(detail.fileSystemAccess === 'readwrite'
         ? 'file system read and write' : 'file system read only');
+    }
+    if ('filePickerAccess' in detail) {
+      parts.push(detail.filePickerAccess === 'readwrite'
+        ? 'file picker read and write' : 'file picker read only');
     }
     if ('applePay' in detail) parts.push('Apple Pay');
     if ('paymentMethods' in detail) {

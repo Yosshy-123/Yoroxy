@@ -7,6 +7,12 @@
  * applies (test/support/run-report.mjs) stands in front of
  * this gate too: NODE_OPTIONS=--test-skip-pattern=.* on a
  * bare node --test line executed no real test and exited 0.
+ * The same refusal covers the rest of the run-altering
+ * flags run-report.mjs names - filtering, --test-shard,
+ * --test-rerun-failures, --test-update-snapshots,
+ * --test-randomize, --test-random-seed, --test-force-exit,
+ * isolation under either name, --test-global-setup,
+ * --test-reporter, a preload, a loader.
  * The refusal runs before the child is spawned, and the
  * child inherits this process's environment as it stands,
  * so a flag the refusal judged is the flag the child would

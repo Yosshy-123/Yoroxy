@@ -59,7 +59,7 @@
   var C = Y.config;
 
   /* What each feature is called in the prompt, as the end of the sentence
-   * "<origin> wants to ...". The feature names are the 30 names defined
+   * "<origin> wants to ...". The feature names are the 31 names defined
    * in common/config.js (PERMISSION_FEATURES); pages/settings.js labels
    * the same names for the stored-grant list. */
   var FEATURE_PHRASES = {
@@ -89,6 +89,7 @@
     'encrypted-media': 'play protected (DRM) media',
     'speaker-selection': 'choose an audio output device',
     'persistent-storage': 'store data on this device persistently',
+    'file-system-access': 'open a file picker to access your files',
     'gamepad': 'read your gamepads',
     'otp-credentials': 'read a one-time code sent to you',
     'identity-credentials-get': 'sign in with a federated identity',
@@ -138,6 +139,12 @@
           'for reading and writing.'
         : 'This is access to a file or folder the site already holds, ' +
           'for reading only.');
+    }
+    if ('filePickerAccess' in detail) {
+      notes.push(detail.filePickerAccess === 'readwrite'
+        ? 'The picker can grant reading and writing the file or ' +
+          'folder you choose.'
+        : 'The picker can grant reading the file or folder you choose.');
     }
     if ('applePay' in detail) {
       notes.push('This is an Apple Pay payment request.');

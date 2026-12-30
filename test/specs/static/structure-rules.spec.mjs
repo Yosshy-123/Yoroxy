@@ -56,8 +56,13 @@
  *           inert in the current runners - neither run-all nor
  *           test:node passes --test-only, and both refuse a
  *           run-altering flag (--test-only, --test-name-pattern,
- *           --test-skip-pattern, --test-shard, --test-force-exit,
- *           --test-isolation, a preload, a loader) carried in
+ *           --test-skip-pattern, --test-shard,
+ *           --test-rerun-failures, --test-update-snapshots,
+ *           --test-randomize, --test-random-seed,
+ *           --test-force-exit, --test-isolation and its
+ *           --experimental-test-isolation spelling,
+ *           --test-global-setup, --test-reporter, a preload,
+ *           a loader) carried in
  *           NODE_OPTIONS or their own arguments before any
  *           worker starts (test/support/run-report.mjs, which
  *           scripts/test-node.mjs puts in front of its
@@ -2283,6 +2288,7 @@ describe('structure rules', () => {
       'test/specs/proxy-behaviour.spec.mjs',
       'test/specs/proxy-compat.spec.mjs',
       'test/specs/saved-pages.spec.mjs',
+      'test/specs/security/constructor-identity.spec.mjs',
       'test/specs/security/csp.spec.mjs',
       'test/specs/security/exposure.spec.mjs',
       'test/specs/security/permissions-2.spec.mjs',

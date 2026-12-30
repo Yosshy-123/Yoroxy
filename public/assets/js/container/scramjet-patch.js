@@ -312,6 +312,8 @@
     var NativeMouseEvent = o.MouseEvent;
     var NativeSpeechRecognitionErrorEvent =
       o.SpeechRecognitionErrorEvent;
+    var NativeSpeechSynthesisErrorEvent =
+      o.SpeechSynthesisErrorEvent;
     var NativePasswordCredential = o.PasswordCredential;
     var NativeFederatedCredential = o.FederatedCredential;
     /* Constructors a brand check below names, captured the same
@@ -7174,6 +7176,7 @@
               { value: wrapped, writable: true, configurable: true });
           } catch (err) { /* the constructor stays as it was */ }
         }
+        if (o[name] === wrapped) stampConstructor(Original, wrapped);
       }
       wrap('Worker', false);
       wrap('SharedWorker', true);
@@ -7982,7 +7985,7 @@
      * boot.delegationDeniedFeatures, since a browser without a
      * permissions-policy object still honours that list), or the
      * document's permissions policy not allowing the feature
-     * here. Six gated features have no Permissions-Policy name
+     * here. Seven gated features have no Permissions-Policy name
      * and cannot be denied this way; they are never in either
      * list. A policy object that does not know the feature name
      * at all is not read as a denial: the name is only judged
@@ -7998,7 +8001,8 @@
     var NO_POLICY_NAME = {
       'notifications': true, 'credential-management': true,
       'device-motion': true, 'device-orientation': true,
-      'persistent-storage': true, 'device-enumeration': true
+      'persistent-storage': true, 'device-enumeration': true,
+      'file-system-access': true
     };
     var delegationDenied = objectCreate(null);
     listForEach((boot.delegationDeniedFeatures || []), function (feature) {
@@ -8323,6 +8327,36 @@
      * and told to the shell (above), not silent. */
     function install(fn) {
       try { fn(); } catch (err) { reportPatchInstallFailure(); }
+    }
+
+    /* A wrapped constructor's prototype answers the wrapped
+     * constructor, not the native one, as instance.constructor
+     * and a subclass's prototype chain read it: left native,
+     * that identity constructs straight past the wrap (a
+     * Worker realm no patch stands in, an AudioContext running
+     * before interaction, a PaymentRequest whose URL-form
+     * method manifest the browser fetches unnamed, a
+     * MediaMetadata artwork address loaded as written, a
+     * KeyframeEffect background image the same). The vendor
+     * stamps its own wrapped globals the same way (RawProxy in
+     * scramjet.js); a wrap stacked on an earlier wrap stamps
+     * over it, so the identity a page reads is the constructor
+     * standing on the global. Only a prototype whose
+     * constructor names the wrapped function itself is
+     * stamped. The prototype object itself is kept, so
+     * instanceof, subclassing and the native brand checks
+     * stand as they did. */
+    function stampConstructor(native, wrapped) {
+      try {
+        var proto = native && native.prototype;
+        if (!proto || (typeof proto !== 'object' &&
+            typeof proto !== 'function')) return;
+        var desc = objectGetOwnPropertyDescriptor(proto, 'constructor');
+        if (!desc || desc.value !== native) return;
+        objectDefineProperty(proto, 'constructor', {
+          value: wrapped, writable: true, configurable: true
+        });
+      } catch (err) { /* the native identity stands */ }
     }
 
     /* Replaces obj[key] with wrapper, keeping the native name and
@@ -9567,6 +9601,9 @@
             value: PaymentRequest, writable: true, configurable: true
           });
         } catch (err) { /* requests stay unknown and ask unnamed */ }
+      }
+      if (o.PaymentRequest === PaymentRequest) {
+        stampConstructor(NativePaymentRequest, PaymentRequest);
       }
       var proto = NativePaymentRequest.prototype;
       if (typeof proto.show === 'function') {
@@ -11101,6 +11138,54 @@
         }
         return promiseResolve('prompt');
       }, function () { return promiseResolve('prompt'); });
+    });
+
+    /* The file system pickers are confirmed as file system
+     * access, with the access mode in the detail: left
+     * standing, a trusted click opened the browser's picker
+     * under the shared proxy origin with no shell prompt
+     * naming the site, and a directory readwrite grant the
+     * browser records for that origin then stood for every
+     * site. The native picker still decides what is handed
+     * over, and a denial reads as the picker being cancelled.
+     * The prompt is asynchronous, so the transient activation
+     * the picker needs is the click's own, spent while the
+     * prompt stands: measured in Chromium, the picker still
+     * opens two seconds after the click and refuses at five
+     * and a half, so a slow answer meets the native
+     * SecurityError, as a device picker's does; an
+     * always-allow answer prompts no more and the picker
+     * opens on the click itself. */
+    listForEach([
+      ['showOpenFilePicker',
+        ['types', 'excludeAcceptAllOption', 'multiple', 'id',
+          'startIn', 'mode'], null],
+      ['showSaveFilePicker',
+        ['types', 'excludeAcceptAllOption', 'id', 'startIn',
+          'suggestedName'], 'readwrite'],
+      ['showDirectoryPicker', ['id', 'startIn', 'mode'], null]
+    ], function (entry) {
+      install(function () {
+        wrapPromiseMethod(o, entry[0], o.Window, function (args) {
+          var options = args[0];
+          var mode = entry[2] || (options &&
+            typeof options === 'object' &&
+            options.mode === 'readwrite' ? 'readwrite' : 'read');
+          return {
+            features: ['file-system-access'],
+            detail: { filePickerAccess: mode }
+          };
+        }, function () {
+          throw deniedError('AbortError',
+            'The user aborted a request.');
+        }, function (args) {
+          args[0] = plainDictionary(args[0], entry[1]);
+          if (args[0] && typeof args[0] === 'object' &&
+              'mode' in args[0]) {
+            args[0].mode = stringPosition(args[0].mode);
+          }
+        });
+      });
     });
 
     /* Speech recognition is microphone access with a start/stop shape:
@@ -14921,6 +15006,18 @@
     install(function () {
       var NativeMediaMetadata = o.MediaMetadata;
       if (typeof NativeMediaMetadata !== 'function') return;
+      /* The native setters, captured before the prototype
+       * artwork / chapterInfo setters stand wrapped below:
+       * the constructor's own native writes go through these,
+       * never through the wrapper, which would route them
+       * back into the instance's shadow accessor. */
+      var nativeSetters = {};
+      listForEach(['title', 'artist', 'album', 'artwork',
+        'chapterInfo'], function (key) {
+        var desc = objectGetOwnPropertyDescriptor(
+          NativeMediaMetadata.prototype, key);
+        if (desc && desc.set) nativeSetters[key] = desc.set;
+      });
       function MediaMetadata(init) {
         if (!(isInstanceOf(this, NativeMediaMetadata))) {
           throw new NativeTypeError(
@@ -14951,9 +15048,9 @@
         var real = new NativeMediaMetadata(nativeInit);
         var nativeSet = function (key, value) {
           try {
-            var desc = objectGetOwnPropertyDescriptor(
-              NativeMediaMetadata.prototype, key);
-            if (desc && desc.set) callFn(desc.set, real, value);
+            if (nativeSetters[key]) {
+              callFn(nativeSetters[key], real, value);
+            }
           } catch (err) { /* the shadow value stands */ }
         };
         function artworkEntries(list) {
@@ -15105,6 +15202,136 @@
       try {
         o.MediaMetadata = MediaMetadata;
       } catch (err) { /* the native constructor stands */ }
+      if (o.MediaMetadata === MediaMetadata) {
+        stampConstructor(NativeMediaMetadata, MediaMetadata);
+      }
+      /* The prototype's artwork / chapterInfo setters stand
+       * wrapped too: reading the descriptor off
+       * MediaMetadata.prototype and calling its setter on an
+       * instance would otherwise hand the browser the artwork
+       * address as written, fetched directly outside the
+       * service worker, around the instance's own shadow
+       * accessor. The wrapper routes to that shadow where the
+       * instance carries one, so the page reads its own list
+       * back; an instance without one (another realm's) gets
+       * the same fetched-to-data: treatment here. */
+      var protoGenerations = new NativeWeakMap();
+      function judgedEntries(list) {
+        return listFilter((arrayIsArray(list) ? list : []),
+          function (entry) {
+            return entry && typeof entry === 'object' &&
+              entry.src != null && entry.src !== '';
+          });
+      }
+      function judgedNativeList(entries, srcs) {
+        var list = [];
+        listForEach(entries, function (entry, index) {
+          if (!srcs[index]) return;
+          var copy = {};
+          listForEach(objectKeys(entry), function (key) {
+            copy[key] = entry[key];
+          });
+          copy.src = srcs[index];
+          pushItem(list, copy);
+        });
+        return list;
+      }
+      function nextGeneration(instance, key) {
+        var generations = stateGet(protoGenerations, instance);
+        if (!generations) {
+          generations = {};
+          stateSet(protoGenerations, instance, generations);
+        }
+        generations[key] = (generations[key] || 0) + 1;
+        return generations[key];
+      }
+      function generationStands(instance, key, generation) {
+        var generations = stateGet(protoGenerations, instance);
+        return !!generations && generations[key] === generation;
+      }
+      function setJudgedArtwork(instance, entries) {
+        var generation = nextGeneration(instance, 'artwork');
+        var immediate = listMap(entries, function (entry) {
+          var form = immediateBrowserImage(NativeString(entry.src));
+          return form === undefined ? null : form;
+        });
+        callFn(nativeSetters.artwork, instance,
+          judgedNativeList(entries, immediate));
+        promiseThen(promiseAll(listMap(entries, function (entry) {
+          return browserImageUrl(entry.src);
+        })), function (srcs) {
+          if (generationStands(instance, 'artwork', generation)) {
+            try {
+              callFn(nativeSetters.artwork, instance,
+                judgedNativeList(entries, srcs));
+            } catch (err) { /* the immediate list stands */ }
+          }
+        });
+      }
+      function setJudgedChapterInfo(instance, chapters) {
+        var generation = nextGeneration(instance, 'chapterInfo');
+        var perChapter = listMap(chapters, function (chapter) {
+          return judgedEntries(chapter && chapter.artwork);
+        });
+        var build = function (srcsByChapter) {
+          return listMap(chapters, function (chapter, index) {
+            var copy = {};
+            listForEach(objectKeys(chapter || {}), function (key) {
+              if (key !== 'artwork') copy[key] = chapter[key];
+            });
+            copy.artwork = judgedNativeList(
+              perChapter[index], srcsByChapter[index]);
+            return copy;
+          });
+        };
+        var immediate = listMap(perChapter, function (entries) {
+          return listMap(entries, function (entry) {
+            var form = immediateBrowserImage(NativeString(entry.src));
+            return form === undefined ? null : form;
+          });
+        });
+        callFn(nativeSetters.chapterInfo, instance, build(immediate));
+        promiseThen(promiseAll(listMap(perChapter, function (entries) {
+          return promiseAll(listMap(entries, function (entry) {
+            return browserImageUrl(entry.src);
+          }));
+        })), function (srcsByChapter) {
+          if (generationStands(instance, 'chapterInfo', generation)) {
+            try {
+              callFn(nativeSetters.chapterInfo, instance,
+                build(srcsByChapter));
+            } catch (err) { /* the immediate list stands */ }
+          }
+        });
+      }
+      listForEach(['artwork', 'chapterInfo'], function (key) {
+        var desc = objectGetOwnPropertyDescriptor(
+          NativeMediaMetadata.prototype, key);
+        if (!desc || !desc.set || !desc.configurable) return;
+        try {
+          objectDefineProperty(NativeMediaMetadata.prototype, key, {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: desc.get,
+            set: function (value) {
+              if (!isInstance(this, NativeMediaMetadata)) {
+                throw new NativeTypeError('Illegal invocation');
+              }
+              var own = objectGetOwnPropertyDescriptor(this, key);
+              if (own && own.set) {
+                callFn(own.set, this, value);
+                return;
+              }
+              if (key === 'artwork') {
+                setJudgedArtwork(this, judgedEntries(value));
+              } else {
+                setJudgedChapterInfo(this,
+                  arrayIsArray(value) ? value : []);
+              }
+            }
+          });
+        } catch (err) { /* the native setter stands */ }
+      });
     });
 
     /* ---- autoplay and nested delegation ---------------------------------- */
@@ -15627,6 +15854,107 @@
         try {
           o.webkitAudioContext = AudioContext;
         } catch (err) { /* the native constructor stands */ }
+      }
+      if (o.AudioContext === AudioContext) {
+        stampConstructor(NativeAudioContext, AudioContext);
+      }
+    });
+    /* Speech synthesis stands on the autoplay gate above: the
+     * browser's own allowance is the proxy origin's as a whole,
+     * so a first-visit site could speak with no gesture at all
+     * (speaking reads true on the call). An utterance spoken
+     * before interaction is held here and handed to the native
+     * synthesis once the user interacts with the document, as
+     * a suspended AudioContext's resume waits; pending reads
+     * true while one stands held. cancel() drops what is held,
+     * with the canceled error a native cancel answers, and
+     * still cancels natively. A pause standing when the
+     * interaction lands keeps the flushed utterances paused,
+     * as the native queue would. */
+    install(function () {
+      var proto = o.SpeechSynthesis && o.SpeechSynthesis.prototype;
+      if (!proto || typeof proto.speak !== 'function') return;
+      var nativeSpeak = proto.speak;
+      var nativeCancel = proto.cancel;
+      var held = [];
+      var listening = false;
+      function onSpeechGesture(ev) {
+        if (!ev.isTrusted) return;
+        callFn(nativeRemoveEventListener, o, 'pointerdown',
+          onSpeechGesture, true);
+        callFn(nativeRemoveEventListener, o, 'keydown',
+          onSpeechGesture, true);
+        listening = false;
+        var queue = held;
+        held = [];
+        listForEach(queue, function (entry) {
+          try {
+            callFn(nativeSpeak, entry.synth, entry.utterance);
+          } catch (err) { /* the utterance stands dropped */ }
+        });
+      }
+      installWrapper(proto, 'speak', function (utterance) {
+        if (!isInstance(this, o.SpeechSynthesis)) {
+          throw new NativeTypeError('Illegal invocation');
+        }
+        if (audibleAutoplayAllowed()) {
+          return callFn(nativeSpeak, this, utterance);
+        }
+        pushItem(held, { synth: this, utterance: utterance });
+        if (!listening) {
+          listening = true;
+          callFn(nativeAddEventListener, o, 'pointerdown',
+            onSpeechGesture, true);
+          callFn(nativeAddEventListener, o, 'keydown',
+            onSpeechGesture, true);
+        }
+        return undefined;
+      }, function () { return undefined; });
+      if (typeof nativeCancel === 'function') {
+        installWrapper(proto, 'cancel', function () {
+          if (!isInstance(this, o.SpeechSynthesis)) {
+            throw new NativeTypeError('Illegal invocation');
+          }
+          var queue = held;
+          held = [];
+          var self = this;
+          listForEach(queue, function (entry) {
+            if (entry.synth !== self) {
+              pushItem(held, entry);
+              return;
+            }
+            try {
+              var ev = typeof NativeSpeechSynthesisErrorEvent ===
+                  'function'
+                ? new NativeSpeechSynthesisErrorEvent('error',
+                    { utterance: entry.utterance, error: 'canceled' })
+                : new NativeEvent('error');
+              callFn(nativeDispatchEvent, entry.utterance, ev);
+            } catch (err) { /* the utterance stands dropped */ }
+          });
+          return callFn(nativeCancel, this);
+        }, function () { return undefined; });
+      }
+      var pendingDesc = objectGetOwnPropertyDescriptor(proto, 'pending');
+      if (pendingDesc && typeof pendingDesc.get === 'function' &&
+          pendingDesc.configurable) {
+        var nativePending = pendingDesc.get;
+        try {
+          objectDefineProperty(proto, 'pending', {
+            configurable: true,
+            enumerable: pendingDesc.enumerable,
+            get: function () {
+              if (!isInstance(this, o.SpeechSynthesis)) {
+                throw new NativeTypeError('Illegal invocation');
+              }
+              var self = this;
+              return callFn(nativePending, this) ||
+                listSome(held, function (entry) {
+                  return entry.synth === self;
+                });
+            }
+          });
+        } catch (err) { /* pending stands native */ }
       }
     });
     /* Fullscreen itself is delegated without the dialog, but
@@ -16682,7 +17010,23 @@
         return reflectConstruct(Native, args, new.target);
       }
       Wrapper.prototype = Native.prototype;
-      try { objectSetPrototypeOf(Wrapper, Native); } catch (err) { /* statics stay native-only */ }
+      /* The wrapper stands where the native constructor stands
+       * in the chain (AnimationEffect for KeyframeEffect,
+       * CSSStyleValue for CSSUnparsedValue), never on the
+       * native constructor itself: Object.getPrototypeOf of
+       * the wrapper would otherwise hand the native identity
+       * over. Statics carry over as copies, as ApplePaySession
+       * and PaymentRequest carry theirs. */
+      try {
+        objectSetPrototypeOf(Wrapper, objectGetPrototypeOf(Native));
+      } catch (err) { /* the chain stands as it was */ }
+      listForEach(objectGetOwnPropertyNames(Native), function (key) {
+        if (key === 'prototype' || key === 'length' || key === 'name') return;
+        try {
+          objectDefineProperty(Wrapper, key,
+            objectGetOwnPropertyDescriptor(Native, key));
+        } catch (err) { /* ignore */ }
+      });
       try {
         objectDefineProperty(Wrapper, 'name',
           { value: name, configurable: true });
@@ -16697,6 +17041,7 @@
             { value: Wrapper, writable: true, configurable: true });
         } catch (err2) { /* the native constructor stands */ }
       }
+      if (o[name] === Wrapper) stampConstructor(Native, Wrapper);
     }
 
     /* ---- Web Animations keyframes ---------------------------------------- */
@@ -17126,9 +17471,20 @@
           new.target);
       }
       ReportingObserver.prototype = Native.prototype;
+      /* As wrapCssConstructor: the chain stands where the
+       * native constructor's stands, statics copied, so
+       * Object.getPrototypeOf hands no native identity over. */
       try {
-        objectSetPrototypeOf(ReportingObserver, Native);
-      } catch (err) { /* statics stay native-only */ }
+        objectSetPrototypeOf(ReportingObserver,
+          objectGetPrototypeOf(Native));
+      } catch (err) { /* the chain stands as it was */ }
+      listForEach(objectGetOwnPropertyNames(Native), function (key) {
+        if (key === 'prototype' || key === 'length' || key === 'name') return;
+        try {
+          objectDefineProperty(ReportingObserver, key,
+            objectGetOwnPropertyDescriptor(Native, key));
+        } catch (err) { /* ignore */ }
+      });
       try {
         objectDefineProperty(ReportingObserver, 'name',
           { value: 'ReportingObserver', configurable: true });
@@ -17151,6 +17507,9 @@
             writable: true, configurable: true
           });
         } catch (err2) { /* the native constructor stands */ }
+      }
+      if (o.ReportingObserver === ReportingObserver) {
+        stampConstructor(Native, ReportingObserver);
       }
     });
 
@@ -19082,7 +19441,8 @@
       function (feature) {
         return ['notifications', 'credential-management',
           'device-motion', 'device-orientation',
-          'persistent-storage', 'device-enumeration']
+          'persistent-storage', 'device-enumeration',
+          'file-system-access']
           .indexOf(feature) === -1;
       }).concat(['autoplay', 'clipboard-write', 'fullscreen',
         'media-playback-while-not-visible', 'picture-in-picture',

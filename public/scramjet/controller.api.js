@@ -267,6 +267,7 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
     'storage-access': 1, 'screen-wake-lock': 1,
     'xr-spatial-tracking': 1, 'encrypted-media': 1,
     'speaker-selection': 1, 'persistent-storage': 1,
+    'file-system-access': 1,
     'gamepad': 1, 'otp-credentials': 1,
     'device-enumeration': 1,
     'background-sync': 1, 'periodic-background-sync': 1,

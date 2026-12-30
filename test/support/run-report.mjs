@@ -47,10 +47,18 @@
  *   event the tally can count: a test-filtering flag
  *   (--test-skip-pattern and its kin) shrinks the run - a
  *   skipped-by-pattern test produces no pass, fail, or
- *   skipped event at all; --test-force-exit ends a worker
+ *   skipped event at all; --test-rerun-failures replays a
+ *   previous run's passes over tests that now fail;
+ *   --test-update-snapshots rewrites a mismatched snapshot
+ *   and counts it a pass; --test-randomize and
+ *   --test-random-seed change the order tests execute in;
+ *   --test-force-exit ends a worker
  *   whose leaked handle would otherwise hold it open past
- *   its tests; --test-isolation changes the process shape
- *   the specs' isolation stands on; and a preload
+ *   its tests; --test-isolation (also spelled
+ *   --experimental-test-isolation) changes the process shape
+ *   the specs' isolation stands on; --test-global-setup and
+ *   --test-reporter each load a module of the caller's
+ *   choosing into the runner; and a preload
  *   (--import / --require / -r) or a module loader
  *   (--loader / --experimental-loader) runs arbitrary code
  *   in the runner and every worker before any spec.
@@ -65,7 +73,11 @@
  *   which stands refused with the rest; a single spec run
  *   directly under node --test carries no tally to protect
  *   and remains the diagnostic route. Other NODE_OPTIONS
- *   (a heap size, say) stand.
+ *   (a heap size, say) stand, --test-reporter-destination
+ *   among them: alone the runner itself refuses it for
+ *   want of a reporter, and paired with one the reporter
+ *   is refused above, so it never redirects a run's output
+ *   on its own.
  * - Test names and error messages are arbitrary text and can carry
  *   characters XML 1.0 forbids (control characters from a proxied
  *   page's title, a lone surrogate from a truncated string). They
@@ -84,10 +96,11 @@
  * value, the first whitespace-split token still carries the
  * opening quote - so the name is read with any leading quote
  * stripped and its underscores folded to hyphens before it is
- * judged. A flag's value is not read, --test-isolation
+ * judged. A flag's value is not read, isolation
  * excepted: the name alone refuses the run, so a pattern
  * split across tokens by a quoted space still refuses on its
- * first token. Isolation is judged by its value because
+ * first token. Isolation, under either of its names, is
+ * judged by its value because
  * node:test itself puts --test-isolation=process, the
  * default this suite stands on, in every worker's arguments;
  * only another value (none) changes the shape.
@@ -100,7 +113,11 @@
 export function refuseRunAlteringFlags() {
   const altering = [
     '--test-name-pattern', '--test-skip-pattern', '--test-only',
-    '--test-shard', '--test-force-exit', '--test-isolation',
+    '--test-shard', '--test-rerun-failures',
+    '--test-update-snapshots', '--test-randomize',
+    '--test-random-seed', '--test-force-exit',
+    '--test-isolation', '--experimental-test-isolation',
+    '--test-global-setup', '--test-reporter',
     '--import', '--require', '-r',
     '--loader', '--experimental-loader',
   ];
@@ -112,7 +129,8 @@ export function refuseRunAlteringFlags() {
   const tokens = [...process.execArgv, ...nodeOptions];
   for (const [index, token] of tokens.entries()) {
     const name = token.split('=', 1)[0].replaceAll('_', '-');
-    if (name === '--test-isolation') {
+    if (name === '--test-isolation' ||
+        name === '--experimental-test-isolation') {
       const value = token.includes('=')
         ? token.slice(token.indexOf('=') + 1)
         : tokens[index + 1];

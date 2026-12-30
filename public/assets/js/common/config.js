@@ -93,7 +93,8 @@
       'idle-detection', 'device-motion', 'device-orientation',
       'window-management', 'local-fonts', 'storage-access',
       'screen-wake-lock', 'xr-spatial-tracking', 'encrypted-media',
-      'speaker-selection', 'persistent-storage', 'gamepad',
+      'speaker-selection', 'persistent-storage', 'file-system-access',
+      'gamepad',
       'otp-credentials', 'identity-credentials-get', 'device-enumeration'
     ]),
     MAX_PERMISSION_ORIGIN: 512,

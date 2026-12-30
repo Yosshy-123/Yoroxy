@@ -13,7 +13,7 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
   Y.vendoredUrls = Object.freeze({
-    scramjet: '/scramjet/scramjet.js?v=5caf3df38a6d',
+    scramjet: '/scramjet/scramjet.js?v=45709606bba1',
     inject: '/scramjet/controller.inject.js?v=91b5fae7d513',
     scramjetWasm: '/scramjet/scramjet.wasm?v=eebfdac7435e',
     virtualWasm: 'scramjet.wasm.js?v=eebfdac7435e'
