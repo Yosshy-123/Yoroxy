@@ -174,6 +174,14 @@
      * from snapshotSession, or the remainder a quota-full store
      * refused), and any earlier prefixes whose entries have
      * not all landed yet either (tab.sessionStalePrefixes).
+     * A sandbox-restricted top tab's opaque storage namespace
+     * stands on its record too (tab.sandboxNamespace, minted
+     * by the patch plugin as its first restricted document
+     * starts, or here as a copied session lands): a copy's
+     * entries under the source tab's namespace are rewritten
+     * to the receiving tab's own namespace as they land, so
+     * the session clone arrives while the local storage
+     * keyed by that namespace stays the source tab's alone.
      * adoptSession lands what is waiting as a load starts under
      * a prefix, writing only what has not landed - an entry
      * already standing under the destination is the document's
@@ -212,6 +220,25 @@
       return entries;
     }
 
+    /* A fresh opaque namespace in the plugin's form
+     * (scramjet-patch.js), for a tab receiving a copied
+     * session before its first restricted document mints
+     * one on the record. */
+    function mintSandboxNamespace() {
+      var bytes = new Uint8Array(16);
+      try {
+        global.crypto.getRandomValues(bytes);
+      } catch (err) {
+        for (var i = 0; i < bytes.length; i++) {
+          bytes[i] = Math.floor(Math.random() * 256);
+        }
+      }
+      return 'null@sandbox@' + Array.prototype.map.call(bytes,
+        function (byte) {
+          return ('0' + byte.toString(16)).slice(-2);
+        }).join('');
+    }
+
     function sessionEntryId(namespace, key) {
       return JSON.stringify([namespace, key]);
     }
@@ -220,14 +247,21 @@
      * under `prefix`: the first group naming an entry wins, so
      * the standing document's entries beat a stale namespace's
      * and both beat a pending copy's. The origin-less
-     * namespace is rewritten to `prefix` as entries move. */
-    function mergeSessionEntries(groups, prefix) {
+     * namespace is rewritten to `prefix` as entries move, and
+     * a group's sandbox namespace (its source tab's top
+     * document) to `sandboxNamespace`, the receiving tab's
+     * own, where one stands. */
+    function mergeSessionEntries(groups, prefix, sandboxNamespace) {
       var seen = Object.create(null);
       var entries = [];
       groups.forEach(function (group) {
         group.entries.forEach(function (entry) {
           var namespace = entry[0] === 'null@' + group.fromPrefix
-            ? 'null@' + prefix : entry[0];
+            ? 'null@' + prefix
+            : group.sandboxNamespace &&
+                entry[0] === group.sandboxNamespace &&
+                sandboxNamespace
+              ? sandboxNamespace : entry[0];
           var id = sessionEntryId(namespace, entry[1]);
           if (seen[id]) return;
           seen[id] = true;
@@ -246,6 +280,7 @@
          * still the session a duplicate clones. */
         return pending ? {
           fromPrefix: pending.fromPrefix,
+          sandboxNamespace: pending.sandboxNamespace || null,
           entries: pending.entries.map(
             function (entry) { return entry.slice(); })
         } : null;
@@ -254,22 +289,29 @@
         var groups = [];
         if (tab.sessionPrefix) {
           groups.push({ fromPrefix: tab.sessionPrefix,
+            sandboxNamespace: tab.sandboxNamespace || null,
             entries: sessionEntriesUnder(store, tab.sessionPrefix) });
         }
         for (var i = tab.sessionStalePrefixes.length - 1; i >= 0; i--) {
           var stale = tab.sessionStalePrefixes[i];
           if (stale === tab.sessionPrefix) continue;
           groups.push({ fromPrefix: stale,
+            sandboxNamespace: tab.sandboxNamespace || null,
             entries: sessionEntriesUnder(store, stale) });
         }
         if (pending) groups.push(pending);
         if (!groups.length) return null;
         var prefix = tab.sessionPrefix || pending.fromPrefix;
+        var sandboxNamespace = tab.sandboxNamespace ||
+          (pending && pending.sandboxNamespace) || null;
         return { fromPrefix: prefix,
-          entries: mergeSessionEntries(groups, prefix) };
+          sandboxNamespace: sandboxNamespace,
+          entries: mergeSessionEntries(groups, prefix,
+            sandboxNamespace) };
       } catch (err) {
         return pending ? {
           fromPrefix: pending.fromPrefix,
+          sandboxNamespace: pending.sandboxNamespace || null,
           entries: pending.entries.map(
             function (entry) { return entry.slice(); })
         } : null;
@@ -349,6 +391,7 @@
         var sources = [];
         if (tab.sessionPrefix && tab.sessionPrefix !== prefix) {
           groups.push({ fromPrefix: tab.sessionPrefix,
+            sandboxNamespace: tab.sandboxNamespace || null,
             entries: sessionEntriesUnder(store, tab.sessionPrefix) });
           sources.push(tab.sessionPrefix);
         }
@@ -357,11 +400,25 @@
             continue;
           }
           groups.push({ fromPrefix: stale[i],
+            sandboxNamespace: tab.sandboxNamespace || null,
             entries: sessionEntriesUnder(store, stale[i]) });
           if (sources.indexOf(stale[i]) === -1) sources.push(stale[i]);
         }
         if (pending) groups.push(pending);
-        var entries = mergeSessionEntries(groups, prefix);
+        /* A copied session naming its source tab's sandbox
+         * namespace lands under this tab's own: minted here
+         * where the tab has none yet, so the plugin's first
+         * restricted document reads the clone under the
+         * namespace standing on the record, and the source
+         * tab's local storage under its namespace is never
+         * shared. */
+        if (!tab.sandboxNamespace && groups.some(function (group) {
+          return group.sandboxNamespace;
+        })) {
+          tab.sandboxNamespace = mintSandboxNamespace();
+        }
+        var entries = mergeSessionEntries(groups, prefix,
+          tab.sandboxNamespace || null);
         var unlanded = writeSessionEntries(store, entries, prefix,
           tab.sessionPrefix === prefix || stale.indexOf(prefix) !== -1);
         var unlandedIds = Object.create(null);
@@ -386,7 +443,9 @@
         tab.sessionPrefix = prefix;
         tab.sessionStalePrefixes = unlanded.length ? sources : [];
         tab.pendingSessionEntries = unlanded.length
-          ? { fromPrefix: prefix, entries: unlanded } : null;
+          ? { fromPrefix: prefix,
+              sandboxNamespace: tab.sandboxNamespace || null,
+              entries: unlanded } : null;
       } catch (err) {
         /* Denied reading what is waiting: it stands where it
          * is, named stale beside the prefix the tab now
@@ -409,6 +468,7 @@
       });
       tab.sessionPrefix = null;
       tab.sessionStalePrefixes = [];
+      tab.sandboxNamespace = null;
       var store = sessionStore();
       if (!store) return;
       prefixes.forEach(function (prefix) {

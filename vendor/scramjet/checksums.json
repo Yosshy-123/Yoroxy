@@ -1,7 +1,7 @@
 {
   "note": "Baseline of the vendored Scramjet / Wisp files (see vendor/scramjet/UPSTREAM.md). Regenerate with: node scripts/verify-vendor.mjs --update",
   "files": {
-    "public/scramjet/controller.api.js": "c77bef68ce83b2440c9fd996fe92a44767131841ae6c64a774aa1d06ff2f06b4",
+    "public/scramjet/controller.api.js": "72a03d048f8977c72d5f8fd472832ed93b0872d16bc83b856372bb8d25ed71c8",
     "public/scramjet/controller.inject.js": "91b5fae7d513d48099c4e6285ebaae3762178a38c6104af7766d9251d90c1157",
     "public/scramjet/controller.sw.js": "5b11489e7170927634d55388802b0004e792e626e74efe19b3960b498dadcf35",
     "public/scramjet/libcurl.js": "1ff53807c2bba1d3e4d068c4f173e1877e4930ba4cfa6120347fce98c8c1d115",

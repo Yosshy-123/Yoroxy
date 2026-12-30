@@ -393,20 +393,32 @@
       var iframe = tab.iframe;
       if (iframe.__yoroxyReleased) return; // one release per use of the element
       iframe.__yoroxyReleased = true;
-      /* The tab's session storage dies with the tab: its
-       * entries stand under the frame prefix bound to this
-       * element, and left standing they would resurrect in the
-       * unrelated tab that reuses the element from the pool
-       * (container-scramjet.js forgetSession). */
-      if (opts.scramjet.forgetSession) opts.scramjet.forgetSession(tab);
-      iframe.__yoroxyTab = null;
       iframe.style.zoom = '';
       iframe.classList.remove('is-active');
       iframe.removeAttribute('name');
       iframe.removeAttribute('data-tab-id');
       iframe.title = '';
+      /* The document is torn down first, so a session write
+       * its pagehide handler makes as the tab closes stands
+       * before the capture below - where the close already
+       * removed the element (an in-flight navigation chain),
+       * that write stands from the removal. The closed-tab
+       * snapshot then takes the session as it finally stands,
+       * pagehide writes included, and only then is it
+       * forgotten: the tab's session storage dies with the
+       * tab, its entries standing under the frame prefix
+       * bound to this element, and left standing they would
+       * resurrect in the unrelated tab that reuses the
+       * element from the pool (container-scramjet.js
+       * forgetSession). */
       try { iframe.src = 'about:blank'; } catch (err) { /* ignore */ }
       if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      if (tab.closedSnapshot && opts.scramjet.snapshotSession) {
+        tab.closedSnapshot.sessionEntries =
+          opts.scramjet.snapshotSession(tab);
+      }
+      if (opts.scramjet.forgetSession) opts.scramjet.forgetSession(tab);
+      iframe.__yoroxyTab = null;
       if (iframePool.length < C.MAX_TABS) iframePool.push(iframe);
       else iframeElements--; // discarded: it no longer counts against the cap
       if (replacementPending) {

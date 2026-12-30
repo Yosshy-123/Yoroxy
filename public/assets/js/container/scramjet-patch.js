@@ -20067,12 +20067,21 @@
               /* A tab's top document keys its namespace to the
                * tab, not the element: tab elements are pooled
                * and reused for later tabs, which must not read
-               * an earlier restricted tab's entries. */
-              var opaqueKey = opaqueFrameEl &&
+               * an earlier restricted tab's entries. The
+               * namespace stands on the tab record itself, so
+               * the shell can land a copied session under it
+               * (container-scramjet.js adoptSession) and a
+               * duplicate or reopen, a new record, mints its
+               * own instead of sharing this tab's local
+               * storage. A nested frame's namespace stands in
+               * the WeakMap by its window, as before. */
+              var opaqueTab = opaqueFrameEl &&
                 opaqueFrameEl.__yoroxyTab
-                ? opaqueFrameEl.__yoroxyTab : win;
-              var opaqueNamespace = opaqueKey
-                ? sandboxOpaqueNamespaces.get(opaqueKey) : null;
+                ? opaqueFrameEl.__yoroxyTab : null;
+              var opaqueKey = opaqueTab || win;
+              var opaqueNamespace = opaqueTab
+                ? opaqueTab.sandboxNamespace || null
+                : sandboxOpaqueNamespaces.get(opaqueKey);
               if (!opaqueNamespace) {
                 var opaqueBytes = new Uint8Array(16);
                 try {
@@ -20086,7 +20095,9 @@
                   Array.prototype.map.call(opaqueBytes, function (byte) {
                     return ('0' + byte.toString(16)).slice(-2);
                   }).join('');
-                if (opaqueKey) {
+                if (opaqueTab) {
+                  opaqueTab.sandboxNamespace = opaqueNamespace;
+                } else if (opaqueKey) {
                   sandboxOpaqueNamespaces.set(opaqueKey,
                     opaqueNamespace);
                 }

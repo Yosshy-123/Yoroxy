@@ -636,12 +636,18 @@ export async function openSettings(page) {
  * Seeds a saved session (the given tabs, first active) into
  * the shell document's storage before it loads, for a
  * withShellTest beforeShell: session restore then opens it
- * as a returning user's would stand.
+ * as a returning user's would stand. Seeding applies only
+ * when no session stands yet, as the settings seed does
+ * (settings.mjs): the init script re-runs on every container
+ * document, so an unguarded seed would roll the session back
+ * to the seeded tabs on a container reload, over whatever
+ * the shell had saved since.
  */
 export async function seedSavedSession(context, tabs) {
   await context.addInitScript((session) => {
     if (window === window.top &&
-        window.location.pathname === '/container.html') {
+        window.location.pathname === '/container.html' &&
+        localStorage.getItem('yoroxy:session') === null) {
       localStorage.setItem('yoroxy:session', session);
     }
   }, JSON.stringify({ tabs, activeIndex: 0, at: Date.now() }));

@@ -355,7 +355,22 @@
       /* earlier prefixes whose session-storage entries have not
        * all landed under sessionPrefix yet, named so they are
        * landed or forgotten with the tab (container-scramjet.js) */
-      sessionStalePrefixes: []
+      sessionStalePrefixes: [],
+      /* the opaque storage namespace of this tab's top
+       * document while it stands sandbox-restricted, or null:
+       * minted on the record (scramjet-patch.js, or
+       * container-scramjet.js as a copied session lands) so a
+       * duplicate, child or reopen - a new record - clones
+       * the session entries under a namespace of its own and
+       * never shares this tab's local storage, and a pooled
+       * element's next tab inherits neither */
+      sandboxNamespace: null,
+      /* the closed-tab snapshot this tab's close is standing
+       * under (container.js snapshotTab), or null: the
+       * element's release refreshes its session entries after
+       * the document's pagehide writes, before they are
+       * forgotten (tab-manager.js releaseIframe) */
+      closedSnapshot: null
     };
   }
 

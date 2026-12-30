@@ -45,7 +45,10 @@
  * environment: that run saves each screenshot as its baseline and passes.
  * Updating a baseline is therefore a deliberate, reviewed step — run with
  * the variable set, review the new image, and commit it; the threshold is
- * not loosened to absorb a change.
+ * not loosened to absorb a change. The mode is announced on the first
+ * recapture of the process, so the variable leaking in from the ambient
+ * environment cannot turn a comparison run green - and overwrite the
+ * baselines - without a line in the output saying so.
  *
  * The diff directory's components must each be a real directory
  * where one stands: mkdir recursive accepts a symlink to a
@@ -179,6 +182,7 @@ export async function pinFonts(page) {
 }
 
 const updatingBaselines = () => process.env.YOROXY_UPDATE_BASELINES === '1';
+let updateModeAnnounced = false;
 const updateHint =
   'If this is intentional, re-run with YOROXY_UPDATE_BASELINES=1 to recapture the baseline, then review and commit the new image.';
 
@@ -277,6 +281,12 @@ async function compareScreenshot(page, name) {
   const buffer = await page.screenshot();
 
   if (updatingBaselines()) {
+    if (!updateModeAnnounced) {
+      updateModeAnnounced = true;
+      console.log('[visual] YOROXY_UPDATE_BASELINES=1: recapturing ' +
+        'baselines instead of comparing them; this run passes ' +
+        'without comparing, and the baselines on disk are overwritten.');
+    }
     fs.mkdirSync(baselineDir, { recursive: true });
     fs.writeFileSync(baselinePath, buffer);
     return { updated: true, diffRatio: 0 };

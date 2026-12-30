@@ -623,7 +623,7 @@
      * had - then a web snapshot holds no address at all, so it is
      * not restorable from its capped form. */
     var descriptor = Y.tabSyncPoller.descriptorOf(tab);
-    return {
+    var snap = {
       url: descriptor && descriptor.kind === 'web'
         ? descriptor.url
         : (tab.kind === 'web' ? '' : tab.url),
@@ -640,9 +640,14 @@
       /* The tab's session storage, taken before the close
        * deletes it: a reopened tab starts with it again, as a
        * browser's reopen restores it. In memory only, with the
-       * rest of the snapshot. */
+       * rest of the snapshot. The element's release refreshes
+       * it after the document's pagehide writes, before they
+       * are forgotten (tab-manager.js releaseIframe), through
+       * the record's closedSnapshot below. */
       sessionEntries: tabs.snapshotSession(tab)
     };
+    tab.closedSnapshot = snap;
+    return snap;
   }
 
   /* Tabs the user closed, most recent last, for reopening
