@@ -609,9 +609,10 @@ describe('server: Accept-Encoding q values', () => {
       assert.deepEqual(noGzip.body, identity.body);
 
       // A q that is malformed or repeated makes the entry
-      // invalid, the same disposition as q=2: dropped, not read
-      // as q=1, so none of these spellings of a refusal (or of
-      // an acceptance contradicted by a refusal) yields gzip.
+      // invalid, the same disposition as q=2: recorded as an
+      // explicit q=0, not read as q=1, so none of these
+      // spellings of a refusal (or of an acceptance
+      // contradicted by a refusal) yields gzip.
       for (const header of [
         'gzip;q = 0', 'gzip;q= 0', 'gzip;q=0;q=1', 'gzip;q=1;q=0', 'gzip;q=2',
         'gzip;q=1, gzip;q=0', 'gzip;q=0, gzip;q=1',
@@ -651,6 +652,50 @@ describe('server: Accept-Encoding q values', () => {
         res.headers['content-encoding'] === 'gzip' || res.headers['content-encoding'] === undefined,
         'gzip (via *) or identity are the acceptable answers'
       );
+
+      // A duplicated or malformed-q entry is an explicit q=0
+      // for every coding, not a dropped entry the wildcard
+      // then allows: each spelling below refuses br - a
+      // duplicate (a third listing and a case-differing one
+      // included), a malformed q (out of range, spaced, a
+      // second q, q alone, q= with nothing after it), either
+      // order of a malformed and a well-formed listing, and
+      // even a duplicated acceptance - so gzip, allowed by
+      // '*', is served instead of br.
+      for (const header of [
+        'br;q=0, br;q=0, *;q=1', 'br;q=0, br;q=0, br;q=0, *;q=1',
+        'BR;q=0, br;q=0, *;q=1', 'br, br, *;q=1',
+        'br;q=bad, *;q=1', 'br;q=2, *;q=1', 'br;q = 0, *;q=1',
+        'br;q= 0, *;q=1', 'br;q=0;q=1, *;q=1', 'br;q, *;q=1',
+        'br;q=, *;q=1', 'br;q=bad, br;q=1, *;q=1',
+        'br;q=1, br;q=bad, *;q=1',
+      ]) {
+        const dup = await get(app.port, ASSET, { 'Accept-Encoding': header });
+        assert.equal(dup.status, 200, header);
+        assert.equal(dup.headers['content-encoding'], 'gzip',
+          `${header} refuses br; the wildcard allows gzip`);
+      }
+      // Both compressed codings refused that way leaves the
+      // identity body the wildcard allows; with identity
+      // refused as well, nothing acceptable remains.
+      for (const header of [
+        'gzip;q=0, gzip;q=0, *;q=1, br;q=0',
+        'gzip;q = 0, *;q=1, br;q=0',
+        'br;q=bad, gzip;q=bad, *;q=1',
+        'br;q=0, br;q=0, gzip;q=0, gzip;q=0, *;q=1',
+      ]) {
+        const both = await get(app.port, ASSET, { 'Accept-Encoding': header });
+        assert.equal(both.status, 200, header);
+        assert.equal(both.headers['content-encoding'], undefined,
+          `${header} refuses both codings; identity is served`);
+      }
+      for (const header of [
+        'br;q=bad, gzip;q=bad, identity;q=0, *;q=1',
+        'br;q=0, br;q=0, gzip;q=0, gzip;q=0, identity;q=0, *;q=1',
+      ]) {
+        const none = await get(app.port, ASSET, { 'Accept-Encoding': header });
+        assert.equal(none.status, 406, `${header} refuses everything available`);
+      }
 
       const refused = await get(app.port, ASSET, { 'Accept-Encoding': '*;q=0' });
       assert.equal(refused.status, 406, '*;q=0 without an identity entry refuses identity as well');

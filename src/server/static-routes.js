@@ -475,15 +475,14 @@ function buildVariant(entry, encoding) {
  * A parameter that names q but is not exactly one well-formed
  * qvalue (a q outside 0..1, spaces inside "q=...", a second q
  * in the entry, the same coding listed twice) makes the entry
- * invalid: the coding is dropped, never read as the q=1 an
- * absent q would mean, so a refusal spelled that way is not
- * silently turned into an acceptance. Identity and '*' are
- * the exception to dropping: dropped, identity would fall
- * back to acceptable and '*' to that same fallback, turning
- * the malformed (or duplicated) entry into the acceptance it
- * may have been refusing, so either is recorded as an
- * explicit q=0 that no later entry overwrites. Brotli wins
- * ties as the smaller body. Returns 'br' | 'gzip' | 'identity',
+ * invalid: the coding is recorded as an explicit q=0, never
+ * read as the q=1 an absent q would mean. Dropping it instead
+ * would let a '*' entry - or, for identity, the fallback -
+ * turn the malformed (or duplicated) entry into the
+ * acceptance it may have been refusing; an explicit q=0
+ * beats the wildcard and no later entry overwrites it.
+ * Brotli wins ties as the smaller body. Returns
+ * 'br' | 'gzip' | 'identity',
  * or null when the client refuses everything available.
  * `available` says which
  * compressed variants may be selected: one not built yet counts as
@@ -500,12 +499,11 @@ function pickEncoding(header, available) {
     if (seen.has(name)) {
       // The same coding listed twice carries two qualities;
       // neither is picked over the other, so the coding is
-      // dropped like any other malformed-q entry - except
-      // identity and '*', recorded as an explicit q=0 (above)
-      // that a third listing cannot overwrite either: it lands
-      // here again and records the same q=0.
-      if (name === 'identity' || name === '*') explicit.set(name, 0);
-      else explicit.delete(name);
+      // recorded as an explicit q=0 (above), like any other
+      // malformed-q entry. A third listing cannot overwrite
+      // it either: it lands here again and records the same
+      // q=0.
+      explicit.set(name, 0);
       continue;
     }
     seen.add(name);
@@ -527,8 +525,7 @@ function pickEncoding(header, available) {
       if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(text)) { valid = false; break; }
       q = Number(text);
     }
-    if (valid) explicit.set(name, q);
-    else if (name === 'identity' || name === '*') explicit.set(name, 0);
+    explicit.set(name, valid ? q : 0);
   }
   const qualityOf = (name) => {
     if (explicit.has(name)) return explicit.get(name);
