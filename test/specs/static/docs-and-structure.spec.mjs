@@ -475,7 +475,8 @@ describe('structure', () => {
     // are gitignored, so one standing in a CI checkout was
     // force-added, and its run-on-open tasks would execute for
     // whoever opens the tree. In CI their presence is refused
-    // outright; locally they stay unjudged, which is the cost
+    // outright; locally their contents stay unjudged (walk
+    // never enters either, repo-files.mjs), which is the cost
     // of not reddening a developer's own editor state.
     if (process.env.CI === 'true') {
       for (const name of ['.vscode', '.idea']) {
@@ -629,6 +630,7 @@ describe('structure', () => {
     }
     assert.deepEqual(pkg.engines, { node: '>=22' }, 'package.json engines is exactly the Node 22 floor');
     assert.equal(pkg.license, 'AGPL-3.0-only', 'package.json licence is AGPL-3.0-only');
+    assert.equal(pkg.private, true, 'package.json private is true, so the package cannot be published by accident');
     // The repository the Version page's Corresponding Source link
     // names (CONS-T7 ties the two together), stated in the npm
     // git+https form so tooling reads the same address.

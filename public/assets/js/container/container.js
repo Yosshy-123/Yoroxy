@@ -1756,6 +1756,15 @@
       var at = permissionQueue.indexOf(entry);
       if (at === -1) return;
       permissionQueue.splice(at, 1);
+      /* The asking document may have gone while the budget
+       * ran: a covered grant is answered to it alone, never
+       * to whatever document stands in the tab now, and no
+       * expiry toast names a request nobody is waiting on. */
+      if (!permissionTabCurrent(entry)) {
+        syncPermissionBadges();
+        answerWaiters(entry, []);
+        return;
+      }
       permissionExpiredToast(entry);
       syncPermissionBadges();
       answerWaiters(entry,
@@ -1782,6 +1791,10 @@
         permissionQueue.splice(i, 1);
         i--;
         syncBackgroundWait(entry);
+        if (!permissionTabCurrent(entry)) {
+          answerWaiters(entry, []);
+          continue;
+        }
         permissionExpiredToast(entry);
         answerWaiters(entry,
           coveredFeatures(alwaysAllowEntries(), entry.origin,
@@ -1815,7 +1828,9 @@
       permissionActive = entry;
       entry.suspended = false;
       entry.timer = setTimeout(function () {
-        permissionExpiredToast(entry);
+        if (permissionTabCurrent(entry)) {
+          permissionExpiredToast(entry);
+        }
         cancelPermission(entry);
       }, PERMISSION_DIALOG_TIMEOUT_MS);
       sendPermissionRequest(entry);
@@ -2078,9 +2093,11 @@
   var CONFIRM_TIMEOUT_MS = 30000;
   var MAX_CONFIRMS = 4;
   var confirmsPending = 0;
-  /* The confirmations still waiting, by the tab that asked and
-   * the toast currently asking: closing that tab withdraws its
-   * toast instead of leaving it naming a tab that is gone
+  /* The confirmations still waiting, by the tab that asked, the
+   * top document standing in it, and the toast currently
+   * asking: closing that tab, switching away from it, or the
+   * document navigating withdraws its toast instead of leaving
+   * it naming a site the user is no longer looking at
    * (pruneConfirms, on tab changes). */
   var pendingConfirms = [];
 
@@ -2098,7 +2115,12 @@
 
   function pruneConfirms() {
     pendingConfirms.slice().forEach(function (entry) {
-      if (!entry.tab.closed && tabs.find(entry.tab.id) === entry.tab) {
+      var doc = null;
+      try { doc = entry.tab.iframe.contentDocument; }
+      catch (err) { /* judged by the tab alone below */ }
+      if (!entry.tab.closed && tabs.find(entry.tab.id) === entry.tab &&
+          tabs.getActive() === entry.tab &&
+          (!entry.doc || !doc || doc === entry.doc)) {
         return;
       }
       withdrawConfirm(entry);
@@ -2128,7 +2150,9 @@
       var shownAt = 0;
       var deadline = performance.now() + CONFIRM_TIMEOUT_MS;
       var host = Y.url.hostOf(req.origin) || req.origin;
-      var entry = { tab: tab, toastId: null };
+      var entry = { tab: tab, toastId: null, doc: null };
+      try { entry.doc = tab.iframe.contentDocument; }
+      catch (err) { /* the tab and active checks still stand */ }
       /* The deadline stands on its own, not on the toast: a
        * toast held for a replaced interface, pushed out of a
        * queue, or never answered settles as refused here
@@ -2152,7 +2176,7 @@
         var at = pendingConfirms.indexOf(entry);
         if (at !== -1) pendingConfirms.splice(at, 1);
         resolve(allowed === true && !tab.closed &&
-          tabs.find(tab.id) === tab);
+          tabs.find(tab.id) === tab && tabs.getActive() === tab);
       }
       function show() {
         shownAt = performance.now();
@@ -2880,6 +2904,7 @@
     syncBackgroundWaits();
     syncPermissionPrompt();
     pumpPermissionQueue();
+    pruneConfirms();
   });
   /*
    * A web tab standing on the browser's own error document: the
@@ -2963,6 +2988,7 @@
     if (tab.closed) return;
     noteRestoredSessionTab(tab);
     invalidateStalePermissions();
+    pruneConfirms();
     /* A navigation or reload under an open find bar re-searches
      * the new document (container/tab-find.js). */
     find.refresh(tab);
@@ -3555,13 +3581,19 @@
     if (goto) stripGotoParam();
     /* Only the codec form is decoded (common/url-codec.js), so the
      * site name and path are not readable in the link. Only an
-     * http(s) address within the address cap is handed over;
-     * anything else - a plain address, another scheme, an
-     * over-long or unparseable value - starts on a New Tab page
-     * instead of navigating. */
+     * http(s) address within the address cap, or about:blank,
+     * is handed over; anything else - a plain address, another
+     * scheme, an over-long or unparseable value - starts on a
+     * New Tab page instead of navigating. */
+    /* A blank hand-off (gotoTarget writes about:blank as
+     * written, a codec form may carry it too) opens a blank
+     * tab: it names no site, so nothing about it needs the
+     * codec's hiding. No other plain address is taken. */
+    if (goto === 'about:blank') return { kind: 'blank' };
     try {
       var decoded = goto && goto.charAt(0) === '~'
         ? Y.urlCodec.decode(goto) : null;
+      if (decoded === 'about:blank') return { kind: 'blank' };
       if (decoded && decoded.length <= C.MAX_BRIDGE_URL &&
           /^https?:\/\//i.test(decoded)) {
         return { kind: 'web', url: new URL(decoded).href, via: 'url' };

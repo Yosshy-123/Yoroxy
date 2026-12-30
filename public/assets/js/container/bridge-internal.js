@@ -270,7 +270,20 @@
           if (deps.back) deps.back(tab);
           break;
         case 'yoroxy:deleteCookies': {
+          /* The deletion answers asynchronously: the tab may
+           * have navigated meanwhile, and the answer belongs
+           * to the Settings document that asked, not to
+           * whatever stands in the tab now (a fresh Settings
+           * document could even reuse the request id). */
+          var askingDoc = null;
+          try { askingDoc = ev.source.document; }
+          catch (err) { /* judged by page and tab below */ }
           var answer = function (data) {
+            if (tab.closed || tabOfSource(ev.source) !== tab ||
+                internalPageOf(ev.source) !== 'settings') return;
+            try {
+              if (askingDoc && ev.source.document !== askingDoc) return;
+            } catch (err) { return; }
             try {
               ev.source.postMessage(
                 { type: 'yoroxy:response', id: msg.id, data: data },

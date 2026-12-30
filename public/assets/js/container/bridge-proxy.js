@@ -280,6 +280,19 @@
      * restrict its own pop-up further. */
     function normalizeSandboxRestrictions(value) {
       if (!Array.isArray(value) || !value.length) return null;
+      /* More lists than the cap: the excess may carry the
+       * restriction that matters (an outer sandbox=""), so
+       * truncating would drop it silently. Fold to the empty
+       * list, which restricts everything and dominates every
+       * other list, instead. The token cap inside a list
+       * needs no fold: dropping allow tokens only restricts
+       * further. */
+      if (value.length > 32 &&
+          value.slice(32).some(function (list) {
+            return Array.isArray(list);
+          })) {
+        return [[]];
+      }
       var out = [];
       for (var i = 0; i < value.length && i < 32; i++) {
         var list = value[i];

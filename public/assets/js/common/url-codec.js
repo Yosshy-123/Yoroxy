@@ -277,10 +277,18 @@
   function gotoTarget(url) {
     var internal = /^yoroxy:\/\/([a-z]+)(\/[a-z]+)?([?#].*)?$/.exec(url);
     if (internal) {
+      /* The section path and the address's own search and hash
+       * all stand: the search joins the section in the query,
+       * the hash follows it. */
+      var suffix = internal[3] || '';
+      var hashAt = suffix.indexOf('#');
+      var search = hashAt === -1 ? suffix : suffix.slice(0, hashAt);
+      var hash = hashAt === -1 ? '' : suffix.slice(hashAt);
+      var query = [];
+      if (internal[2]) query.push('section=' + internal[2].slice(1));
+      if (search.length > 1) query.push(search.slice(1));
       return '/internal/' + internal[1] + '.html' +
-        (internal[2] ? '?section=' + internal[2].slice(1) : '') +
-        (internal[3] && internal[3].charAt(0) === '#'
-          ? internal[3] : '');
+        (query.length ? '?' + query.join('&') : '') + hash;
     }
     return '/container.html#goto=' + encodeURIComponent(
       /^https?:\/\//i.test(url) ? encodeUrl(url) : url);

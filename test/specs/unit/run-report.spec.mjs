@@ -10,12 +10,18 @@
  * TST-T11: the skipped/todo/expectFailure tally holds on the
  *         events node:test itself emits for a real spec file,
  *         not only on synthetic events shaped by hand.
+ * TST-T12: the runner wiring itself - run-all's exit, fail
+ *         listener and empty-file finish, and test-node's
+ *         refusal, glob set, usage and child flags - holds
+ *         when both scripts run for real on a scratch tree.
  */
 import { describe, it, run } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runSync } from '../../support/harness.mjs';
 import { createSummary, finishSummary, recordEvent, toJUnitXml } from '../../support/run-report.mjs';
 
 describe('run report', () => {
@@ -23,7 +29,7 @@ describe('run report', () => {
     // A flag that changes what the run executes or how it is
     // judged - filtering, a rerun replay, a snapshot rewrite,
     // a shuffled order, force-exit, isolation, a global setup
-    // or reporter module, a preload -
+    // or reporter module, a preload, a loader -
     // leaves no event the tally can count, so createSummary
     // refuses it by name in either source and in each spelling
     // node accepts: plain, underscore (--test_skip_pattern),
@@ -49,6 +55,7 @@ describe('run report', () => {
         '--experimental_test_isolation none',
         '--import=./preload.mjs', '--require=./preload.cjs',
         '-r ./preload.cjs',
+        '--loader=./loader.mjs', '--experimental-loader=./loader.mjs',
         '"--test-skip-pattern=alpha beta"',
         "'--test_skip_pattern=alpha beta'",
         '--max-old-space-size=512 --test-only',
@@ -350,5 +357,165 @@ describe('run report', () => {
         ['skipped-suite',
           'skipped suite: skipped, todo, and expectFailure tests fail the run'],
       ]);
+  });
+
+  it('TST-T12: run-all and test-node wiring fails a failing, empty, filtered or misused run on a scratch tree', (t) => {
+    // The tally checks above call createSummary/recordEvent/
+    // finishSummary directly; they cannot see the wiring that
+    // connects them to a real run. Deleting run-all's fail
+    // listener, its finishSummary call or its non-zero exit,
+    // or test-node's refusal, a glob, its usage refusal or
+    // its child timeout, left every check green while the
+    // gate itself passed a failing or empty run. Both scripts
+    // therefore run for real here, copied with the tally they
+    // import into a scratch tree whose spec files are stated
+    // below, so each weakening turns this test red on the
+    // behaviour it breaks rather than on a spelling.
+    const repoRoot = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)), '../../..');
+    const scratch = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'yoroxy-runner-wiring-'));
+    t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+    const put = (rel, text) => {
+      const file = path.join(scratch, rel);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+      return file;
+    };
+    for (const rel of [
+      'test/run-all.mjs', 'scripts/test-node.mjs',
+      'test/support/run-report.mjs',
+    ]) {
+      put(rel, fs.readFileSync(path.join(repoRoot, rel), 'utf8'));
+    }
+    const spec = (body) => [
+      "import { describe, it } from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      body,
+      '',
+    ].join('\n');
+    // One passing file in each tree run-all walks.
+    put('test/specs/pass-specs.spec.mjs',
+      spec("it('scratch-specs-pass', () => {});"));
+    put('test/visual/pass-visual.spec.mjs',
+      spec("it('scratch-visual-pass', () => {});"));
+    put('test/a11y/pass-a11y.spec.mjs',
+      spec("it('scratch-a11y-pass', () => {});"));
+    // A pass beside the failure: with the fail listener gone
+    // the file still ran a counted test, so finishSummary
+    // cannot mask the missing failure as an empty file.
+    put('test/specs/fail-mixed.spec.mjs', spec([
+      "it('scratch-mixed-pass', () => {});",
+      "it('scratch-mixed-fail', () => { assert.fail('scratch boom'); });",
+    ].join('\n')));
+    put('test/specs/empty-suite.spec.mjs',
+      spec("describe('scratch-empty', () => {});"));
+    // One marker in each directory test-node's globs name,
+    // asserting the child flags it was spawned under: a
+    // timeout weakened to none reaches the worker's own
+    // arguments, where the marker reads it. Markers outside
+    // the glob set (another directory, the specs top level)
+    // must not run.
+    const marker = (name) => spec(
+      `it('${name}', () => {\n` +
+      "  assert.ok(process.execArgv.includes('--test-timeout=120000'),\n" +
+      "    'the child carries the stated test timeout');\n" +
+      "  assert.ok(process.execArgv.includes('--test-concurrency=2'),\n" +
+      "    'the child carries the stated test concurrency');\n" +
+      '});');
+    put('test/specs/server/marker-server.spec.mjs',
+      marker('scratch-server-marker'));
+    put('test/specs/static/marker-static.spec.mjs',
+      marker('scratch-static-marker'));
+    put('test/specs/unit/marker-unit.spec.mjs',
+      marker('scratch-unit-marker'));
+    put('test/specs/other/marker-other.spec.mjs',
+      spec("it('scratch-other-marker', () => {});"));
+    put('test/specs/marker-top.spec.mjs',
+      spec("it('scratch-top-marker', () => {});"));
+
+    // The child runs stand on their own: no run-altering flag
+    // or test-context marker inherited from this worker (the
+    // marker is what makes node:test refuse a nested run),
+    // and no parallelism or port pin from the caller's run.
+    const spawnScratch = (rel, args = [], overrides = {}) => {
+      const env = { ...process.env };
+      for (const name of [
+        'NODE_OPTIONS', 'NODE_TEST_CONTEXT', 'YOROXY_TEST_JOBS',
+        'YOROXY_TEST_SERIAL_FILES', 'YOROXY_TEST_APP_PORT',
+        'YOROXY_TEST_FIXTURE_PORT',
+      ]) delete env[name];
+      return runSync(process.execPath,
+        [path.join(scratch, rel), ...args],
+        { cwd: scratch, encoding: 'utf8', timeout: 60000,
+          env: { ...env, ...overrides } });
+    };
+    const summary = () => JSON.parse(fs.readFileSync(
+      path.join(scratch, 'test/reports/summary.json'), 'utf8'));
+    const shown = (run) => `\n${run.stdout}\n${run.stderr}`;
+
+    let run = spawnScratch('test/run-all.mjs',
+      ['pass-specs', 'pass-visual', 'pass-a11y']);
+    assert.equal(run.status, 0,
+      `run-all exits 0 on the passing scratch files${shown(run)}`);
+    assert.equal(summary().pass, 3, 'all three trees ran');
+    assert.equal(summary().fail, 0);
+    assert.ok(fs.readFileSync(
+      path.join(scratch, 'test/reports/junit.xml'), 'utf8')
+      .includes('scratch-visual-pass'), 'the JUnit report was written');
+
+    run = spawnScratch('test/run-all.mjs', ['fail-mixed']);
+    assert.equal(run.status, 1,
+      `run-all exits non-zero on a failing test${shown(run)}`);
+    assert.equal(summary().pass, 1);
+    assert.equal(summary().fail, 1, 'the failure was tallied');
+    assert.deepEqual(
+      summary().failures.map((f) => [f.name, f.error]),
+      [['scratch-mixed-fail', 'scratch boom']]);
+
+    run = spawnScratch('test/run-all.mjs', ['empty-suite']);
+    assert.equal(run.status, 1,
+      `run-all exits non-zero on a file that ran no tests${shown(run)}`);
+    assert.equal(summary().fail, 1);
+    assert.match(summary().failures[0].error, /ran no tests/);
+
+    run = spawnScratch('scripts/test-node.mjs');
+    assert.equal(run.status, 0,
+      `test-node exits 0 on the passing markers${shown(run)}`);
+    for (const name of [
+      'scratch-server-marker', 'scratch-static-marker',
+      'scratch-unit-marker',
+    ]) {
+      assert.ok(run.stdout.includes(name), `${name} ran`);
+    }
+    for (const name of ['scratch-other-marker', 'scratch-top-marker']) {
+      assert.ok(!run.stdout.includes(name), `${name} did not run`);
+    }
+
+    const failing = put('test/specs/unit/fail-gate.spec.mjs',
+      spec("it('scratch-gate-fail', () => { assert.fail('gate boom'); });"));
+    try {
+      run = spawnScratch('scripts/test-node.mjs');
+      assert.notEqual(run.status, 0,
+        `test-node exits non-zero on a failing test${shown(run)}`);
+      assert.ok(run.stdout.includes('scratch-gate-fail'),
+        'the failing test ran');
+    } finally {
+      fs.rmSync(failing, { force: true });
+    }
+
+    // Without the refusal in front of the gate, the skip
+    // pattern reaches the child and no real test executes,
+    // yet the child exits 0.
+    run = spawnScratch('scripts/test-node.mjs', [],
+      { NODE_OPTIONS: '--test-skip-pattern=.*' });
+    assert.equal(run.status, 1,
+      `test-node refuses a skip pattern${shown(run)}`);
+    assert.match(run.stderr, /FAIL: --test-skip-pattern would change/);
+
+    run = spawnScratch('scripts/test-node.mjs', ['extra']);
+    assert.equal(run.status, 2,
+      `test-node refuses an argument as a usage error${shown(run)}`);
+    assert.match(run.stderr, /usage: node scripts\/test-node\.mjs/);
   });
 });

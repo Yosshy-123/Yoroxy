@@ -3810,6 +3810,21 @@ describe('server: /wisp/ guard', () => {
     assert.equal(isSameSiteRequest(req({
       host: 'a_b.example', origin: 'http://a_b.example',
     })), true, 'an underscore Host still matches');
+    // A percent-spelled Origin host is malformed, not
+    // normalized into the site it decodes to: no browser
+    // spells an Origin that way, and a percent Host spells
+    // no origin above either. The canonical spellings the
+    // parser normalization is left to - a loose IPv4 form
+    // here - still match.
+    assert.equal(isSameSiteRequest(req({
+      host: 'example.com', origin: 'https://%65xample.com',
+    })), false, 'a percent-spelled Origin host is refused');
+    assert.equal(isSameSiteRequest(req({
+      host: '127.0.0.1', origin: 'http://127%2e0%2e0%2e1',
+    })), false, 'a percent-spelled Origin address is refused');
+    assert.equal(isSameSiteRequest(req({
+      host: '127.0.0.1', origin: 'http://0x7f.1',
+    })), true, 'a loose IPv4 Origin still matches its address');
 
     // buildCsp spells the explicit origin next to 'self'.
     assert.match(buildCsp([], { selfOrigin: 'https://example.com:8443' }).header, /style-src 'self' https:\/\/example\.com:8443/);

@@ -26,7 +26,8 @@
  *          README.md's Discord statements included.
  * CONS-T8  The configuration table in README.md lists exactly the
  *          environment variables config.js reads, with the defaults
- *          readConfig({}) produces and the ranges it enforces, and
+ *          readConfig({}) produces and the ranges it enforces, the
+ *          harness operator list is those variables plus LOCAL, and
  *          start.js is the only production file that touches
  *          process.env (passing it whole to readConfig).
  * CONS-T9  The CI gate cannot be made green without running: the
@@ -48,6 +49,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { read, walk, withoutComments, scanSource } from '../../support/repo-files.mjs';
+import { OPERATOR_ENV_VARS } from '../../support/harness.mjs';
 import { resolveLimits } from '../../../src/server/limits.js';
 import { readConfig } from '../../../src/server/config.js';
 import { parseLiveTags } from '../../../src/server/pages/html-tags.js';
@@ -704,6 +706,16 @@ describe('consistency', () => {
     );
     assert.deepEqual(rows.map((r) => r.name).sort(), [...readNames].sort(),
       'the table lists exactly the variables config.js reads');
+    // The harness restates the same set (plus LOCAL, which no
+    // entry point reads) to strip it from a spawned child's
+    // environment: a variable config.js gains without standing
+    // there would reach a spec's child from the caller's
+    // environment, and one left there after config.js drops it
+    // is a name stripped for nothing.
+    assert.deepEqual([...OPERATOR_ENV_VARS].sort(),
+      [...readNames, 'LOCAL'].sort(),
+      'the harness operator list is exactly the variables ' +
+      'config.js reads, plus LOCAL');
 
     // The stated defaults are the ones an empty environment produces.
     const cfg = readConfig({});
@@ -821,7 +833,7 @@ describe('consistency', () => {
     // added (a secrets-sending one included), dropped, or
     // replaced (npm ci by npm install) fails here. The failure
     // summary's script stands under its own name; its run is
-    // checked for the summary it reads below.
+    // checked at its load-bearing points below.
     // Split so STRUCT-T1's edge scan does not read the quoted
     // command as a module edge of this spec.
     const versionRun =
@@ -1030,8 +1042,27 @@ describe('consistency', () => {
           }, `${jobId} upload-artifact inputs`);
         }
         if (kind === 'failure-summary') {
-          assert.ok(String(step.run).includes('GITHUB_STEP_SUMMARY'),
-            `${jobId} failure summary writes the run summary`);
+          // The script at its load-bearing points (ci.yml):
+          // it reads the summary run-all wrote, names each
+          // failure's file, test and error, flattens newlines
+          // and backticks and fences the lines so arbitrary
+          // test text cannot inject its own headings or HTML
+          // into the run summary, and a summary jq cannot
+          // parse is given up on with exit 0 so the step
+          // never adds a failure of its own.
+          const run = String(step.run);
+          for (const fragment of [
+            'if [ -f test/reports/summary.json ]; then',
+            'lines=$(jq -r \'.failures[] | "- \\(.file) \\(.name): ' +
+              '\\(.error)" | gsub("[\\n\\r`]+"; " ")\' ' +
+              'test/reports/summary.json) || exit 0',
+            'if [ -n "$lines" ]; then',
+            '{ echo \'## Failed tests\'; echo; echo \'```\'; ' +
+              'echo "$lines"; echo \'```\'; } >> "$GITHUB_STEP_SUMMARY"',
+          ]) {
+            assert.ok(run.includes(fragment),
+              `${jobId} failure summary carries: ${fragment}`);
+          }
         }
       }
     }

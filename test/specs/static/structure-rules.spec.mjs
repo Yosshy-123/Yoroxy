@@ -2476,6 +2476,7 @@ describe('structure rules', () => {
       'test/specs/proxy-behaviour-7.spec.mjs',
       'test/specs/proxy-behaviour.spec.mjs',
       'test/specs/proxy-compat.spec.mjs',
+      'test/specs/sandbox-depth.spec.mjs',
       'test/specs/saved-pages.spec.mjs',
       'test/specs/security/constructor-identity.spec.mjs',
       'test/specs/security/csp.spec.mjs',

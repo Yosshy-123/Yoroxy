@@ -391,12 +391,15 @@ function originList(name, value) {
     // The raw spelling is judged by the same serialized-origin
     // check an Origin header meets (request-guard.js): the URL
     // parser alone erases a lone '/', '?', '#' or backslash,
-    // an empty userinfo and whitespace inside the name, and an
+    // an empty userinfo and whitespace inside the name, and
+    // silently decodes a percent spelling in the host, and an
     // entry it silently normalized would name an origin in a
     // spelling the operator did not write - and that no
-    // browser Origin header spells either. Case, a spelled-out
-    // default port and a Unicode IDN name still normalize, as
-    // they do on the header side.
+    // browser Origin header spells either, so a percent-spelled
+    // entry refuses startup and the canonical spelling is the
+    // one to write. Case, a spelled-out default port, a
+    // Unicode IDN name and a loose IPv4 spelling still
+    // normalize, as they do on the header side.
     const url = serializedOrigin(entry);
     // Port 0 is no port a browser ever spells in an Origin; the
     // URL parser keeps it, so it is refused here rather than
@@ -407,7 +410,7 @@ function originList(name, value) {
     // left alone: it is a distinct origin a browser can spell.
     if (!url || url.port === '0' ||
         url.hostname.startsWith('.') || url.hostname.includes('..')) {
-      throw new Error(`${name} entry must be scheme://host[:port] (http or https; no credentials, empty host label, path, query, fragment, or port 0)`);
+      throw new Error(`${name} entry must be scheme://host[:port] (http or https; no credentials, empty host label, percent spelling, path, query, fragment, or port 0)`);
     }
     // The URL parser's spelling, which is also how a browser
     // spells the Origin header for the same site.

@@ -47,12 +47,42 @@
        * held before or is taken to later. */
       if (requestedUrl) guard.trustOrigin(tab, requestedUrl, openerTab);
 
-      /* Relative URLs resolve against where the tab is now, as they
-       * would for a real Window; the opener's current URL is the base
-       * only while the tab itself has no web URL yet. */
+      /* The real address of the document standing in `win`
+       * now, decoded from its proxied location, or null when
+       * it is not a proxied web page. */
+      function documentUrl(win) {
+        try {
+          var here = new URL(win.location.href);
+          if (here.origin === Y.url.appOrigin()) {
+            var decoded = Y.url.decodeProxyPath(here.pathname, '', '');
+            if (decoded) {
+              var u = new URL(decoded);
+              if (u.protocol === 'http:' || u.protocol === 'https:') {
+                return u.href;
+              }
+            }
+          }
+        } catch (err) { /* no proxied document stands there */ }
+        return null;
+      }
+
+      /* Relative URLs resolve against the document standing in
+       * the tab now, as they would for a real Window - never
+       * tab.url, which names the pending destination while a
+       * load is in flight and the old document still stands.
+       * With no web document standing (a fresh blank tab still
+       * loading, an internal page), the opener's URL is the
+       * base, as an about:blank document inherits its
+       * creator's. */
       function resolve(value) {
-        var base = /^https?:/i.test(tab.url) ? tab.url
-          : (openerTab && /^https?:/i.test(openerTab.url) ? openerTab.url : undefined);
+        var frameWin = null;
+        try { frameWin = tab.iframe.contentWindow; }
+        catch (err) { /* no document stands in the tab */ }
+        var current = documentUrl(frameWin);
+        var base = current ||
+          (!tab.pending && /^https?:/i.test(tab.url) ? tab.url
+            : (openerTab && /^https?:/i.test(openerTab.url)
+              ? openerTab.url : undefined));
         try {
           var abs = new URL(String(value), base).href;
           return isValidUrl(abs) ? abs : null;
@@ -71,18 +101,8 @@
        * document started. The opener tab's top origin stands
        * where the holding document cannot be read. */
       function initiatorOrigin() {
-        try {
-          var here = new URL(openerWin.location.href);
-          if (here.origin === Y.url.appOrigin()) {
-            var decoded = Y.url.decodeProxyPath(here.pathname, '', '');
-            if (decoded) {
-              var u = new URL(decoded);
-              if (u.protocol === 'http:' || u.protocol === 'https:') {
-                return u.origin;
-              }
-            }
-          }
-        } catch (err) { /* the opener tab's origin stands below */ }
+        var here = documentUrl(openerWin);
+        if (here) return new URL(here).origin;
         try {
           return openerTab && /^https?:/i.test(openerTab.url)
             ? new URL(openerTab.url).origin : null;

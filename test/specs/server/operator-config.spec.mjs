@@ -128,6 +128,8 @@ describe('server: operator configuration', () => {
       { ALLOWED_ORIGINS: 'https://@embed.example' }, // empty userinfo
       { ALLOWED_ORIGINS: 'https:\\\\embed.example' }, // backslashes for slashes
       { ALLOWED_ORIGINS: 'https://em\tbed.example' }, // whitespace in the name
+      { ALLOWED_ORIGINS: 'https://%65mbed.example' }, // a percent spelling the parser would decode
+      { ALLOWED_ORIGINS: 'https://127%2e0%2e0%2e1' }, // likewise, spelled into an address
       { ALLOWED_DESTINATION_CIDRS: '203.0.113.0/33' },
       { ALLOWED_DESTINATION_CIDRS: 'fe80::1%eth0/64' }, // a zone id names an interface, not a range
       { ALLOWED_DESTINATION_CIDRS: '127.1/8' }, // IPv4 ranges are dotted quads only

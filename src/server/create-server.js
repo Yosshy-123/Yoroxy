@@ -6,51 +6,98 @@
  *   const { server, close } = createServer({ trustedProxy });
  *   server.listen(port);
  *
- * Options:
+ * Options (every default is the one in the signature below;
+ * start.js passes the operator configuration config.js read,
+ * so a bare createServer() is not the deployed configuration):
  *   publicDir      directory served (default: ../../public)
- *   trustedProxy   reverse proxies in front (see config.js)
+ *   trustedProxy   reverse proxies in front (see config.js;
+ *                  default 0, none believed)
  *   local          true: run for the person on this machine only
  *                  (start.js argument): only the local user (a loopback
  *                  Host from a loopback connection, no sign of a
  *                  reverse proxy; request-guard.js) is served at all,
  *                  on the plain-HTTP routes and the Wisp upgrade alike,
  *                  and that user's same-site proxied connections
- *                  may reach loopback / private addresses with
- *                  no rate limit (an ALLOWED_ORIGINS embedding
- *                  page gets only the operator-opened classes).
- *                  Anyone else - a rebound name resolving to loopback
- *                  included - is refused. The caller binds the listen
- *                  address.
- *   limits         resource limits (limits.js; default standard)
- *   trustedProxySources, allowedOrigins, destinationCidrs,
- *   destinationAccess, destinationPorts, clientBytesPerSecond
- *                  operator configuration (config.js), as plain
- *                  values; defaults keep every restriction on.
+ *                  may reach every destination class except cloud
+ *                  metadata and platform endpoint addresses, with
+ *                  the token buckets below off, the byte rate
+ *                  included (an ALLOWED_ORIGINS embedding page
+ *                  gets only the operator-opened classes, and the
+ *                  connection, stream and queued-byte caps still
+ *                  apply). Anyone else - a rebound name resolving
+ *                  to loopback included - is refused. The caller
+ *                  binds the listen address. Default false.
+ *   limits         resource limits (limits.js; default the
+ *                  standard profile, resolveLimits())
+ *   trustedProxySources
+ *                  CIDR ranges forwarded headers are believed
+ *                  from (default null: any source, which matters
+ *                  only with trustedProxy above 0)
+ *   allowedOrigins origins whose pages may open /wisp/
+ *                  connections (default null: none, same-site
+ *                  only)
+ *   destinationCidrs
+ *                  CIDR ranges a destination must lie in
+ *                  (default null: no CIDR narrowing)
+ *   destinationAccess
+ *                  the operator-opened destination classes
+ *                  (default null: every class closed, the
+ *                  local user's loopback class aside;
+ *                  wisp-gateway.js)
+ *   destinationPorts
+ *                  the operator's destination port lists
+ *                  (default null: no operator list; the
+ *                  built-in blocked ports still refuse)
+ *   clientBytesPerSecond
+ *                  the per-client proxied byte rate (default
+ *                  0: that rate is off here; the deployed
+ *                  default is config.js's, which start.js
+ *                  passes in)
  *   testOnly       switches that exist for the test suite and must never be
  *                  set by the real entry points (index.js and
  *                  scripts/start-local.mjs, through start.js):
- *     allowLocalTargets  true: proxied connections may reach loopback /
- *                        private addresses for everyone, and the local
- *                        gate on the upgrade is bypassed (the
- *                        plain-HTTP local gate is not). This is the test
- *                        switch only; local mode never sets it. Off,
- *                        only the person on this machine may, plus any
- *                        class the operator opened with
- *                        ALLOW_*_DESTINATIONS (see wisp-gateway.js);
- *                        everyone else is refused: the SSRF guard.
- *     disableRateLimit   true: no per-client rate limit on /wisp/
+ *     allowLocalTargets  true: every proxied connection may reach
+ *                        every destination class except cloud
+ *                        metadata and platform endpoint
+ *                        addresses, whoever it comes from, and
+ *                        the local gate on the upgrade is
+ *                        bypassed (the plain-HTTP local gate
+ *                        is not). This is the test switch only;
+ *                        local mode never sets it. Off, the
+ *                        destination policy is wisp-gateway.js's:
+ *                        the classes the operator opened, the
+ *                        local user's loopback class, and in
+ *                        local mode every
+ *                        class for that user's same-site
+ *                        connections; everyone else is refused
+ *                        the closed classes: the SSRF guard.
+ *     disableRateLimit   true: every token bucket is off - the
+ *                        static, Wisp-connection and refusal
+ *                        buckets created below, and with them
+ *                        the gateway's CONNECT and byte-rate
+ *                        buckets, which hang off the connection
+ *                        limiter. The connection, stream and
+ *                        queued-byte caps and the deadlines
+ *                        still apply. Local mode turns the
+ *                        same buckets off the same way, so
+ *                        the three replacements below have no
+ *                        effect under either.
  *     rateLimit          { capacity, refillPerSecond } replacing
- *                        DEFAULT_RATE_LIMIT
+ *                        DEFAULT_RATE_LIMIT, the Wisp-connection
+ *                        bucket alone
  *     refusalRateLimit   { capacity, refillPerSecond } replacing
  *                        REFUSAL_RATE_LIMIT
  *     staticRateLimit    { capacity, refillPerSecond } replacing
  *                        STATIC_RATE_LIMIT
- *     exposeTestHooks    mark the served pages data-yoroxy-test="1"
+ *     exposeTestHooks    mark the served pages data-yoroxy-test="1",
+ *                        which leaves the window.Yoroxy global
+ *                        in place instead of sealing it
  *     headerDeadlineMs   the incomplete-request deadline below,
- *                        shortened so tests need not wait it out
+ *                        replaced (it must be positive) so
+ *                        tests need not wait it out
  *     responseFlushStallMs
  *                        the response-flush stall deadline below,
- *                        shortened the same way
+ *                        replaced the same way
  *
  * The Wisp gateway (and the WebSocket stack under it) is not
  * imported at start-up: serving the shell needs none of it, and

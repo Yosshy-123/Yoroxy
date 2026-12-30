@@ -661,14 +661,24 @@ export function requestOrigin(req, trustedProxy = 0, trustedProxySources = null)
  * The Origin header parsed as a URL, or null when it is not a
  * serialized origin: http(s) "://" host [":" port] and nothing
  * else - no userinfo, no path (not even a lone '/'), no query,
- * no fragment. That is the only form a browser sends (RFC 6454
- * 6.2); reading just the host out of a longer URL would let a
- * value no browser spells pass as the site it merely mentions.
- * The raw spelling is checked for the delimiters because the
- * URL parser erases some of them (a lone '/' or '?' leaves no
- * trace in the parsed parts, a backslash becomes a '/'). Case,
- * a spelled-out default port and a Unicode IDN name are left to
- * the parser's normalization. Both Origin judgements below
+ * no fragment, and no percent spelling in the authority. That
+ * is the only form a browser sends (RFC 6454 6.2); reading
+ * just the host out of a longer URL would let a value no
+ * browser spells pass as the site it merely mentions. The raw
+ * spelling is checked for the delimiters because the URL
+ * parser erases some of them (a lone '/' or '?' leaves no
+ * trace in the parsed parts, a backslash becomes a '/'), and
+ * for a percent because the parser silently decodes one in a
+ * host name ('%65xample.com' becomes example.com, a spelled
+ * dotted quad becomes the address) where requestOrigin above
+ * refuses a percent host outright: a percent-spelled Origin
+ * is refused here too, not normalized into the site it
+ * decodes to. Case, a spelled-out default port, a Unicode
+ * IDN name and a loose IPv4 spelling (0x7f.1, 127.1) are left
+ * to the parser's normalization: those are spellings whose
+ * canonical form is the origin a browser itself spells for
+ * the same site, as a percent spelling's is not one a
+ * browser ever sends. Both Origin judgements below
  * share this, and so does the operator's ALLOWED_ORIGINS list
  * (config.js originList), so a form one refuses the others
  * refuse too: an entry spelled with a delimiter the parser
@@ -687,7 +697,7 @@ export function serializedOrigin(value) {
   }
   if (!['http:', 'https:'].includes(url.protocol)) return null;
   const authority = value.slice(url.protocol.length);
-  if (!authority.startsWith('//') || /[/?#\\@]/.test(authority.slice(2))) return null;
+  if (!authority.startsWith('//') || /[/?#\\@%]/.test(authority.slice(2))) return null;
   return url;
 }
 

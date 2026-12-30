@@ -111,7 +111,21 @@
   Y.seedInteractedOrigins = function (origins) {
     if (!Array.isArray(origins)) return;
     origins.forEach(function (origin) {
-      if (typeof origin === 'string') interactedOrigins.add(origin);
+      /* Only a canonical http(s) origin stands, the one form
+       * recordInteraction adds: anything else in a handed-over
+       * state names no document this set could match, and
+       * keeping it would only grow the set. The set itself
+       * stays unbounded - every entry is an origin the user
+       * actually interacted with, and evicting one would
+       * silently take its autoplay allowance back. */
+      try {
+        var parsed = new URL(origin);
+        if ((parsed.protocol === 'http:' ||
+             parsed.protocol === 'https:') &&
+            parsed.origin === origin) {
+          interactedOrigins.add(origin);
+        }
+      } catch (err) { /* not an origin: not seeded */ }
     });
   };
   /* No host forgets every origin, as deleting every site's
@@ -19993,12 +20007,18 @@
             catch (err) { return null; }
           };
           var autoplayDelegated = false;
+          /* Whether the walk reached the tab's top document (or
+           * a frame element it cannot reach, whose sandbox
+           * stands natively): a walk cut short by the depth cap
+           * or an error leaves outer ancestors unexamined, and
+           * their restrictions must not drop silently. */
+          var sandboxWalkComplete = win === tabTopWin;
           try {
             var cursor = win;
             for (var depth = 0; cursor && cursor !== tabTopWin && depth < 32;
                  depth++) {
               var frameEl = frameElementOf(cursor);
-              if (!frameEl) break;
+              if (!frameEl) { sandboxWalkComplete = true; break; }
               var sandboxValue = hostAttr(frameEl, 'sandbox');
               if (sandboxValue !== null) {
                 sandboxRestrictions.push(String(sandboxValue).toLowerCase()
@@ -20037,10 +20057,25 @@
                   }
                 });
               }
-              if (!cursorParent || cursorParent === cursor) break;
+              if (!cursorParent || cursorParent === cursor) {
+                sandboxWalkComplete = true;
+                break;
+              }
               cursor = cursorParent;
+              if (cursor === tabTopWin) sandboxWalkComplete = true;
             }
-          } catch (err) { /* the restrictions collected so far stand */ }
+          } catch (err) { /* folded below when the walk fell short */ }
+          if (!sandboxWalkComplete) {
+            /* An unexamined ancestor may carry sandbox="" or
+             * deny every delegation: fold to the restriction
+             * side. The empty list restricts everything and
+             * dominates every collected list, so it stands
+             * alone; no delegation feature stands either. */
+            sandboxRestrictions.length = 0;
+            sandboxRestrictions.push([]);
+            DELEGATION_FEATURES.forEach(denyFeature);
+            autoplayDelegated = false;
+          }
           try {
             if (frame.element) {
               parseAllow(hostAttr(frame.element, 'allow'));
@@ -20058,7 +20093,10 @@
             var inherited = frame.element &&
               frame.element.__yoroxyTab &&
               frame.element.__yoroxyTab.sandboxRestrictions;
-            if (Array.isArray(inherited)) {
+            if (Array.isArray(inherited) &&
+                !sandboxRestrictions.some(function (list) {
+                  return list.length === 0;
+                })) {
               inherited.forEach(function (list) {
                 if (Array.isArray(list)) {
                   sandboxRestrictions.push(list.slice());
@@ -20159,11 +20197,15 @@
           try {
             var chain = [];
             var anc = context.isTopLevel ? null : parentOf(win);
+            var chainComplete = !anc;
             for (var ai = 0; anc && anc !== win && ai < 32; ai++) {
               chain.push(anc);
-              if (anc === tabTopWin) break;
+              if (anc === tabTopWin) { chainComplete = true; break; }
               var ancParent = parentOf(anc);
-              if (!ancParent || ancParent === anc) break;
+              if (!ancParent || ancParent === anc) {
+                chainComplete = true;
+                break;
+              }
               anc = ancParent;
             }
             var opaqueAbove = false;
@@ -20179,8 +20221,14 @@
               }
               opaqueByIndex[ci] = opaqueAbove;
             }
+            /* A chain cut short by the cap leaves an outer
+             * ancestor unexamined: it may be sandboxed opaque,
+             * in which case a browser names every ancestor
+             * 'null', so the truncated list names none either.
+             * Its length still stops at the cap - a
+             * compatibility answer, not a gate. */
             ancestorOrigins = chain.map(function (node, index) {
-              return opaqueByIndex[index]
+              return !chainComplete || opaqueByIndex[index]
                 ? 'null' : effectiveOriginOf(node) || 'null';
             });
           } catch (err) { ancestorOrigins = []; }

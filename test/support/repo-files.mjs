@@ -2,17 +2,21 @@
  * Repository file access for the static specs: the root, reading a
  * file by its repo-relative path, and walking a tree for the files a
  * filter accepts. Paths are repo-relative and spelled with forward
- * slashes on every platform. Generated trees that no static check
- * judges (the root node_modules and .git, and test/reports) are
- * never entered; the skip is by exact repo-relative path, so a
+ * slashes on every platform. Trees that no static check judges
+ * the contents of (the generated root node_modules and .git and
+ * test/reports, and the root editor directories .vscode and
+ * .idea, whose local contents are a developer's own state and
+ * whose presence in a CI checkout STRUCT-T2 refuses) are never
+ * entered; the skip is by exact repo-relative path, so a
  * directory that merely shares one of those names elsewhere in the
  * tree is walked and judged like any other. The skip holds only
  * for a real directory at that path: a symlink (or any other
  * non-directory) standing there is refused, since what it points
- * at would stand outside every guard while run-all and npm ci
- * delete and write through the link as if it were the generated
- * tree - a node_modules symlinked in from elsewhere therefore
- * fails the static specs until it is a real directory. Inside a
+ * at would stand outside every guard while, for a generated
+ * tree, run-all and npm ci delete and write through the link as
+ * if it were that tree - a node_modules symlinked in from
+ * elsewhere therefore fails the static specs until it is a real
+ * directory. Inside a
  * walked tree a
  * symlink (or any non-regular file) is refused rather than
  * followed or skipped, and a file whose extension is not one the
@@ -285,7 +289,9 @@ export const withoutComments = (text) => scanSource(text).code;
  * carries (LICENSE and its vendored kin, the two root dotfiles)
  * are stated beside the set; the dotfiles are allowed at the
  * root only (the header comment). */
-const SKIPPED = new Set(['node_modules', '.git', 'test/reports']);
+const SKIPPED = new Set([
+  'node_modules', '.git', 'test/reports', '.vscode', '.idea',
+]);
 const KNOWN_EXTENSIONS = new Set([
   '.css', '.html', '.js', '.json', '.md', '.mjs', '.png', '.txt',
   '.wasm', '.woff2', '.yml',
@@ -298,15 +304,14 @@ export function walk(dir, filter, out = []) {
   for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
     const rel = path.posix.join(dir, entry.name);
     if (SKIPPED.has(rel)) {
-      // Skipped only as the real generated directory it names
-      // (header comment): a symlink there is not entered, but
-      // neither is it passed unseen.
+      // Skipped only as the real directory it names (header
+      // comment): a symlink there is not entered, but neither
+      // is it passed unseen.
       if (entry.isDirectory()) continue;
       throw new Error(
         `${rel}: not a real directory; a symlink or other ` +
-        'non-directory at a skipped generated tree stands ' +
-        'outside the guards that enumerate the tree, while ' +
-        'run-all and npm ci delete and write through it');
+        'non-directory at a skipped tree stands outside the ' +
+        'guards that enumerate the tree');
     }
     if (entry.isDirectory()) {
       walk(rel, filter, out);
