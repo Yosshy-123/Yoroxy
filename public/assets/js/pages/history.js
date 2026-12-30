@@ -192,16 +192,17 @@
 
   /* Opening a closed-tab or saved-session row: an entry closed
    * under sandbox restrictions reopens under them, in a new tab
-   * through the session-restore path that carries them - never
-   * by navigating this tab to the address alone, which would
+   * through the shell path that carries them - never by
+   * navigating this tab to the address alone, which would
    * drop the isolation and let the page read the site's cookies
-   * and storage. Standalone, with no shell to carry them, it
-   * does not open at all. An unrestricted entry opens as any
-   * saved address does. */
+   * and storage. It is a single open, not a session restore.
+   * Standalone, with no shell to carry them, it does not open
+   * at all. An unrestricted entry opens as any saved address
+   * does. */
   function openSaved(item, newTab) {
     if (!item.sandboxRestrictions) return P.openAddress(item.url, newTab);
     if (!Y.shellClient.inShell()) return false;
-    return Y.shellClient.restoreSession([item], 0);
+    return Y.shellClient.openSaved(item);
   }
 
   function filtered(items) {

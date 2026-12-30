@@ -168,12 +168,18 @@
      * element, a duplicate or window.open child starts empty
      * where a browser clones the entries, and a controller
      * generation change strands them under the old prefix. The
-     * tab record therefore names the prefix its entries stand
-     * under (tab.sessionPrefix) and any copied entries waiting
-     * for a prefix to land in (tab.pendingSessionEntries, from
-     * snapshotSession); adoptSession moves or writes them as a
-     * load starts under a prefix, and forgetSession deletes
-     * them when the tab's element is released.
+     * tab record therefore names the prefix its document stands
+     * under (tab.sessionPrefix), any entries that have not
+     * landed under it yet (tab.pendingSessionEntries: a copy
+     * from snapshotSession, or the remainder a quota-full store
+     * refused), and any earlier prefixes whose entries have
+     * not all landed yet either (tab.sessionStalePrefixes).
+     * adoptSession lands what is waiting as a load starts under
+     * a prefix, writing only what has not landed - an entry
+     * already standing under the destination is the document's
+     * own and is never written over - and forgetSession
+     * deletes every named namespace when the tab's element is
+     * released, a partial destination included.
      */
     function sessionStore() {
       try { return global.sessionStorage || null; }
@@ -206,119 +212,209 @@
       return entries;
     }
 
+    function sessionEntryId(namespace, key) {
+      return JSON.stringify([namespace, key]);
+    }
+
+    /* Entry groups in priority order, as one list standing
+     * under `prefix`: the first group naming an entry wins, so
+     * the standing document's entries beat a stale namespace's
+     * and both beat a pending copy's. The origin-less
+     * namespace is rewritten to `prefix` as entries move. */
+    function mergeSessionEntries(groups, prefix) {
+      var seen = Object.create(null);
+      var entries = [];
+      groups.forEach(function (group) {
+        group.entries.forEach(function (entry) {
+          var namespace = entry[0] === 'null@' + group.fromPrefix
+            ? 'null@' + prefix : entry[0];
+          var id = sessionEntryId(namespace, entry[1]);
+          if (seen[id]) return;
+          seen[id] = true;
+          entries.push([namespace, entry[1], entry[2]]);
+        });
+      });
+      return entries;
+    }
+
     function snapshotSession(tab) {
       if (!tab) return null;
-      /* A tab whose copied entries have not landed yet - no
-       * controller stood when it was created - holds its
-       * session in the pending copy: a duplicate of it clones
-       * that, not the empty namespace it has not reached. */
-      if (tab.pendingSessionEntries) {
-        return {
-          fromPrefix: tab.pendingSessionEntries.fromPrefix,
-          entries: tab.pendingSessionEntries.entries.map(
-            function (entry) { return entry.slice(); })
-        };
-      }
-      var store = sessionStore();
-      if (!store || !tab.sessionPrefix) return null;
-      try {
-        return {
-          fromPrefix: tab.sessionPrefix,
-          entries: sessionEntriesUnder(store, tab.sessionPrefix)
-        };
-      } catch (err) {
-        return null;
-      }
-    }
-
-    /* True only when every entry landed. A quota-full store
-     * refuses partway - the namespaces of every tab share the
-     * one session-storage quota, so a copied session can fill
-     * it - and the entries that did land stand; the caller
-     * keeps the source whole so the next adopt retries the
-     * rest instead of the missing entries being dropped
-     * silently with the source. */
-    function writeSessionEntries(store, snapshot, prefix) {
-      var marker = sessionMarker(prefix);
-      var landed = true;
-      snapshot.entries.forEach(function (entry) {
-        var namespace = entry[0] === 'null@' + snapshot.fromPrefix
-          ? 'null@' + prefix : entry[0];
-        try {
-          store.setItem(namespace + marker + entry[1], entry[2]);
-        } catch (err) { landed = false; }
-      });
-      return landed;
-    }
-
-    function adoptSession(tab, prefix) {
-      if (!tab || !prefix) return;
       var pending = tab.pendingSessionEntries || null;
-      if (!pending && tab.sessionPrefix === prefix) return;
       var store = sessionStore();
       if (!store) {
-        /* No store to land in: a pending copy stays pending
-         * for the next load's adopt rather than being dropped,
-         * the tab standing under this prefix meanwhile. A move
-         * keeps the old prefix named, so the entries standing
-         * there are still the tab's to move or forget. */
-        if (pending) tab.sessionPrefix = prefix;
-        return;
+        /* Nothing standing can be read; a pending copy is
+         * still the session a duplicate clones. */
+        return pending ? {
+          fromPrefix: pending.fromPrefix,
+          entries: pending.entries.map(
+            function (entry) { return entry.slice(); })
+        } : null;
       }
       try {
-        if (pending) {
-          if (writeSessionEntries(store, pending, prefix)) {
-            tab.pendingSessionEntries = null;
-          }
-          tab.sessionPrefix = prefix;
-        } else if (tab.sessionPrefix) {
-          var snapshot = {
-            fromPrefix: tab.sessionPrefix,
-            entries: sessionEntriesUnder(store, tab.sessionPrefix)
-          };
-          /* The old entries come off only once every entry
-           * stands under the new prefix; a partial write
-           * keeps the old prefix named, so the next adopt
-           * retries the move whole. Entries already written
-           * under a prefix the tab then leaves stand there
-           * until that namespace is forgotten with its
-           * element, as a partial write left them before. */
-          if (writeSessionEntries(store, snapshot, prefix)) {
-            deleteSessionEntries(store, tab.sessionPrefix);
-            tab.sessionPrefix = prefix;
-          }
-        } else {
-          tab.sessionPrefix = prefix;
+        var groups = [];
+        if (tab.sessionPrefix) {
+          groups.push({ fromPrefix: tab.sessionPrefix,
+            entries: sessionEntriesUnder(store, tab.sessionPrefix) });
         }
+        for (var i = tab.sessionStalePrefixes.length - 1; i >= 0; i--) {
+          var stale = tab.sessionStalePrefixes[i];
+          if (stale === tab.sessionPrefix) continue;
+          groups.push({ fromPrefix: stale,
+            entries: sessionEntriesUnder(store, stale) });
+        }
+        if (pending) groups.push(pending);
+        if (!groups.length) return null;
+        var prefix = tab.sessionPrefix || pending.fromPrefix;
+        return { fromPrefix: prefix,
+          entries: mergeSessionEntries(groups, prefix) };
       } catch (err) {
-        /* Denied reading the old entries: they stand where
-         * they are, still named by the old prefix, for the
-         * next adopt. A pending copy likewise stays pending. */
-        if (pending) tab.sessionPrefix = prefix;
+        return pending ? {
+          fromPrefix: pending.fromPrefix,
+          entries: pending.entries.map(
+            function (entry) { return entry.slice(); })
+        } : null;
       }
     }
 
-    function deleteSessionEntries(store, prefix) {
+    /* The entries that did not land. A quota-full store
+     * refuses partway - the namespaces of every tab share the
+     * one session-storage quota, so a copied session can fill
+     * it - and the entries that did land stand. Where the tab
+     * already stands under the destination (`skipPresent`),
+     * an entry standing there is the document's own - landed
+     * by an earlier adopt, updated or written since - and
+     * counts as landed without being written over. */
+    function writeSessionEntries(store, entries, prefix, skipPresent) {
+      var marker = sessionMarker(prefix);
+      var unlanded = [];
+      entries.forEach(function (entry) {
+        var key = entry[0] + marker + entry[1];
+        try {
+          if (skipPresent && typeof store.getItem(key) === 'string') {
+            return;
+          }
+          store.setItem(key, entry[2]);
+        } catch (err) { unlanded.push(entry); }
+      });
+      return unlanded;
+    }
+
+    function deleteSessionEntries(store, prefix, landed, destPrefix) {
       var marker = sessionMarker(prefix);
       var keys = [];
       for (var i = 0; i < store.length; i++) {
         var key = store.key(i);
-        if (key && key.indexOf(marker) !== -1) keys.push(key);
+        if (!key) continue;
+        var at = key.indexOf(marker);
+        if (at === -1) continue;
+        if (landed) {
+          var namespace = key.slice(0, at);
+          var name = key.slice(at + marker.length);
+          if (!landed[sessionEntryId(namespace, name)] &&
+              !(namespace === 'null@' + prefix &&
+                landed[sessionEntryId('null@' + destPrefix, name)])) {
+            continue;
+          }
+        }
+        keys.push(key);
       }
       keys.forEach(function (key) {
         try { store.removeItem(key); } catch (err) { /* denied */ }
       });
     }
 
+    function adoptSession(tab, prefix) {
+      if (!tab || !prefix) return;
+      var pending = tab.pendingSessionEntries || null;
+      var stale = tab.sessionStalePrefixes;
+      if (!pending && !stale.length && tab.sessionPrefix === prefix) {
+        return;
+      }
+      var store = sessionStore();
+      if (!store) {
+        /* No store to land in: what is waiting stays waiting
+         * for the next load's adopt rather than being dropped,
+         * the tab standing under this prefix meanwhile and
+         * the namespace it stood under named stale, so its
+         * entries are still the tab's to land or forget. */
+        if (tab.sessionPrefix && tab.sessionPrefix !== prefix &&
+            stale.indexOf(tab.sessionPrefix) === -1) {
+          stale.push(tab.sessionPrefix);
+        }
+        tab.sessionPrefix = prefix;
+        return;
+      }
+      try {
+        var groups = [];
+        var sources = [];
+        if (tab.sessionPrefix && tab.sessionPrefix !== prefix) {
+          groups.push({ fromPrefix: tab.sessionPrefix,
+            entries: sessionEntriesUnder(store, tab.sessionPrefix) });
+          sources.push(tab.sessionPrefix);
+        }
+        for (var i = stale.length - 1; i >= 0; i--) {
+          if (stale[i] === prefix || stale[i] === tab.sessionPrefix) {
+            continue;
+          }
+          groups.push({ fromPrefix: stale[i],
+            entries: sessionEntriesUnder(store, stale[i]) });
+          if (sources.indexOf(stale[i]) === -1) sources.push(stale[i]);
+        }
+        if (pending) groups.push(pending);
+        var entries = mergeSessionEntries(groups, prefix);
+        var unlanded = writeSessionEntries(store, entries, prefix,
+          tab.sessionPrefix === prefix || stale.indexOf(prefix) !== -1);
+        var unlandedIds = Object.create(null);
+        unlanded.forEach(function (entry) {
+          unlandedIds[sessionEntryId(entry[0], entry[1])] = true;
+        });
+        var landed = Object.create(null);
+        entries.forEach(function (entry) {
+          var id = sessionEntryId(entry[0], entry[1]);
+          if (!unlandedIds[id]) landed[id] = true;
+        });
+        /* A source namespace comes off whole once everything
+         * landed; while a remainder waits, only its landed
+         * copies come off, so a value the document updated or
+         * deleted under the destination cannot resurface from
+         * the source, and the quota they held is freed for
+         * the retry. */
+        sources.forEach(function (source) {
+          deleteSessionEntries(store, source,
+            unlanded.length ? landed : null, prefix);
+        });
+        tab.sessionPrefix = prefix;
+        tab.sessionStalePrefixes = unlanded.length ? sources : [];
+        tab.pendingSessionEntries = unlanded.length
+          ? { fromPrefix: prefix, entries: unlanded } : null;
+      } catch (err) {
+        /* Denied reading what is waiting: it stands where it
+         * is, named stale beside the prefix the tab now
+         * stands under, for the next adopt. */
+        if (tab.sessionPrefix && tab.sessionPrefix !== prefix &&
+            stale.indexOf(tab.sessionPrefix) === -1) {
+          stale.push(tab.sessionPrefix);
+        }
+        tab.sessionPrefix = prefix;
+      }
+    }
+
     function forgetSession(tab) {
       if (!tab) return;
       tab.pendingSessionEntries = null;
-      var prefix = tab.sessionPrefix;
+      var prefixes = [];
+      if (tab.sessionPrefix) prefixes.push(tab.sessionPrefix);
+      tab.sessionStalePrefixes.forEach(function (prefix) {
+        if (prefixes.indexOf(prefix) === -1) prefixes.push(prefix);
+      });
       tab.sessionPrefix = null;
+      tab.sessionStalePrefixes = [];
       var store = sessionStore();
-      if (!store || !prefix) return;
-      try { deleteSessionEntries(store, prefix); }
-      catch (err) { /* denied: the entries stand */ }
+      if (!store) return;
+      prefixes.forEach(function (prefix) {
+        try { deleteSessionEntries(store, prefix); }
+        catch (err) { /* denied: the entries stand */ }
+      });
     }
 
     /* The host document is gone or being replaced: every cached prefix

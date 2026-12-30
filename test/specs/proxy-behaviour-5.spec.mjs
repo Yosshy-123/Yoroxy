@@ -127,6 +127,7 @@ import {
   decide,
   expectApi,
 } from '../support/permission-dialog.mjs';
+import { pollUntil } from '../support/stable.mjs';
 
 describe('proxied-page behaviour', () => {
   it('NEW-T67: Attr and Text textContent, javascript: URLs and canvas filter stay rewritten', async () => {
@@ -848,14 +849,17 @@ describe('proxied-page behaviour', () => {
           }, fixtureBase);
           await focusEditorEnd(frame, 'ff-paste-ed');
           await page.keyboard.press('Control+v');
-          await page.waitForTimeout(500);
-          const pasted = await frame.evaluate(() => {
-            const ed = document.getElementById('ff-paste-ed');
-            return {
-              fencedframe: !!ed.querySelector('fencedframe'),
-              text: ed.textContent,
-            };
-          });
+          const pasted = await pollUntil(
+            () => frame.evaluate(() => {
+              const ed = document.getElementById('ff-paste-ed');
+              return {
+                fencedframe: !!ed.querySelector('fencedframe'),
+                text: ed.textContent,
+              };
+            }),
+            (state) => state.text.includes('pasted') &&
+              !state.fencedframe,
+            { message: 'the pasted text stands, fencedframe off' });
           assert.equal(pasted.fencedframe, false,
             'a pasted fencedframe comes off: ' + pasted.text);
           assert.ok(pasted.text.includes('pasted'),
@@ -1456,11 +1460,19 @@ describe('proxied-page behaviour', () => {
             a.href = '/abs-' + elId;
             document.body.append(a);
           }, { id, setup });
-          await page.waitForTimeout(300);
-          const raw = await rawAttrEntries(page, context);
-          if (!raw) return null;
-          return raw.filter((item) =>
-            item.attrs.id === id || item.attrs.id === id + '-a');
+          return pollUntil(
+            async () => {
+              const raw = await rawAttrEntries(page, context);
+              if (!raw) return null;
+              return raw.filter((item) =>
+                item.attrs.id === id || item.attrs.id === id + '-a');
+            },
+            (entries) => entries === null ||
+              (entries.length === 2 && entries.every((entry) => {
+                const dest = entry.attrs.src || entry.attrs.href;
+                return dest && dest.includes('/sj/');
+              })),
+            { message: 'the inserted destinations stand proxied raw' });
         };
         await typeAddress(page, fixtureBase + '/referrer-meta-page');
         await atUrl(page, fixtureBase + '/referrer-meta-page');
@@ -2491,8 +2503,11 @@ describe('proxied-page behaviour', () => {
           h.path.split('case=')[1]);
         await fetch(fixtureBase + '/compat-reset');
         await typeAddress(page, fixtureBase + '/data-frame-page');
-        await page.waitForTimeout(2000);
-        let seen = await cases();
+        let seen = await pollUntil(cases,
+          (labels) => ['data-static-img', 'data-static-fetch',
+            'data-b64-img', 'data-xhtml-img'].every(
+            (label) => labels.includes(label)),
+          { message: 'the data: document loads reached the fixture' });
         for (const label of ['data-static-img', 'data-static-fetch',
             'data-b64-img', 'data-xhtml-img']) {
           assert.ok(seen.includes(label),
@@ -2507,14 +2522,19 @@ describe('proxied-page behaviour', () => {
         }
         await fetch(fixtureBase + '/compat-reset');
         await typeAddress(page, fixtureBase + '/data-frameset-page');
-        await page.waitForTimeout(1500);
-        seen = await cases();
+        seen = await pollUntil(cases,
+          (labels) => labels.includes('data-frame-img'),
+          { message: 'the frame data: document loaded' });
         assert.ok(seen.includes('data-frame-img'),
           'a frame data: document loads through the proxy: ' + seen);
         await fetch(fixtureBase + '/compat-reset');
         await typeAddress(page, fixtureBase + '/child-location-page');
-        await page.waitForTimeout(2000);
-        seen = await cases();
+        seen = await pollUntil(cases,
+          (labels) => ['child-loc-assign', 'child-loc-href',
+            'child-loc-set', 'child-doc-loc', 'child-loc-desc',
+            'child-frames-loc'].every(
+            (label) => labels.includes(label)),
+          { message: 'the child location loads reached the fixture' });
         for (const label of ['child-loc-assign', 'child-loc-href',
             'child-loc-set', 'child-doc-loc', 'child-loc-desc',
             'child-frames-loc']) {
@@ -2525,7 +2545,7 @@ describe('proxied-page behaviour', () => {
          * proxied document: no device list, no badge on the
          * shell, no granted permission. */
         await typeAddress(page, fixtureBase + '/p3');
-        await page.waitForTimeout(1500);
+        await atUrl(page, fixtureBase + '/p3');
         const frame = await activeFrame(page);
         const gates = await frame.evaluate(() => new Promise((res) => {
           const code =

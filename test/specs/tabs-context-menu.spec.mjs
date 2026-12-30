@@ -96,6 +96,38 @@ describe('tab context menu', () => {
     });
   });
 
+  it('T-105: Close other tabs waits for the beforeunload answer before fronting the kept tab', async () => {
+    await withShellTest({ loadPath: '/p2', extraTabs: 2 }, async (page) => {
+      await withFailureArtifacts('T-105', page, async () => {
+        const before = await tabsInfo(page);
+        const keptId = before[1].id;
+        const activeId = before.find((t) => t.active).id;
+        assert.notEqual(activeId, keptId);
+        // The first tab may hold unsaved work, so closing the
+        // others asks first; while the question stands the
+        // kept tab is not brought forward or focused.
+        await page.evaluate(() => {
+          window.Yoroxy.shell.tabs.getTabs()[0].beforeUnload = true;
+        });
+        await openMenuOn(page, 2);
+        await page.click('#ctxmenu button:has-text("Close other tabs")');
+        await page.waitForSelector('#toasts .toast-action');
+        assert.match(await page.textContent('#toasts'),
+          /may have unsaved changes/);
+        const during = await tabsInfo(page);
+        assert.equal(during.length, 3, 'no tab closed yet');
+        assert.equal(during.find((t) => t.active).id, activeId,
+          'the active tab stands while the answer is pending');
+        await page.click('#toasts .toast-action');
+        await waitForTabCount(page, 1);
+        const after = await tabsInfo(page);
+        assert.equal(after[0].id, keptId);
+        assert.ok(after[0].active,
+          'the kept tab fronts once the others actually close');
+      });
+    });
+  });
+
   it('LP-T1: a tab long press opens the menu only while the pressing pointer stays', async () => {
     await withShellTest({ loadPath: '/p2', extraTabs: 1 }, async (page) => {
       await withFailureArtifacts('LP-T1', page, async () => {

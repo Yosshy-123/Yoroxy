@@ -758,9 +758,15 @@
     return true;
   }
 
-  function closeWithUndo(list, message, force) {
+  /* `afterClose`, when given, runs once the tabs have actually
+   * closed - at once, or from the beforeunload question's
+   * Close anyway - never while that question stands. */
+  function closeWithUndo(list, message, force, afterClose) {
     var closing = list.filter(function (tab) { return tab && !tab.closed; });
-    if (!closing.length) return;
+    if (!closing.length) {
+      if (afterClose) afterClose();
+      return;
+    }
     /* A page with a beforeunload handler may hold unsaved work:
      * removing its iframe would close it without the warning a
      * browser shows, so the shell asks first. Presence is all the
@@ -781,7 +787,9 @@
         timeout: 15000,
         dedupeKey: 'beforeunload-close\n' +
           closing.map(function (tab) { return tab.id; }).join(','),
-        onAction: function () { closeWithUndo(closing, message, true); }
+        onAction: function () {
+          closeWithUndo(closing, message, true, afterClose);
+        }
       });
       return;
     }
@@ -857,6 +865,7 @@
         }
       } : undefined
     });
+    if (afterClose) afterClose();
   }
 
   function reopenClosed() {
@@ -958,15 +967,17 @@
       });
       closeWithUndo(others,
         others.length + (others.length === 1 ? ' other tab' : ' other tabs') +
-        ' closed.');
-      var kept = tabs.find(id);
-      if (kept) {
-        tabs.activate(id);
-        /* The kept tab is the front now; focus goes to its
-         * page, not to whichever tab the closes left active
-         * on the way. */
-        focusContent(kept);
-      }
+        ' closed.', false, function () {
+          var kept = tabs.find(id);
+          if (kept) {
+            tabs.activate(id);
+            /* The kept tab is the front now; focus goes to its
+             * page, not to whichever tab the closes left active
+             * on the way. While a beforeunload question stands
+             * neither happens: the tabs are still open. */
+            focusContent(kept);
+          }
+        });
     } else if (action === 'closeAfter') {
       var after = tabs.getTabs().slice(tabs.indexOf(id) + 1)
         .filter(function (t) { return !t.pinned; });
@@ -3151,10 +3162,65 @@
 
   /* For the New Tab / Error / Settings pages: validated postMessage requests. */
   tryStep('internal bridge', function () {
+    /* One saved tab opened under its restrictions, as a whole
+     * session restore and a single History row both open it:
+     * { tab, entry }, the tab null when the limit or a creation
+     * failure stopped it, or null whole when the address may
+     * not be stored. The entry is the saved form, for the
+     * restore's remainder and error watch. */
+    function createSavedTab(item) {
+      var clean = item && Y.url.stripCredentials(item.url);
+      if (!clean || clean !== item.url) return null;
+      var entry = { url: clean, title: item.title,
+        pinned: !!item.pinned };
+      var restrictions = copySandboxRestrictions(
+        item.sandboxRestrictions);
+      if (restrictions && restrictions.length) {
+        entry.sandboxRestrictions = restrictions;
+      }
+      var created;
+      try {
+        created = tabs.createTab({
+          target: { kind: 'web', url: clean, via: 'url' },
+          active: false, origin: 'user', pinned: !!item.pinned,
+          sandboxRestrictions: copySandboxRestrictions(
+            item.sandboxRestrictions),
+          /* The saved title, as the boot restore passes it:
+           * the tab is named before its page loads. */
+          title: item.title
+        });
+      } catch (err) { created = null; }
+      return { tab: created, entry: entry };
+    }
     Y.createBridgeInternal({
       tabs: tabs,
       submitText: function (text, tab, newTab) {
         submitText(text, tab, !!newTab);
+      },
+      /* One restricted History row, opened on its own: it is
+       * not a session restore, so the unopened remainder of a
+       * partial restore stands untouched and no error watch
+       * joins the tab to the saved session. */
+      openSaved: function (item) {
+        var result = withoutLimitToast(function () {
+          return createSavedTab(item);
+        });
+        if (result && result.tab) {
+          tabs.activate(result.tab.id);
+          focusContent(result.tab);
+          toast({
+            kind: 'success',
+            message: 'Restored 1 saved tab(s).'
+          });
+        } else {
+          toast({
+            kind: 'warning',
+            message: '1 saved tab(s) could not be opened ' +
+              '(tab limit reached, or an address that may not ' +
+              'be stored).',
+            timeout: 10000
+          });
+        }
       },
       restoreSession: function (savedTabs, activeIndex) {
         var opened = []; // { tab, index } - index in the saved list
@@ -3169,40 +3235,14 @@
         var unopened = [];
         withoutLimitToast(function () {
           (savedTabs || []).forEach(function (item, index) {
-            var clean = item && Y.url.stripCredentials(item.url);
-            if (!clean || clean !== item.url) { skipped++; return; }
-            var created;
-            try {
-              created = tabs.createTab({
-                target: { kind: 'web', url: clean, via: 'url' },
-                active: false, origin: 'user', pinned: !!item.pinned,
-                sandboxRestrictions: copySandboxRestrictions(
-                  item.sandboxRestrictions),
-                /* The saved title, as the boot restore passes it:
-                 * the tab is named before its page loads. */
-                title: item.title
-              });
-            } catch (err) { created = null; }
-            if (created) {
-              opened.push({ tab: created, index: index });
-              var watchItem = { url: clean, title: item.title,
-                pinned: !!item.pinned };
-              var watchRestrictions = copySandboxRestrictions(
-                item.sandboxRestrictions);
-              if (watchRestrictions && watchRestrictions.length) {
-                watchItem.sandboxRestrictions = watchRestrictions;
-              }
-              watchRestoredSessionTab(created, watchItem);
+            var result = createSavedTab(item);
+            if (!result) { skipped++; return; }
+            if (result.tab) {
+              opened.push({ tab: result.tab, index: index });
+              watchRestoredSessionTab(result.tab, result.entry);
             } else {
               skipped++;
-              var unopenedItem = { url: clean, title: item.title,
-                pinned: !!item.pinned };
-              var unopenedRestrictions = copySandboxRestrictions(
-                item.sandboxRestrictions);
-              if (unopenedRestrictions && unopenedRestrictions.length) {
-                unopenedItem.sandboxRestrictions = unopenedRestrictions;
-              }
-              unopened.push(unopenedItem);
+              unopened.push(result.entry);
             }
           });
         });
@@ -3567,10 +3607,17 @@
         /* Past the tab limit, and any tab that could not be
          * created at all, stays in the saved session instead
          * of being overwritten by the first save of the tabs
-         * that did open (see unopenedSessionTabs). */
-        unopenedSessionTabs = session.tabs.slice(limit);
+         * that did open (see unopenedSessionTabs), in the
+         * order the session saved them: one pass over the
+         * saved list, so a creation failure keeps its place
+         * ahead of the tabs past the limit. */
+        unopenedSessionTabs = [];
         var openedCount = 0;
-        restored.forEach(function (item, i) {
+        session.tabs.forEach(function (item, i) {
+          if (i >= limit) {
+            unopenedSessionTabs.push(item);
+            return;
+          }
           var created;
           try {
             created = tabs.createTab({

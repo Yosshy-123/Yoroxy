@@ -11,6 +11,13 @@
  *   SAVED-T2 closing a tab offers Undo, which restores the tab.
  *   SAVED-T3 an http page reads as not secure, and a fragment in
  *            the address is marked readable in the proxied address.
+ *   SAVED-T4 History rows reopen a restricted closed tab and
+ *            session tab under their restrictions.
+ *   SAVED-T5 opening one restricted closed-tab row keeps the
+ *            unopened remainder of a partial session restore
+ *            saved, and its error landing joins no session.
+ *   SAVED-T6 a saved tab whose creation fails at boot keeps
+ *            its place in the unopened remainder's order.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -601,4 +608,160 @@ describe('saved pages and address signals', () => {
       },
     );
   });
+  it('SAVED-T5: one restricted row open keeps the unopened remainder saved', async () => {
+    await withShellTest(
+      {
+        settingsOverrides: { maxTabs: 5, features: {
+          closedTabs: true, sessionRestore: true } },
+        beforeShell: async (context, { fixtureBase }) => {
+          const tabs = [1, 2, 3, 4, 5, 6].map((n) => ({
+            url: `${fixtureBase}/?saved=${n}`,
+            title: `Saved ${n}`,
+            pinned: false,
+          }));
+          await seedSavedSession(context, tabs);
+          await context.addInitScript(() => {
+            if (window === window.top &&
+                window.location.pathname === '/container.html') {
+              localStorage.setItem('yoroxy:closed-tabs',
+                JSON.stringify([{
+                  url: 'http://127.0.0.1:9/',
+                  title: 'Closed unreachable', at: 1,
+                  sandboxRestrictions: [['allow-scripts']],
+                }]));
+            }
+          });
+        },
+      },
+      async (page) => {
+        await withFailureArtifacts('SAVED-T5', page, async () => {
+          // Five of six restore; the sixth is the unopened
+          // remainder. Closing one tab makes room, and opening
+          // the restricted closed-tab row - which lands on the
+          // error page - is a single open, not a session
+          // restore: the remainder stays saved and the failed
+          // address does not join the saved session.
+          await waitForTabCount(page, 5);
+          await page.evaluate(() => {
+            const tabs = window.Yoroxy.shell.tabs;
+            tabs.close(tabs.getTabs()[0].id);
+          });
+          await waitForTabCount(page, 4);
+          await typeAddress(page, 'yoroxy://history');
+          await page.waitForFunction(() => {
+            const t = window.Yoroxy.shell.tabs.getActive();
+            return t && t.url === 'yoroxy://history' &&
+              t.loadState !== 'loading';
+          }, null, { timeout: 15000, polling: 100 });
+          const frame = await activeFrame(page);
+          await frame.locator('#closed-list .saved-title',
+            { hasText: 'Closed unreachable' }).click();
+          await page.waitForFunction(() => {
+            const tabs = window.Yoroxy.shell.tabs.getTabs();
+            return tabs.some((t) => t.internalName === 'error' &&
+              JSON.stringify(t.sandboxRestrictions) ===
+                '[["allow-scripts"]]');
+          }, null, { timeout: 15000, polling: 100 });
+          // Pinning a restored tab proves a save ran after the
+          // error landing.
+          await page.evaluate(() => {
+            const tabs = window.Yoroxy.shell.tabs;
+            const tab = tabs.getTabs().find(
+              (t) => t.url.includes('saved='));
+            tabs.setPinned(tab.id, true);
+          });
+          await page.waitForFunction(() => {
+            const stored = JSON.parse(
+              localStorage.getItem('yoroxy:session') || 'null');
+            return stored && stored.tabs.some((t) => t.pinned);
+          }, null, { timeout: 15000, polling: 100 });
+          const stored = await page.evaluate(() => JSON.parse(
+            localStorage.getItem('yoroxy:session') || 'null'));
+          const urls = stored.tabs.map((t) => t.url);
+          assert.ok(urls.some((u) => u.includes('saved=6')),
+            'the unopened remainder is still saved: ' + urls);
+          assert.ok(!urls.some((u) => u.includes('127.0.0.1:9')),
+            'the closed-tab row did not join the session: ' + urls);
+        });
+      },
+    );
+  });
+
+  it('SAVED-T6: a boot creation failure keeps the remainder in saved order', async () => {
+    await withShellTest(
+      {
+        settingsOverrides: { maxTabs: 5,
+          features: { sessionRestore: true } },
+        beforeShell: async (context, { fixtureBase }) => {
+          const tabs = [1, 2, 3, 4, 5, 6].map((n) => ({
+            url: `${fixtureBase}/?saved=${n}`,
+            title: `Saved ${n}`,
+            pinned: false,
+          }));
+          await seedSavedSession(context, tabs);
+          // Creating the second saved tab throws, as a creation
+          // failure at boot can: the trap stands on the shell
+          // object the container publishes before it restores.
+          await context.addInitScript(() => {
+            if (window !== window.top ||
+                window.location.pathname !== '/container.html') return;
+            let namespace;
+            Object.defineProperty(window, 'Yoroxy', {
+              configurable: true,
+              get: () => namespace,
+              set: (value) => {
+                namespace = value;
+                if (!value ||
+                    Object.getOwnPropertyDescriptor(value, 'shell')) {
+                  return;
+                }
+                let shell;
+                Object.defineProperty(value, 'shell', {
+                  configurable: true,
+                  get: () => shell,
+                  set: (next) => {
+                    shell = next;
+                    const createTab = next.tabs.createTab;
+                    next.tabs.createTab = (opts) => {
+                      if (opts && opts.target &&
+                          String(opts.target.url).includes('saved=2')) {
+                        throw new Error('creation failed');
+                      }
+                      return createTab(opts);
+                    };
+                  },
+                });
+              },
+            });
+          });
+        },
+      },
+      async (page) => {
+        await withFailureArtifacts('SAVED-T6', page, async () => {
+          await waitForTabCount(page, 4);
+          await page.waitForSelector('#toasts .toast');
+          assert.match(await page.textContent('#toasts'),
+            /Restored 4 of 6 saved tab\(s\); 2 could not be opened/);
+          await page.evaluate(() => {
+            const tabs = window.Yoroxy.shell.tabs;
+            tabs.setPinned(tabs.getTabs()[0].id, true);
+          });
+          await page.waitForFunction(() => {
+            const stored = JSON.parse(
+              localStorage.getItem('yoroxy:session') || 'null');
+            return stored && stored.tabs.length === 6 &&
+              stored.tabs.some((t) => t.pinned);
+          }, null, { timeout: 15000, polling: 100 });
+          const stored = await page.evaluate(() => JSON.parse(
+            localStorage.getItem('yoroxy:session') || 'null'));
+          const urls = stored.tabs.map((t) => t.url);
+          assert.ok(urls[4].includes('saved=2') &&
+            urls[5].includes('saved=6'),
+          'the failed tab keeps its place ahead of the tab ' +
+            'past the limit: ' + urls);
+        });
+      },
+    );
+  });
+
 });

@@ -31,6 +31,8 @@
  *            truncated cross-origin and empty under
  *            noreferrer; a cross-origin pushState /
  *            replaceState throws SecurityError
+ *   NEW-T108 CacheStorage.match does not recreate a cache
+ *            deleted after its keys were listed
  *   NEW-T66  Cache API string, URL and Request keys name one
  *            entry under the real URL, a Request key's method
  *            and headers still judge the match, and addAll
@@ -894,6 +896,42 @@ describe('proxied-page behaviour', () => {
         assert.equal(out.addPost, 'error:TypeError',
           'a non-GET add is refused');
         assert.equal(out.afterPost, 2, 'the refused add stored nothing');
+      });
+    });
+  });
+
+  it('NEW-T108: CacheStorage.match does not recreate a deleted cache', async () => {
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('NEW-T108', page, async () => {
+        const frame = await activeFrame(page);
+        const out = await frame.evaluate(async () => {
+          await caches.delete('t108');
+          const cache = await caches.open('t108');
+          await cache.put('/t108-a', new Response('A'));
+          await caches.delete('t108');
+          // The keys snapshot a match starts from, standing
+          // after a concurrent delete removed the cache it
+          // names: the match must not open it back into being.
+          caches.keys = async () => ['t108'];
+          let hit;
+          try {
+            hit = await caches.match('/t108-a');
+          } finally {
+            delete caches.keys;
+          }
+          const result = {
+            hit: !!hit,
+            has: await caches.has('t108'),
+            keys: await caches.keys(),
+          };
+          await caches.delete('t108');
+          return result;
+        });
+        assert.equal(out.hit, false, 'the deleted entry does not match');
+        assert.equal(out.has, false,
+          'the match did not recreate the cache');
+        assert.ok(!out.keys.includes('t108'),
+          'the cache stays deleted: ' + out.keys);
       });
     });
   });

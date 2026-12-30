@@ -119,6 +119,7 @@ import {
   clickForward,
 } from '../support/proxy-behaviour.mjs';
 import { browserEngineName } from '../support/browser.mjs';
+import { pollUntil } from '../support/stable.mjs';
 
 describe('proxied-page behaviour', () => {
   it('NEW-T39: a pushState during load keeps the initial entry', async () => {
@@ -1131,12 +1132,15 @@ describe('proxied-page behaviour', () => {
           link.href = C + '/compat-headers?case=favicon-restricted';
           document.head.append(link);
         }, originC);
-        await dupFrame.waitForTimeout(1500);
-        const faviconState = await dupFrame.evaluate(async (C) => {
-          const r = await fetch(C + '/compat-state',
-            { credentials: 'include' });
-          return r.json();
-        }, originC);
+        const faviconState = await pollUntil(
+          () => dupFrame.evaluate(async (C) => {
+            const r = await fetch(C + '/compat-state',
+              { credentials: 'include' });
+            return r.json();
+          }, originC),
+          (state) => state.headers.some(
+            (h) => h.path.includes('favicon-restricted')),
+          { message: 'the restricted favicon was fetched' });
         const faviconHit = faviconState.headers.find(
           (h) => h.path.includes('favicon-restricted'));
         assert.ok(faviconHit, 'the restricted favicon was fetched');
@@ -1381,9 +1385,9 @@ describe('proxied-page behaviour', () => {
          * with the site's label, planted by a top-level visit
          * so every kind stands. */
         await typeAddress(page, originB + '/compat-set-cookies?label=b');
-        await page.waitForTimeout(700);
+        await atUrl(page, originB + '/compat-set-cookies?label=b');
         await typeAddress(page, originA + '/compat-set-cookies?label=a');
-        await page.waitForTimeout(700);
+        await atUrl(page, originA + '/compat-set-cookies?label=a');
         await reloadTop();
         await fetch(fixtureBase + '/compat-reset');
         const hit = async (name) => {
@@ -1859,12 +1863,17 @@ describe('proxied-page behaviour', () => {
           document.body.append(a);
           a.click();
         }, originB);
-        await frame.waitForTimeout(2500);
-        const internalState = await frame.evaluate(async (B) => {
-          const r = await fetch(B + '/compat-state',
-            { credentials: 'include' });
-          return r.json();
-        }, originB);
+        const internalState = await pollUntil(
+          () => frame.evaluate(async (B) => {
+            const r = await fetch(B + '/compat-state',
+              { credentials: 'include' });
+            return r.json();
+          }, originB),
+          (state) => ['object-internal', 'embed-internal',
+            'artwork-internal', 'favicon-internal',
+            'download-internal'].every((label) =>
+            state.headers.some((h) => h.path.includes(label))),
+          { message: 'the internal loads were fetched' });
         for (const label of ['object-internal', 'embed-internal',
             'artwork-internal', 'favicon-internal',
             'download-internal']) {
@@ -1894,9 +1903,12 @@ describe('proxied-page behaviour', () => {
         assert.ok(sandFrame, 'the sandboxed msg frame is there');
         await sandFrame.evaluate(
           (A) => window.__sendToParent(A), originA);
-        await frame.waitForTimeout(600);
-        const parentMsgs = await frame.evaluate(
-          () => window.__parentMsgs);
+        const parentMsgs = await pollUntil(
+          () => frame.evaluate(() => window.__parentMsgs),
+          (msgs) => ['to-self-star', 'to-self-slash', 'to-self-A',
+            'from-frame-star', 'from-frame-A'].every((want) =>
+            msgs.some((m) => m.data === want)),
+          { message: 'the postMessages were delivered' });
         const parentData = parentMsgs.map((m) => m.data);
         for (const want of ['to-self-star', 'to-self-slash', 'to-self-A',
             'from-frame-star', 'from-frame-A']) {

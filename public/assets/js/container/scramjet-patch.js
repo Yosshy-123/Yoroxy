@@ -6734,9 +6734,31 @@
               reason: '', wasClean: false });
           } catch (err) { /* the port is gone */ }
         }
+        /* The relay ends with this document, a shared worker's
+         * port closing, or the worker terminating or closing
+         * itself: the worker is told first, so a shared worker
+         * drops this relay from its candidates, closes the
+         * sockets it carried with word to the worker, and
+         * relays the next socket through a creating document
+         * that is still there instead of posting it into a
+         * dead port. A pagehide into the back/forward cache
+         * is not an ending - the document may come back with
+         * its relay - so that one stands; a document taken
+         * from the cache without a further pagehide leaves
+         * its candidate standing, and the next socket is
+         * posted to a port nobody answers. */
+        var onPageHide = function (ev) {
+          if (ev && ev.persisted) return;
+          closeAll();
+        };
         function closeAll() {
           if (closed) return;
           closed = true;
+          try {
+            callFn(nativeRemoveEventListener, o, 'pagehide', onPageHide);
+          } catch (err) { /* ignore */ }
+          try { portPost(port, { type: 'relayGone' }); }
+          catch (err) { /* the port is gone */ }
           listForEach(objectKeys(sockets), function (id) {
             /* 1001, as the server sees when a worker is
              * terminated or closes itself, not a normal 1000. */
@@ -6821,6 +6843,9 @@
           port.onmessage = onRelayMessage;
         }
         portStart(port);
+        try {
+          callFn(nativeAddEventListener, o, 'pagehide', onPageHide);
+        } catch (err) { /* the relay ends with the document unheard */ }
         return closeAll;
       }
       /* Closing the relay stands on the prototype, not on an

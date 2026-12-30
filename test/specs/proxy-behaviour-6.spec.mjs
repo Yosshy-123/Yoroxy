@@ -668,15 +668,18 @@ describe('proxied-page behaviour', () => {
         });
         await focusEditorEnd(frame, 'pe-paste-ed');
         await page.keyboard.press('Control+v');
-        await page.waitForTimeout(500);
-        const pasted = await frame.evaluate(() => {
-          const ed = document.getElementById('pe-paste-ed');
-          return {
-            count: ed.querySelectorAll(
-              'camera,microphone,geolocation,usermedia').length,
-            text: ed.textContent,
-          };
-        });
+        const pasted = await pollUntil(
+          () => frame.evaluate(() => {
+            const ed = document.getElementById('pe-paste-ed');
+            return {
+              count: ed.querySelectorAll(
+                'camera,microphone,geolocation,usermedia').length,
+              text: ed.textContent,
+            };
+          }),
+          (state) => state.text.includes('pasted') &&
+            state.count === 0,
+          { message: 'the pasted text stands, permission element off' });
         assert.equal(pasted.count, 0,
           'a pasted permission element comes off: ' + pasted.text);
         assert.ok(pasted.text.includes('pasted'),
@@ -1954,9 +1957,9 @@ describe('proxied-page behaviour', () => {
             'the activation entry address reads real');
           await arm('t87-cross');
           await typeAddress(page, otherBase + '/p3');
-          await page.waitForTimeout(1500);
+          await atUrl(page, otherBase + '/p3');
           await typeAddress(page, fixtureBase + '/p3');
-          await page.waitForTimeout(1500);
+          await atUrl(page, fixtureBase + '/p3');
           const crossRaw = await read('t87-cross');
           assert.equal(crossRaw, 'null',
             'a cross-site activation stands null, naming no ' +

@@ -25,6 +25,7 @@ import {
   waitForTabCount,
   withShellTest,
 } from '../support/shell.mjs';
+import { pollUntil } from '../support/stable.mjs';
 
 /* Deletes one origin's site data from Settings, as NEW-T23
  * does, leaving the Settings tab in front. */
@@ -150,11 +151,14 @@ describe('media playback', () => {
         const before = await frame.evaluate(
           () => document.getElementById('wav').currentTime);
         await page.click('#new-tab-btn');
-        await page.waitForTimeout(1500);
-        const background = await frame.evaluate(() => {
-          const wav = document.getElementById('wav');
-          return { paused: wav.paused, currentTime: wav.currentTime };
-        });
+        const background = await pollUntil(
+          () => frame.evaluate(() => {
+            const wav = document.getElementById('wav');
+            return { paused: wav.paused, currentTime: wav.currentTime };
+          }),
+          (state) => !state.paused &&
+            state.currentTime > before + 0.5,
+          { message: 'playback advanced in the background' });
         assert.equal(background.paused, false,
           'the background tab is still playing');
         assert.ok(background.currentTime > before + 0.5,

@@ -894,16 +894,47 @@ export function handleProbeModule(res) {
 
 /* A shared worker that counts its connections, so a spec can tell
  * one shared instance (the count rises) from separate instances
- * (each answers 1). */
+ * (each answers 1). It also opens a WebSocket on 'open:<name>'
+ * and pings it on 'ping:<name>', broadcasting '<name>:open',
+ * '<name>:msg:<data>', '<name>:error' and '<name>:close:<code>'
+ * to every connecting port, so a spec can watch the relay a
+ * socket stands on when its creating document goes (NEW-T107). */
 export function handleSharedCounterScript(res) {
   send(
     res,
     200,
     'var connections = 0;' +
+      'var ports = [];' +
+      'var sockets = {};' +
+      'function broadcast(message) {' +
+      '  ports.forEach(function (port) {' +
+      '    try { port.postMessage(message); } catch (err) {}' +
+      '  });' +
+      '}' +
       'onconnect = function (e) {' +
       '  connections++;' +
       '  var port = e.ports[0];' +
-      '  port.onmessage = function () { port.postMessage(connections); };' +
+      '  ports.push(port);' +
+      '  port.onmessage = function (ev) {' +
+      '    var data = String(ev.data);' +
+      '    if (data.indexOf("open:") === 0) {' +
+      '      var name = data.slice(5);' +
+      '      var ws = new WebSocket(' +
+      '        location.origin.replace(/^http/, "ws") + "/compat-ws");' +
+      '      sockets[name] = ws;' +
+      '      ws.onopen = function () { broadcast(name + ":open"); };' +
+      '      ws.onmessage = function (m) {' +
+      '        broadcast(name + ":msg:" + m.data); };' +
+      '      ws.onerror = function () { broadcast(name + ":error"); };' +
+      '      ws.onclose = function (c) {' +
+      '        broadcast(name + ":close:" + c.code); };' +
+      '    } else if (data.indexOf("ping:") === 0) {' +
+      '      var target = sockets[data.slice(5)];' +
+      '      if (target) target.send("ping");' +
+      '    } else {' +
+      '      port.postMessage(connections);' +
+      '    }' +
+      '  };' +
       '  port.start();' +
       '};',
     { 'content-type': 'text/javascript' }

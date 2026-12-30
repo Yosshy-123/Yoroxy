@@ -1791,7 +1791,10 @@ describe('proxied-page behaviour', () => {
           await dialog.dismiss();
         });
         await page.click('#new-tab-btn');
-        await page.waitForTimeout(600);
+        await pollUntil(
+          () => frame.evaluate(() => document.hidden),
+          (isHidden) => isHidden === true,
+          { message: 'the background document stands hidden' });
         const hidden = await frame.evaluate(() => {
           const before = {
             hidden: document.hidden, vs: document.visibilityState,

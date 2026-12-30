@@ -56,8 +56,9 @@
  * the grace terminate. BP-T16 covers the discard charge for
  * upstream bytes still in the destination socket's readable
  * buffer, outside the byte budget, at teardown. BP-T17 covers
- * a graceful close resuming a read-paused socket once, so the
- * peer's close reply can be read. BP-T19 covers inbound
+ * a graceful close resuming a read-paused socket, even when
+ * the pause reasons cleared after the ending, so the peer's
+ * close reply or FIN can be read. BP-T19 covers inbound
  * reading pausing while a byte budget is crossed, so
  * completed frames cannot queue past the aggregate budget a
  * connection at a time, and a waiting upstream arming only
@@ -1466,16 +1467,22 @@ describe('server: Wisp backpressure', () => {
     }
   });
 
-  it('BP-T17: a graceful close resumes a read-paused socket once', () => {
+  it('BP-T17: a graceful close resumes a read-paused socket', async () => {
     // Paused for the byte budget (or the inbound queue, or a
     // frame burst), the socket never reads the peer's close
     // reply, so the ending waits for the grace terminate
-    // instead of closing on the reply. close() resumes once;
-    // a second close, already closing, resumes no more. A
-    // first close that finds the socket already CLOSING - the
-    // peer started the ending while reading was paused, and
-    // cleanup is what calls close() - resumes the same way,
-    // so the peer's FIN is read instead of waited out.
+    // instead of closing on the reply. close() resumes
+    // whether or not a pause reason still stands: a reason
+    // can clear after the ending without resuming (recv()
+    // draining the discarded queue, the budget total falling
+    // at the discard, the burst immediate - set_read_pause
+    // resumes nothing once closed), so a cleanup close gated
+    // on a standing reason would leave a peer-started ending
+    // paused, its FIN unread, held to the grace terminate.
+    // The peer-close cases below drive that real order -
+    // mark_closed and the discard at the peer's close frame,
+    // the reason clearing after it, then the cleanup close -
+    // not a reason still standing at the close.
     class PausedWs extends EventEmitter {
       constructor(readyState = 1) {
         super();
@@ -1492,6 +1499,7 @@ describe('server: Wisp backpressure', () => {
       pause() { this.pauses += 1; }
       resume() { this.resumes += 1; }
     }
+    // This side closes while the budget pause stands.
     const fake = new PausedWs();
     const ws = new AsyncWebSocket(fake);
     ws.set_budget_read_paused(true);
@@ -1499,20 +1507,85 @@ describe('server: Wisp backpressure', () => {
     ws.close(1001, 'server shutdown');
     assert.equal(fake.resumes, 1, 'the graceful close resumes reading for the reply');
     assert.equal(ws.read_pause_reasons.size, 0, 'no pause reason survives the close');
-    ws.close(1001, 'server shutdown');
-    assert.equal(fake.resumes, 1, 'a second close does not resume again');
     clearTimeout(ws.close_grace_timer);
 
-    const closingFake = new PausedWs(2);
-    const closingWs = new AsyncWebSocket(closingFake);
-    closingWs.set_budget_read_paused(true);
-    closingWs.close(undefined);
-    assert.equal(closingFake.resumes, 1,
-      'a cleanup close on an already-closing socket resumes reading for the FIN');
-    assert.equal(closingWs.read_pause_reasons.size, 0,
-      'no pause reason survives the cleanup close');
-    closingWs.close(undefined);
-    assert.equal(closingFake.resumes, 1, 'a second cleanup close does not resume again');
+    // The discard inside this side's own close drops the
+    // counted bytes, the budget total falls and the budget
+    // reason clears during mark_closed, before the resume:
+    // the resume must not be gated on the reason surviving
+    // the discard. (The connection wires the queue's byte
+    // changes to exactly that budget judgement.)
+    const discardFake = new PausedWs();
+    const discardWs = new AsyncWebSocket(discardFake);
+    discardWs.set_budget_read_paused(true);
+    discardWs.data_queue.put(new ArrayBuffer(1024));
+    discardWs.data_queue.on_bytes_change = () =>
+      discardWs.set_budget_read_paused(false);
+    discardWs.close(1001, 'idle timeout');
+    assert.equal(discardFake.resumes, 1,
+      'a close whose discard cleared the reason still resumes');
+    clearTimeout(discardWs.close_grace_timer);
+
+    // The peer starts the ending while the inbound queue has
+    // reading paused: its close frame shares the chunk with
+    // the frames that paused reading, mark_closed discards
+    // the queue, recv() then resolves and lifts the inbound
+    // reason without resuming, and the cleanup close is what
+    // must resume, so the peer's FIN is read.
+    const peerFake = new PausedWs();
+    const peerRaw = new EventEmitter();
+    const peerWs = new AsyncWebSocket(peerFake, peerRaw);
+    peerFake.emit('message', new ArrayBuffer(1024 * 1024), true);
+    assert.equal(peerFake.pauses, 1, 'the inbound queue pauses reading');
+    peerFake.readyState = 2; // ws answered the close frame
+    peerRaw.emit('data', Buffer.alloc(16));
+    assert.equal(await peerWs.recv(), undefined,
+      'the discarded queue ends routing');
+    assert.equal(peerWs.read_pause_reasons.size, 0,
+      'recv lifted the inbound reason after the ending');
+    assert.equal(peerFake.resumes, 0,
+      'nothing resumed reading at the peer close itself');
+    peerWs.close(undefined);
+    assert.equal(peerFake.resumes, 1,
+      'the cleanup close resumes reading for the FIN');
+    clearTimeout(peerWs.close_grace_timer);
+
+    // The same order with the budget reason: the discard
+    // drops the counted total, the budget judgement lifts
+    // the reason after the ending, and the cleanup close
+    // still resumes.
+    const budgetFake = new PausedWs();
+    const budgetRaw = new EventEmitter();
+    const budgetWs = new AsyncWebSocket(budgetFake, budgetRaw);
+    budgetWs.set_budget_read_paused(true);
+    budgetFake.readyState = 2;
+    budgetRaw.emit('data', Buffer.alloc(16));
+    budgetWs.set_budget_read_paused(false);
+    assert.equal(budgetWs.read_pause_reasons.size, 0,
+      'the budget reason cleared after the ending');
+    budgetWs.close(undefined);
+    assert.equal(budgetFake.resumes, 1,
+      'the cleanup close resumes after the budget reason cleared');
+    clearTimeout(budgetWs.close_grace_timer);
+
+    // And with the burst reason: the burst immediate lifts
+    // it a turn after the ending, and the cleanup close
+    // still resumes.
+    const burstFake = new PausedWs();
+    const burstRaw = new EventEmitter();
+    const burstWs = new AsyncWebSocket(burstFake, burstRaw);
+    for (let i = 0; i < 1024; i += 1) burstFake.emit('ping', Buffer.alloc(0));
+    assert.equal(burstFake.pauses, 1, 'the frame burst pauses reading');
+    burstFake.readyState = 2;
+    burstRaw.emit('data', Buffer.alloc(16));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(burstWs.read_pause_reasons.size, 0,
+      'the burst reason cleared after the ending');
+    burstWs.close(undefined);
+    assert.equal(burstFake.resumes, 1,
+      'the cleanup close resumes after the burst reason cleared');
+    clearTimeout(burstWs.close_grace_timer);
   });
 
   it('BP-T19: inbound reading pauses while a byte budget is crossed', async () => {

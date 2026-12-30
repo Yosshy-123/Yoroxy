@@ -53,9 +53,7 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
 						 * intercepted before the site's own handlers
 						 * (this script runs first), and a connect
 						 * waits in init() until the port arrives. A
-						 * shared worker accepts a later creator's
-						 * port as well, so its next connection
-						 * relays through a page that is still there.
+						 * shared worker keeps every creator's port as a relay candidate, the latest standing first: when a creating document goes (its pagehide, a port close) the relay reports itself gone, the worker closes the sockets that relay carried and the next connection relays through a creator that is still there. A document taken from the back/forward cache without a further pagehide leaves its candidate standing, and a socket posted to it never opens.
 						 * The port is accepted only with the shell's
 						 * transport token, which the page never sees,
 						 * so a page posting its own port in the same
@@ -64,8 +62,9 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
 						 * the relayed sockets close with the worker.
 						 * See vendor/scramjet/UPSTREAM.md. */
 						const yoroxyTransportToken = "${this.controller.yoroxyWorkerTransportToken}";
-						const yoroxyTransport = (() => {
+												const yoroxyTransport = (() => {
 							let port = null;
+							const ports = [];
 							let seq = 0;
 							const conns = new Map();
 							let resolveReady;
@@ -78,7 +77,14 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
 								connect(url, protocols, headers, onopen, onmessage, onclose, onerror) {
 									const id = ++seq;
 									const relay = port;
-									conns.set(id, { onopen, onmessage, onclose, onerror });
+									if (!relay) {
+										Promise.resolve().then(() => {
+											onerror();
+											onclose(1006, "", false);
+										});
+										return [() => {}, () => {}];
+									}
+									conns.set(id, { onopen, onmessage, onclose, onerror, relay });
 									relay.postMessage({
 										type: "connect", id, url: String(url),
 										protocols: protocols || [],
@@ -96,9 +102,27 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
 									];
 								},
 							};
-							function onPortMessage(ev) {
+							function dropPort(gone) {
+								const at = ports.indexOf(gone);
+								if (at === -1) return;
+								ports.splice(at, 1);
+								if (port === gone) {
+									port = ports.length ? ports[ports.length - 1] : null;
+								}
+								transport.ready = !!port;
+								for (const [id, conn] of [...conns]) {
+									if (conn.relay !== gone) continue;
+									conns.delete(id);
+									conn.onclose(1006, "", false);
+								}
+							}
+							function onPortMessage(ev, from) {
 								const m = ev.data;
 								if (!m || typeof m !== "object") return;
+								if (m.type === "relayGone") {
+									dropPort(from);
+									return;
+								}
 								const conn = conns.get(m.id);
 								if (!conn) return;
 								if (m.type === "open") conn.onopen(m.protocol, m.extensions);
@@ -110,8 +134,9 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
 								}
 							}
 							function acceptPort(next) {
+								if (!ports.includes(next)) ports.push(next);
 								port = next;
-								port.onmessage = onPortMessage;
+								next.onmessage = (ev) => onPortMessage(ev, next);
 								transport.ready = true;
 								resolveReady();
 							}
@@ -144,9 +169,11 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
 							});
 						const nativeClose = self.close;
 						self.close = () => {
-							try {
-								if (port) port.postMessage({ type: "shutdown" });
-							} catch (err) { /* the relay is gone */ }
+							for (const candidate of ports) {
+								try {
+									candidate.postMessage({ type: "shutdown" });
+								} catch (err) { /* the relay is gone */ }
+							}
 							return nativeClose.call(self);
 						};
 							return transport;

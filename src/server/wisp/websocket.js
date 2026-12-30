@@ -911,24 +911,33 @@ export class AsyncWebSocket {
     // past the decision to close (an idle close, a cleanup), so
     // they are discarded and their bytes leave the budget now.
     this.mark_closed();
-    // Reading resumes once, whatever paused it (burst, inbound
+    // Reading resumes, whatever paused it (burst, inbound
     // queue, byte budget): paused, the peer's close reply - or
     // its TCP FIN, when the peer started the ending and the
     // socket is already CLOSING, as a cleanup close after a
     // peer close frame that shared a chunk with the frames
     // that paused reading finds it - is never read, and the
     // socket is held to the grace terminate below instead of
-    // closing on the reply. The reasons are cleared with it,
-    // so a second close resumes no more. Frames the peer sends
-    // meanwhile are parsed by the receiver and dropped by the
-    // handlers above, which see this.closed; that parsing is
-    // bounded by the post-close flood count (header comment),
-    // past which the connection terminates instead of waiting
-    // out the grace.
-    if (this.read_pause_reasons.size > 0) {
-      this.read_pause_reasons.clear();
-      this.ws.resume();
-    }
+    // closing on the reply. The resume is unconditional, not
+    // gated on a reason still standing: a reason can clear
+    // after the ending without resuming - recv() draining the
+    // discarded queue lifts 'inbound', the budget total
+    // falling at the discard lifts 'budget', the burst
+    // immediate lifts 'burst', and set_read_pause resumes
+    // nothing once closed - so a cleanup close that found no
+    // reason left would leave the socket paused and the FIN
+    // unread, held to the grace terminate. (The ws library
+    // happens to resume the raw socket itself when a peer
+    // close frame concludes; the wrapper does not rely on
+    // that side effect.) Resume is idempotent, so a second
+    // close resuming again costs nothing. Frames the peer
+    // sends meanwhile are parsed by the receiver and dropped
+    // by the handlers above, which see this.closed; that
+    // parsing is bounded by the post-close flood count
+    // (header comment), past which the connection terminates
+    // instead of waiting out the grace.
+    this.read_pause_reasons.clear();
+    this.ws.resume();
     if (this.ws.readyState === this.ws.OPEN || this.ws.readyState === this.ws.CONNECTING) {
       this.ws.close(code, reason);
       this.arm_close_grace();

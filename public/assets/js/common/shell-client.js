@@ -9,6 +9,8 @@
  *                                    (or a new tab, with newTab)
  *   Y.shellClient.restoreSession(tabs, activeIndex)
  *                                    "open these saved-session tabs"
+ *   Y.shellClient.openSaved(tab)     "open this one saved tab
+ *                                    under its restrictions"
  *   Y.shellClient.openAll(urls)      "open these bookmark addresses
  *                                    in new tabs, in this order"
  *   Y.shellClient.newTab()           "open a new tab"
@@ -72,6 +74,7 @@
       '/internal/bookmarks.html', '/internal/downloads.html',
       '/internal/version.html'],
     'yoroxy:restoreSession': '/internal/history.html',
+    'yoroxy:openSaved': '/internal/history.html',
     'yoroxy:openAll': '/internal/bookmarks.html',
     'yoroxy:newTab': '/internal/error.html',
     'yoroxy:settingsChanged': null,
@@ -192,6 +195,13 @@
     });
   }
 
+  function savedTabMessage(tab) {
+    return { url: String(tab.url), title: String(tab.title || ''),
+      pinned: !!tab.pinned,
+      sandboxRestrictions: Array.isArray(tab.sandboxRestrictions)
+        ? tab.sandboxRestrictions : null };
+  }
+
   Y.shellClient = {
     inShell: inShell,
     /* Exposed so a caller can tell "too long" apart from "no shell". */
@@ -206,13 +216,14 @@
     restoreSession: function (tabs, activeIndex) {
       return post({
         type: 'yoroxy:restoreSession',
-        tabs: (tabs || []).map(function (tab) {
-          return { url: String(tab.url), title: String(tab.title || ''),
-            pinned: !!tab.pinned,
-            sandboxRestrictions: Array.isArray(tab.sandboxRestrictions)
-              ? tab.sandboxRestrictions : null };
-        }),
+        tabs: (tabs || []).map(savedTabMessage),
         activeIndex: typeof activeIndex === 'number' ? activeIndex : -1
+      });
+    },
+    openSaved: function (tab) {
+      return post({
+        type: 'yoroxy:openSaved',
+        tab: savedTabMessage(tab)
       });
     },
     openAll: function (urls) {

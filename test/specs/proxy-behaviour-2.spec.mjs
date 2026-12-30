@@ -63,6 +63,9 @@
  *            leaves this site's blob standing, and a cross-origin
  *            worklet module is refused while a same-origin one
  *            loads
+ *   NEW-T107 a shared worker's WebSocket relay falls back to
+ *            a remaining creating document when the last one
+ *            goes, closing the sockets it carried
  *   NEW-T21  an HTTP Refresh header (absolute, relative, nested
  *            frame) refreshes inside the proxy and a non-http(s)
  *            one does not navigate; a script-inserted meta
@@ -303,10 +306,12 @@ describe('proxied-page behaviour', () => {
           // Undo removes the pasted copy, as a native paste's
           // undo does.
           await page.keyboard.press('Control+z');
-          await page.waitForTimeout(300);
-          assert.equal(await frame.evaluate(() =>
-            document.getElementById('paste-ed').innerHTML), 'start ',
-            'undo removes the pasted rich text');
+          assert.equal(await pollUntil(
+            () => frame.evaluate(() =>
+              document.getElementById('paste-ed').innerHTML),
+            (html) => html === 'start ',
+            { message: 'undo removes the pasted rich text' }),
+          'start ', 'undo removes the pasted rich text');
 
           // Markup copied outside the shell, carrying a script,
           // an event handler and a javascript: link beside the
@@ -458,9 +463,11 @@ describe('proxied-page behaviour', () => {
           }, fixtureBase);
           await focusEnd();
           await page.keyboard.press('Control+v');
-          await page.waitForTimeout(400);
-          assert.ok((await frame.evaluate(() =>
-            document.getElementById('paste-ed').textContent))
+          assert.ok((await pollUntil(
+            () => frame.evaluate(() =>
+              document.getElementById('paste-ed').textContent),
+            (text) => text.includes('CLAIMED'),
+            { message: 'a page-claimed paste stands as the page left it' }))
             .includes('CLAIMED'),
             'a page-claimed paste stands as the page left it');
 
@@ -838,11 +845,14 @@ describe('proxied-page behaviour', () => {
             getSelection().selectAllChildren(ed);
           }, fixtureBase);
           await page.keyboard.press('Control+x');
-          await page.waitForTimeout(400);
-          const cut = await frame.evaluate(() => ({
-            html: document.getElementById('exec-ed').innerHTML,
-            log: window.__execLog,
-          }));
+          const cut = await pollUntil(
+            () => frame.evaluate(() => ({
+              html: document.getElementById('exec-ed').innerHTML,
+              log: window.__execLog,
+            })),
+            (state) => !state.html.includes('cutme') &&
+              state.log.some((entry) => entry.startsWith('input')),
+            { message: 'the cut removes the content and fires input' });
           assert.ok(!cut.html.includes('cutme'), 'the cut removes the content');
           assert.ok(cut.log.some((entry) => entry.startsWith('input')),
             `the cut fires an input event: ${cut.log}`);
@@ -860,9 +870,11 @@ describe('proxied-page behaviour', () => {
           assert.ok(!clipHtml.includes('/sj/'),
             `the cut clipboard carries no proxied form: ${clipHtml}`);
           await page.keyboard.press('Control+z');
-          await page.waitForTimeout(400);
-          assert.ok((await frame.evaluate(() =>
-            document.getElementById('exec-ed').innerHTML))
+          assert.ok((await pollUntil(
+            () => frame.evaluate(() =>
+              document.getElementById('exec-ed').innerHTML),
+            (html) => html.includes('cutme'),
+            { message: 'undo restores the cut content' }))
             .includes('cutme'),
             'undo restores the cut content');
         });
@@ -1401,6 +1413,90 @@ describe('proxied-page behaviour', () => {
           assert.ok(!url.includes('worker-probe'),
             `the worker script is not named readably: ${url}`);
         }
+      });
+    });
+  });
+
+  it('NEW-T107: a shared worker relay falls back when its last creating document goes', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T107', page, async () => {
+        const startShared = async (frame) => {
+          await frame.evaluate(() => {
+            const script = document.createElement('script');
+            script.textContent =
+              'window.__sharedEvents = [];' +
+              'window.__shared = new SharedWorker(' +
+              '  "/shared-counter.js", { name: "relay-107" });' +
+              'window.__shared.port.onmessage = function (e) {' +
+              '  window.__sharedEvents.push(e.data); };' +
+              'window.__shared.port.start();' +
+              'window.__shared.port.postMessage("hi");';
+            document.body.appendChild(script);
+          });
+        };
+        const waitEvent = async (frame, want) => {
+          await frame.waitForFunction(
+            (w) => window.__sharedEvents.includes(w),
+            want, { timeout: 15000, polling: 100 });
+        };
+        const post = async (frame, message) => {
+          await frame.evaluate((m) =>
+            window.__shared.port.postMessage(m), message);
+        };
+
+        const first = await activeFrame(page);
+        const firstId = (await tabsInfo(page))[0].id;
+        await startShared(first);
+        await waitEvent(first, 1);
+
+        await page.click('#new-tab-btn');
+        await waitForTabCount(page, 2);
+        await typeAddress(page, fixtureBase + '/p2');
+        const second = await activeFrame(page);
+        const secondId = (await tabsInfo(page))[1].id;
+        await startShared(second);
+        await waitEvent(second, 2);
+
+        // The socket opens through the second document, the
+        // last one to create the worker. Closing that tab
+        // closes the socket with word to the worker, and the
+        // next socket relays through the first document,
+        // which is still there.
+        const firstFrame = await page.mainFrame()
+          .$(`iframe[data-tab-id="${firstId}"]`)
+          .then((h) => h.contentFrame());
+        await post(firstFrame, 'open:ws1');
+        await waitEvent(firstFrame, 'ws1:open');
+        await post(firstFrame, 'ping:ws1');
+        await waitEvent(firstFrame, 'ws1:msg:echo:ping');
+        await page.evaluate((id) =>
+          window.Yoroxy.shell.tabs.close(id), secondId);
+        await waitForTabCount(page, 1);
+        await waitEvent(firstFrame, 'ws1:close:1006');
+        await post(firstFrame, 'open:ws2');
+        await waitEvent(firstFrame, 'ws2:open');
+        await post(firstFrame, 'ping:ws2');
+        await waitEvent(firstFrame, 'ws2:msg:echo:ping');
+
+        // Closing one creating port in the remaining document
+        // is the same shape: its sockets close and the next
+        // one relays through the port that stands.
+        await firstFrame.evaluate(() => {
+          const script = document.createElement('script');
+          script.textContent =
+            'window.__shared2 = new SharedWorker(' +
+            '  "/shared-counter.js", { name: "relay-107" });' +
+            'window.__shared2.port.onmessage = function (e) {' +
+            '  window.__sharedEvents.push(e.data); };' +
+            'window.__shared2.port.start();';
+          document.body.appendChild(script);
+        });
+        await post(firstFrame, 'open:ws3');
+        await waitEvent(firstFrame, 'ws3:open');
+        await firstFrame.evaluate(() => window.__shared2.port.close());
+        await waitEvent(firstFrame, 'ws3:close:1006');
+        await post(firstFrame, 'open:ws4');
+        await waitEvent(firstFrame, 'ws4:open');
       });
     });
   });

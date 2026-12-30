@@ -347,7 +347,11 @@
       /* the proxied-URL prefix this tab stands under, naming its
        * session-storage namespace, or null before its first
        * proxied document (container-scramjet.js) */
-      sessionPrefix: null
+      sessionPrefix: null,
+      /* earlier prefixes whose session-storage entries have not
+       * all landed under sessionPrefix yet, named so they are
+       * landed or forgotten with the tab (container-scramjet.js) */
+      sessionStalePrefixes: []
     };
   }
 

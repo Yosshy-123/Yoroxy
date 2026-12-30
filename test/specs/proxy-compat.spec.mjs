@@ -955,10 +955,16 @@ describe('proxied-page compatibility', () => {
         // their seeded values.
         await frame.evaluate((b) => {
           const f = document.createElement('iframe');
+          f.id = 'plant-frame';
+          f.onload = () => { f.dataset.loaded = '1'; };
           f.src = b + '/compat-set-cookies?label=plantiframe';
           document.body.appendChild(f);
         }, crossOrigin);
-        await page.waitForTimeout(1500);
+        await pollUntil(
+          () => frame.evaluate(() =>
+            document.getElementById('plant-frame')?.dataset.loaded ?? ''),
+          (loaded) => loaded === '1',
+          { message: 'the cross-site frame planted its cookie' });
         await loadFixturePath(page, crossOrigin, '/compat');
         frame = await activeFrame(page);
         let cookie = await frame.evaluate(() => document.cookie);
@@ -977,7 +983,15 @@ describe('proxied-page compatibility', () => {
           f.src = b + '/compat';
           document.body.appendChild(f);
         }, crossOrigin);
-        await page.waitForTimeout(1500);
+        await pollUntil(
+          async () => {
+            const child = frame.childFrames().at(-1);
+            return child
+              ? child.evaluate(() => document.cookie).catch(() => '')
+              : '';
+          },
+          (cookie) => cookie === 'c-none=plantiframe',
+          { message: 'the cross-site frame stands on its cookie set' });
         const kids = frame.childFrames();
         const xb = kids[kids.length - 1];
         cookie = await xb.evaluate(() => document.cookie);
@@ -1013,7 +1027,15 @@ describe('proxied-page compatibility', () => {
           f.src = b + '/compat';
           document.body.appendChild(f);
         }, crossOrigin);
-        await page.waitForTimeout(1500);
+        await pollUntil(
+          async () => {
+            const child = frame.childFrames().at(-1);
+            return child
+              ? child.evaluate(() => typeof window.__workerCookies).catch(() => '')
+              : '';
+          },
+          (kind) => kind === 'function',
+          { message: 'the cross-site worker frame loaded' });
         const workerFrame = frame.childFrames().at(-1);
         await reset();
         const dedicated = await workerFrame.evaluate(
@@ -1089,7 +1111,15 @@ describe('proxied-page compatibility', () => {
           f.src = b + '/compat';
           document.body.appendChild(f);
         }, crossOrigin);
-        await page.waitForTimeout(1500);
+        await pollUntil(
+          async () => {
+            const child = frame.childFrames().at(-1);
+            return child
+              ? child.evaluate(() => typeof window.__aboutFetch).catch(() => '')
+              : '';
+          },
+          (kind) => kind === 'function',
+          { message: 'the cross-site frame loaded' });
         const kids = frame.childFrames();
         const xb = kids[kids.length - 1];
         assert.ok(xb, 'cross-site frame present');
@@ -1170,7 +1200,15 @@ describe('proxied-page compatibility', () => {
           f.src = b + '/compat';
           document.body.appendChild(f);
         }, crossOrigin);
-        await page.waitForTimeout(1500);
+        await pollUntil(
+          async () => {
+            const child = frame.childFrames().at(-1);
+            return child
+              ? child.evaluate(() => typeof window.__workerCookies).catch(() => '')
+              : '';
+          },
+          (kind) => kind === 'function',
+          { message: 'the cross-site frame loaded' });
 
         // The probe runs as page script (inserted, so rewritten
         // as a site's own script is): member access there is

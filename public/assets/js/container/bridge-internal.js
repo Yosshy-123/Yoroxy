@@ -26,6 +26,9 @@
  *   yoroxy:restoreSession { tabs, activeIndex }
  *                              only from History; the saved session's
  *                              tabs, at most MAX_TABS of them
+ *   yoroxy:openSaved { tab }   only from History; one saved row
+ *                              opened on its own, under its
+ *                              restrictions, no session restored
  *   yoroxy:openAll { urls }    only from Bookmarks; the addresses to
  *                              open in new tabs, in order, at most
  *                              MAX_BOOKMARKS of them
@@ -64,6 +67,7 @@
  * SETTINGS_COALESCE_MS, with a trailing one if more arrived meanwhile.
  *
  * deps: { tabs, submitText(text, tab, newTab), restoreSession?(tabs, activeIndex),
+ *         openSaved?(tab),
  *         openAll?(urls), newTab(), settingsChanged(tab),
  *         suggestions?(text) -> data, historyList?(query) -> data,
  *         openHistory?(tabId, index, url),
@@ -83,6 +87,7 @@
     'yoroxy:submit': ['newtab', 'error', 'settings', 'history',
       'bookmarks', 'downloads', 'version'],
     'yoroxy:restoreSession': 'history',
+    'yoroxy:openSaved': 'history',
     'yoroxy:openAll': 'bookmarks',
     'yoroxy:newTab': 'error',
     'yoroxy:settingsChanged': ANY_INTERNAL,
@@ -101,17 +106,19 @@
     return typeof v === 'string' && /^tab-\d{1,9}$/.test(v)
       ? Y.validators.ok(v) : Y.validators.NO;
   };
+  var SAVED_TAB = V.obj({
+    url: V.str(C.MAX_STORED_URL), title: V.str(C.MAX_STORED_TITLE),
+    pinned: V.bool,
+    sandboxRestrictions: V.nullable(
+      V.list(V.list(V.str(64), 32), 32))
+  });
   var SHAPES = {
     'yoroxy:submit': { text: V.str(C.MAX_BRIDGE_URL), newTab: V.bool },
     'yoroxy:restoreSession': {
-      tabs: V.list(V.obj({
-        url: V.str(C.MAX_STORED_URL), title: V.str(C.MAX_STORED_TITLE),
-        pinned: V.bool,
-        sandboxRestrictions: V.nullable(
-          V.list(V.list(V.str(64), 32), 32))
-      }), C.MAX_TABS),
+      tabs: V.list(SAVED_TAB, C.MAX_TABS),
       activeIndex: V.int(-1, C.MAX_TABS - 1) // -1: no saved tab was active
     },
+    'yoroxy:openSaved': { tab: SAVED_TAB },
     'yoroxy:openAll': {
       urls: V.list(V.str(C.MAX_STORED_URL), C.MAX_BOOKMARKS)
     },
@@ -224,6 +231,9 @@
           if (deps.restoreSession) {
             deps.restoreSession(msg.tabs, msg.activeIndex);
           }
+          break;
+        case 'yoroxy:openSaved':
+          if (deps.openSaved) deps.openSaved(msg.tab);
           break;
         case 'yoroxy:openAll':
           if (deps.openAll) deps.openAll(msg.urls);

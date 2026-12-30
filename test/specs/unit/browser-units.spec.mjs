@@ -1769,6 +1769,107 @@ describe('browser units', () => {
     assert.equal(S.getSession().tabs[0].title, 'A2');
   });
 
+  it('R-UNIT-71: a partial session adopt retries only what did not land', () => {
+    const backing = new Map();
+    let refused = new Set();
+    const store = {
+      get length() { return backing.size; },
+      key: (i) => [...backing.keys()][i] ?? null,
+      getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+      setItem: (k, v) => {
+        if (refused.has(k)) throw new Error('quota');
+        backing.set(k, String(v));
+      },
+      removeItem: (k) => { backing.delete(k); },
+    };
+    const win = { crypto: webcrypto, addEventListener: () => {},
+      sessionStorage: store };
+    const context = pageRealm(win);
+    runScripts(context, ['common/config.js', 'container/tab-history.js',
+      'container/tab-model.js', 'container/container-scramjet.js']);
+    const Y = win.Yoroxy;
+    const api = Y.containerScramjet.create({ getShell: () => null });
+    const key = (prefix, name) =>
+      'https://a.example@~s~' + prefix + '@' + name;
+    const newTab = () =>
+      Y.tabModel.createTabRecord({ id: 'tab-1', iframe: null });
+
+    // A move the quota stops partway: the landed entries stand
+    // under the new prefix and the document there owns them -
+    // its update, its deletion and its own write of a key that
+    // had not landed all survive the retry, which writes only
+    // the remainder and then takes the old namespace off.
+    backing.set(key('OLD', 'k1'), 'v1');
+    backing.set(key('OLD', 'k2'), 'v2');
+    backing.set(key('OLD', 'k3'), 'v3');
+    const moved = newTab();
+    moved.sessionPrefix = 'OLD';
+    refused = new Set([key('NEW', 'k2')]);
+    api.adoptSession(moved, 'NEW');
+    assert.equal(backing.get(key('NEW', 'k1')), 'v1');
+    assert.equal(backing.has(key('NEW', 'k2')), false);
+    backing.set(key('NEW', 'k1'), 'v1-doc');
+    backing.delete(key('NEW', 'k3'));
+    backing.set(key('NEW', 'k2'), 'v2-doc');
+    // A duplicate taken now clones the standing entries and
+    // the remainder together, the document's values winning.
+    const snap = plain(api.snapshotSession(moved));
+    assert.deepEqual(snap.entries.sort(), [
+      ['https://a.example', 'k1', 'v1-doc'],
+      ['https://a.example', 'k2', 'v2-doc'],
+    ]);
+    refused = new Set();
+    api.adoptSession(moved, 'NEW');
+    assert.equal(backing.get(key('NEW', 'k1')), 'v1-doc',
+      'the retry does not roll the document back');
+    assert.equal(backing.get(key('NEW', 'k2')), 'v2-doc',
+      'a key the document wrote meanwhile stands');
+    assert.equal(backing.has(key('NEW', 'k3')), false,
+      'a landed entry the document deleted stays deleted');
+    assert.equal([...backing.keys()].some((k) => k.includes('~OLD@')),
+      false, 'the old namespace comes off once the move lands');
+    assert.equal(moved.pendingSessionEntries, null);
+
+    // Closing after a partial move forgets both namespaces:
+    // nothing stands for the pooled element's next tab.
+    backing.clear();
+    backing.set(key('OLD', 'k1'), 'v1');
+    backing.set(key('OLD', 'k2'), 'v2');
+    const closed = newTab();
+    closed.sessionPrefix = 'OLD';
+    refused = new Set([key('NEW', 'k2')]);
+    api.adoptSession(closed, 'NEW');
+    api.forgetSession(closed);
+    assert.deepEqual([...backing.keys()], [],
+      'forget deletes the partial destination and the source');
+
+    // The pending copy is the same shape: a partial landing
+    // retries only the remainder, and a later adopt under
+    // another prefix carries the landed, document-updated
+    // entries with it instead of stranding them.
+    backing.clear();
+    const pending = newTab();
+    pending.pendingSessionEntries = {
+      fromPrefix: 'SRC',
+      entries: [['https://a.example', 'k1', 'p1'],
+        ['https://a.example', 'k2', 'p2']],
+    };
+    refused = new Set([key('NEW', 'k2')]);
+    api.adoptSession(pending, 'NEW');
+    backing.set(key('NEW', 'k1'), 'p1-doc');
+    refused = new Set();
+    api.adoptSession(pending, 'NEW2');
+    assert.equal(backing.get(key('NEW2', 'k1')), 'p1-doc',
+      'the landed entry moves with its document value');
+    assert.equal(backing.get(key('NEW2', 'k2')), 'p2',
+      'the remainder lands under the new prefix');
+    assert.deepEqual([...backing.keys()].sort(),
+      [key('NEW2', 'k1'), key('NEW2', 'k2')],
+      'no partial namespace is left standing');
+    api.forgetSession(pending);
+    assert.deepEqual([...backing.keys()], []);
+  });
+
   it('R-UNIT-23: sync poller: an undecodable proxied location is refused, never the real URL', () => {
     const Y = load(
       'common/config.js',
