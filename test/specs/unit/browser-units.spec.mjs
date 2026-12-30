@@ -3634,6 +3634,7 @@ describe('browser units', () => {
     const tab = {
       id: 'tab-1', closed: false, url: 'https://example.com/page',
       iframe: { contentWindow: frameWin }, noticeTimes: [],
+      downloadTimes: [],
     };
     const bridge = Y.createBridgeProxy({
       tabs: {
@@ -3659,15 +3660,16 @@ describe('browser units', () => {
     }]);
     assert.match(toasts.at(-1).message, /Download started: file\.txt/);
 
-    /* A download the page started by itself is saved but neither
-     * recorded nor announced. */
+    /* A download the page started by itself is saved, recorded
+     * and announced as a trusted click's is. */
     assert.equal(bridge.saveDownload({
       opener: frameWin, blob, filename: 'export.csv',
       url: null, trusted: false,
     }), true);
     assert.equal(anchors.length, 2);
-    assert.equal(recorded.length, 1);
-    assert.equal(toasts.length, 1);
+    assert.equal(recorded.length, 2);
+    assert.equal(recorded.at(-1).filename, 'export.csv');
+    assert.match(toasts.at(-1).message, /Download started: export\.csv/);
 
     /* A cross-origin address is not kept for re-fetching, and a
      * filename cannot carry a path: the name saved, announced
@@ -3692,7 +3694,7 @@ describe('browser units', () => {
     assert.equal(bridge.saveDownload({
       opener: {}, blob, filename: 'x', url: null, trusted: true,
     }), false);
-    assert.equal(recorded.length, 2);
+    assert.equal(recorded.length, 3);
 
     /* A failed download is announced as a failure, never recorded. */
     assert.equal(bridge.notify({
@@ -3700,7 +3702,27 @@ describe('browser units', () => {
     }), true);
     assert.match(toasts.at(-1).message, /Download failed: file\.txt/);
     assert.equal(toasts.at(-1).kind, 'warning');
-    assert.equal(recorded.length, 2);
+    assert.equal(recorded.length, 3);
+
+    /* Script-started downloads past the per-tab rate limit the
+     * page notices share (three in the window, one already spent
+     * above) are refused with a warning and save nothing; a
+     * trusted click is not counted. */
+    const anchorsBefore = anchors.length;
+    const results = [0, 1, 2, 3].map((i) => bridge.saveDownload({
+      opener: frameWin, blob, filename: 'loop' + i + '.txt',
+      url: null, trusted: false,
+    }));
+    assert.deepEqual(results, [true, true, false, false]);
+    assert.equal(anchors.length, anchorsBefore + 2);
+    assert.equal(recorded.length, 5);
+    assert.equal(toasts.at(-1).kind, 'warning');
+    assert.match(toasts.at(-1).message, /extra downloads were blocked/);
+    assert.equal(bridge.saveDownload({
+      opener: frameWin, blob, filename: 'trusted.txt',
+      url: null, trusted: true,
+    }), true);
+    assert.equal(recorded.at(-1).filename, 'trusted.txt');
   });
 
   it('R-UNIT-45: leaving a beforeunload page keeps its title and marks the pending load', async () => {
@@ -5642,6 +5664,7 @@ describe('browser units', () => {
     const tab = Y.tabModel.createTabRecord({ id: 'tab-1', iframe: null });
     assert.ok(!('loading' in tab), 'no second loading fact');
     assert.deepEqual(plain(tab.downloadNoteTimes), []);
+    assert.deepEqual(plain(tab.downloadTimes), []);
     assert.equal(tab.lastNavigationDownload, null);
     tab.pending = 'https://x.example/';
     tab.pendingKind = 'web';

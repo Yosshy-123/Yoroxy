@@ -156,6 +156,19 @@
  *   NEW-T106  a dialog whose message conversion opens a
  *            tab in front of its own is suppressed, as a
  *            background tab's dialog is.
+ *   NEW-T109  a page looping synthetic clicks on download
+ *            links saves only the per-tab rate limit's worth,
+ *            recorded and announced, with the excess refused
+ *            and warned about; a trusted click past the filled
+ *            limit still saves, recorded as before.
+ *   NEW-T110  clearWatch on a wrong receiver throws Illegal
+ *            invocation, known id or not, and leaves the watch
+ *            standing for the right receiver to clear.
+ *   NEW-T111  a beforeunload Close anyway answered after the
+ *            tab navigated closes nothing: to an unguarded
+ *            page it simply stands, to another guarded page
+ *            the question is asked again, and that fresh
+ *            answer, the tab unchanged, closes it.
   */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -2956,6 +2969,214 @@ describe('proxied-page behaviour', () => {
           assert.equal(tabs[1].active, true);
         });
       });
+  });
+
+  it('NEW-T109: script-started downloads are rate limited, recorded and announced, a trusted click is not counted', async () => {
+    await withShellTest({
+      loadPath: '/',
+      settingsOverrides: {
+        features: { downloads: true, sessionRestore: false },
+      },
+      contextOptions: { acceptDownloads: true },
+    }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T109', page, async () => {
+        const direct = watchDirect(page, fixtureBase);
+        const downloads = [];
+        page.on('download', (d) => downloads.push(d.suggestedFilename()));
+        const frame = await activeFrame(page);
+        /* A page looping synthetic clicks on download links:
+         * the shell's own saving click meets no browser
+         * automatic-download prompt, so the per-tab rate limit
+         * the page notices share is what bounds it. */
+        await frame.evaluate((fixture) => {
+          for (let i = 0; i < 6; i++) {
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(
+              new Blob(['hello' + i], { type: 'text/plain' }));
+            a.download = 't109-' + i + '.txt';
+            document.body.append(a);
+            a.click();
+          }
+          const trusted = document.createElement('a');
+          trusted.id = 't109-trusted';
+          trusted.href = fixture + '/compat-unicode';
+          trusted.download = 't109-trusted.txt';
+          trusted.textContent = 'trusted download';
+          document.body.append(trusted);
+        }, fixtureBase);
+        await pollUntil(() => downloads.length, (n) => n === 3,
+          { timeoutMs: 15000,
+            message: 'three script-started downloads arrive' });
+        await assertStable(async () => downloads.length,
+          { windowMs: 1200, expected: 3,
+            message: 'the excess script-started downloads are not saved' });
+        assert.deepEqual(downloads.slice().sort(),
+          ['t109-0.txt', 't109-1.txt', 't109-2.txt'],
+          'the first downloads in the window are the ones saved');
+        const recorded = () => page.evaluate(() =>
+          JSON.parse(localStorage.getItem('yoroxy:downloads') || '[]')
+            .map((entry) => entry.filename).sort());
+        assert.deepEqual(await recorded(),
+          ['t109-0.txt', 't109-1.txt', 't109-2.txt'],
+          'script-started downloads stand in the download list');
+        await page.ui.waitForFunction(
+          () => document.getElementById('toasts').textContent
+            .includes('extra downloads were blocked'),
+          null, { timeout: 15000, polling: 100 });
+        /* A trusted click is the user's own act and is not
+         * counted against the limit the loop just filled: the
+         * ordinary single download still saves, recorded and
+         * announced as before. */
+        await frame.click('#t109-trusted');
+        await pollUntil(() => downloads.length, (n) => n === 4,
+          { timeoutMs: 15000,
+            message: 'the trusted download arrives past the filled limit' });
+        assert.ok(downloads.includes('t109-trusted.txt'),
+          'the trusted download saves under its name');
+        await pollUntil(recorded,
+          (names) => names.includes('t109-trusted.txt'),
+          { timeoutMs: 15000,
+            message: 'the trusted download is recorded' });
+        await assertNoDirect(direct, 600,
+          'no NEW-T109 case reaches the fixture origin directly');
+      });
+    });
+  });
+
+  it('NEW-T110: clearWatch on a wrong receiver throws and leaves the watch standing', async () => {
+    await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T110', page, async () => {
+        const direct = watchDirect(page, fixtureBase);
+        const frame = await activeFrame(page);
+        const out = await frame.evaluate(async () => {
+          const res = { errors: [] };
+          const id = navigator.geolocation.watchPosition(
+            () => {}, (e) => res.errors.push(e.code), { timeout: 50 });
+          try {
+            Geolocation.prototype.clearWatch.call({}, id);
+            res.wrongReceiver = 'no throw';
+          } catch (err) {
+            res.wrongReceiver = err.name + ': ' + err.message;
+          }
+          try {
+            Geolocation.prototype.clearWatch.call({}, 999999);
+            res.wrongUnknown = 'no throw';
+          } catch (err) {
+            res.wrongUnknown = err.name + ': ' + err.message;
+          }
+          /* The watch the wrong receiver tried to clear still
+           * stands: its timeout error arrives while the shell
+           * prompt waits, as NEW-T93's does. */
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          res.errorsAfterWrong = res.errors.slice();
+          try {
+            navigator.geolocation.clearWatch(id);
+            res.rightReceiver = 'no throw';
+          } catch (err) {
+            res.rightReceiver = err.name + ': ' + err.message;
+          }
+          try {
+            navigator.geolocation.clearWatch(999999);
+            res.rightUnknown = 'no throw';
+          } catch (err) {
+            res.rightUnknown = err.name + ': ' + err.message;
+          }
+          return res;
+        });
+        assert.equal(out.wrongReceiver, 'TypeError: Illegal invocation',
+          'clearWatch brand-checks its receiver');
+        assert.equal(out.wrongUnknown, 'TypeError: Illegal invocation',
+          'clearWatch brand-checks before judging the id');
+        assert.deepEqual(out.errorsAfterWrong, [3],
+          'the watch stands after the wrong receiver: ' +
+            JSON.stringify(out));
+        assert.equal(out.rightReceiver, 'no throw',
+          'the right receiver still clears the watch');
+        assert.equal(out.rightUnknown, 'no throw',
+          'an unknown id on the right receiver clears nothing');
+        await assertNoDirect(direct, 600,
+          'no NEW-T110 case reaches the fixture origin directly');
+      });
+    });
+  });
+
+  it('NEW-T111: a beforeunload Close anyway is judged again against the tab as it stands', async () => {
+    await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T111', page, async () => {
+        const direct = watchDirect(page, fixtureBase);
+        const tabState = () => page.evaluate(() => {
+          const t = window.Yoroxy.shell.tabs.getActive();
+          return t && { url: t.url, beforeUnload: t.beforeUnload };
+        });
+        const askClose = async () => {
+          await page.ui.evaluate(() => {
+            document.querySelector('.tab-close').click();
+          });
+          await page.ui.waitForFunction(
+            () => document.getElementById('toasts').textContent
+              .includes('Close anyway'),
+            null, { timeout: 15000, polling: 100 });
+        };
+        const answerCloseAnyway = async () => {
+          await page.ui.evaluate(() => {
+            const button = [...document.querySelectorAll('#toasts button')]
+              .find((b) => b.textContent.includes('Close anyway'));
+            if (button) button.click();
+          });
+        };
+        const guard = async () => {
+          const frame = await activeFrame(page);
+          await frame.evaluate(() => {
+            window.addEventListener('beforeunload', () => {});
+          });
+          await pollUntil(tabState, (s) => s && s.beforeUnload === true,
+            { timeoutMs: 15000, message: 'the tab stands guarded' });
+        };
+
+        /* Asked about a guarded page, answered after the tab
+         * navigated to an unguarded one: the tab the user agreed
+         * to close is gone, so nothing closes. */
+        await guard();
+        await askClose();
+        let frame = await activeFrame(page);
+        await frame.click('#self');
+        await pollUntil(tabState,
+          (s) => s && s.url.endsWith('/p2') && s.beforeUnload === false,
+          { timeoutMs: 15000, message: 'the tab stands on /p2 unguarded' });
+        await answerCloseAnyway();
+        await assertStable(async () => (await tabState()).url,
+          { windowMs: 1000, expected: fixtureBase + '/p2',
+            message: 'the stale Close anyway closes nothing' });
+
+        /* Asked again, then the tab navigates to another guarded
+         * page: the old answer closes nothing and the question
+         * is asked about the page now standing; answering that
+         * one, with the tab unchanged since, closes it. */
+        await guard();
+        await askClose();
+        frame = await activeFrame(page);
+        await frame.click('#back');
+        await pollUntil(tabState,
+          (s) => s && s.url === fixtureBase + '/',
+          { timeoutMs: 15000, message: 'the tab stands back home' });
+        await guard();
+        await answerCloseAnyway();
+        await assertStable(async () => (await tabState()).url,
+          { windowMs: 1000, expected: fixtureBase + '/',
+            message: 'the stale answer does not close the new guarded page' });
+        await page.ui.waitForFunction(
+          () => document.getElementById('toasts').textContent
+            .includes('Close anyway'),
+          null, { timeout: 15000, polling: 100 });
+        await answerCloseAnyway();
+        await pollUntil(tabState,
+          (s) => s && s.url === 'yoroxy://newtab',
+          { timeoutMs: 15000,
+            message: 'the fresh answer closes the unchanged tab' });
+        await assertNoDirect(direct, 600,
+          'no NEW-T111 case reaches the fixture origin directly');
+      });
+    });
   });
 
 });

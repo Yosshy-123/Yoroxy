@@ -3028,10 +3028,13 @@
      * before saving starts, with no download progress or resume while
      * it is fetched. The shell is told only once the file is in hand
      * (saveDownload), so a failed fetch is reported as a failure and
-     * never recorded or announced as a started download; a download
+     * never recorded or announced as a started download. A download
      * the page started by itself (a synthetic click, the usual export
-     * button) is saved the same way but neither recorded nor
-     * announced, so a page cannot fill the download list by itself. */
+     * button) is saved, recorded and announced the same way, within
+     * the shell's per-tab rate limit for script-started downloads:
+     * past it the shell refuses the save and warns, and this fetch
+     * has already happened - the bound is on files saved, not on
+     * requests a page could make anyway. */
     /* The one download file-name disposition, kept in step with
      * the definition in common/settings/store.js (the recorded
      * name, which container/bridge-proxy.js also reads for the
@@ -9471,6 +9474,7 @@
             return id;
           });
           installWrapper(geoProto, 'clearWatch', function (id) {
+            if (!isInstance(this, NativeGeolocation)) throw new NativeTypeError('Illegal invocation');
             var entry = watches[id];
             if (!entry) {
               /* An id this patch did not hand out names no watch

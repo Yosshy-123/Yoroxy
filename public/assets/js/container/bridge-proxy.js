@@ -128,8 +128,11 @@
  *                                 no rewriting touches it. url is the
  *                                 same-origin http(s) address it came
  *                                 from, or null for a blob: / data:
- *                                 download. Only a trusted click's
- *                                 download is recorded and announced.
+ *                                 download. Every saved download is
+ *                                 recorded and announced; a download
+ *                                 no trusted click started is saved
+ *                                 only within the per-tab rate limit
+ *                                 the page notices share.
  *   noteNavigationDownload({ opener, url, filename, subframe })
  *                                 -> boolean
  *                                 a tab navigation's response is an
@@ -313,8 +316,9 @@
      * a click in a tab's iframe to the shell window, its ancestor.
      */
     /* The per-tab sliding-window rate limit the pop-up gate (when
-     * navigator.userActivation is unavailable), the page notices
-     * and the navigation-download notes share: at most this many
+     * navigator.userActivation is unavailable), the page notices,
+     * the navigation-download notes and script-started downloads
+     * share: at most this many
      * in the window, a stamp exactly one window old expired.
      * True, with the slot taken, when the event may proceed. */
     var RATE_LIMIT = 3;
@@ -1140,13 +1144,24 @@
      * browser download it at all, since a download request for the
      * proxied URL bypasses the service worker (scramjet-patch.js
      * startDownload). The blob is the page's, from its own realm, so
-     * it is judged by shape, not by instanceof. A trusted click's
-     * download is recorded in the download list while that feature is
-     * on and announced, as the start it now is - the file is already
-     * in hand, so the announcement is not made for a download that
-     * then fails to arrive. The address is kept only when it is an
-     * http(s) address on the opener's own origin and never with
-     * credentials (the store refuses those). */
+     * it is judged by shape, not by instanceof. A download no
+     * trusted click started - a synthetic click, however many a
+     * page loops through - is saved only within the per-tab rate
+     * limit the page notices share, and the excess is refused
+     * with a warning: the saving click below is the shell's own,
+     * so no browser automatic-download prompt stands in its way,
+     * and an uncounted loop would fill the user's downloads
+     * folder without a word. A trusted click is the user's own
+     * act each time and is not counted. Every download actually
+     * saved is recorded in the download list while that feature
+     * is on and announced, whoever started it, as a navigation
+     * download is: hiding a page-started download from the list
+     * would only hide it from the user. The announcement is the
+     * start it now is - the file is already in hand, so it is
+     * not made for a download that then fails to arrive. The
+     * address is kept only when it is an http(s) address on the
+     * opener's own origin and never with credentials (the store
+     * refuses those). */
     function saveDownload(req) {
       req = req || {};
       var tab = req.opener ? tabs.tabForWindow(req.opener) : null;
@@ -1157,6 +1172,17 @@
       if (!blob || typeof blob.size !== 'number' ||
           typeof blob.type !== 'string' ||
           typeof blob.arrayBuffer !== 'function') return false;
+      if (req.trusted !== true &&
+          !takeRateSlot(tab, 'downloadTimes')) {
+        toast({
+          kind: 'warning',
+          message: (Y.url.hostOf(origin) || origin) +
+            ' tried to download more files than a page may start ' +
+            'on its own, so the extra downloads were blocked.',
+          dedupeKey: 'notice\n' + tab.id + '\ndownload-blocked'
+        });
+        return false;
+      }
       var filename = cleanDownloadFilename(req.filename) || 'Download';
       var objectUrl;
       try {
@@ -1179,7 +1205,6 @@
       setTimeout(function () {
         try { URL.revokeObjectURL(objectUrl); } catch (err) { /* ignore */ }
       }, 0);
-      if (req.trusted !== true) return true;
       var downloadUrl = null;
       if (typeof req.url === 'string' && req.url.length <= C.MAX_STORED_URL) {
         try {

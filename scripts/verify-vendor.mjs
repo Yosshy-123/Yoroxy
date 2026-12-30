@@ -218,6 +218,10 @@ function update() {
   try {
     previous = readRecord();
   } catch (err) {
+    // A plain Error is the corrupt or unreadable baseline
+    // readRecord states; anything else is a bug, and
+    // recording over it would bless the bug's measurement.
+    if (err?.constructor !== Error) throw err;
     console.error(`warning: ${err.message}; recording a fresh baseline`);
   }
   // What is about to become the baseline is shown before it is
@@ -263,6 +267,7 @@ function verify() {
   try {
     record = readRecord();
   } catch (err) {
+    if (err?.constructor !== Error) throw err;
     console.error('FAIL: ' + err.message);
     process.exit(1);
   }
@@ -326,6 +331,15 @@ if (invokedDirectly) {
       process.exit(2);
     }
   } catch (err) {
+    // A refusal this script states is one FAIL line: every
+    // refusal above throws a plain Error carrying its reason,
+    // and the fs failures that reach here are plain Errors
+    // whose messages name the path. Anything else (a
+    // TypeError from a bug in this script) is not a refusal
+    // and is rethrown, so its stack stands instead of being
+    // flattened into the refusal form. The build and
+    // public-suffix scripts report the same way.
+    if (err?.constructor !== Error) throw err;
     console.error('FAIL: ' + err.message);
     process.exit(1);
   }

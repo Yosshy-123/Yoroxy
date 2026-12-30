@@ -777,6 +777,29 @@
     if (!force && guarded.length) {
       var guardedHost = guarded.length === 1
         ? (Y.url.hostOf(guarded[0].url) || 'This page') : null;
+      /* The question stands for fifteen seconds, and a tab may
+       * navigate in that time, so the answer is judged again
+       * against the tabs as they then stand. What was asked
+       * about is captured here - each closing tab's address,
+       * document and guarded state - and Close anyway closes
+       * only while every tab still stands as captured. A tab
+       * that moved to another guarded page is asked about
+       * afresh; one that moved to an unguarded page is simply
+       * left standing, since the agreement named the page that
+       * was there, not whichever page replaced it. The dedupe
+       * key carries each guarded tab's navigation identity, so
+       * the fresh question is not dropped as a repetition of
+       * this one. */
+      var asked = closing.map(function (tab) {
+        var doc = null;
+        try {
+          doc = tab.iframe.contentDocument;
+        } catch (err) { /* no document stands */ }
+        return {
+          tab: tab, url: tab.url, doc: doc,
+          beforeUnload: !!tab.beforeUnload
+        };
+      });
       toast({
         kind: 'warning',
         message: guarded.length === 1
@@ -786,9 +809,28 @@
         actionLabel: 'Close anyway',
         timeout: 15000,
         dedupeKey: 'beforeunload-close\n' +
-          closing.map(function (tab) { return tab.id; }).join(','),
+          closing.map(function (tab) { return tab.id; }).join(',') +
+          '\n' + guarded.map(function (tab) {
+            return tab.navToken + '/' + tab.loadStarted;
+          }).join(','),
         onAction: function () {
-          closeWithUndo(closing, message, true, afterClose);
+          var unchanged = asked.every(function (entry) {
+            var tab = entry.tab;
+            if (tab.closed || tab.url !== entry.url ||
+                !!tab.beforeUnload !== entry.beforeUnload) return false;
+            var doc = null;
+            try {
+              doc = tab.iframe.contentDocument;
+            } catch (err) { /* no document stands */ }
+            return doc === entry.doc;
+          });
+          if (unchanged) {
+            closeWithUndo(closing, message, true, afterClose);
+          } else if (closing.some(function (tab) {
+            return !tab.closed && tab.beforeUnload;
+          })) {
+            closeWithUndo(closing, message, false, afterClose);
+          }
         }
       });
       return;

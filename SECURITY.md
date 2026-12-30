@@ -53,7 +53,7 @@ The intended route for a proxied page to ask the shell for anything is the bridg
 | `confirmAction` | Ask the user to confirm a one-off action (an unknown-scheme link handed to another app) |
 | `shortcut` | Report a shell shortcut pressed in the active tab (the Alt-based chords, the Ctrl zoom, find and print chords, F3, F5 and Escape of the Shortcuts item in README's Using the shell, and the mouse back / forward buttons) |
 | `notify` | Report a page event the shell announces (`clipboard-write`, `fullscreen`, `fullscreen-exit`, `download-failed`, `opaque-navigation-blocked`, `dialog-suppressed`, `plaintext-fragment`, `file-drop-blocked`) |
-| `saveDownload` | Hand the shell a download the patch fetched through the proxy, for the shell to save; only a trusted click's download is recorded and announced |
+| `saveDownload` | Hand the shell a download the patch fetched through the proxy, for the shell to save; every saved download is recorded and announced, and a page-started (untrusted) one is saved only within a per-tab rate bound |
 | `noteNavigationDownload` | Record and announce a tab navigation whose response is a download (no document lands), and settle the tab it leaves loading or blank |
 | `noteBeforeUnload` | Report whether the tab's top document has a `beforeunload` handler, so closing the tab can ask first |
 | `openerHandle` | A `postMessage` / `closed` handle to the caller's opener tab, or `null` when it has none |

@@ -45,6 +45,7 @@ import {
   withShellTest,
 } from '../support/shell.mjs';
 import { pollUntil } from '../support/stable.mjs';
+import { operatorFreeEnv } from '../support/harness.mjs';
 import { listenLoopback } from '../support/in-process-server.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -59,7 +60,7 @@ async function startApp(port = 0) {
     path.join(repoRoot, 'test/support/start-app.mjs'),
   ], {
     cwd: repoRoot,
-    env: { ...process.env, PORT: String(port) },
+    env: operatorFreeEnv({ PORT: String(port) }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   child.stdin.on('error', () => {});

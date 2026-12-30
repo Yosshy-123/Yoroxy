@@ -39,7 +39,11 @@ if (args.length > 0) {
 try {
   refuseRunAlteringFlags();
 } catch (err) {
-  console.error(err.message);
+  // The refusal is one FAIL line, as the maintenance scripts
+  // report theirs; anything but the plain Error the refusal
+  // throws is a bug and is rethrown with its stack.
+  if (err?.constructor !== Error) throw err;
+  console.error('FAIL: ' + err.message);
   process.exit(1);
 }
 

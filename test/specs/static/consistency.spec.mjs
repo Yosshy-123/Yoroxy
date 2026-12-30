@@ -37,9 +37,13 @@
  *          Dependabot ecosystems and interval are the stated
  *          ones, judged on the parsed workflow so a meaning-same
  *          spelling (a trailing comment, flow style, quoting, a
- *          block run) stands. Step-level details that cannot
- *          weaken a gate (cache keys, artifact retention) live
- *          in ci.yml's own comments and are not pinned here.
+ *          block run) stands. Every action step's inputs are
+ *          pinned whole the same way: a cache restore whose
+ *          path named the checkout (or whose key stopped naming
+ *          the Playwright version) would hand a later run an
+ *          older tree or older browsers in place of the ones
+ *          under test, and an upload step's inputs are the
+ *          stated evidence a failed run leaves.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -920,28 +924,84 @@ describe('consistency', () => {
             /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/,
             `${jobId} ${kind}: pinned by commit SHA`);
         }
+        // The step ids the cache key and the install/save
+        // conditions name: renaming one leaves the pinned
+        // expressions standing while they read an output no
+        // step produces (an empty version in the key, an
+        // empty cache-hit in every condition), so the ids are
+        // stated beside the expressions that read them. No
+        // other step carries an id.
+        assert.equal(step.id,
+          kind === versionRun ? 'playwright-version'
+            : kind === 'actions/cache/restore' ? 'playwright-cache'
+              : undefined,
+          `${jobId} ${kind}: step id`);
+        // Every action step's inputs whole, not the keys this
+        // check happens to read: an input added beside the
+        // stated ones (a cache lookup-only or restore-keys, an
+        // upload compression level) changes what the step does
+        // unstated. Values are judged as GitHub reads them -
+        // inputs arrive as strings, so a quoted 'false', '22'
+        // or '14' is the stated value spelled the other way,
+        // as the checkout check has always read it.
+        const inputs = Object.fromEntries(
+          Object.entries(step.with ?? {})
+            .map(([key, value]) => [key, String(value)]));
         if (kind === 'actions/checkout') {
-          assert.deepEqual(Object.keys(step.with ?? {}),
-            ['persist-credentials'],
+          assert.deepEqual(inputs, { 'persist-credentials': 'false' },
             `${jobId} checkout inputs`);
-          assert.ok(step.with['persist-credentials'] === false ||
-            step.with['persist-credentials'] === 'false',
-            `${jobId} checkout keeps no credentials`);
         }
         if (kind === 'actions/setup-node') {
-          assert.deepEqual(
-            Object.keys(step.with ?? {}).filter((key) =>
-              !['node-version', 'cache', 'cache-dependency-path']
-                .includes(key)),
-            [], `${jobId} setup-node inputs`);
-          assert.equal(String(step.with?.['node-version']),
-            jobId === 'lint-node' ? '${{ matrix.node }}' : '22',
-            `${jobId} Node version`);
-          if (step.with?.cache !== undefined) {
-            assert.equal(step.with.cache, 'npm', `${jobId} cache`);
-            assert.equal(step.with['cache-dependency-path'],
-              'package-lock.json', `${jobId} cache key file`);
-          }
+          // The audit job installs nothing, so it caches
+          // nothing; every other job's npm cache is keyed on
+          // the lockfile alone.
+          assert.deepEqual(inputs, jobId === 'audit'
+            ? { 'node-version': '22' }
+            : {
+              'node-version': jobId === 'lint-node'
+                ? '${{ matrix.node }}' : '22',
+              cache: 'npm',
+              'cache-dependency-path': 'package-lock.json',
+            }, `${jobId} setup-node inputs`);
+        }
+        if (kind === 'actions/cache/restore' ||
+            kind === 'actions/cache/save') {
+          // The path is the browser cache directory and
+          // nothing wider: a path naming the checkout would
+          // save this run's tree and restore it over the next
+          // run's checkout, so broken new code would be judged
+          // by the old tree's green. The key names the OS,
+          // architecture, browser, runner image and installed
+          // Playwright version, and no restore-keys prefix
+          // stands beside it: a partial restore would bring
+          // back another version's browsers (ci.yml).
+          assert.deepEqual(inputs, {
+            path: '~/.cache/ms-playwright',
+            key: 'playwright-${{ runner.os }}-${{ runner.arch }}-' +
+              `${jobId === 'e2e' ? 'chromium' : 'firefox'}-` +
+              '${{ env.ImageOS }}-' +
+              '${{ steps.playwright-version.outputs.version }}',
+          }, `${jobId} ${kind} inputs`);
+        }
+        if (kind === 'actions/upload-artifact') {
+          // The evidence a failed run leaves, whole: the
+          // report paths (the visual diffs in the Chromium
+          // job only), a same-named artifact from an earlier
+          // attempt replaced, no failure of its own when the
+          // run died before writing reports, and the stated
+          // retention.
+          assert.deepEqual(inputs, {
+            name: jobId === 'e2e' ? 'e2e-reports' : 'firefox-reports',
+            overwrite: 'true',
+            path: [
+              'test/reports/junit.xml',
+              'test/reports/summary.json',
+              ...(jobId === 'e2e' ? ['test/reports/visual-diffs/'] : []),
+              'test/reports/failures/',
+            ].join('\n'),
+            'if-no-files-found': 'ignore',
+            'retention-days': '14',
+          }, `${jobId} upload-artifact inputs`);
         }
         if (kind === 'failure-summary') {
           assert.ok(String(step.run).includes('GITHUB_STEP_SUMMARY'),

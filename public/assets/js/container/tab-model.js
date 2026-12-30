@@ -288,6 +288,9 @@
        * monotonic clock (bridge-proxy.js noteNavigationDownload) */
       downloadNoteTimes: [],
       lastNavigationDownload: null,
+      /* when script-started downloads were last saved for this
+       * tab, for rate limiting (bridge-proxy.js saveDownload) */
+      downloadTimes: [],
       /* origin the plaintext-fragment warning was last shown for
        * (bridge-proxy.js notify); once per tab and site */
       fragmentNoticeOrigin: null,
