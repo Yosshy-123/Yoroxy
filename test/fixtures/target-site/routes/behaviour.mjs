@@ -4,6 +4,7 @@
  * rel=noopener links, nested-frame window.close(), and repeated pushState.
  * Scripts here run as the page's own scripts, through Scramjet's rewriting.
  */
+import fs from 'node:fs';
 import { page, send } from '../http-helpers.mjs';
 
 export function handleMetaRefreshDelayed(res) {
@@ -338,8 +339,25 @@ export function handleKeywordUrls(res, origin) {
         '</video>' +
         `<audio id="kw-audio" preload="metadata" src="${kw('/probe-audio.mp3', 'audio')}">` +
         `<source id="kw-audio-source" src="${kw('/probe-audio.mp3', 'audio-source')}"></audio>` +
-        `<object id="kw-object" data="${kw('/inner', 'object')}"></object>` +
-        `<embed id="kw-embed" src="${kw('/inner', 'embed')}">` +
+        // The object / embed stand in iframes (the patch); the
+        // attributes beside data / src are the ones a carried-over
+        // copy must not bring with it - srcdoc naming a document
+        // with a real image address in it first - beside the
+        // carried id / title / width that must survive.
+        `<object id="kw-object" title="kw object" width="120" ` +
+        `data="${kw('/inner', 'object')}" ` +
+        `srcdoc="&lt;img src=&quot;${kw('/icon.png', 'object-srcdoc')}&quot;&gt;" ` +
+        `sandbox="allow-scripts" allow="camera" allowfullscreen ` +
+        `csp="default-src 'none'" credentialless nonce="kw-nonce" ` +
+        `integrity="sha384-AAAA" onload="window.__kwObjectLoad=1" ` +
+        `data-next="${kw('/p2', 'object-data')}"></object>` +
+        `<embed id="kw-embed" title="kw embed" width="130" ` +
+        `src="${kw('/inner', 'embed')}" ` +
+        `srcdoc="&lt;img src=&quot;${kw('/icon.png', 'embed-srcdoc')}&quot;&gt;" ` +
+        `sandbox="allow-scripts" allow="camera" allowfullscreen ` +
+        `csp="default-src 'none'" credentialless nonce="kw-nonce" ` +
+        `integrity="sha384-AAAA" onload="window.__kwEmbedLoad=1" ` +
+        `data-next="${kw('/p2', 'embed-data')}">` +
         '<form id="kw-form" method="get" action="' + origin + '/search">' +
         '<input name="blockedkeyword" value="youtube">' +
         '<input id="kw-image-input" type="image" src="' + kw('/icon.png', 'image-input') + '" alt="go">' +
@@ -624,6 +642,22 @@ export function handleSrcdocSandbox(res) {
     '<a id="named-exist" href="/p3" target="srcdocExist">named exist</a><br>' +
     '<a id="top" href="/p3" target="_top">top</a><br>' +
     '<a id="parent" href="/inner" target="_parent">parent</a><br>' +
+    '<a id="ext-top" href="yoroxytest://open" target="_top">ext top</a><br>' +
+    '<a id="ext-parent" href="yoroxytest://open" ' +
+    'target="_parent">ext parent</a><br>' +
+    '<a id="ext-blank" href="yoroxytest://open" ' +
+    'target="_blank">ext blank</a><br>' +
+    '<a id="ext-named" href="yoroxytest://open" ' +
+    'target="srcdocExtNamed">ext named</a><br>' +
+    '<a id="ext-self" href="yoroxytest://open">ext self</a><br>' +
+    '<a id="ext-mailto-self" ' +
+    'href="mailto:a@example.com">ext mailto self</a><br>' +
+    '<form action="yoroxytest://open">' +
+    '<button id="ext-form-self" type="submit">ext form self</button>' +
+    '</form>' +
+    '<form action="yoroxytest://open" target="_top">' +
+    '<button id="ext-form-top" type="submit">ext form top</button>' +
+    '</form>' +
     '<button id="open-blank">window.open blank</button>' +
     '<form method="post" action="/post" target="_blank">' +
     '<button id="form-submit" type="submit">form</button></form>' +
@@ -650,7 +684,12 @@ export function handleSrcdocSandbox(res) {
           'allow-popups-to-escape-sandbox') +
         frame('sd-nopop', 'allow-scripts') +
         frame('sd-none', null) +
-        frame('sd-top', 'allow-scripts allow-top-navigation')
+        frame('sd-top', 'allow-scripts allow-top-navigation') +
+        frame('sd-forms', 'allow-scripts allow-forms') +
+        frame('sd-custom', 'allow-scripts allow-forms ' +
+          'allow-top-navigation-to-custom-protocols') +
+        frame('sd-byua', 'allow-scripts allow-forms ' +
+          'allow-top-navigation-by-user-activation')
     )
   );
 }
@@ -1452,5 +1491,541 @@ export function handleIsoEmbed(res) {
         ' return out; };' +
         '</script>'
     )
+  );
+}
+
+/*
+ * An SVG document naming absolute destinations in every form it
+ * loads or navigates through: a stylesheet instruction, a style
+ * @import, image href and xlink:href, an external script href, an
+ * inline CDATA script fetching, and a link (NEW-T61).
+ */
+export function handleXmlSvgDoc(res, origin) {
+  send(
+    res,
+    200,
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+      `<?xml-stylesheet type="text/css" href="${origin}/probe.css?kw=t61-svg-pi"?>` +
+      '<svg xmlns="http://www.w3.org/2000/svg" ' +
+      'xmlns:xlink="http://www.w3.org/1999/xlink" width="120" height="80">' +
+      '<title>XML SVG Doc</title>' +
+      `<style>@import "${origin}/probe.css?kw=t61-svg-import";</style>` +
+      `<image href="${origin}/icon.png?kw=t61-svg-image" width="10" height="10"/>` +
+      `<image xlink:href="${origin}/icon-blue.png?kw=t61-svg-xlink" width="10" height="10"/>` +
+      `<script href="${origin}/probe-script.js?kw=t61-svg-script"/>` +
+      '<script><![CDATA[window.__xmlInline = "svg";' +
+      `fetch("${origin}/p2?kw=t61-svg-fetch").then((r) => r.text())` +
+      '.then(() => { window.__xmlFetched = "svg"; });]]></script>' +
+      `<a href="${origin}/p2?kw=t61-svg-link"><text x="0" y="40">go</text></a>` +
+      '</svg>',
+    { 'content-type': 'image/svg+xml' }
+  );
+}
+
+/*
+ * An XHTML document naming absolute destinations: a stylesheet
+ * link, an external script, an image, an inline CDATA script
+ * fetching, and a link (NEW-T61).
+ */
+export function handleXmlXhtmlDoc(res, origin) {
+  send(
+    res,
+    200,
+    '<?xml version="1.0"?>' +
+      '<html xmlns="http://www.w3.org/1999/xhtml"><head>' +
+      '<title>XML XHTML Doc</title>' +
+      `<link rel="stylesheet" href="${origin}/probe.css?kw=t61-xhtml-css"/>` +
+      `<script src="${origin}/probe-script.js?kw=t61-xhtml-script"></script>` +
+      '</head><body><h1 id="marker">xhtml</h1>' +
+      `<img src="${origin}/icon.png?kw=t61-xhtml-img" alt=""/>` +
+      '<br/>' +
+      '<script><![CDATA[window.__xmlInline = "xhtml";' +
+      `fetch("${origin}/p2?kw=t61-xhtml-fetch").then((r) => r.text())` +
+      '.then(() => { window.__xmlFetched = "xhtml"; });]]></script>' +
+      `<a href="${origin}/p2?kw=t61-xhtml-link">go</a>` +
+      '</body></html>',
+    { 'content-type': 'application/xhtml+xml' }
+  );
+}
+
+/*
+ * An XML document naming XSLT stylesheets in both
+ * xml-stylesheet types beside a CSS one: the stylesheet
+ * itself includes another sheet and reads a document by
+ * absolute address, the fetches a browser makes itself
+ * outside the service worker in Firefox (NEW-T69).
+ */
+export function handleXmlXsltDoc(res, origin) {
+  send(
+    res,
+    200,
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+      `<?xml-stylesheet type="text/xsl" ` +
+      `href="${origin}/probe.xsl?kw=t69-xslt"?>` +
+      `<?xml-stylesheet type="application/xslt+xml" ` +
+      `href="${origin}/probe.xsl?kw=t69-xslt2"?>` +
+      `<?xml-stylesheet type="text/css" ` +
+      `href="${origin}/probe.css?kw=t69-xslt-css"?>` +
+      '<doc><title>XML XSLT Doc</title></doc>',
+    { 'content-type': 'application/xml' }
+  );
+}
+
+export function handleProbeXsl(res, origin) {
+  send(
+    res,
+    200,
+    '<?xml version="1.0"?>' +
+      '<xsl:stylesheet version="1.0" ' +
+      'xmlns:xsl="http://www.w3.org/1999/XSL/Transform">' +
+      `<xsl:include href="${origin}/probe.xsl?kw=t69-include"/>` +
+      '<xsl:template match="/"><html><body>' +
+      `<xsl:value-of select="document('${origin}/p2?kw=t69-document')"/>` +
+      '</body></html></xsl:template></xsl:stylesheet>',
+    { 'content-type': 'text/xsl' }
+  );
+}
+
+/* The same XSLT instruction on a document DOMParser refuses,
+ * so the markup rewriter's XML mode answers it (NEW-T69). */
+export function handleXmlXsltMalformed(res, origin) {
+  send(
+    res,
+    200,
+    '<?xml version="1.0"?>' +
+      `<?xml-stylesheet type="text/xsl" ` +
+      `href="${origin}/probe.xsl?kw=t69-xslt-malformed"?>` +
+      '<doc><title>unclosed</doc>',
+    { 'content-type': 'application/xml' }
+  );
+}
+
+/* The SVG and XHTML documents in nested frames (NEW-T61). */
+export function handleXmlDocFrame(res) {
+  send(
+    res,
+    200,
+    page(
+      'XML Doc Frame',
+      '<h1>XML Doc Frame</h1>' +
+        '<iframe id="svg-frame" src="/xml-svg-doc" ' +
+        'style="width:200px;height:120px"></iframe>' +
+        '<iframe id="xhtml-frame" src="/xml-xhtml-doc" ' +
+        'style="width:200px;height:120px"></iframe>'
+    )
+  );
+}
+
+/*
+ * A page whose Link header preloads an image through an
+ * imagesrcset parameter naming absolute candidates, beside a
+ * stylesheet preload whose quoted title carries a comma and a
+ * semicolon; the page reads its own Link header back through a
+ * fetch (NEW-T61).
+ */
+export function handleLinkImagesrcset(res, origin) {
+  send(
+    res,
+    200,
+    page(
+      'Link Imagesrcset',
+      '<h1>Link Imagesrcset</h1>' +
+        '<script>window.__linkHeader = ' +
+        'fetch("/link-imagesrcset?read=1")' +
+        '.then((r) => r.headers.get("link"));' +
+        '</script>'
+    ),
+    {
+      link:
+        `<${origin}/icon.png?kw=t61-link-main>; rel=preload; as=image; ` +
+        `imagesrcset="${origin}/icon.png?kw=t61-link-srcset 1x, ` +
+        `${origin}/icon-blue.png?kw=t61-link-srcset2 2x", ` +
+        `<${origin}/probe.css?kw=t61-link-css>; rel=preload; as=style; ` +
+        'title="a,b;c"',
+    }
+  );
+}
+
+/* The test font, served as a site font so a FontFace load can
+ * succeed through the proxy (NEW-T62). */
+let probeFont = null;
+export function handleProbeFont(res) {
+  if (!probeFont) {
+    probeFont = fs.readFileSync(
+      new URL('../../../fonts/dejavu-sans.woff2', import.meta.url));
+  }
+  send(res, 200, probeFont, {
+    'content-type': 'font/woff2',
+    'access-control-allow-origin': '*',
+  });
+}
+
+/* A classic worker script loading the test font by relative
+ * addresses, reporting each load, its performance entries and
+ * whether IdleDetector stands in its scope (NEW-T62). */
+export function handleFontWorkerScript(res) {
+  send(
+    res,
+    200,
+    '(async () => {' +
+      'const out = { idle: typeof self.IdleDetector };' +
+      'for (const [key, src] of [' +
+      '["rootRel", "url(/probe-font.woff2)"],' +
+      '["plainRel", "url(probe-font.woff2)"]]) {' +
+      'try {' +
+      'const face = new FontFace("wf-" + key, src);' +
+      'await face.load();' +
+      'out[key] = face.status;' +
+      '} catch (err) { out[key] = "err:" + err.name; }' +
+      '}' +
+      'out.entries = performance.getEntries()' +
+      '.map((entry) => entry.name);' +
+      'postMessage(out);' +
+      '})();',
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+/* A worker script that throws, so the page reads the error
+ * event filename (NEW-T62). */
+export function handleThrowWorkerScript(res) {
+  send(res, 200, 'throw new Error("boom-t62");', {
+    'content-type': 'text/javascript',
+  });
+}
+
+/* A page that starts a blob worker loading the test font by its
+ * absolute address and reports the outcome to its embedder, for
+ * a sandbox-opaque frame whose document the spec cannot read
+ * directly (NEW-T62). */
+export function handleSandboxFontFrame(res, origin) {
+  send(
+    res,
+    200,
+    page(
+      'Sandbox Font Frame',
+      '<h1>Sandbox Font Frame</h1>' +
+        '<script>' +
+        'var code = "(async () => {" +' +
+        '"try {" +' +
+        '"const face = new FontFace(\\"wf\\", ' +
+        '\\"url(' + origin + '/probe-font.woff2)\\");" +' +
+        '"await face.load();" +' +
+        '"postMessage({ status: face.status });" +' +
+        '"} catch (err) { postMessage({ status: \\"err:\\" + err.name }); }" +' +
+        '"})();";' +
+        'var worker = new Worker(URL.createObjectURL(' +
+        'new Blob([code], { type: "text/javascript" })));' +
+        'worker.onmessage = function (event) {' +
+        'parent.postMessage({ sandboxFont: event.data.status }, "*");' +
+        '};' +
+        'worker.onerror = function (event) {' +
+        'parent.postMessage(' +
+        '{ sandboxFont: "worker-error:" + event.filename }, "*");' +
+        '};' +
+        '</script>'
+    )
+  );
+}
+
+/* A page whose import map carries a wrong integrity hash for
+ * the module it maps; the import outcome stands on window
+ * (NEW-T64). */
+export function handleImportmapIntegrityProbe(res, origin) {
+  send(
+    res,
+    200,
+    page(
+      'Importmap Integrity Probe',
+      '<h1>Importmap Integrity Probe</h1>',
+      '<script type="importmap">' +
+        JSON.stringify({
+          imports: { 'probe-mod': origin + '/probe-module.js' },
+          integrity: {
+            [origin + '/probe-module.js']:
+              'sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+              'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+          },
+        }) +
+        '</script>' +
+        '<script type="module">' +
+        'window.__imIntegrity = import("probe-mod")' +
+        '.then((m) => "ok:" + m.value)' +
+        '.catch((err) => "err:" + err.name);' +
+        'window.__imDynImport = () => import("dyn-mod");' +
+        '</script>'
+    )
+  );
+}
+
+/* A page standing under an Integrity-Policy that blocks every
+ * script destination without integrity metadata, the inject
+ * scripts included, with the report-only form beside it
+ * (NEW-T71). */
+export function handleIntegrityPolicyPage(res) {
+  send(
+    res,
+    200,
+    page(
+      'Integrity Policy Probe',
+      '<h1>Integrity Policy Probe</h1>' +
+        '<script>window.__ipInline = 1; ' +
+        'window.__ipHref = location.href;</script>' +
+        '<script src="/integrity-policy-script.js"></script>' +
+        '<script>window.__ipFetch = fetch("/compat-echo")' +
+        '.then((r) => "status:" + r.status)' +
+        '.catch((err) => "err:" + err.name);</script>'
+    ),
+    {
+      'integrity-policy': 'blocked-destinations=(script)',
+      'integrity-policy-report-only': 'blocked-destinations=(script)',
+      /* The rest of the response-header denylist NEW-T85
+       * judges: client-hint requests, source-map pointers,
+       * server timing and the report-only policy forms. */
+      'accept-ch': 'Sec-CH-UA',
+      'critical-ch': 'Sec-CH-UA',
+      'sourcemap': '/integrity-policy-script.js.map',
+      'x-sourcemap': '/integrity-policy-script.js.map',
+      'server-timing': 'fixture;dur=1',
+      'cross-origin-opener-policy-report-only':
+        'same-origin; report-to="default"',
+      'cross-origin-embedder-policy-report-only':
+        'require-corp; report-to="default"',
+      'document-policy-report-only':
+        'oversized-images=(); report-to="default"',
+      'permissions-policy-report-only':
+        'camera=(); report-to="default"',
+      /* Document-Isolation-Policy would cross-origin isolate
+       * the proxied document on its own (NEW-T85). */
+      'document-isolation-policy': 'isolate-and-require-corp',
+      'document-isolation-policy-report-only':
+        'isolate-and-require-corp; report-to="default"',
+    }
+  );
+}
+
+export function handleIntegrityPolicyScript(res) {
+  send(res, 200, 'window.__ipExternal = 1;\n', {
+    'content-type': 'text/javascript; charset=utf-8',
+  });
+}
+
+/* A page whose referrer meta names no policy at all: a plain
+ * address with a token in it, which no rewritten destination
+ * may carry in its query (NEW-T71). */
+export function handleReferrerMetaPage(res, origin) {
+  send(
+    res,
+    200,
+    page(
+      'Referrer Meta Probe',
+      '<h1>Referrer Meta Probe</h1>',
+      '<meta name="referrer" content="' +
+        origin + '/secret?token=t71-secret">'
+    )
+  );
+}
+
+/* A page carrying a meta Content-Security-Policy in its head
+ * and another in its body, each naming script-src 'none'
+ * (NEW-T72). */
+export function handleMetaCspPage(res) {
+  send(
+    res,
+    200,
+    page(
+      'Meta CSP Probe',
+      '<h1>Meta CSP Probe</h1>' +
+        '<meta http-equiv="Content-Security-Policy" ' +
+        'content="script-src \'none\'">' +
+        '<script>window.__metaCspInline = 1;</script>',
+      '<meta http-equiv="Content-Security-Policy" ' +
+        'content="script-src \'none\'">'
+    )
+  );
+}
+
+/* A page standing under the Referrer-Policy header the query
+ * names, from a fixed set of header values (NEW-T71). */
+export function handleReferrerHeaderPage(req, res, url) {
+  const values = {
+    'bogus-origin': 'bogus-token, origin',
+    invalid: 'bogus-token',
+    'never': 'never',
+  };
+  const value = values[url.searchParams.get('hdr')];
+  send(
+    res,
+    200,
+    page('Referrer Header Probe', '<h1>Referrer Header Probe</h1>'),
+    value ? { 'referrer-policy': value } : {}
+  );
+}
+
+/* The other loopback origin naming the same fixture: a
+ * cross-origin address a spec can tell from this site's own. */
+function otherOrigin(origin) {
+  return origin.replace('127.0.0.1', 'localhost');
+}
+
+/* A page whose markup stands a data: document in an iframe and
+ * a frame, each naming a cross-origin image and fetch, beside
+ * a base64 and an XHTML form (NEW-T75). */
+export function handleDataFramePage(res, origin) {
+  const other = otherOrigin(origin);
+  const doc =
+    '<img src="' + other + '/compat-headers?case=data-static-img">' +
+    '<script>fetch("' + other +
+    '/compat-headers?case=data-static-fetch").catch(() => {});' +
+    'parent.postMessage({ probe: "data-static", ' +
+    'href: location.href, origin: location.origin }, "*");' +
+    '<' + '/script>';
+  const xhtml =
+    '<html xmlns="http://www.w3.org/1999/xhtml"><body>' +
+    '<img src="' + other + '/compat-headers?case=data-xhtml-img"/>' +
+    '</body></html>';
+  send(
+    res,
+    200,
+    page(
+      'Data Frame Probe',
+      '<h1>Data Frame Probe</h1>' +
+        '<iframe id="data-static" src="data:text/html,' +
+        encodeURIComponent(doc) + '"></iframe>' +
+        '<iframe id="data-b64" src="data:text/html;base64,' +
+        Buffer.from(
+          '<img src="' + other +
+            '/compat-headers?case=data-b64-img">'
+        ).toString('base64') + '"></iframe>' +
+        '<iframe id="data-xhtml" ' +
+        'src="data:application/xhtml+xml,' +
+        encodeURIComponent(xhtml) + '"></iframe>'
+    )
+  );
+}
+
+export function handleDataFramesetPage(res, origin) {
+  const other = otherOrigin(origin);
+  send(
+    res,
+    200,
+    '<!doctype html><html><head><title>Data Frameset</title></head>' +
+      '<frameset cols="50%,50%">' +
+      '<frame id="data-frame" src="data:text/html,' +
+      encodeURIComponent(
+        '<img src="' + other +
+          '/compat-headers?case=data-frame-img">'
+      ) + '">' +
+      '<frame src="/p3">' +
+      '</frameset></html>'
+  );
+}
+
+/* A paint worklet module whose static import names the other
+ * origin (NEW-T77). */
+export function handlePaintWorkletImport(res, origin) {
+  send(
+    res,
+    200,
+    'import "' + otherOrigin(origin) +
+      '/compat-headers?case=script-paint-worklet-import";' +
+      'registerPaint("yoroxy-import", class { paint() {} });',
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+/* An audio worklet module whose static import names the other
+ * origin (NEW-T77). */
+export function handleAudioWorkletImport(res, origin) {
+  send(
+    res,
+    200,
+    'import "' + otherOrigin(origin) +
+      '/compat-headers?case=script-audio-worklet-import";' +
+      'registerProcessor("yoroxy-import", ' +
+      'class extends AudioWorkletProcessor { process() { return true; } });',
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+/* A module worker script whose static import names the other
+ * origin, for a dedicated and a shared entry alike (NEW-T78). */
+export function handleModuleWorkerCross(res, origin) {
+  send(
+    res,
+    200,
+    'import "' + otherOrigin(origin) +
+      '/compat-headers?case=script-module-worker-import";' +
+      'if (typeof postMessage === "function")' +
+      ' postMessage("cross-module-ran:" + location.href);' +
+      'globalThis.onconnect = (e) => {' +
+      ' const port = e.ports[0]; port.start();' +
+      ' port.postMessage("cross-shared-ran:" + location.href); };',
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+/* A page whose own script navigates child frames by their
+ * location - assign, href, the location itself, the document's
+ * location, a descriptor setter, frames[] - to data:, http and
+ * blob: documents naming cross-origin loads (NEW-T75). */
+export function handleChildLocationPage(res, origin) {
+  const other = otherOrigin(origin);
+  send(
+    res,
+    200,
+    page(
+      'Child Location Probe',
+      '<h1>Child Location Probe</h1><script>' +
+        'const other = ' + JSON.stringify(other) + ';' +
+        'const dataDoc = (label) => "data:text/html," +' +
+        ' encodeURIComponent(\'<img src="\' + other +' +
+        ' \'/compat-headers?case=\' + label + \'">\');' +
+        'const mk = () => { const f = document.createElement("iframe");' +
+        ' document.body.appendChild(f); return f; };' +
+        'mk().contentWindow.location.assign(dataDoc("child-loc-assign"));' +
+        'mk().contentWindow.location.href = dataDoc("child-loc-href");' +
+        'mk().contentWindow.location = dataDoc("child-loc-set");' +
+        'mk().contentDocument.location.href = dataDoc("child-doc-loc");' +
+        'const fd = mk();' +
+        'Object.getOwnPropertyDescriptor(fd.contentWindow, "location")' +
+        ' .set.call(fd.contentWindow, dataDoc("child-loc-desc"));' +
+        'mk();' +
+        'frames[frames.length - 1].location.assign(' +
+        ' dataDoc("child-frames-loc"));' +
+        'mk().contentWindow.location.assign(other + "/p3");' +
+        'const fb = mk();' +
+        'try { fb.contentWindow.location.href =' +
+        ' URL.createObjectURL(' +
+        ' new Blob([\'<img src="\' + other +' +
+        ' \'/compat-headers?case=child-blob-loc">\'],' +
+        ' { type: "text/html" })); } catch (e) {}' +
+        '<' + '/script>'
+    )
+  );
+}
+
+/* A paint worklet module importing a same-origin module by a
+ * relative specifier (NEW-T77). */
+export function handlePaintWorkletRel(res) {
+  send(
+    res,
+    200,
+    'import "./compat-headers?case=script-wl-rel";' +
+      'registerPaint("yoroxy-rel", class { paint() {} });',
+    { 'content-type': 'text/javascript' }
+  );
+}
+
+/* A module importing the other origin, for a worklet entry to
+ * import in turn (NEW-T77). */
+export function handleNestedImportModule(res, origin) {
+  send(
+    res,
+    200,
+    'import "' + otherOrigin(origin) +
+      '/compat-headers?case=script-wl-nested-inner";' +
+      'export const nested = true;',
+    { 'content-type': 'text/javascript' }
   );
 }

@@ -18,7 +18,9 @@
  *          not inspectable from the page, so what a facade method
  *          captures is outside this walk's reach by construction.
  * SEC-T11  internal page -> shell messages: valid ones work, forged or
- *          malformed ones are dropped and never navigate anything
+ *          malformed ones are dropped and never navigate anything; a
+ *          flood of forged deleteCookies messages queued across a
+ *          same-tab move to Settings deletes no cookie
  */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -27,7 +29,7 @@ import { startProdApp } from '../../support/prod-app.mjs';
 import { launchBrowserStrictCsp, withBrowser } from '../../support/browser.mjs';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { guardPageErrors, openShell } from '../../support/shell.mjs';
-import { assertStable } from '../../support/stable.mjs';
+import { assertStable, pollUntil } from '../../support/stable.mjs';
 
 let app;
 let fixtureBase;
@@ -174,15 +176,18 @@ describe('security: what is exposed', () => {
         await page.click('#address');
         await page.fill('#address', other + '/compat-headers');
         await page.press('#address', 'Enter');
-        let headers = null;
-        for (let attempt = 0; attempt < 50 && !headers; attempt++) {
+        // The header echo landing is a positive condition, so
+        // it is polled for rather than sampled after a fixed
+        // sleep; the bound is the one the attempt loop carried.
+        const headers = await pollUntil(async () => {
           const current = await activeFrame(page);
           const text = await current.evaluate(
             () => document.body ? document.body.innerText : '').catch(() => '');
-          try { headers = JSON.parse(text).headers; } catch { /* not landed yet */ }
-          if (!headers) await page.waitForTimeout(200);
-        }
-        assert.ok(headers, 'the header echo landed');
+          try { return JSON.parse(text).headers ?? null; } catch { return null; }
+        }, (seen) => seen !== null, {
+          timeoutMs: 10000, pollMs: 200,
+          message: 'the header echo landed',
+        });
         assert.equal(headers.referer, undefined, 'no Referer from the previous site');
         assert.equal(headers.origin, undefined, 'no Origin on a navigation GET');
         assert.equal(headers['sec-fetch-site'], 'none');
@@ -425,6 +430,63 @@ describe('security: messages from internal pages (SEC-T11)', () => {
         assert.equal(tabs.length, 2, 'no tab was opened');
         assert.equal(tabs.some((t) => t.includes('/p3')), false, 'no tab navigated to the target');
         assert.equal(await activeTitle(page), 'New Tab');
+      });
+    });
+  });
+
+  it('SEC-T11: a deleteCookies flood across a move to Settings deletes no cookie', async () => {
+    await withProdShell(async (page) => {
+      await withFailureArtifacts('SEC-T11d', page, async () => {
+        await go(page, fixtureBase + '/', 'Target Home');
+        const frame = await activeFrame(page);
+        await frame.evaluate(() => {
+          document.cookie = 'c1=keep; path=/';
+        });
+        assert.match(await frame.evaluate(() => document.cookie),
+          /c1=keep/, 'the cookie stands before the flood');
+        // Count deliveries in the shell, so the check below
+        // waits for the queued flood to drain instead of
+        // guessing a window for it.
+        await page.evaluate(() => {
+          window.__deleteCookiesDelivered = 0;
+          window.addEventListener('message', (ev) => {
+            if (ev.data && ev.data.type === 'yoroxy:deleteCookies') {
+              window.__deleteCookiesDelivered++;
+            }
+          });
+        });
+        // The forged shape Settings alone may send, flooded in
+        // chunks so a backlog stands queued in the shell while
+        // the tab moves to Settings: a message judged by the
+        // page showing at delivery, rather than by its sender,
+        // would delete every cookie once Settings stands.
+        await frame.evaluate(() => {
+          let sent = 0;
+          const chunk = () => {
+            for (let k = 0; k < 500 && sent < 30000; k++) {
+              sent++;
+              window.parent.postMessage(
+                { type: 'yoroxy:deleteCookies', id: 'req-' + sent, host: '' },
+                '*');
+            }
+            if (sent < 30000) setTimeout(chunk, 0);
+          };
+          chunk();
+        });
+        await go(page, 'yoroxy://settings', 'Settings');
+        const delivered = await assertStable(
+          () => page.evaluate(() => window.__deleteCookiesDelivered),
+          {
+            windowMs: 1000,
+            message: 'the queued flood drains',
+          });
+        assert.ok(delivered > 1000,
+          'the flood reached the shell: ' + delivered);
+        await go(page, fixtureBase + '/', 'Target Home');
+        const back = await activeFrame(page);
+        assert.match(await back.evaluate(() => document.cookie),
+          /c1=keep/,
+          'no queued forged message deleted the cookie');
       });
     });
   });

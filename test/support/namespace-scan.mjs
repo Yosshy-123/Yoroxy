@@ -11,11 +11,20 @@
  * aliased after reading it, `var C = Y.config`, because the read
  * itself is what the dependency graph needs; whitespace around the
  * dot, `Y . config`, is the same form and is read the same way).
- * Everything else that could define or hide a member is an error
- * here rather than a silently wrong graph: a member defined twice
- * (in one file or two; the later definition would overwrite the
- * earlier at load time), a compound or logical assignment, an
- * increment, a delete, or a destructuring target naming a member,
+ * Names are read as plainly spelled: an identifier carrying a
+ * unicode escape is not read as the name it spells, so
+ * `Y.confi\u0067` counts as a member named confi, not config, and
+ * an escaped Y or Yoroxy is not seen at all - deliberate
+ * obfuscation of that kind is what review sees, not this scan.
+ * Everything else plainly spelled that could define or hide a
+ * member is an error here rather than a silently wrong graph: a
+ * member defined twice (in one file or two; the later definition
+ * would overwrite the earlier at load time), a compound or
+ * logical assignment, an increment, a delete, or a destructuring
+ * target naming a member,
+ * a sub-namespace member defined onto Y.<member> by
+ * defineProperty, assign, or Reflect, or named by bracket access
+ * (`Y.ui['toast']`),
  * the namespace itself used as a value (aliased, passed as an
  * argument, returned, destructured, bracket-accessed, or defined
  * onto), and the namespace reached or defined through the global
@@ -57,15 +66,18 @@ const MEMBER = '[A-Za-z_$][\\w$]*';
  * (`if (x) /re/.test(y)`), which this lexer takes for a
  * division: a quote inside such a regex then reads as an
  * unterminated string and is refused below, and its braces, if
- * any, as unbalanced - an error, never a silently wrong graph.
+ * any, as unbalanced, but a body with neither is read as code,
+ * so a Y.<member> spelled inside one counts as a use.
  * An unterminated string, template, or comment is refused for
  * the same reason: in valid code it cannot happen, so it means
  * a marker this lexer misread, and blanking on past it would
  * silently hide whatever followed.
  */
+/* The same set repo-files.mjs reads: a keyword that cannot end
+ * an expression, so a regex may follow it. */
 const REGEX_AFTER_KEYWORD = new Set([
-  'return', 'typeof', 'case', 'delete', 'void', 'in', 'instanceof',
-  'new', 'do', 'else', 'yield', 'await', 'throw',
+  'return', 'typeof', 'case', 'delete', 'void', 'in', 'of',
+  'instanceof', 'new', 'do', 'else', 'yield', 'await', 'throw',
 ]);
 function blankCommentsAndStrings(source, file, keepStrings = false) {
   const out = source.split('');
@@ -263,6 +275,17 @@ function unseenForm(blanked, stringsKept) {
   if (/\bReflect\s*\.\s*(?:defineProperty|set)\s*\(\s*(?:global|window|globalThis)\b/.test(blanked)) {
     return 'defining onto the global object through Reflect';
   }
+  // The same defining forms one level down: Y.ui is a modelled
+  // form, so defining onto it (or naming its member by bracket
+  // access) would not trip the namespace-as-value refusal below,
+  // and the plain-assignment reader would count no definition -
+  // or, for a bracket read, no use - for the member named.
+  if (/\b(?:Object\s*\.\s*(?:defineProperty|defineProperties|assign)|Reflect\s*\.\s*(?:defineProperty|set))\s*\(\s*Y\s*\./.test(blanked)) {
+    return 'defining a namespace member onto Y.<member> other than by plain assignment';
+  }
+  if (new RegExp(`\\bY\\s*\\.\\s*${MEMBER}\\s*\\[`).test(blanked)) {
+    return 'naming a namespace member by bracket access';
+  }
   const member = `Y\\s*\\.\\s*${MEMBER}(?:\\s*\\.\\s*${MEMBER})?`;
   if (new RegExp(`\\b${member}\\s*(?:\\|\\|=|&&=|\\?\\?=|\\+\\+|--|\\*\\*=|<<=|>>>=|>>=|[-+*/%&|^]=)`).test(blanked)
     || new RegExp(`(?:\\+\\+|--)\\s*${member}\\b`).test(blanked)
@@ -332,10 +355,13 @@ function scanBrowserScriptsUncached(sources = null) {
     // `Y.ui = Y.ui || {}` only initialises a namespace shared by
     // several files; members are what count. The initialisation
     // of some other member (`Y.x = Y.y || {}`) is a definition
-    // of x like any other, so the exclusion names the same member.
+    // of x like any other, so the exclusion names the same member,
+    // and only the empty object is an initialisation: a non-empty
+    // fallback (`Y.ui = Y.ui || { toast: ... }`) defines the
+    // member and is counted.
     for (const m of s.matchAll(new RegExp(
       `\\bY\\s*\\.\\s*(${MEMBER})(?:\\s*\\.\\s*(${MEMBER}))?\\s*=(?!=)` +
-      `(?!\\s*Y\\s*\\.\\s*\\1(?:\\s*\\.\\s*\\2)?\\s*\\|\\|)`, 'g'
+      `(?!\\s*Y\\s*\\.\\s*\\1(?:\\s*\\.\\s*\\2)?\\s*\\|\\|\\s*\\{\\s*\\})`, 'g'
     ))) define(m[2] ? `${m[1]}.${m[2]}` : m[1], f);
   }
 
@@ -351,6 +377,11 @@ function scanBrowserScriptsUncached(sources = null) {
     for (const m of sources.get(file).matchAll(new RegExp(`\\bY\\s*\\.\\s*(${MEMBER})(?:\\s*\\.\\s*(${MEMBER}))?`, 'g'))) {
       const owner = ownerOf(m[1], m[2]);
       if (owner && owner !== file) used.add(owner);
+      // Y.a.b stands on Y.a: assigning or reading it uses the
+      // file that defines Y.a as well as the one that defines
+      // Y.a.b, when those are different files.
+      const parent = m[2] && defines.get(m[1]);
+      if (parent && parent !== file) used.add(parent);
     }
     return used;
   }
@@ -391,6 +422,7 @@ function scanBrowserScriptsUncached(sources = null) {
     for (const m of text.matchAll(token)) {
       if (m[1] !== undefined) {
         record(ownerOf(m[1], m[2]));
+        if (m[2]) record(defines.get(m[1]));
         continue;
       }
       if (m[0] === '{') {

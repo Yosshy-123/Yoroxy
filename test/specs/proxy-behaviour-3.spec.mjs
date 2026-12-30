@@ -44,7 +44,7 @@
  *            allow-popups-to-escape-sandbox inherits that
  *            opacity however it is opened, and with the token
  *            it holds its own site's storage
- *   NEW-T52  a sandbox-opaque frame's self navigations (link,
+ *   NEW-T56  a sandbox-opaque frame's self navigations (link,
  *            form GET and POST, meta refresh) send no Referer,
  *            no plain cookie and a cross-site fetch site, its
  *            _blank opens keep the opaque initiator headers
@@ -54,7 +54,7 @@
  *            worker answers its site's origin or "null" when
  *            sandboxed, and a converted object/embed iframe's
  *            src reads back as the real address
- *   NEW-T53  form and link navigations are judged by the
+ *   NEW-T57  form and link navigations are judged by the
  *            initiating document, never the destination
  *            frame's: a third-party frame's form POST to itself
  *            or a named sibling sends only the SameSite=None
@@ -68,6 +68,24 @@
  *            navigations the cross-site sets with an Origin of
  *            "null", and a srcdoc document stands on its
  *            embedder for cookies, Origin and Referer
+ *   NEW-T58  setHTML / Document.parseHTML destinations, the
+ *            XML DOMParser types, image-set string variables
+ *            and open-shadow embed/object all stand proxied
+ *            and read back real; a closed shadow embed loads
+ *            nothing
+ *   NEW-T59  direct assignment on a rule's declaration - the
+ *            hyphen form, the -webkit-mask-box-image aliases,
+ *            -webkit-border-image, offset, backdrop-filter, a
+ *            whole-declaration style assignment, a descriptor
+ *            value, a non-string value, and a url() carrying a
+ *            trailing comment or standing truncated at the end
+ *            of the value - stands proxied in the style the
+ *            browser itself holds and issues no direct request
+ *   NEW-T60  the same assignments on an element's own style -
+ *            a non-string value under the camelCase, hyphen and
+ *            alias names, a descriptor value, a changing
+ *            toString - stand proxied in the style the browser
+ *            itself holds and issue no direct request
  *   NEW-T44  the credentials mode the browser put on a request
  *            decides its cookies on every route (fetch, XHR,
  *            anonymous elements, redirects: omit and cross-origin
@@ -77,6 +95,13 @@
  *            entries; postMessage targetOrigin is judged against
  *            the recipient's real origin and a sandbox-opaque
  *            sender's origin is "null"
+ *   NEW-T61  an SVG and an XHTML document, at the top and in
+ *            nested frames, load their subresources, external
+ *            and inline scripts and fetches through the proxy
+ *            and issue no direct request, and a Link header's
+ *            imagesrcset candidates preload through the proxy
+ *            and read back real, its other parameters as
+ *            written
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -93,6 +118,7 @@ import {
   clickBack,
   clickForward,
 } from '../support/proxy-behaviour.mjs';
+import { browserEngineName } from '../support/browser.mjs';
 
 describe('proxied-page behaviour', () => {
   it('NEW-T39: a pushState during load keeps the initial entry', async () => {
@@ -495,9 +521,8 @@ describe('proxied-page behaviour', () => {
         /* Embed a frame and touch its contentWindow at once, as a
          * page script does: the client hooks the frame in its
          * initial about:blank document, before the real document
-         * commits, which is the ordering that used to leave the
-         * committed cross-site document in the embedder's storage
-         * namespace. */
+         * commits, so the committed cross-site document holds its
+         * own site's storage namespace, not the embedder's. */
         const embed = async (src, sandbox, id = 'storage-embed') => {
           await frameB.evaluate(({ src, sandbox, id }) => {
             const el = document.createElement('iframe');
@@ -585,6 +610,30 @@ describe('proxied-page behaviour', () => {
           cookie: 'c1=' + previous, databases: [],
         }, 'sandboxed writes never reached C storage');
         await drop();
+
+        // Removing a sandboxed frame element and reinserting
+        // the same element is a new browsing context with a
+        // fresh opaque origin: the previous document's storage
+        // does not stand for it, though the element is the same.
+        const reinserted = await embed(originC + '/p2',
+          'allow-scripts', 'sandbox-reinsert');
+        await reinserted.evaluate(() => {
+          localStorage.setItem('k1', 'before-remove');
+        });
+        await frameB.evaluate(() => {
+          const el = document.getElementById('sandbox-reinsert');
+          el.remove();
+          document.body.appendChild(el);
+          try { void el.contentWindow; } catch { /* the touch */ }
+        });
+        const reinsertedChild = frameB.childFrames().at(-1);
+        await reinsertedChild.waitForFunction(
+          () => document.title === 'Page 2',
+          null, { timeout: 15000, polling: 100 });
+        assert.equal(await reinsertedChild.evaluate(
+          () => localStorage.getItem('k1')), null,
+          'a reinserted sandboxed frame holds fresh opaque storage');
+        await drop('sandbox-reinsert');
 
         // allow-same-origin restores the address site's namespace.
         const allowed = await embed(originC + '/p2',
@@ -1106,9 +1155,9 @@ describe('proxied-page behaviour', () => {
     });
   });
 
-  it('NEW-T52: sandbox-opaque and _blank navigation headers follow the browser', async () => {
+  it('NEW-T56: sandbox-opaque and _blank navigation headers follow the browser', async () => {
     await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase }) => {
-      await withFailureArtifacts('NEW-T52', page, async () => {
+      await withFailureArtifacts('NEW-T56', page, async () => {
         const top = await activeFrame(page);
         await top.evaluate(async () => {
           document.cookie = 'c52=1; path=/';
@@ -1307,9 +1356,9 @@ describe('proxied-page behaviour', () => {
   });
 
 
-  it('NEW-T53: form navigation cookies and headers are judged by the initiator', async () => {
+  it('NEW-T57: form navigation cookies and headers are judged by the initiator', async () => {
     await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase }) => {
-      await withFailureArtifacts('NEW-T53', page, async () => {
+      await withFailureArtifacts('NEW-T57', page, async () => {
         const originA = new URL(fixtureBase).origin;
         const originB = originA.replace('127.0.0.1', 'localhost');
         let top = await activeFrame(page);
@@ -1889,4 +1938,985 @@ describe('proxied-page behaviour', () => {
       });
     });
   });
+  it('NEW-T58: setHTML, XML DOMParser, image-set string variables and open-shadow embed/object stay proxied', async () => {
+    await withShellTest({}, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T58', page, async () => {
+        const requests = [];
+        page.on('request', (req) => requests.push(req.url()));
+        await typeAddress(page, fixtureBase + '/p2');
+        await atUrl(page, fixtureBase + '/p2');
+        const frame = await activeFrame(page);
+        const proxiedCount = () =>
+          requests.filter((u) => u.includes('/sj/')).length;
+        const before = proxiedCount();
+        const out = await frame.evaluate(async (origin) => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          const r = {};
+          const mk = () => {
+            const d = document.createElement('div');
+            document.body.appendChild(d);
+            return d;
+          };
+          // Sanitizer API: the default sanitizer keeps a link,
+          // a custom one an image and a stylesheet link; the
+          // destinations stand proxied and read back real.
+          const def = mk();
+          def.setHTML(`<a href="${origin}/p2?kw=t58-def">t</a>`);
+          r.defHref = def.querySelector('a').getAttribute('href');
+          const custom = mk();
+          custom.setHTML(
+            `<img src="${origin}/icon.png?kw=t58-custom">` +
+            `<link rel="stylesheet" href="${origin}/p2?kw=t58-link">`,
+            { sanitizer: new Sanitizer({
+              elements: ['img', 'link'],
+              attributes: ['src', 'href', 'rel'],
+            }) });
+          r.customImg = custom.querySelector('img').getAttribute('src');
+          const shadowHost = mk();
+          const shadow = shadowHost.attachShadow({ mode: 'open' });
+          shadow.setHTML(`<a href="${origin}/p2?kw=t58-shadow">t</a>`);
+          r.shadowHref = shadow.querySelector('a').getAttribute('href');
+          const parsed = Document.parseHTML(
+            `<a href="${origin}/p2?kw=t58-parse">t</a>`);
+          r.parseHref = parsed.querySelector('a').getAttribute('href');
+          const parsedUnsafe = Document.parseHTMLUnsafe(
+            `<img src="${origin}/icon.png?kw=t58-parse-unsafe">`);
+          mk().appendChild(parsedUnsafe.querySelector('img'));
+          // DOMParser XML types: no parsererror, a relative
+          // destination reads back as written and loads proxied
+          // once inserted, a base element's href is the base a
+          // relative style address resolves against.
+          const dp = new DOMParser();
+          r.xml = {};
+          for (const type of ['application/xhtml+xml', 'text/xml',
+            'application/xml', 'image/svg+xml']) {
+            const doc = dp.parseFromString(
+              `<html xmlns="http://www.w3.org/1999/xhtml"><body>` +
+              `<a href="${origin}/p2?kw=t58-xml">t</a>` +
+              `<img src="icon.png?kw=t58-xml-rel"/>` +
+              `</body></html>`, type);
+            r.xml[type] = {
+              error: !!doc.querySelector('parsererror'),
+              href: doc.querySelector('a').getAttribute('href'),
+              img: doc.querySelector('img').getAttribute('src'),
+            };
+            mk().appendChild(document.importNode(
+              doc.querySelector('img'), true));
+          }
+          const based = dp.parseFromString(
+            `<html xmlns="http://www.w3.org/1999/xhtml"><head>` +
+            `<base href="${origin}/sub/"/></head><body>` +
+            `<style>.t58z{background:url(icon.png?kw=t58-xml-style)}</style>` +
+            `</body></html>`, 'application/xhtml+xml');
+          const basedHolder = mk();
+          const basedEl = document.createElement('div');
+          basedEl.className = 't58z';
+          basedHolder.appendChild(basedEl);
+          basedHolder.appendChild(document.importNode(
+            based.querySelector('style'), true));
+          r.xmlStyleBg = getComputedStyle(basedEl).backgroundImage;
+          // CSS image-set string variables: an inline, a
+          // stylesheet and a fallback definition, setProperty,
+          // Typed OM and @property initial values all load
+          // proxied; the url() form is untouched.
+          const css = (style) => {
+            const d = mk();
+            d.setAttribute('style', style);
+            return d;
+          };
+          const box = 'width:10px;height:10px;';
+          const inline = css(box +
+            `--x:"${origin}/icon.png?kw=t58-css-inline";` +
+            'background-image:image-set(var(--x) 1x)');
+          const sheet = document.createElement('style');
+          sheet.textContent =
+            `:root{--y:"${origin}/icon.png?kw=t58-css-sheet"}` +
+            `@property --t58p{syntax:"<string>";inherits:false;` +
+            `initial-value:"${origin}/icon.png?kw=t58-css-prop"}` +
+            '.t58sheet{background-image:image-set(var(--y) 1x)}' +
+            '.t58prop{background-image:image-set(var(--t58p) 1x)}';
+          document.head.appendChild(sheet);
+          const sheetEl = css(box);
+          sheetEl.className = 't58sheet';
+          const propEl = css(box);
+          propEl.className = 't58prop';
+          const fallback = css(box +
+            `background-image:image-set(var(--nope,` +
+            `"${origin}/icon.png?kw=t58-css-fallback") 1x)`);
+          const setProp = css(box + 'background-image:image-set(var(--x) 1x)');
+          setProp.style.setProperty('--x',
+            `"${origin}/icon.png?kw=t58-css-setprop"`);
+          const typed = css(box + 'background-image:image-set(var(--x) 1x)');
+          typed.attributeStyleMap.set('--x',
+            `"${origin}/icon.png?kw=t58-css-typed"`);
+          const urlVar = css(box +
+            `--u:url("${origin}/icon.png?kw=t58-css-urlvar");` +
+            'background-image:image-set(var(--u) 1x)');
+          const content = css(
+            `--x:"${origin}/p2?kw=t58-css-content"`);
+          const contentStyle = document.createElement('style');
+          contentStyle.textContent = '.t58content::after{content:var(--x)}';
+          document.head.appendChild(contentStyle);
+          content.className = 't58content';
+          r.css = {
+            inline: getComputedStyle(inline).backgroundImage,
+            sheet: getComputedStyle(sheetEl).backgroundImage,
+            prop: getComputedStyle(propEl).backgroundImage,
+            fallback: getComputedStyle(fallback).backgroundImage,
+            setProp: getComputedStyle(setProp).backgroundImage,
+            typed: getComputedStyle(typed).backgroundImage,
+            urlVar: getComputedStyle(urlVar).backgroundImage,
+            inlineProp: inline.style.getPropertyValue('--x'),
+            typedGet: String(typed.attributeStyleMap.get('--x')),
+            content: getComputedStyle(content, '::after').content,
+          };
+          // Open shadow embed/object, late and nested, load;
+          // a closed tree's embed is unreachable and loads
+          // nothing.
+          const shadowEmbed = (root, kw, tag = 'embed') => {
+            root.innerHTML = tag === 'embed'
+              ? `<embed src="${origin}/p2?kw=${kw}" ` +
+                'type="text/html" width="10" height="10">'
+              : `<object data="${origin}/p2?kw=${kw}" ` +
+                'type="text/html" width="10" height="10"></object>';
+          };
+          const openRoot = mk().attachShadow({ mode: 'open' });
+          shadowEmbed(openRoot, 't58-shadow-embed');
+          const objectRoot = mk().attachShadow({ mode: 'open' });
+          shadowEmbed(objectRoot, 't58-shadow-object', 'object');
+          const lateRoot = mk().attachShadow({ mode: 'open' });
+          const nestOuter = mk().attachShadow({ mode: 'open' });
+          nestOuter.innerHTML = '<div id="t58-inner"></div>';
+          const nestInner = nestOuter.querySelector('#t58-inner')
+            .attachShadow({ mode: 'open' });
+          shadowEmbed(nestInner, 't58-shadow-nested');
+          await wait(300);
+          shadowEmbed(lateRoot, 't58-shadow-late');
+          const settled = async (root) => {
+            for (let i = 0; i < 50; i++) {
+              const el = root.firstElementChild;
+              if (el && (el.tagName === 'IFRAME' ||
+                (el.getAttribute('src') || '').startsWith('blob:') ||
+                (el.getAttribute('data') || '').startsWith('blob:'))) {
+                return el.tagName + ':loaded';
+              }
+              await wait(100);
+            }
+            return root.firstElementChild?.tagName;
+          };
+          r.shadowLoads = [
+            await settled(openRoot),
+            await settled(objectRoot),
+            await settled(lateRoot),
+            await settled(nestInner),
+          ];
+          await wait(500);
+          return r;
+        }, fixtureBase);
+        assert.equal(out.defHref, fixtureBase + '/p2?kw=t58-def');
+        assert.equal(out.customImg,
+          fixtureBase + '/icon.png?kw=t58-custom');
+        assert.equal(out.shadowHref, fixtureBase + '/p2?kw=t58-shadow');
+        assert.equal(out.parseHref, fixtureBase + '/p2?kw=t58-parse');
+        for (const [type, v] of Object.entries(out.xml)) {
+          assert.equal(v.error, false, `${type} parses without error`);
+          assert.equal(v.href, fixtureBase + '/p2?kw=t58-xml', type);
+          assert.equal(v.img, 'icon.png?kw=t58-xml-rel', type);
+        }
+        assert.equal(out.xmlStyleBg,
+          `url("${fixtureBase}/sub/icon.png?kw=t58-xml-style")`);
+        for (const key of ['inline', 'sheet', 'prop', 'fallback',
+          'setProp', 'typed', 'urlVar']) {
+          assert.ok(out.css[key].includes(fixtureBase + '/icon.png?kw=t58-css-'),
+            `${key} computed background names the real image: ${out.css[key]}`);
+        }
+        assert.equal(out.css.inlineProp,
+          `"${fixtureBase}/icon.png?kw=t58-css-inline"`);
+        assert.equal(out.css.typedGet,
+          `"${fixtureBase}/icon.png?kw=t58-css-typed"`);
+        // The price of the definition-side rewrite: the same
+        // variable shown as text shows the proxied form.
+        assert.ok(!out.css.content.includes(fixtureBase),
+          `content shows the proxied form: ${out.css.content}`);
+        assert.ok(out.shadowLoads.every((t) => t.endsWith(':loaded')),
+          `open shadow embed/object stand loaded: ${out.shadowLoads}`);
+        // Not vacuous, and nothing went direct: the custom
+        // sanitizer image and link, the parseHTMLUnsafe image, the
+        // four XML images, the XML style, the seven CSS images
+        // and the four shadow embeds all issued proxied requests.
+        assert.ok(proxiedCount() >= before + 19,
+          `proxied requests issued: ${proxiedCount() - before}`);
+        assert.deepEqual(
+          requests.filter((u) => u.startsWith(fixtureBase)), [],
+          'no request went to the real address');
+        // A script-made closed tree is recorded and planned
+        // like an open one: its embed loads, and the load goes
+        // through the proxy, never direct. Wait for the
+        // proxied count to settle first, so a late request
+        // from the checks above is not read as the closed
+        // embed loading.
+        let settledCount = proxiedCount();
+        for (let stable = 0; stable < 3;) {
+          await page.waitForTimeout(150);
+          const now = proxiedCount();
+          stable = now === settledCount ? stable + 1 : 0;
+          settledCount = now;
+        }
+        await frame.evaluate(async (origin) => {
+          const host = document.createElement('div');
+          document.body.appendChild(host);
+          const closed = host.attachShadow({ mode: 'closed' });
+          closed.innerHTML =
+            `<embed src="${origin}/p2?kw=t58-shadow-closed" ` +
+            'type="text/html" width="10" height="10">';
+          await new Promise((r) => setTimeout(r, 700));
+        }, fixtureBase);
+        assert.ok(proxiedCount() > settledCount,
+          'a closed shadow embed loads through the proxy');
+        assert.deepEqual(
+          requests.filter((u) => u.startsWith(fixtureBase)), [],
+          'no request went to the real address');
+      });
+    });
+  });
+
+  it('NEW-T59: rule declaration assignments stand proxied in the browser-held style', async () => {
+    await withShellTest({}, async (page, { fixtureBase, context }) => {
+      await withFailureArtifacts('NEW-T59', page, async () => {
+        const requests = [];
+        page.on('request', (req) => requests.push(req.url()));
+        await typeAddress(page, fixtureBase + '/p2');
+        await atUrl(page, fixtureBase + '/p2');
+        const frame = await activeFrame(page);
+        const proxiedCount = () =>
+          requests.filter((u) => u.includes('/sj/')).length;
+        const before = proxiedCount();
+        /* The computed property each case is judged by in the
+         * browser-held style (CDP, Chromium only, as in
+         * NEW-T13: the page realm reads its own real address
+         * back either way, so a page-visible readback cannot
+         * judge this). */
+        const computedProps = {
+          hyphen: 'background-image',
+          'maskbox-source': '-webkit-mask-box-image-source',
+          maskbox: '-webkit-mask-box-image-source',
+          'maskbox-cap': '-webkit-mask-box-image-source',
+          'webkit-border': '-webkit-border-image',
+          'webkit-border-hyphen': '-webkit-border-image',
+          'webkit-clip': 'clip-path',
+          'webkit-filter': 'filter',
+          'webkit-shape': 'shape-outside',
+          offset: 'offset-path',
+          backdrop: 'backdrop-filter',
+          'backdrop-hyphen': 'backdrop-filter',
+          'rule-string': 'background-image',
+          define: 'background-image',
+          object: 'background-image',
+          comment: 'background-image',
+          trunc: 'background-image',
+        };
+        const out = await frame.evaluate(async (origin) => {
+          const url = (kw) =>
+            `url("${origin}/icon.png?kw=t59-${kw}")`;
+          const cases = [
+            ['hyphen', (rule) => {
+              rule.style['background-image'] = url('hyphen');
+            }],
+            ['maskbox-source', (rule) => {
+              rule.style.webkitMaskBoxImageSource =
+                url('maskbox-source');
+            }],
+            ['maskbox', (rule) => {
+              rule.style['-webkit-mask-box-image'] =
+                url('maskbox') + ' 10 fill';
+            }],
+            ['maskbox-cap', (rule) => {
+              rule.style.WebkitMaskBoxImage =
+                url('maskbox-cap') + ' 10 fill';
+            }],
+            ['webkit-border', (rule) => {
+              rule.style.webkitBorderImage =
+                url('webkit-border') + ' 10 fill';
+            }],
+            ['webkit-border-hyphen', (rule) => {
+              rule.style['-webkit-border-image'] =
+                url('webkit-border-hyphen') + ' 10 fill';
+            }],
+            ['webkit-clip', (rule) => {
+              rule.style.webkitClipPath = url('webkit-clip');
+            }],
+            ['webkit-filter', (rule) => {
+              rule.style.webkitFilter = url('webkit-filter');
+            }],
+            ['webkit-shape', (rule) => {
+              rule.style.webkitShapeOutside = url('webkit-shape');
+            }],
+            ['offset', (rule) => {
+              rule.style.offset = url('offset') + ' 10px';
+            }],
+            ['backdrop', (rule) => {
+              rule.style.backdropFilter = url('backdrop');
+            }],
+            ['backdrop-hyphen', (rule) => {
+              rule.style['backdrop-filter'] =
+                url('backdrop-hyphen');
+            }],
+            ['rule-string', (rule) => {
+              rule.style = 'background-image:' + url('rule-string') +
+                ';width:10px;height:10px';
+            }],
+            ['define', (rule) => {
+              Object.defineProperty(rule.style, 'background-image', {
+                value: url('define'),
+                configurable: true,
+                writable: true,
+              });
+            }],
+            ['object', (rule) => {
+              rule.style['background-image'] = {
+                toString: () => url('object'),
+              };
+            }],
+            ['comment', (rule) => {
+              rule.style.backgroundImage =
+                `url("${origin}/icon.png?kw=t59-comment"/*c*/)`;
+            }],
+            ['trunc', (rule) => {
+              rule.style.backgroundImage =
+                `url("${origin}/icon.png?kw=t59-trunc"/*c`;
+            }],
+          ];
+          const readbacks = {};
+          for (const [id, assign] of cases) {
+            const sheet = document.createElement('style');
+            sheet.textContent = `.t59-${id}{color:red;` +
+              'width:10px;height:10px;float:left}';
+            document.head.appendChild(sheet);
+            const el = document.createElement('div');
+            el.id = 't59-' + id;
+            el.className = 't59-' + id;
+            document.body.appendChild(el);
+            assign(sheet.sheet.cssRules[0]);
+            readbacks[id] = sheet.sheet.cssRules[0].style.cssText;
+          }
+          /* A @font-face src and a keyframe declaration take
+           * the same assignment. */
+          const fontSheet = document.createElement('style');
+          fontSheet.textContent =
+            '@font-face{font-family:T59Font;src:url(/none.woff)}' +
+            '@keyframes t59k{from{opacity:0}}';
+          document.head.appendChild(fontSheet);
+          /* Firefox refuses a descriptor assignment on a
+           * @font-face declaration natively; Chromium stores
+           * it. Either way no real address is loaded. */
+          let fontSrc;
+          try {
+            fontSheet.sheet.cssRules[0].style.src = url('font');
+            fontSrc = fontSheet.sheet.cssRules[0].style.src;
+          } catch (err) {
+            fontSrc = 'throws:' + err.name;
+          }
+          const keyRule =
+            fontSheet.sheet.cssRules[1].cssRules[0];
+          keyRule.style['background-image'] = url('keyframe');
+          const fontEl = document.createElement('div');
+          fontEl.style.fontFamily = 'T59Font';
+          fontEl.style.animation = 't59k 1s';
+          fontEl.textContent = 'x';
+          document.body.appendChild(fontEl);
+          await document.fonts.load('10px T59Font')
+            .catch(() => {});
+          /* The declaration object itself stands as a browser
+           * hands it back: one object per rule, its parent
+           * rule, its methods, an expando of the page's own. */
+          const compatSheet = document.createElement('style');
+          compatSheet.textContent = '.t59-compat{color:red}';
+          document.head.appendChild(compatSheet);
+          const compatRule = compatSheet.sheet.cssRules[0];
+          const decl = compatRule.style;
+          const expando = { x: 1 };
+          decl.t59Expando = expando;
+          decl.t59Text = 'url("https://example.com/expando.png")';
+          decl.setProperty('background-image', url('compat'));
+          let symbolThrows = false;
+          try {
+            decl.backgroundImage = Symbol('x');
+          } catch { symbolThrows = true; }
+          const compat = {
+            same: decl === compatRule.style,
+            instanceofDecl: decl instanceof CSSStyleDeclaration,
+            parentRule: decl.parentRule === compatRule,
+            expandoSame: decl.t59Expando === expando,
+            expandoText: decl.t59Text,
+            setPropRead: decl.getPropertyValue('background-image'),
+            length: decl.length,
+            symbolThrows,
+          };
+          decl.backgroundImage = null;
+          compat.nullClears = decl.backgroundImage === '';
+          await new Promise((r) => setTimeout(r, 800));
+          return {
+            ids: cases.map(([id]) => id),
+            readbacks,
+            fontSrc,
+            keyframeBg: keyRule.style.backgroundImage,
+            compat,
+          };
+        }, fixtureBase);
+        assert.deepEqual(out.ids, Object.keys(computedProps));
+        // The page reads its own addresses back in real form;
+        // the comment and truncated forms name the address
+        // itself, not a garbage resolution of the whole body.
+        for (const id of ['hyphen', 'comment', 'trunc']) {
+          assert.ok(out.readbacks[id].includes(
+              `url("${fixtureBase}/icon.png?kw=t59-${id}")`) &&
+              !out.readbacks[id].includes('%22'),
+            `${id} reads back as written: ${out.readbacks[id]}`);
+        }
+        assert.ok(out.fontSrc.includes('kw=t59-font') ||
+            out.fontSrc === 'throws:NotSupportedError',
+          'font-face src reads back or refuses natively: ' +
+            out.fontSrc);
+        assert.ok(out.keyframeBg.includes('kw=t59-keyframe'),
+          'keyframe background reads back: ' + out.keyframeBg);
+        assert.deepEqual(out.compat, {
+          same: true,
+          instanceofDecl: true,
+          parentRule: true,
+          expandoSame: true,
+          expandoText: 'url("https://example.com/expando.png")',
+          setPropRead:
+            `url("${fixtureBase}/icon.png?kw=t59-compat")`,
+          length: 2,
+          symbolThrows: true,
+          nullClears: true,
+        });
+        if (browserEngineName() === 'chromium') {
+          const cdp = await context.newCDPSession(page);
+          try {
+            await cdp.send('DOM.enable');
+            await cdp.send('CSS.enable');
+            const { root } = await cdp.send('DOM.getDocument',
+              { depth: -1, pierce: true });
+            const nodes = [];
+            const walk = (node) => {
+              nodes.push(node);
+              for (const child of node.children || []) walk(child);
+              if (node.contentDocument) walk(node.contentDocument);
+              for (const shadow of node.shadowRoots || []) {
+                walk(shadow);
+              }
+            };
+            walk(root);
+            const attrsOf = (node) => {
+              const attrs = {};
+              const list = node.attributes || [];
+              for (let i = 0; i < list.length; i += 2) {
+                attrs[list[i]] = list[i + 1];
+              }
+              return attrs;
+            };
+            for (const [id, prop] of
+                Object.entries(computedProps)) {
+              const el = nodes.find(
+                (n) => attrsOf(n).id === 't59-' + id);
+              assert.ok(el, id + ' element stands in the document');
+              const computed = await cdp.send(
+                'CSS.getComputedStyleForNode',
+                { nodeId: el.nodeId });
+              const held = computed.computedStyle
+                .find((p) => p.name === prop)?.value || '';
+              assert.ok(held.includes('/sj/') &&
+                  !held.includes(fixtureBase),
+                `${id} browser-held ${prop} stands proxied: ${held}`);
+              const matched = await cdp.send(
+                'CSS.getMatchedStylesForNode',
+                { nodeId: el.nodeId });
+              const rule = matched.matchedCSSRules
+                .map((m) => m.rule)
+                .find((r) => r.selectorList?.text === '.t59-' + id);
+              assert.ok(rule, id + ' rule stands matched');
+              const raw = JSON.stringify(rule.style);
+              assert.ok(raw.includes('/sj/') &&
+                  !raw.includes(fixtureBase),
+                `${id} browser-held rule style stands proxied: ${raw}`);
+            }
+          } finally {
+            await cdp.detach().catch(() => {});
+          }
+        }
+        // Not vacuous, and nothing went direct.
+        assert.ok(proxiedCount() >= before + 5,
+          `proxied requests issued: ${proxiedCount() - before}`);
+        assert.deepEqual(
+          requests.filter((u) => u.startsWith(fixtureBase)), [],
+          'no request went to the real address');
+      });
+    });
+  });
+
+  it('NEW-T60: non-string and descriptor assignments on an element style stand proxied in the browser-held style', async () => {
+    await withShellTest({}, async (page, { fixtureBase, context }) => {
+      await withFailureArtifacts('NEW-T60', page, async () => {
+        const requests = [];
+        page.on('request', (req) => requests.push(req.url()));
+        await typeAddress(page, fixtureBase + '/p2');
+        await atUrl(page, fixtureBase + '/p2');
+        const frame = await activeFrame(page);
+        const proxiedCount = () =>
+          requests.filter((u) => u.includes('/sj/')).length;
+        const before = proxiedCount();
+        /* The computed property each case is judged by in the
+         * browser-held style (CDP, Chromium only, as in
+         * NEW-T59: the page realm reads its own real address
+         * back either way, so a page-visible readback cannot
+         * judge this). The shadow cases stand apart below:
+         * a descriptor under a camelCase or cssText name
+         * shadows the declaration in Chromium and loads
+         * nothing, and a value whose string form changes
+         * between the judging and the storing stands as the
+         * judged form, so none of them names a proxied
+         * address in the browser-held style; what is judged
+         * there is that no real address stands in it. */
+        const computedProps = {
+          'object-camel': 'background-image',
+          'object-hyphen': 'background-image',
+          'alias-object': '-webkit-mask-box-image-source',
+          'alias-hyphen-object': '-webkit-mask-box-image-source',
+          'backdrop-object': 'backdrop-filter',
+          'backdrop-hyphen-object': 'backdrop-filter',
+          'offset-object': 'offset-path',
+          'array-hyphen': 'background-image',
+          'primitive-hyphen': 'background-image',
+          'define-hyphen': 'background-image',
+          'define-object': 'background-image',
+          'define-alias': '-webkit-mask-box-image-source',
+          'define-properties': 'background-image',
+          'reflect-define': 'background-image',
+          'reflect-set-object': 'background-image',
+          'cssText-object': 'background-image',
+          'style-object': 'background-image',
+          'setProperty-object': 'background-image',
+          'custom-setProperty-object': 'background-image',
+        };
+        const shadowIds = [
+          'changing-object', 'changing-define', 'define-camel',
+          'define-cssText', 'define-cssText-object',
+        ];
+        const out = await frame.evaluate(async (origin) => {
+          const url = (kw) =>
+            `url("${origin}/icon.png?kw=t60-${kw}")`;
+          const obj = (kw) => ({ toString: () => url(kw) });
+          const changing = (kw) => {
+            let asked = false;
+            return {
+              toString: () => {
+                if (asked) return url(kw);
+                asked = true;
+                return 'none';
+              },
+            };
+          };
+          const whole = (kw) => ({
+            toString: () => 'background-image:' + url(kw) +
+              ';width:10px;height:10px',
+          });
+          const cases = [
+            ['object-camel', (el) => {
+              el.style.backgroundImage = obj('object-camel');
+            }],
+            ['object-hyphen', (el) => {
+              el.style['background-image'] = obj('object-hyphen');
+            }],
+            ['alias-object', (el) => {
+              el.style.webkitMaskBoxImageSource =
+                obj('alias-object');
+            }],
+            ['alias-hyphen-object', (el) => {
+              el.style['-webkit-mask-box-image'] = {
+                toString: () =>
+                  url('alias-hyphen-object') + ' 10 fill',
+              };
+            }],
+            ['backdrop-object', (el) => {
+              el.style.backdropFilter = obj('backdrop-object');
+            }],
+            ['backdrop-hyphen-object', (el) => {
+              el.style['backdrop-filter'] =
+                obj('backdrop-hyphen-object');
+            }],
+            ['offset-object', (el) => {
+              el.style.offset = {
+                toString: () => url('offset-object') + ' 10px',
+              };
+            }],
+            ['array-hyphen', (el) => {
+              el.style['background-image'] = [url('array-hyphen')];
+            }],
+            ['primitive-hyphen', (el) => {
+              el.style['background-image'] = {
+                [Symbol.toPrimitive]: () => url('primitive-hyphen'),
+              };
+            }],
+            ['define-hyphen', (el) => {
+              Object.defineProperty(el.style, 'background-image', {
+                value: url('define-hyphen'),
+                configurable: true,
+                writable: true,
+              });
+            }],
+            ['define-object', (el) => {
+              Object.defineProperty(el.style, 'background-image', {
+                value: obj('define-object'),
+                configurable: true,
+                writable: true,
+              });
+            }],
+            ['define-alias', (el) => {
+              Object.defineProperty(
+                el.style, '-webkit-mask-box-image', {
+                  value: url('define-alias') + ' 10 fill',
+                  configurable: true,
+                  writable: true,
+                });
+            }],
+            ['define-properties', (el) => {
+              Object.defineProperties(el.style, {
+                'background-image': {
+                  value: url('define-properties'),
+                  configurable: true,
+                  writable: true,
+                },
+              });
+            }],
+            ['reflect-define', (el) => {
+              Reflect.defineProperty(el.style, 'background-image', {
+                value: url('reflect-define'),
+                configurable: true,
+                writable: true,
+              });
+            }],
+            ['reflect-set-object', (el) => {
+              Reflect.set(el.style, 'background-image',
+                obj('reflect-set-object'));
+            }],
+            ['cssText-object', (el) => {
+              el.style.cssText = whole('cssText-object');
+            }],
+            ['style-object', (el) => {
+              el.style = whole('style-object');
+            }],
+            ['setProperty-object', (el) => {
+              el.style.setProperty('background-image',
+                obj('setProperty-object'));
+            }],
+            ['custom-setProperty-object', (el) => {
+              el.style.setProperty('--x', {
+                toString: () =>
+                  `"${origin}/icon.png?kw=t60-custom-setProperty-object"`,
+              });
+              el.style.backgroundImage = 'image-set(var(--x) 1x)';
+            }],
+            ['changing-object', (el) => {
+              el.style['background-image'] =
+                changing('changing-object');
+            }],
+            ['changing-define', (el) => {
+              Object.defineProperty(el.style, 'background-image', {
+                value: changing('changing-define'),
+                configurable: true,
+                writable: true,
+              });
+            }],
+            ['define-camel', (el) => {
+              Object.defineProperty(el.style, 'backgroundImage', {
+                value: url('define-camel'),
+                configurable: true,
+                writable: true,
+              });
+            }],
+            ['define-cssText', (el) => {
+              Object.defineProperty(el.style, 'cssText', {
+                value: 'background-image:' + url('define-cssText') +
+                  ';width:10px;height:10px',
+                configurable: true,
+                writable: true,
+              });
+            }],
+            ['define-cssText-object', (el) => {
+              Object.defineProperty(el.style, 'cssText', {
+                value: whole('define-cssText-object'),
+                configurable: true,
+                writable: true,
+              });
+            }],
+          ];
+          const readbacks = {};
+          for (const [id, assign] of cases) {
+            const el = document.createElement('div');
+            el.id = 't60-' + id;
+            el.style.width = '10px';
+            el.style.height = '10px';
+            el.style.float = 'left';
+            document.body.appendChild(el);
+            assign(el);
+            readbacks[id] = el.style.cssText;
+          }
+          /* The declaration object itself stands as a browser
+           * hands it back: one object per element, its
+           * methods, an expando of the page's own. */
+          const compatEl = document.createElement('div');
+          document.body.appendChild(compatEl);
+          const decl = compatEl.style;
+          const expando = { x: 1 };
+          decl.t60Expando = expando;
+          decl.t60Text = 'url("https://example.com/expando.png")';
+          decl.setProperty('background-image', url('compat'));
+          decl.setProperty('color', 'red');
+          let symbolThrows = false;
+          try {
+            decl.backgroundImage = Symbol('x');
+          } catch { symbolThrows = true; }
+          const compat = {
+            same: decl === compatEl.style,
+            instanceofDecl: decl instanceof CSSStyleDeclaration,
+            parentRule: decl.parentRule,
+            expandoSame: decl.t60Expando === expando,
+            expandoText: decl.t60Text,
+            setPropRead: decl.getPropertyValue('background-image'),
+            length: decl.length,
+            symbolThrows,
+          };
+          decl.backgroundImage = null;
+          compat.nullClears = decl.backgroundImage === '';
+          await new Promise((r) => setTimeout(r, 800));
+          return {
+            ids: cases.map(([id]) => id),
+            readbacks,
+            compat,
+          };
+        }, fixtureBase);
+        assert.deepEqual(out.ids,
+          [...Object.keys(computedProps), ...shadowIds]);
+        // The page reads its own addresses back in real form.
+        for (const id of ['object-hyphen', 'define-hyphen',
+          'define-object']) {
+          assert.ok(out.readbacks[id].includes(
+              `url("${fixtureBase}/icon.png?kw=t60-${id}")`),
+            `${id} reads back as written: ${out.readbacks[id]}`);
+        }
+        assert.deepEqual(out.compat, {
+          same: true,
+          instanceofDecl: true,
+          parentRule: null,
+          expandoSame: true,
+          expandoText: 'url("https://example.com/expando.png")',
+          setPropRead:
+            `url("${fixtureBase}/icon.png?kw=t60-compat")`,
+          length: 2,
+          symbolThrows: true,
+          nullClears: true,
+        });
+        if (browserEngineName() === 'chromium') {
+          const cdp = await context.newCDPSession(page);
+          try {
+            await cdp.send('DOM.enable');
+            await cdp.send('CSS.enable');
+            const { root } = await cdp.send('DOM.getDocument',
+              { depth: -1, pierce: true });
+            const nodes = [];
+            const walk = (node) => {
+              nodes.push(node);
+              for (const child of node.children || []) walk(child);
+              if (node.contentDocument) walk(node.contentDocument);
+              for (const shadow of node.shadowRoots || []) {
+                walk(shadow);
+              }
+            };
+            walk(root);
+            const attrsOf = (node) => {
+              const attrs = {};
+              const list = node.attributes || [];
+              for (let i = 0; i < list.length; i += 2) {
+                attrs[list[i]] = list[i + 1];
+              }
+              return attrs;
+            };
+            const heldOf = async (id, prop) => {
+              const el = nodes.find(
+                (n) => attrsOf(n).id === 't60-' + id);
+              assert.ok(el, id + ' element stands in the document');
+              const computed = await cdp.send(
+                'CSS.getComputedStyleForNode',
+                { nodeId: el.nodeId });
+              const held = computed.computedStyle
+                .find((p) => p.name === prop)?.value || '';
+              const matched = await cdp.send(
+                'CSS.getMatchedStylesForNode',
+                { nodeId: el.nodeId });
+              const raw = JSON.stringify(matched.inlineStyle || {});
+              return { held, raw };
+            };
+            for (const [id, prop] of
+                Object.entries(computedProps)) {
+              const { held, raw } = await heldOf(id, prop);
+              assert.ok(held.includes('/sj/') &&
+                  !held.includes(fixtureBase),
+                `${id} browser-held ${prop} stands proxied: ${held}`);
+              assert.ok(raw.includes('/sj/') &&
+                  !raw.includes(fixtureBase),
+                `${id} browser-held inline style stands proxied: ${raw}`);
+            }
+            for (const id of shadowIds) {
+              const { held, raw } =
+                await heldOf(id, 'background-image');
+              assert.ok(!held.includes(fixtureBase) &&
+                  !raw.includes(fixtureBase),
+                `${id} browser-held style names no real address: ` +
+                `${held} ${raw}`);
+            }
+          } finally {
+            await cdp.detach().catch(() => {});
+          }
+        }
+        // Not vacuous, and nothing went direct.
+        assert.ok(proxiedCount() >= before + 5,
+          `proxied requests issued: ${proxiedCount() - before}`);
+        assert.deepEqual(
+          requests.filter((u) => u.startsWith(fixtureBase)), [],
+          'no request went to the real address');
+      });
+    });
+  });
+
+  it('NEW-T61: SVG/XHTML documents and Link imagesrcset stay proxied', async () => {
+    await withShellTest({}, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T61', page, async () => {
+        const requests = [];
+        page.on('request', (req) => requests.push(req.url()));
+        const proxiedCount = () =>
+          requests.filter((u) => u.includes('/sj/')).length;
+        const direct = () =>
+          requests.filter((u) => u.startsWith(fixtureBase));
+
+        // The SVG document at the top: its stylesheet
+        // instruction, style @import, both images, external
+        // script and inline fetch all issue proxied requests,
+        // and its scripts run.
+        let before = proxiedCount();
+        await typeAddress(page, fixtureBase + '/xml-svg-doc');
+        await atUrl(page, fixtureBase + '/xml-svg-doc');
+        let frame = await activeFrame(page);
+        await frame.waitForFunction(
+          () => window.__xmlInline === 'svg' &&
+            window.__xmlFetched === 'svg' &&
+            window.__kwScript === true,
+          null, { timeout: 15000, polling: 100 });
+        assert.equal(
+          await frame.evaluate(() => document.contentType),
+          'image/svg+xml');
+        assert.ok(proxiedCount() >= before + 6,
+          `SVG subresources issued proxied requests: ` +
+          `${proxiedCount() - before}`);
+        assert.deepEqual(direct(), [],
+          'no SVG request went to the real address');
+
+        // The XHTML document at the top, the same way.
+        before = proxiedCount();
+        await typeAddress(page, fixtureBase + '/xml-xhtml-doc');
+        await atUrl(page, fixtureBase + '/xml-xhtml-doc');
+        frame = await activeFrame(page);
+        await frame.waitForFunction(
+          () => window.__xmlInline === 'xhtml' &&
+            window.__xmlFetched === 'xhtml' &&
+            window.__kwScript === true,
+          null, { timeout: 15000, polling: 100 });
+        assert.equal(
+          await frame.evaluate(() => document.contentType),
+          'application/xhtml+xml');
+        assert.equal(await frame.textContent('#marker'), 'xhtml');
+        assert.ok(proxiedCount() >= before + 5,
+          `XHTML subresources issued proxied requests: ` +
+          `${proxiedCount() - before}`);
+        assert.deepEqual(direct(), [],
+          'no XHTML request went to the real address');
+
+        // Both documents in nested frames run their inline
+        // scripts and fetches through the proxy too.
+        before = proxiedCount();
+        await typeAddress(page, fixtureBase + '/xml-doc-frame');
+        await atUrl(page, fixtureBase + '/xml-doc-frame');
+        frame = await activeFrame(page);
+        const nestedInline = async () => {
+          const seen = [];
+          for (const child of frame.childFrames()) {
+            seen.push(await child.evaluate(
+              () => window.__xmlFetched || null).catch(() => null));
+          }
+          return seen.sort();
+        };
+        let nested = [];
+        for (let i = 0; i < 100; i++) {
+          nested = await nestedInline();
+          if (nested.length === 2 && nested[0] === 'svg' &&
+              nested[1] === 'xhtml') break;
+          await page.waitForTimeout(100);
+        }
+        assert.deepEqual(nested, ['svg', 'xhtml'],
+          'nested SVG and XHTML documents ran and fetched');
+        assert.ok(proxiedCount() > before,
+          'nested documents issued proxied requests');
+        assert.deepEqual(direct(), [],
+          'no nested request went to the real address');
+
+        // A Link header's imagesrcset candidates preload
+        // through the proxy, and the header reads back with
+        // every destination proxied and its other parameters
+        // as written, the quoted title included.
+        before = proxiedCount();
+        await typeAddress(page, fixtureBase + '/link-imagesrcset');
+        await atUrl(page, fixtureBase + '/link-imagesrcset');
+        frame = await activeFrame(page);
+        const linkHeader = await frame.evaluate(
+          () => window.__linkHeader);
+        // Reading the header back names the real addresses,
+        // the imagesrcset candidates included, as reading a
+        // destination attribute back does; no proxied form
+        // stands in it.
+        assert.ok(linkHeader &&
+          linkHeader.includes(
+            `<${fixtureBase}/icon.png?kw=t61-link-main>`) &&
+          !linkHeader.includes('/sj/'),
+          `Link header reads back real: ${linkHeader}`);
+        assert.ok(linkHeader.includes('title="a,b;c"'),
+          `quoted title stands as written: ${linkHeader}`);
+        const srcset = /imagesrcset="([^"]*)"/.exec(linkHeader);
+        assert.ok(srcset, `imagesrcset stands: ${linkHeader}`);
+        assert.ok(srcset[1].includes(
+          `${fixtureBase}/icon.png?kw=t61-link-srcset 1x`) &&
+          srcset[1].includes(
+            `${fixtureBase}/icon-blue.png?kw=t61-link-srcset2 2x`),
+          `both imagesrcset candidates read back real: ${srcset[1]}`);
+        assert.ok(srcset[1].includes(' 1x') &&
+          srcset[1].includes(' 2x'),
+          `descriptors stand: ${srcset[1]}`);
+        // The preload itself issued a proxied request beyond
+        // the document and the header read-back fetch.
+        let preloaded = false;
+        for (let i = 0; i < 100; i++) {
+          if (proxiedCount() >= before + 3) {
+            preloaded = true;
+            break;
+          }
+          await page.waitForTimeout(100);
+        }
+        assert.ok(preloaded,
+          `Link preload issued a proxied request: ` +
+          `${proxiedCount() - before}`);
+        assert.deepEqual(direct(), [],
+          'no Link preload went to the real address');
+      });
+    });
+  });
+
 });

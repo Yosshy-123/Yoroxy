@@ -432,7 +432,7 @@
     }
 
     /* --- state setters --- */
-    function setUrl(url, force) {
+    function setUrl(url, force, truncatedAddress) {
       if (force || (url || '') !== currentUrl) hideSuggestions();
       currentUrl = url || '';
       if (force) editing = false;
@@ -441,8 +441,11 @@
       /* The site button names the connection: a lock for https, an
        * open lock and a warning label for plain http, a globe for
        * internal pages. A truncated address says so. */
-      var truncated = currentUrl.length >= maxLength && maxLength > 0 &&
-        currentUrl.charAt(currentUrl.length - 1) === '\u2026';
+      /* The view says whether the address is the capped form of
+       * a longer one; its length and last character cannot - a
+       * whole address may end in an ellipsis, and a capped one
+       * with its password stripped is shorter than the cap. */
+      var truncated = !!truncatedAddress;
       els.input.title = truncated
         ? addressTitle + '; this address is too long to show in full'
         : addressTitle;

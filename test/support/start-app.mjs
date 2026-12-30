@@ -12,10 +12,12 @@
  *     the limiter on a server of its own).
  *   - test hooks on: window.Yoroxy stays reachable from the tests.
  *
- * PORT is the only environment variable read: HOST and TRUSTED_PROXY in
- * the environment do not reach readConfig, and the server listens on
- * 127.0.0.1 only, so a test run never exposes the app (with its test-only
- * switches) on a network interface.
+ * PORT is the only environment variable handed to readConfig: HOST and
+ * TRUSTED_PROXY in the environment do not reach it, and the server
+ * listens on 127.0.0.1 only, so a test run never exposes the app (with
+ * its test-only switches) on a network interface. (The runtime's own
+ * UV_THREADPOOL_SIZE is read where the resolver pool is sized,
+ * src/server/wisp/server/net.js; it configures no switch here.)
  */
 import { readConfig } from '../../src/server/config.js';
 import { createServer } from '../../src/server/create-server.js';
@@ -23,10 +25,13 @@ import { installLifecycle } from '../../src/server/lifecycle.js';
 
 // No arguments are defined (the harness spawns this file with
 // none, PORT in the environment); one passed anyway is a usage
-// error, not silently ignored while a server starts.
+// error, not silently ignored while a server starts. The
+// usage error counts the arguments without echoing them, as
+// the production entry points do: an argument can carry a
+// credential.
 const args = process.argv.slice(2);
 if (args.length > 0) {
-  console.error(`usage: node test/support/start-app.mjs (got: ${args.join(' ')})`);
+  console.error(`usage: node test/support/start-app.mjs (got ${args.length} argument(s))`);
   process.exit(2);
 }
 

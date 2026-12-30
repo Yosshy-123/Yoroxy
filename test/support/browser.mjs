@@ -2,7 +2,7 @@
  * Browser launch helpers for the E2E suite.
  *
  * `playwright` is a declared devDependency (package.json); browser binaries
- * are installed separately with `npx playwright install chromium firefox`.
+ * are installed separately with `npx --no-install playwright install chromium firefox`.
  * Nothing here downloads anything.
  *
  * Two flavours, because the app ships a strict, hash-based CSP on its own
@@ -40,11 +40,14 @@ function engine() {
  *   args                  string[] extra Chromium launch arguments (e.g.
  *                                  fake media devices for permission tests)
  *   blockExternalNetwork  boolean  make every host except localhost/127.0.0.1
- *                                  unreachable, so a test that lets the app
- *                                  navigate to an external site (the
- *                                  launcher's cloak redirect) never touches
- *                                  the real network. Observe such a
- *                                  navigation with page.on('request').
+ *                                  unreachable, IP-literal hosts included
+ *                                  (127.0.0.2 and its other spellings are
+ *                                  refused the same way, not resolved
+ *                                  around the rule), so a test that lets
+ *                                  the app navigate to an external site
+ *                                  (the launcher's cloak redirect) never
+ *                                  touches the real network. Observe such
+ *                                  a navigation with page.on('request').
  */
 function launchOptions({ blockExternalNetwork = false, args: extraArgs = [], ...unknownOptions } = {}) {
   // An option not read here is a typo, not a no-op (see withShellTest).
@@ -99,11 +102,48 @@ function launchOptions({ blockExternalNetwork = false, args: extraArgs = [], ...
   return options;
 }
 
+/*
+ * The context options the suite actually passes, through
+ * withShellTest's contextOptions or a direct newContext call
+ * alike. Playwright silently ignores a key it does not know, so
+ * a typo (viewprot) would run the test at the default viewport
+ * instead of the one asked for, and a non-object options value
+ * spreads to nothing the same way; both are refused here, the
+ * one place every context is created through. A new option a
+ * spec needs is added to this list with its first use.
+ */
+const CONTEXT_OPTION_KEYS = new Set([
+  'acceptDownloads', 'bypassCSP', 'colorScheme', 'deviceScaleFactor',
+  'forcedColors', 'geolocation', 'hasTouch', 'isMobile', 'locale',
+  'permissions', 'reducedMotion', 'viewport',
+]);
+
+/**
+ * Refuses context options outside the list above. Exported so
+ * withShellTest can judge its contextOptions before any server
+ * or browser starts; the newContext wrapper below judges a
+ * direct call the same way.
+ */
+export function assertContextOptions(options) {
+  if (options !== undefined &&
+      (typeof options !== 'object' || options === null ||
+        Array.isArray(options))) {
+    throw new Error(
+      `browser.newContext options must be an object, got ${JSON.stringify(options)}`);
+  }
+  const unknown = Object.keys(options ?? {})
+    .filter((key) => !CONTEXT_OPTION_KEYS.has(key));
+  if (unknown.length > 0) {
+    throw new Error(`unknown browser.newContext option(s): ${unknown.join(', ')}`);
+  }
+}
+
 /** Makes `browser.newContext()` default to `defaults` (explicit options still win). */
 function withContextDefaults(browser, defaults) {
   const original = browser.newContext.bind(browser);
   const { name } = engine();
   browser.newContext = (options) => {
+    assertContextOptions(options);
     const merged = { ...defaults, ...options };
     /* Playwright's Firefox accepts only the geolocation permission name;
      * other names (camera, microphone) make newContext throw. The tests

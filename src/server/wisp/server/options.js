@@ -32,7 +32,11 @@ export const options = {
   // a byte-budget pause clears at this fraction of the budget it
   // crossed, at every level (connection, client, overall): resuming
   // the moment one byte drains and pausing again on the next chunk
-  // is a busy loop of pause/resume per chunk
+  // is a busy loop of pause/resume per chunk. The inbound read
+  // pause for completed frames is the exception: it clears as
+  // soon as the total is back under the budget, because it also
+  // blocks the connection's pongs and CLOSE packets
+  // (connection.js update_budget_read_pause)
   budget_resume_fraction: 0.75,
   // bytes of inbound frames waiting to be routed on one connection
   // before it is terminated. Reading pauses far below this
@@ -40,7 +44,14 @@ export const options = {
   // so a queue this deep means a single chunk carried it there
   // or the pause could not take effect; routing is fast, so
   // either way the client is flooding frames faster than they
-  // can be consumed
+  // can be consumed. A frame is judged against this limit
+  // before it is queued, so the queue never holds more than
+  // this; it is not judged against connection_byte_budget
+  // above, but reading pauses once a byte budget is crossed
+  // (connection.js update_budget_read_pause), so the queue
+  // carries the counted total past a budget only by what
+  // was already in hand when the budget crossed, ordinarily
+  // bounded far below this limit by the pauses.
   inbound_queue_limit_bytes: 4 * 1024 * 1024,
   // bytes of unflushed WebSocket sends; senders reserve space before
   // handing a frame over, so the cap holds in aggregate

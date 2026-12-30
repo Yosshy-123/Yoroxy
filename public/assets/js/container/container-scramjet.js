@@ -28,7 +28,20 @@
  *                                      an idle timeout, a network
  *                                      change); pages already open keep
  *                                      showing and need a reload to use
- *                                      the new controller
+ *                                      the new controller, whose cookie
+ *                                      jar and interacted origins are
+ *                                      the discarded host's, handed
+ *                                      over below
+ *     snapshotSession(tab)             the tab's session-storage
+ *                                      entries, for a duplicate, a
+ *                                      window.open child or a reopen
+ *     adoptSession(tab, prefix)        write the tab's pending copied
+ *                                      entries, or move its entries
+ *                                      from its old frame prefix, into
+ *                                      the namespace `prefix` names
+ *     forgetSession(tab)               delete the tab's session-storage
+ *                                      entries (its element is being
+ *                                      released back to the pool)
  *     connectionState(): string        'ready' when a controller has
  *                                      started, 'none' otherwise
  *     deleteCookies(host): Promise<number>
@@ -125,6 +138,155 @@
     var hostGeneration = 0;
     var prefixes = new WeakMap(); // tab -> { prefix, generation }
     var registering = null; // shared registerSW() attempt
+    /* The discarded host's cookie jar and interacted origins,
+     * captured as it is dropped and seeded into the next host
+     * document as it loads: both live in the host document's
+     * memory, so a controller generation change - a reconnect, a
+     * poisoned host replaced - would otherwise sign every site
+     * out and forget every interaction without a word. Cleared
+     * once handed to a host, never replayed into a later one:
+     * that host's own capture is the newer state, deletions
+     * included. */
+    var pendingControllerState = null;
+
+    function captureControllerState(frame) {
+      try {
+        var api = frame.contentWindow &&
+          frame.contentWindow.__yoroxyControllerHost;
+        var state = api && api.dumpState && api.dumpState();
+        if (state) pendingControllerState = state;
+      } catch (err) { /* the state stands as it was captured before */ }
+    }
+
+    /*
+     * Session storage, bound to the tab's life. The vendor shim
+     * namespaces a tab's entries in this origin's session storage
+     * by the tab frame's prefix (origin + '@~s~' + prefix + '@' +
+     * key, vendor/scramjet/UPSTREAM.md), and a frame is bound to
+     * its pooled iframe element: left alone, a closed tab's
+     * entries resurrect in the unrelated tab that reuses the
+     * element, a duplicate or window.open child starts empty
+     * where a browser clones the entries, and a controller
+     * generation change strands them under the old prefix. The
+     * tab record therefore names the prefix its entries stand
+     * under (tab.sessionPrefix) and any copied entries waiting
+     * for a prefix to land in (tab.pendingSessionEntries, from
+     * snapshotSession); adoptSession moves or writes them as a
+     * load starts under a prefix, and forgetSession deletes
+     * them when the tab's element is released.
+     */
+    function sessionStore() {
+      try { return global.sessionStorage || null; }
+      catch (err) { return null; }
+    }
+
+    function sessionMarker(prefix) {
+      return '@~s~' + prefix + '@';
+    }
+
+    /* The entries standing under `prefix`, as
+     * [namespace, key, value] triples: the namespace is the real
+     * origin, an opaque sandbox namespace, or the origin-less
+     * 'null@' + prefix form, which adoptSession rewrites to the
+     * prefix the entries land under. */
+    function sessionEntriesUnder(store, prefix) {
+      var marker = sessionMarker(prefix);
+      var entries = [];
+      for (var i = 0; i < store.length; i++) {
+        var key = store.key(i);
+        if (!key) continue;
+        var at = key.indexOf(marker);
+        if (at === -1) continue;
+        var value = store.getItem(key);
+        if (typeof value === 'string') {
+          entries.push([key.slice(0, at),
+            key.slice(at + marker.length), value]);
+        }
+      }
+      return entries;
+    }
+
+    function snapshotSession(tab) {
+      if (!tab) return null;
+      /* A tab whose copied entries have not landed yet - no
+       * controller stood when it was created - holds its
+       * session in the pending copy: a duplicate of it clones
+       * that, not the empty namespace it has not reached. */
+      if (tab.pendingSessionEntries) {
+        return {
+          fromPrefix: tab.pendingSessionEntries.fromPrefix,
+          entries: tab.pendingSessionEntries.entries.map(
+            function (entry) { return entry.slice(); })
+        };
+      }
+      var store = sessionStore();
+      if (!store || !tab.sessionPrefix) return null;
+      try {
+        return {
+          fromPrefix: tab.sessionPrefix,
+          entries: sessionEntriesUnder(store, tab.sessionPrefix)
+        };
+      } catch (err) {
+        return null;
+      }
+    }
+
+    function writeSessionEntries(store, snapshot, prefix) {
+      var marker = sessionMarker(prefix);
+      snapshot.entries.forEach(function (entry) {
+        var namespace = entry[0] === 'null@' + snapshot.fromPrefix
+          ? 'null@' + prefix : entry[0];
+        try {
+          store.setItem(namespace + marker + entry[1], entry[2]);
+        } catch (err) { /* full or denied: that entry does not land */ }
+      });
+    }
+
+    function adoptSession(tab, prefix) {
+      if (!tab || !prefix) return;
+      var pending = tab.pendingSessionEntries || null;
+      if (!pending && tab.sessionPrefix === prefix) return;
+      var store = sessionStore();
+      if (store) {
+        try {
+          if (pending) {
+            writeSessionEntries(store, pending, prefix);
+          } else if (tab.sessionPrefix) {
+            var snapshot = {
+              fromPrefix: tab.sessionPrefix,
+              entries: sessionEntriesUnder(store, tab.sessionPrefix)
+            };
+            writeSessionEntries(store, snapshot, prefix);
+            deleteSessionEntries(store, tab.sessionPrefix);
+          }
+        } catch (err) { /* denied: the entries stand where they are */ }
+      }
+      tab.pendingSessionEntries = null;
+      tab.sessionPrefix = prefix;
+    }
+
+    function deleteSessionEntries(store, prefix) {
+      var marker = sessionMarker(prefix);
+      var keys = [];
+      for (var i = 0; i < store.length; i++) {
+        var key = store.key(i);
+        if (key && key.indexOf(marker) !== -1) keys.push(key);
+      }
+      keys.forEach(function (key) {
+        try { store.removeItem(key); } catch (err) { /* denied */ }
+      });
+    }
+
+    function forgetSession(tab) {
+      if (!tab) return;
+      tab.pendingSessionEntries = null;
+      var prefix = tab.sessionPrefix;
+      tab.sessionPrefix = null;
+      var store = sessionStore();
+      if (!store || !prefix) return;
+      try { deleteSessionEntries(store, prefix); }
+      catch (err) { /* denied: the entries stand */ }
+    }
 
     /* The host document is gone or being replaced: every cached prefix
      * belongs to its controller and must not be handed out again. The
@@ -141,6 +303,11 @@
       clearTimeout(state.timer);
       frame.removeEventListener('load', state.onLoad);
       frame.removeEventListener('error', state.onError);
+      /* Before the document goes: its cookie jar and interacted
+       * origins are handed to the next host (above). A host whose
+       * document was already replaced answers no state, and the
+       * capture standing from before it is kept. */
+      captureControllerState(frame);
       if (frame.parentNode) frame.parentNode.removeChild(frame);
       /* The discard error is made here, not held on the state for
        * the host's life: an Error kept standing keeps its stack
@@ -202,6 +369,16 @@
         try {
           var api = frame.contentWindow.__yoroxyControllerHost;
           if (!api) throw new Error('Controller host did not start');
+          /* The previous host's state, seeded before any ensure()
+           * can start this host's controller, so the first load
+           * through it already carries the cookies. Handed over
+           * once, as pendingControllerState's comment says. */
+          if (pendingControllerState) {
+            var carried = pendingControllerState;
+            pendingControllerState = null;
+            try { api.seedState(carried); }
+            catch (err) { /* the new controller starts empty */ }
+          }
           settle(state.resolve, { api: api, frame: frame, state: state });
         } catch (err) {
           settle(state.reject, err);
@@ -371,13 +548,16 @@
          * wait for the controller, let alone load - and does not
          * mark the host ready for a controller it never started. */
         if (isValid && !isValid()) return { controllerReady: false };
-        return hostRef.api.navigate(tab.iframe, url, deps.getShell, isValid, budget, initiatorOrigin, referrer)
-          .then(function () {
-            /* Caching the prefix is bookkeeping after a load that
-             * already started: its failure must not fail (or
-             * repeat) the navigation. */
+        return hostRef.api.navigate(tab.iframe, url, deps.getShell, isValid, budget, initiatorOrigin, referrer,
+          function (prefix) {
+            /* The load is about to start under this prefix: the
+             * tab's session entries move or land there first, so
+             * the document reads its own session storage, and
+             * the prefix is cached for ensureFrame. Bookkeeping
+             * around a load starting: its failure must not fail
+             * (or repeat) the navigation. */
             try {
-              var prefix = hostRef.api.ensureFrame(tab.iframe, deps.getShell);
+              adoptSession(tab, prefix);
               if (prefix && generation === hostGeneration) {
                 prefixes.set(tab, { prefix: prefix, generation: generation });
               }
@@ -487,7 +667,7 @@
       return hostState && hostState.controllerReady ? 'ready' : 'none';
     }
 
-    return { registerSW: registerSW, ensure: ensure, navigate: navigate, ensureFrame: ensureFrame, fetchProxied: fetchProxied, reconnect: reconnect, connectionState: connectionState, deleteCookies: deleteCookies };
+    return { registerSW: registerSW, ensure: ensure, navigate: navigate, ensureFrame: ensureFrame, fetchProxied: fetchProxied, reconnect: reconnect, connectionState: connectionState, deleteCookies: deleteCookies, snapshotSession: snapshotSession, adoptSession: adoptSession, forgetSession: forgetSession };
   }
 
   Y.containerScramjet = { create: create, CONTROLLER_TIMEOUT_MS: CONTROLLER_TIMEOUT_MS };

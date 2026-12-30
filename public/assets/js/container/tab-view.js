@@ -7,7 +7,8 @@
  *
  *   Y.tabView.viewOf(tab) -> { id, url, title, favicon, faviconId, loadState,
  *                              canGoBack, canGoForward, address, bookmarked,
- *                              permissionWaiting, pinned, muted, audible, audibleUnknown, zoom }
+ *                              permissionWaiting, pinned, muted, audible, audibleUnknown, zoom,
+ *                              truncated }
  *
  * permissionWaiting (requests held for this tab) is likewise filled
  * in by the container, which holds the queue; here it is 0.
@@ -78,11 +79,18 @@
       tab.faviconId = faviconId(icon);
     }
     var shown = stripPassword(tab.url);
-    /* Past the address cap the view carries a truncated form marked
+    /* A displayed address that is the capped form of a longer one
+     * (tab.urlTruncated, set where the cap cut it) crosses marked
      * with an ellipsis, so it is never mistaken for the whole
-     * address (the interface shows the truncation and does not
-     * submit the marked text as an address). */
-    var url = shown.length > C.MAX_BRIDGE_URL
+     * address: the interface shows the truncation and does not
+     * submit the marked text as an address. The length alone
+     * cannot say so - a whole address exactly at the cap and a
+     * capped one are the same length, and a password stripped
+     * from a capped one leaves it shorter than the cap. An
+     * address still over the cap (an internal page's, never
+     * capped on its way in) is cut and marked the same way. */
+    var truncated = !!tab.urlTruncated || shown.length > C.MAX_BRIDGE_URL;
+    var url = truncated
       ? truncate(shown, C.MAX_BRIDGE_URL - 1) + '\u2026'
       : shown;
     return {
@@ -105,7 +113,8 @@
       audible: !!tab.audible,
       audibleUnknown: !!tab.audibleUnknown,
       /* exactly a zoom level, whatever the tab record holds */
-      zoom: Y.zoom && Y.zoom.isLevel(tab.zoom) ? tab.zoom : 100
+      zoom: Y.zoom && Y.zoom.isLevel(tab.zoom) ? tab.zoom : 100,
+      truncated: truncated
     };
   }
 

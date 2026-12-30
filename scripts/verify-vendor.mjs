@@ -29,6 +29,11 @@
  *
  * Where each file comes from, and what local patches it carries, is written
  * in vendor/scramjet/UPSTREAM.md.
+ *
+ * Recording (--update) refuses a record parent that is not a real
+ * directory: mkdir recursive accepts a symlink to a directory as
+ * the directory it names, so without the check the sweep and the
+ * rename would delete and write outside this tree.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -119,7 +124,11 @@ function measure() {
  * exists but cannot be read or parsed is an error with a message,
  * not a stack trace: verify fails on it, and --update reports it
  * before replacing it (replacing a corrupt baseline is what
- * --update is for, but never silently).
+ * --update is for, but never silently). What is judged is the
+ * parsed files map: a duplicate JSON key resolves as JSON.parse
+ * resolves it (the last stands) and a top-level key beside note
+ * and files is ignored, neither separately refused - the map
+ * that survives parsing is the baseline either way.
  */
 function readRecord() {
   let text;
@@ -162,6 +171,23 @@ function diffRecord(record, files) {
 }
 
 function update() {
+  // The record's parents, judged before the mkdir and the sweep
+  // below (header comment). A parent that is not there yet is
+  // the mkdir's to create; one that stands as anything but a
+  // real directory is refused.
+  for (const rel of ['vendor', 'vendor/scramjet']) {
+    let stat;
+    try {
+      stat = fs.lstatSync(path.join(ROOT, rel));
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      throw new Error(`cannot stat ${rel} (${err.code || err.message})`, { cause: err });
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`${rel} is not a real directory; refusing to ` +
+        'record the baseline through a symlink or special file');
+    }
+  }
   fs.mkdirSync(path.dirname(RECORD), { recursive: true });
   // Sweep temp remnants a killed --update left beside the record:
   // the temp name carries its process's pid, and a remnant is
@@ -215,6 +241,15 @@ function update() {
   const tmp = `${RECORD}.tmp-${process.pid}-${randomUUID()}`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + '\n', { flag: 'wx' });
+    // The rename replaces the file, so a standing record's
+    // mode is carried onto the replacement first; a fresh
+    // temp file's default mode would silently widen or
+    // narrow it. A first record has no mode to carry.
+    try {
+      fs.chmodSync(tmp, fs.statSync(RECORD).mode & 0o7777);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
     fs.renameSync(tmp, RECORD);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch { /* nothing written yet */ }
@@ -263,9 +298,11 @@ function verify() {
  * fails loudly instead of exiting 0 having verified nothing; an
  * unrelated argv[1] is an import, and simply does not run.
  * This check is duplicated in build-assets.mjs rather than shared:
- * each script must stand alone when copied by itself into a scratch
- * tree (the structure spec does exactly that), where an import of a
- * shared helper would not resolve. */
+ * the structure spec copies each script into a scratch tree with
+ * only its own inputs - this one with nothing but the vendored
+ * files it measures, build-assets.mjs with the src/server modules
+ * and esbuild it imports - so a helper shared between the two
+ * would be one more file both scratch copies must carry. */
 const invokedDirectly = (() => {
   if (process.argv[1] === undefined) return false;
   try {

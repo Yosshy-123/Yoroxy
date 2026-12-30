@@ -9,6 +9,7 @@ import { ensureServers } from '../support/ensure-servers.mjs';
 import { launchBrowser, withBrowser } from '../support/browser.mjs';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { guardPageErrors, wrapShellPage } from '../support/shell.mjs';
+import { assertStable } from '../support/stable.mjs';
 
 const CLOAK_URL = 'https://www.google.com/';
 
@@ -292,9 +293,15 @@ describe('launcher (index.html)', () => {
         await waitForShell(shell);
         await shell.waitForSelector('#toolbar');
         /* Past the point a transient registration document would
-         * have loaded and been removed again. */
-        await new Promise((r) => setTimeout(r, 2000));
-        assert.equal(newtabLoads, 1, 'the New Tab document loaded once');
+         * have loaded and been removed again. The window is
+         * the sleep this check waited before, an unproven
+         * constant in stable.mjs's sense: nothing measures how
+         * late a transient load could arrive. */
+        await assertStable(() => newtabLoads, {
+          windowMs: 2000,
+          expected: 1,
+          message: 'the New Tab document loaded once',
+        });
         pageErrors.assertNoUnexpectedPageErrors();
       });
     });

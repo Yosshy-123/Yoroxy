@@ -4,9 +4,13 @@
  * connections may reach local addresses while a rebound name is
  * refused, and SIGTERM stops it; the public entry point stops
  * cleanly on SIGINT and SIGHUP, ignores SIGUSR1 without opening
- * the Node inspector, warns at start-up about configuration
- * that allows nothing or restricts nothing, and logs final
- * metrics snapshots at shutdown when an interval is configured.
+ * the Node inspector, warns at start-up - before listening,
+ * so a failed start still shows the warnings - about
+ * configuration that allows nothing or restricts nothing,
+ * logs final metrics snapshots at shutdown when an interval
+ * is configured,
+ * and acts on the operator's destination and connection-limit
+ * settings, not only names them in the startup log.
  * Local mode is an argument the
  * entry point passes, so the public entry point stays in normal mode
  * even with LOCAL set in its environment.
@@ -296,12 +300,15 @@ describe('server: start:local', () => {
     }
   });
 
-  it('SRV-T7f: the entry points and scripts refuse command-line arguments with usage and exit 2', async () => {
+  it('SRV-T7f: the entry points, scripts, and test entries refuse command-line arguments with usage and exit 2', async () => {
     for (const [script, usage] of [
       ['index.js', 'usage: node index.js (got 2 argument(s))'],
       ['scripts/start-local.mjs', 'usage: node scripts/start-local.mjs (got 2 argument(s))'],
       ['scripts/build-assets.mjs', 'usage: node scripts/build-assets.mjs (got 2 argument(s))'],
       ['scripts/verify-vendor.mjs', 'usage: node scripts/verify-vendor.mjs [--update] (got 2 argument(s))'],
+      ['test/support/start-app.mjs', 'usage: node test/support/start-app.mjs (got 2 argument(s))'],
+      ['test/fixtures/target-site/server.mjs',
+        'usage: node test/fixtures/target-site/server.mjs (got 2 argument(s))'],
     ]) {
       // The usage error counts the arguments without echoing
       // them: an argument can carry a credential.
@@ -320,6 +327,15 @@ describe('server: start:local', () => {
       assert.ok(!output.includes('s3cr3t-marker'), `${script} does not echo its arguments: ${output}`);
       assert.doesNotMatch(output, /Server Listening/, `${script} does not start`);
     }
+    // The fixture's PORT refusal likewise names no value: the
+    // environment value it was handed is not echoed either.
+    const portRefusal = await spawnExpectExit(
+      'test/fixtures/target-site/server.mjs', [], { PORT: 's3cr3t-marker' });
+    assert.equal(portRefusal.code, 2, 'the fixture exits 2 on a non-port PORT');
+    assert.ok(portRefusal.output.includes('usage: PORT must be a port number 0-65535'),
+      `the fixture prints its PORT usage: ${portRefusal.output}`);
+    assert.ok(!portRefusal.output.includes('s3cr3t-marker'),
+      `the fixture does not echo PORT: ${portRefusal.output}`);
   });
 
   it('SRV-T7g: the TRUSTED_PROXY warning is only for an unset variable', async () => {
@@ -336,9 +352,9 @@ describe('server: start:local', () => {
       const { child, ready, output, stdout, stderr } = spawnEntry(script, env);
       try {
         await ready;
-        // The warning follows the listening line in the same
-        // callback; give its chunk a bounded moment to arrive
-        // before judging its absence.
+        // The warning is written before listening (SRV-T7o),
+        // on its own stream; give its chunk a bounded moment
+        // to arrive before judging its absence.
         const deadline = Date.now() + 5000;
         while (warned && !output().includes('TRUSTED_PROXY is 0') && Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 25));
@@ -545,6 +561,40 @@ describe('server: start:local', () => {
     }
   });
 
+  it('SRV-T7k2: a throwing shutdown hook is logged and stops neither drain nor exit', async () => {
+    // The hooks log the final metrics snapshots (start.js);
+    // one failing must not keep the drain from starting, or
+    // the exit from following a settled drain.
+    const logs = [];
+    const originals = { log: console.log, error: console.error };
+    console.log = (...args) => logs.push(args.map(String).join(' '));
+    console.error = (...args) => logs.push(args.map(String).join(' '));
+    try {
+      for (const [label, hooks, expectedLog] of [
+        ['start hook', { onShutdownStart: () => { throw new Error('snapshot failed'); } },
+          'onShutdownStart failed'],
+        ['end hook', { onShutdownEnd: () => { throw new Error('snapshot failed'); } },
+          'onShutdownEnd failed'],
+      ]) {
+        const events = [];
+        const proc = new EventEmitter();
+        proc.exit = (code) => events.push(`exit:${code}`);
+        const app = { close: () => { events.push('drain'); return Promise.resolve(); } };
+        installLifecycle(app, { proc, ...hooks });
+        proc.emit('SIGTERM');
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(events, ['drain', 'exit:0'],
+          `${label}: the drain ran and the process exited`);
+        assert.ok(logs.some((line) => line.includes(expectedLog)),
+          `${label}: the failure is logged: ${logs.join(' | ')}`);
+      }
+    } finally {
+      console.log = originals.log;
+      console.error = originals.error;
+    }
+  });
+
   it('SRV-T7l: SIGUSR1 is ignored and does not open the Node inspector', async () => {
     // SIGUSR1 is Node's inspector signal: unhandled, it opens
     // an unauthenticated debugging endpoint on 127.0.0.1:9229
@@ -679,6 +729,155 @@ describe('server: start:local', () => {
       } finally {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       }
+    }
+  });
+
+  it('SRV-T7n: operator destination and limit settings act on real connections', async () => {
+    // The startup log naming a setting (SRV-T7d/T7e) does not
+    // prove start.js handed it to createServer, so each setting
+    // below is observed acting on a connection through the
+    // public entry point. The fetches carry a non-loopback
+    // Host, so the connection is not the local user's and gets
+    // no same-machine loopback grant (SRV-T7b): the unblocked
+    // loopback target answers only because
+    // ALLOW_LOOPBACK_DESTINATIONS opened the class, and the
+    // operator-blocked port is refused in that same
+    // configuration, so neither answer explains the other.
+    const blockedTarget = http.createServer((_req, res) => res.end('hello'));
+    const openTarget = http.createServer((_req, res) => res.end('hello'));
+    await listenLoopback(blockedTarget);
+    await listenLoopback(openTarget);
+    const asVisitor = { host: 'proxy.example.com' };
+    const { child, ready } = spawnEntry('index.js', {
+      HOST: '127.0.0.1', TRUSTED_PROXY: '0',
+      ALLOW_LOOPBACK_DESTINATIONS: '1',
+      BLOCKED_DESTINATION_PORTS: String(blockedTarget.address().port),
+    });
+    try {
+      const port = await ready;
+      const open = await wispFetch(port, '127.0.0.1', openTarget.address().port, asVisitor);
+      assert.match(open.body, /hello/,
+        'the operator-opened loopback class reaches an unblocked port');
+      const blocked = await wispFetch(port, '127.0.0.1', blockedTarget.address().port, asVisitor);
+      assert.equal(blocked.closeReason, WISP.HOST_BLOCKED,
+        'the operator-blocked destination port is refused');
+      assert.doesNotMatch(blocked.body, /hello/);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await new Promise((resolve) => blockedTarget.close(resolve));
+      await new Promise((resolve) => openTarget.close(resolve));
+    }
+
+    // The limits half of the same wiring, in its own process so
+    // the cap of 1 cannot race the fetches above: one held Wisp
+    // connection fills MAX_WISP_CONNECTIONS_TOTAL=1 and the
+    // next upgrade is refused instead of admitted.
+    const limited = spawnEntry('index.js', {
+      HOST: '127.0.0.1', TRUSTED_PROXY: '0', MAX_WISP_CONNECTIONS_TOTAL: '1',
+    });
+    try {
+      const port = await limited.ready;
+      const first = await wispAttempt(port);
+      assert.equal(first.status, 101, 'the first Wisp connection is admitted');
+      try {
+        const second = await wispAttempt(port);
+        assert.equal(second.status, 503,
+          'a second connection past MAX_WISP_CONNECTIONS_TOTAL=1 is refused');
+        if (second.ws) await closeWs(second.ws);
+      } finally {
+        await closeWs(first.ws);
+      }
+    } finally {
+      if (limited.child.exitCode === null && limited.child.signalCode === null) {
+        limited.child.kill('SIGKILL');
+      }
+    }
+  });
+
+  it('SRV-T7o: start-up warnings precede listening, and a failed start still shows them', async () => {
+    // Warnings printed from the listening callback were lost
+    // exactly when the start failed: a mistyped variable name
+    // beside an invalid PORT, or beside a listen error, drew
+    // no typo warning at all. All three warning kinds - the
+    // typo, the configuration that allows nothing, the unset
+    // TRUSTED_PROXY - now precede the failure they may
+    // explain, on stderr.
+    const invalid = await spawnExpectExit('index.js', [], {
+      PORT: 'abc', TRUSTED_PROXYY: '1',
+    });
+    assert.equal(invalid.code, 1, 'an invalid PORT still refuses the start');
+    assert.ok(invalid.output.indexOf('warn: TRUSTED_PROXYY is not a configuration variable') !== -1,
+      `the typo is warned about despite the invalid configuration: ${invalid.output}`);
+    assert.ok(
+      invalid.output.indexOf('warn: TRUSTED_PROXYY') <
+        invalid.output.indexOf('error: Invalid configuration'),
+      `the typo warning precedes the refusal: ${invalid.output}`);
+    assert.doesNotMatch(invalid.output, /Server Listening/);
+
+    // A listen failure, made deterministic by holding the
+    // port: the warnings precede the listen error, in the
+    // order they are judged.
+    const holder = spawnEntry('index.js', { HOST: '127.0.0.1', TRUSTED_PROXY: '0' });
+    try {
+      const port = await holder.ready;
+      const refused = await spawnExpectExit('index.js', [], {
+        HOST: '127.0.0.1', PORT: String(port),
+        TRUSTED_PROXY: undefined, TRUSTED_PROXYY: '1',
+        ALLOWED_DESTINATION_PORTS: '22',
+      });
+      assert.equal(refused.code, 1, 'a taken port still refuses the start');
+      const at = (text) => refused.output.indexOf(text);
+      assert.ok(at('warn: TRUSTED_PROXYY') !== -1, `the typo warns: ${refused.output}`);
+      assert.ok(at('warn: ALLOWED_DESTINATION_PORTS allows no destination port') !== -1,
+        `the configuration warning warns: ${refused.output}`);
+      assert.ok(at('warn: TRUSTED_PROXY is 0') !== -1,
+        `the unset TRUSTED_PROXY warns: ${refused.output}`);
+      assert.ok(
+        at('warn: TRUSTED_PROXYY') < at('warn: ALLOWED_DESTINATION_PORTS') &&
+        at('warn: ALLOWED_DESTINATION_PORTS') < at('warn: TRUSTED_PROXY is 0') &&
+        at('warn: TRUSTED_PROXY is 0') < at('error: Cannot listen'),
+        `every warning precedes the listen error: ${refused.output}`);
+      assert.doesNotMatch(refused.output, /Server Listening/);
+    } finally {
+      if (holder.child.exitCode === null && holder.child.signalCode === null) {
+        holder.child.kill('SIGKILL');
+      }
+    }
+  });
+
+  it('SRV-T7p: shutdown sets the exit code when it begins, not only when the drain settles', async () => {
+    // The forced-exit timer is unref'd, so a drain that never
+    // settles and holds no referenced handle lets the process
+    // end on its own; that natural end carries proc.exitCode.
+    // Set only in the drain's settlement, an uncaught error
+    // whose drain hung could still end the process with 0.
+    const originals = { log: console.log, error: console.error };
+    console.log = () => {};
+    console.error = () => {};
+    try {
+      for (const [event, arg, expected] of [
+        ['uncaughtException', new Error('boom'), 1],
+        ['unhandledRejection', new Error('boom'), 1],
+        ['SIGTERM', undefined, 0],
+      ]) {
+        const exits = [];
+        const proc = new EventEmitter();
+        proc.exit = (code) => exits.push(code);
+        let resolveClose;
+        const app = { close: () => new Promise((resolve) => { resolveClose = resolve; }) };
+        installLifecycle(app, { proc });
+        proc.emit(event, arg);
+        assert.equal(proc.exitCode, expected,
+          `${event}: the exit code is set at shutdown start, before the drain settles`);
+        assert.deepEqual(exits, [], `${event}: still draining, no forced exit yet`);
+        resolveClose();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(exits, [expected], `${event}: the settled drain exits with the same code`);
+      }
+    } finally {
+      console.log = originals.log;
+      console.error = originals.error;
     }
   });
 });

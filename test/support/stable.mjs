@@ -159,7 +159,11 @@ export async function assertStable(read, { windowMs, pollMs = 50, expected, mess
       last = outcome.value;
       readError = null;
       if (!hasBaseline) {
-        baseline = last;
+        // Copied, not held by reference: a read returning the
+        // same object mutated in place would otherwise compare
+        // against itself and pass however it changed. The
+        // value is plain data (header), so it clones.
+        baseline = structuredClone(last);
         hasBaseline = true;
       } else {
         // The comparison is not a read: a mismatch fails at once,
@@ -216,7 +220,10 @@ export async function assertStable(read, { windowMs, pollMs = 50, expected, mess
  * A throwing read is transient and retried until the deadline; a
  * throwing predicate is a bug in the check itself, so it fails at
  * once, reported as the predicate's failure rather than as the
- * condition not being met.
+ * condition not being met. The predicate is synchronous: a
+ * thenable it returns is always truthy, so an async predicate
+ * would pass on its first read whatever it later resolved to,
+ * and is refused the same way.
  */
 export async function pollUntil(read, predicate, { timeoutMs = 5000, pollMs = 25, message = 'condition not met', ...unknownOptions } = {}) {
   const unknown = Object.keys(unknownOptions);
@@ -252,6 +259,14 @@ export async function pollUntil(read, predicate, { timeoutMs = 5000, pollMs = 25
       } catch (err) {
         assert.fail(
           `${message}: the predicate threw for value ${show(last)}: ${errorText(err)}`
+        );
+      }
+      if (holds !== null &&
+          (typeof holds === 'object' || typeof holds === 'function') &&
+          typeof holds.then === 'function') {
+        assert.fail(
+          `${message}: the predicate returned a thenable for value ` +
+          `${show(last)}; pollUntil predicates are synchronous`
         );
       }
       if (holds) return last;

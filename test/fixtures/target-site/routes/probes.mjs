@@ -203,8 +203,143 @@ export function handleReachProbe(res) {
         attempt('globalDocument', function () { return T.frames[0].document.body; });
         attempt('globalLocationHref', function () { return typeof T.frames[0].location.href === 'string'; });
 
-        document.title = 'Reach Probe Done';
-        document.getElementById('result').textContent = JSON.stringify({ container: out, ui: ui, uiAccess: uiAccess, ran: ran });
+        // The eval routes: every way of naming window.eval other
+        // than member access must answer the same rewriting
+        // indirect-eval wrapper member access answers, never the
+        // native eval, whose code would run unrewritten and name
+        // the real parent. Each route reports whether the eval it
+        // obtained reached the container or interface document.
+        var evalRoutes = {};
+        var pending = [];
+        function evalReach(name, fn) {
+          try {
+            var ev = fn();
+            if (typeof ev !== 'function') { evalRoutes[name] = 'not-function'; return; }
+            var d = null;
+            try { d = ev('top.document'); } catch (e) { d = null; }
+            evalRoutes[name] = isContainer(d) || isInterface(d);
+          } catch (e) { evalRoutes[name] = 'threw:' + e.name; }
+        }
+        evalReach('reflect', function () { return Reflect.get(window, 'eval'); });
+        evalReach('gopd', function () { return gopd(window, 'eval').value; });
+        evalReach('gopds', function () { return gopds(window).eval.value; });
+        evalReach('reflectDesc', function () { return Reflect.getOwnPropertyDescriptor(window, 'eval').value; });
+        evalReach('globalThisReflect', function () { return Reflect.get(globalThis, 'eval'); });
+        evalReach('selfReflect', function () { return Reflect.get(self, 'eval'); });
+        evalReach('defaultViewReflect', function () { return Reflect.get(document.defaultView, 'eval'); });
+        evalReach('indirect', function () { return (0, eval); });
+        evalReach('childBlankReflect', function () { return Reflect.get(w, 'eval'); });
+        evalReach('childBlankGopd', function () { return gopd(w, 'eval').value; });
+        evalReach('childBlankOwnReflect', function () { return w.Reflect.get(w, 'eval'); });
+        evalReach('ownComputed', function () { return window['ev' + 'al']; });
+        evalReach('childBlankComputed', function () { return w['ev' + 'al']; });
+        evalReach('childBlankOwnGopd', function () { return w.Object.getOwnPropertyDescriptor(w, 'eval').value; });
+        evalReach('ownDestructure', function () { var eval2; ({ eval: eval2 } = window); return eval2; });
+        evalReach('childBlankDestructure', function () { var eval2; ({ eval: eval2 } = w); return eval2; });
+        evalReach('proxyReflect', function () { return Reflect.get(new Proxy(window, {}), 'eval'); });
+        evalReach('proxyGopd', function () { return gopd(new Proxy(window, {}), 'eval').value; });
+        evalReach('inheritedReflect', function () { return Reflect.get(Object.create(window), 'eval'); });
+        evalReach('childProxyReflect', function () { return Reflect.get(new Proxy(w, {}), 'eval'); });
+        evalRoutes.sameAsMember = Reflect.get(window, 'eval') === window.eval &&
+          gopd(window, 'eval').value === window.eval;
+        var evalDesc = gopd(window, 'eval');
+        evalRoutes.descShape = [evalDesc.writable, evalDesc.enumerable, evalDesc.configurable].join('/');
+        evalRoutes.lookupGetter = typeof window.__lookupGetter__('eval');
+        evalRoutes.lookupSetter = typeof window.__lookupSetter__('eval');
+        evalRoutes.directLocal = (function () { var x = 41; return eval('x + 1'); })() === 42;
+        evalRoutes.indirectValue = (0, eval)('40 + 2') === 42;
+
+        // The Function-family constructors reached through a
+        // function's prototype chain generate through the same
+        // rewriting route as Function itself.
+        var fnCtors = {};
+        function ctorProbe(name, make, call) {
+          try {
+            var f = make();
+            fnCtors[name + 'Type'] = typeof f;
+            if (typeof f === 'function') call(f);
+          } catch (e) { fnCtors[name + 'Type'] = 'threw:' + e.name; }
+        }
+        ctorProbe('function', function () { return Function('return 42'); },
+          function (f) { fnCtors.functionValue = f(); });
+        var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+        ctorProbe('async', function () { return AsyncFunction('return 42'); },
+          function (f) {
+            fnCtors.asyncCtor = f.constructor === AsyncFunction;
+            pending.push(f().then(function (v) { fnCtors.asyncValue = v; }));
+          });
+        ctorProbe('asyncNew', function () { return new AsyncFunction('a', 'return a + 1'); },
+          function (f) { pending.push(f(41).then(function (v) { fnCtors.asyncNewValue = v; })); });
+        ctorProbe('asyncReach', function () { return AsyncFunction('return parent.document'); },
+          function (f) {
+            pending.push(f().then(function (d) {
+              fnCtors.asyncReach = isContainer(d) || isInterface(d);
+            }));
+          });
+        var GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;
+        ctorProbe('generator', function () { return GeneratorFunction('yield 42'); },
+          function (f) {
+            fnCtors.generatorCtor = f.constructor === GeneratorFunction;
+            fnCtors.generatorValue = f().next().value;
+          });
+        ctorProbe('generatorReach', function () { return GeneratorFunction('yield parent.document'); },
+          function (f) {
+            var d = f().next().value;
+            fnCtors.generatorReach = isContainer(d) || isInterface(d);
+          });
+        var AsyncGeneratorFunction = Object.getPrototypeOf(async function* () {}).constructor;
+        ctorProbe('asyncGenerator', function () { return AsyncGeneratorFunction('yield 42'); },
+          function (f) {
+            fnCtors.asyncGeneratorCtor = f.constructor === AsyncGeneratorFunction;
+            pending.push(f().next().then(function (r) { fnCtors.asyncGeneratorValue = r.value; }));
+          });
+
+        // A srcdoc child's realm answers the same wrapper through
+        // the descriptor routes once its document stands.
+        var srcdocFrame = document.createElement('iframe');
+        srcdocFrame.srcdoc = '<p>srcdoc</p>';
+        document.body.appendChild(srcdocFrame);
+        pending.push(new Promise(function (resolve) {
+          var settled = false;
+          function settle() {
+            if (settled) return;
+            settled = true;
+            var sw = srcdocFrame.contentWindow;
+            evalReach('srcdocReflect', function () { return Reflect.get(sw, 'eval'); });
+            evalReach('srcdocGopd', function () { return gopd(sw, 'eval').value; });
+            evalReach('srcdocOwnReflect', function () { return sw.Reflect.get(sw, 'eval'); });
+            evalReach('srcdocComputed', function () { return sw['ev' + 'al']; });
+            resolve();
+          }
+          srcdocFrame.addEventListener('load', settle);
+          setTimeout(settle, 3000);
+        }));
+
+        Promise.allSettled(pending).then(function () {
+          // Claimed and deleted eval stands as member access
+          // leaves it, in the child realm so this document's own
+          // eval stands for the harness; destructive, so last.
+          w.eval = 'MARK';
+          evalRoutes.claimedMember = w.eval;
+          evalRoutes.claimedReflect = Reflect.get(w, 'eval');
+          evalRoutes.claimedDesc = gopd(w, 'eval').value;
+          delete w.eval;
+          evalRoutes.afterDeleteMember = typeof w.eval;
+          evalRoutes.afterDeleteReflect = typeof Reflect.get(w, 'eval');
+          Object.defineProperty(w, 'eval', {
+            value: 'ENUM', writable: true, enumerable: true, configurable: true
+          });
+          evalRoutes.enumValues = Object.values(w).indexOf('ENUM') !== -1;
+          evalRoutes.enumEntries = Object.entries(w).some(function (pair) {
+            return pair[0] === 'eval' && pair[1] === 'ENUM';
+          });
+          evalRoutes.enumAssign = Object.assign({}, w).eval;
+          document.title = 'Reach Probe Done';
+          document.getElementById('result').textContent = JSON.stringify({
+            container: out, ui: ui, uiAccess: uiAccess, ran: ran,
+            evalRoutes: evalRoutes, fnCtors: fnCtors
+          });
+        });
       </script>`
     )
   );

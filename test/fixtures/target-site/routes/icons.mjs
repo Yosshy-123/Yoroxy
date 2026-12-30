@@ -56,6 +56,17 @@ export function handleFaviconPage(res, params) {
   send(res, 200, page('Favicon Page', '<h1>Favicon Page</h1>', `<link rel="icon" href="/icon-sized?${query}">`));
 }
 
+/* NEW-T84: a page whose declared icon is the header echo, so
+ * the shell's favicon fetch is recorded with the headers it
+ * carried; the page sets a Strict cookie for it to carry. */
+export function handleFaviconHeadersPage(res) {
+  send(res, 200, page('Favicon Headers Page',
+    '<h1>Favicon Headers Page</h1>',
+    '<link rel="icon" type="image/png" sizes="32x32" ' +
+    'href="/compat-headers?case=favicon84">'),
+  { 'set-cookie': 'c-strict=fav84; Path=/; SameSite=Strict' });
+}
+
 /* TAB-T2: a document.title of `bytes` characters. */
 export function handleTitlePage(res, params) {
   const bytes = sizeParam(params, MAX_TITLE_CHARS);

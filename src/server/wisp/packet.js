@@ -4,7 +4,10 @@
 //
 // Yoroxy patch: payloads are views (subarray) into the received frame, not
 // copies, and serialize() writes header and payload into one buffer.
-// Invalid input throws TypeError; nothing is logged here.
+// serialized_size is that buffer's length without making it, so a
+// sender can reserve space for a packet before serializing it
+// (websocket.js send). Invalid input throws TypeError; nothing is
+// logged here.
 
 const text_decoder = new TextDecoder();
 
@@ -66,6 +69,18 @@ export class WispPacket {
     packet.payload = payload_class.parse(packet.payload_bytes);
     return packet;
   }
+  // The length serialize() would produce, without producing
+  // it. Only payloads this server sends have one (Data,
+  // Continue, Close, Info); a Connect payload is received,
+  // never sent, and asking its size is the same TypeError
+  // serializing it was.
+  get serialized_size() {
+    const payload_size = this.payload.serialized_size;
+    if (payload_size === undefined) {
+      throw new TypeError("payload cannot be serialized");
+    }
+    return 5 + payload_size;
+  }
   serialize() {
     const payload = this.payload.serialize();
     const bytes = new Uint8Array(5 + payload.length);
@@ -86,10 +101,23 @@ export class ConnectPayload {
     this.hostname = hostname;
   }
   static parse(buffer) {
+    const hostname_bytes = buffer.slice(3).bytes;
     return new ConnectPayload({
       stream_type: buffer.view.getUint8(0),
       port: buffer.view.getUint16(1, true),
-      hostname: text_decoder.decode(buffer.slice(3).bytes),
+      // A hostname over 253 characters is invalid (filter.js
+      // check_stream_request), and UTF-8 spends at most 3
+      // bytes per UTF-16 code unit, so over 759 bytes it
+      // cannot decode to 253 characters or fewer: it is
+      // refused without decoding what can be a megabyte of
+      // name. The hostname is null then, not a truncated
+      // spelling, and the request meets the same InvalidInfo
+      // close, invalid-packet count and no CONNECT charge as
+      // any other invalid stream info (connection.js) - the
+      // reply a throwing parse would have lost.
+      hostname: hostname_bytes.length > 759
+        ? null
+        : text_decoder.decode(hostname_bytes),
     });
   }
 }
@@ -102,6 +130,9 @@ export class DataPayload {
   }
   static parse(buffer) {
     return new DataPayload({ data: buffer });
+  }
+  get serialized_size() {
+    return this.data.size;
   }
   serialize() {
     return this.data.bytes;
@@ -119,6 +150,9 @@ export class ContinuePayload {
     return new ContinuePayload({
       buffer_remaining: buffer.view.getUint32(0, true),
     });
+  }
+  get serialized_size() {
+    return ContinuePayload.exact_payload_size;
   }
   serialize() {
     const bytes = new Uint8Array(4);
@@ -139,6 +173,9 @@ export class ClosePayload {
       reason: buffer.view.getUint8(0),
     });
   }
+  get serialized_size() {
+    return ClosePayload.exact_payload_size;
+  }
   serialize() {
     return new Uint8Array([this.reason]);
   }
@@ -158,6 +195,9 @@ export class InfoPayload {
       minor_ver: buffer.view.getUint8(1),
       extensions: buffer.slice(2),
     });
+  }
+  get serialized_size() {
+    return 2 + (this.extensions ? this.extensions.bytes.length : 0);
   }
   serialize() {
     const extensions = this.extensions ? this.extensions.bytes : new Uint8Array(0);

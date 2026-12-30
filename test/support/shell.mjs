@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { ensureServers } from './ensure-servers.mjs';
 import { pollUntil } from './stable.mjs';
-import { launchBrowser, withBrowser } from './browser.mjs';
+import { assertContextOptions, launchBrowser, withBrowser } from './browser.mjs';
 import { withSettings, withStorageDisabled } from './settings.mjs';
 
 /*
@@ -463,8 +463,12 @@ export async function watchNextWebNavigation(page) {
  * pointer ids separately, so the events are built in the page.
  */
 export async function dispatchPointer(page, selector, type, {
-  pointerId = 1, pointerType = 'touch',
+  pointerId = 1, pointerType = 'touch', ...unknownOptions
 } = {}) {
+  const unknown = Object.keys(unknownOptions);
+  if (unknown.length > 0) {
+    throw new Error(`unknown dispatchPointer option(s): ${unknown.join(', ')}`);
+  }
   await page.ui.evaluate(([sel, eventType, id, kind]) => {
     const el = document.querySelector(sel);
     const r = el.getBoundingClientRect();
@@ -594,7 +598,13 @@ export async function waitForInternalUrl(page, url) {
  * expectedUrl 'yoroxy://error' and the destination text the error
  * page must show, which is what tells successive error pages apart.
  */
-export async function openInternal(page, address, { expectedUrl = address, expectedText } = {}) {
+export async function openInternal(page, address, {
+  expectedUrl = address, expectedText, ...unknownOptions
+} = {}) {
+  const unknown = Object.keys(unknownOptions);
+  if (unknown.length > 0) {
+    throw new Error(`unknown openInternal option(s): ${unknown.join(', ')}`);
+  }
   await typeAddress(page, address);
   const frame = await waitForInternalUrl(page, expectedUrl);
   if (expectedText === undefined) return frame;
@@ -661,7 +671,8 @@ export async function readStoredSettings(page) {
  *                               merged into the seeded settings (withSettings)
  *   seed               boolean  default true; false = start from a genuinely empty profile
  *   disableStorage     boolean  simulate unavailable localStorage instead of seeding
- *   contextOptions     object   passed to browser.newContext (viewport, colorScheme, ...)
+ *   contextOptions     object   passed to browser.newContext (viewport, colorScheme, ...);
+ *                               a key the suite does not use is refused there (browser.mjs)
  *   blockExternalNetwork boolean  no host but loopback is reachable (see browser.mjs)
  *   injected           boolean  open the shell through the launcher (the
  *                               production shape) instead of /container.html
@@ -793,6 +804,7 @@ export async function withShellTest(opts, fn) {
       `withShellTest allowPageErrors must be a boolean or a list of substrings, got ${JSON.stringify(allowPageErrors)}`
     );
   }
+  assertContextOptions(contextOptions);
   const { appBase, fixtureBase } = await ensureServers();
   return withBrowser(launchBrowser({ blockExternalNetwork: blockExternalNetwork || injected, args: browserArgs }), async (browser) => {
     const context = await browser.newContext(contextOptions);
@@ -800,7 +812,10 @@ export async function withShellTest(opts, fn) {
     else if (seed) {
       await withSettings(
         context,
-        typeof settingsOverrides === 'function' ? settingsOverrides({ appBase, fixtureBase }) : settingsOverrides
+        settingsOverrides === undefined ? {}
+          : typeof settingsOverrides === 'function'
+            ? settingsOverrides({ appBase, fixtureBase })
+            : settingsOverrides
       );
     }
     const env = { browser, context, appBase, fixtureBase, logs: [] };

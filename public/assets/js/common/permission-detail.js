@@ -16,7 +16,7 @@
  * below, as strings, booleans and short string lists.
  *
  *   sysex              boolean        midi
- *   xrMode             'immersive-vr' | 'immersive-ar'
+ *   xrMode             'inline' | 'immersive-vr' | 'immersive-ar'
  *   xrRequiredFeatures string list    xr-spatial-tracking
  *   xrOptionalFeatures string list
  *   storageAccessFor   origin or ''   storage-access
@@ -152,7 +152,8 @@
         if (value !== true) return undefined;
         out[key] = true;
       } else if (key === 'xrMode') {
-        if (value !== 'immersive-vr' && value !== 'immersive-ar') return undefined;
+        if (value !== 'inline' && value !== 'immersive-vr' &&
+            value !== 'immersive-ar') return undefined;
         out[key] = value;
       } else if (key === 'xrRequiredFeatures' || key === 'xrOptionalFeatures' ||
           key === 'paymentMethods' || key === 'identityProviders') {

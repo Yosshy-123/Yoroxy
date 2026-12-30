@@ -348,9 +348,9 @@ describe('new-window: links', () => {
     });
   });
 
-  it('T-82: setting handle.name after the tab closed does not claim the name', async () => {
+  it('T-104: setting handle.name after the tab closed does not claim the name', async () => {
     await withShellTest({ loadPath: '/' }, async (page) => {
-      await withFailureArtifacts('T-82', page, async () => {
+      await withFailureArtifacts('T-104', page, async () => {
         let frame = await activeFrame(page);
         await frame.click('#open-ret'); // window.__w is the handle to the new tab
         await waitForTabCount(page, 2);
@@ -377,6 +377,69 @@ describe('new-window: links', () => {
         const tabs = await tabsInfo(page);
         assert.equal(tabs[1].name, 'revived');
         assert.ok(tabs[1].active, 'the fresh tab is the one that opened');
+      });
+    });
+  });
+
+  it('T-31e: a name set before any opener group exists is claimed when the group is minted, and the opener facade is the full handle', async () => {
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('T-31e', page, async () => {
+        let frame = await activeFrame(page);
+        // The user-opened tab names itself before it belongs to
+        // any opener group, then opens a child: minting the
+        // group for the child must claim the standing name, so
+        // the child naming it reuses this tab.
+        await frame.evaluate(() => { window.name = 'openername'; });
+        await page.waitForFunction(
+          () => window.Yoroxy.shell.tabs.getTabs()
+            .some((t) => t.name === 'openername'),
+          null, { timeout: 15000, polling: 100 });
+        const openerId = (await tabsInfo(page))[0].id;
+        await frame.click('#open-ret');
+        await waitForTabCount(page, 2);
+        await waitForTabTitle(page, 'Page 2');
+        frame = await activeFrame(page);
+        // window.opener stands as a cross-origin WindowProxy:
+        // name readable, location/focus/close present, and a
+        // named reuse of the opener answers that same object.
+        const shape = await frame.evaluate(() => ({
+          name: window.opener && window.opener.name,
+          focus: typeof (window.opener && window.opener.focus),
+          close: typeof (window.opener && window.opener.close),
+          location: typeof (window.opener && window.opener.location),
+          postMessage: typeof (window.opener && window.opener.postMessage),
+        }));
+        assert.deepEqual(shape, {
+          name: 'openername', focus: 'function', close: 'function',
+          location: 'object', postMessage: 'function',
+        }, 'the opener facade carries the full handle shape');
+        await frame.evaluate(() => {
+          const b = document.createElement('button');
+          b.id = 'reuse-opener';
+          b.textContent = 'reuse';
+          b.onclick = () => {
+            window.__reuse = window.open('/p3', 'openername');
+            window.__reuseIsOpener = window.__reuse === window.opener;
+          };
+          document.body.appendChild(b);
+        });
+        await frame.click('#reuse-opener');
+        await waitForTabTitle(page, 'Page 3');
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 400,
+          expected: 2,
+          message: 'naming the opener reuses its tab, not a duplicate',
+        });
+        const tabs = await tabsInfo(page);
+        assert.equal(tabs[0].id, openerId);
+        assert.ok(tabs[0].active, 'the reused opener tab came forward');
+        await page.click('.tab:nth-child(2)');
+        frame = await activeFrame(page);
+        assert.equal(await frame.evaluate(() => window.__reuseIsOpener),
+          true, 'the named reuse answers the opener facade itself');
+        assert.equal(await frame.evaluate(
+          () => typeof window.__reuse.focus), 'function',
+          'the reuse result is a full handle, not the thin opener');
       });
     });
   });

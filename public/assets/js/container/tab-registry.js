@@ -11,6 +11,7 @@
  *   an unrelated site guessing the name cannot reuse the tab.
  *   registry.tabForWindow(win)    the tab whose iframe contains `win`
  *   registry.insert(tab, opts)    at opts.index, after the opener's tabs, or last
+ *   registry.claimName(tab)       claim the tab's standing name in its group
  *   registry.remove(id)           -> the index it had, or -1
  *   registry.move(id, toIndex)    -> true when the tab exists
  *   registry.setPinned(id, pinned) -> true when the state changed
@@ -285,6 +286,7 @@
       tabForWindow: tabForWindow,
       insert: insert,
       rename: rename,
+      claimName: claimName,
       remove: remove,
       move: move,
       setPinned: setPinned,

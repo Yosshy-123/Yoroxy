@@ -22,7 +22,9 @@
  *     read, payment, notifications, devices, credentials, ...) ask the
  *     shell through the bridge and only reach the native API when the
  *     shell allows that request, apart from the low-risk requests the
- *     permission section allows for the document session;
+ *     permission section allows for the document session, and a
+ *     permission element (camera, microphone, geolocation, usermedia)
+ *     never stands in the document to take the grant around it;
  *   - a click on a download-attribute link (blob: / data:, or same-origin
  *     http(s)) is fetched through the proxy and handed to the shell to
  *     save, because a browser download request bypasses the service
@@ -45,10 +47,11 @@
  *   - a document's window.name is the name the page gave its frame
  *     (the tab's claimed name at the top), never a frame's internal
  *     name;
- *   - window.opener, when the bridge supplies an opener handle, is a
- *     facade exposing postMessage and closed and nothing else, and
- *     a window.open result is a handle facade whose opener is the
- *     opening document; a message from either tab names that same
+ *   - window.opener, when the bridge supplies an opener handle, is
+ *     the handle facade for the opener tab, in a browser's
+ *     cross-origin WindowProxy shape, and a window.open result is
+ *     a handle facade whose opener is the opening document; a
+ *     message from either tab names that same
  *     facade as its source, and an exact targetOrigin naming the
  *     document in the tab delivers in both directions;
  *   - a window a page can name (parent / top / a sibling or child
@@ -83,22 +86,108 @@
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
 
+  /* Real origins the user has interacted with inside a
+   * proxied document of this shell (a trusted pointerdown /
+   * keydown the plugin sees in that document), for the
+   * patch's autoplay gate: the browser's own autoplay
+   * allowance is held by the proxy origin as a whole, so
+   * operating the shell would otherwise let a first-visit
+   * site autoplay with sound. Held in memory for the
+   * shell's life, like the site mute; it names origins the
+   * user visited, so it is never stored. It stands at this
+   * scope, shared by every tab's plugin: a plugin is made
+   * per pooled tab element, and a set held there made the
+   * allowance follow the element - lost in a fresh tab on
+   * the same site, inherited by an unrelated tab reusing
+   * the element - not the shell. This file runs in the
+   * controller host document, so a replaced host would start
+   * it again: the shell hands it over with the cookie jar
+   * (controller-host.js dumpState / seedState), and site-data
+   * deletion forgets a host's origins with its cookies. */
+  var interactedOrigins = new Set();
+  Y.dumpInteractedOrigins = function () {
+    return Array.from(interactedOrigins);
+  };
+  Y.seedInteractedOrigins = function (origins) {
+    if (!Array.isArray(origins)) return;
+    origins.forEach(function (origin) {
+      if (typeof origin === 'string') interactedOrigins.add(origin);
+    });
+  };
+  /* No host forgets every origin, as deleting every site's
+   * data does. */
+  Y.forgetInteractedOrigins = function (host) {
+    Array.from(interactedOrigins).forEach(function (origin) {
+      if (!host) {
+        interactedOrigins.delete(origin);
+        return;
+      }
+      try {
+        if (new URL(origin).hostname === host) {
+          interactedOrigins.delete(origin);
+        }
+      } catch (err) { /* an origin that does not parse stands */ }
+    });
+  };
+  /* Every minted frame name itself, for a parent document
+   * judging a name it is handed without the element - a
+   * long task attribution's containerName, which names a
+   * child frame the page left unnamed by its minted name. A
+   * page-given name equal to a minted one reads empty
+   * there; the names are eight random characters, so the
+   * collision is the page naming a frame exactly a mint.
+   * Held at this scope, as interactedOrigins above stands,
+   * but bound to the element the name was minted on: the
+   * map holds the element weakly, a name whose element is
+   * gone is dropped as it is next judged, and a sweep past
+   * the trigger below drops the dead in bulk, so a long
+   * session's iframe churn cannot grow it without limit.
+   * The trigger only starts a sweep; a live element's name
+   * is never evicted, however many stand. Without WeakRef
+   * the entry holds no element and stands, as a plain set
+   * of names did. */
+  var mintedNames = new Map(); // name -> WeakRef(element) | null
+  var MINTED_NAME_SWEEP_AT = 1024;
+  function recordMintedName(name, element) {
+    mintedNames.set(name,
+      typeof WeakRef === 'function' && element
+        ? new WeakRef(element) : null);
+    if (mintedNames.size > MINTED_NAME_SWEEP_AT) {
+      mintedNames.forEach(function (ref, key) {
+        if (ref && !ref.deref()) mintedNames.delete(key);
+      });
+    }
+  }
+  function isMintedName(name) {
+    if (!mintedNames.has(name)) return false;
+    var ref = mintedNames.get(name);
+    if (ref && !ref.deref()) {
+      mintedNames.delete(name);
+      return false;
+    }
+    return true;
+  }
+
   /*
    * Runs inside the proxied document. `boot` is
    *   { shell, framePrefix, appOrigin, tabTop, isTopLevel,
-   *     ancestorOrigins, permissionFeatures,
+   *     ancestorOrigins, permissionFeatures, htmlRuleAttrs,
    *     sandboxRestrictions, delegationDeniedFeatures,
-   *     aboutDocument, documentBaseUrl,
-   *     initialWindowName, mintedFrameName,
+   *     aboutDocument, documentBaseUrl, documentReferrer,
+   *     initialWindowName, mintedFrameName, isMintedFrameName,
    *     nativeSetAttribute, nativeGetAttribute,
-   *     nativeRemoveAttribute, nativeGetAttributeNames, getLocation,
-   *     getParent, judgeWindow, registerWindowFacade, tabIdOfWindow,
+   *     nativeRemoveAttribute, nativeGetAttributeNames,
+   *     nativeSetNodeData, nativeGetNodeData, nativeAppendChild,
+   *     getLocation,
+   *     getParent, judgeWindow, registerWindowFacade,
+   *     registerFacadeOrigin, tabIdOfWindow,
    *     isSandboxOpaque, getFrames,
    *     nativePostMessage, handlePostMessage,
    *     nativeAssign,
    *     nativeReplace, setHash, codecEncode,
    *     codecDecode, nativeCssSetProperty, nativeCssGetPropertyValue,
-   *     workerTransportToken, workerWrapState }
+   *     nativeCssStyleValueParse, nativeCssUnparsedValue,
+   *     workerTransportToken, workerWrapState, workerRelayState }
    * sandboxRestrictions is one token list per sandboxed ancestor frame
    * (the frame element's own sandbox attribute and each sandboxed
    * frame above it, up to the tab's top document), plus the lists
@@ -110,6 +199,12 @@
    * navigation is judged by its sandbox restrictions alone, and
    * documentBaseUrl is the nearest proxied ancestor's real address,
    * the base its relative references resolve against.
+   * documentReferrer is this document's referrer as the plugin
+   * judged it when the document started (the navigation's
+   * $rfs source or the browser's own referrer decoded from
+   * proxied form, under the $rfp policy the address carries,
+   * by the service worker's Referer rules), which
+   * document.referrer answers.
    * delegationDeniedFeatures names the features an ancestor frame's
    * allow list denies outright ('none') and the delegation features
    * a cross-origin embedding did not delegate to this document,
@@ -125,6 +220,9 @@
    * '' when the frame's name is the controller's minted
    * internal name, which mintedFrameName then carries for the
    * native write-back, or null when there is none).
+   * isMintedFrameName(name) answers whether a name is a minted
+   * internal name of any frame, for a parent document handed a
+   * child frame's name without its element.
    * ancestorOrigins is the real origin of each ancestor document
    * up to the tab's top document ('null' for a sandboxed-opaque
    * ancestor), the list location.ancestorOrigins answers; the
@@ -138,6 +236,14 @@
    * (common/url-codec.js), handed over like the other host functions.
    * permissionFeatures is the shell's permission feature list
    * (common/config.js PERMISSION_FEATURES) as plain data.
+   * htmlRuleAttrs is the vendor attribute table's attribute
+   * names ($scramjet.htmlRules in scramjet.js, the table the
+   * HTML rewriter itself reads), as plain data: the paste and
+   * insertHTML gate below judges the same names the rewriter
+   * rewrites, from that one table, instead of a second list
+   * here that can fall behind it. It is null where the table
+   * cannot be read, and the gate then judges every attribute
+   * name rather than none.
    * shell may be null (no shell: everything navigates the current frame and
    * a real browser window is never opened). This function must not reference
    * anything from the shell realm: it is serialised and evaluated in the page.
@@ -147,6 +253,403 @@
     'use strict';
     var o = window;
     if (!o.document) return;
+    /* Intrinsics captured as the patch installs, before page
+     * scripts run: a judgement, gate, rewrite or state key below
+     * never reads a constructor, static or prototype method the
+     * page can replace afterwards (a replaced Array filter
+     * answering every feature granted, a replaced URL naming
+     * every origin its own, a replaced Function apply widening
+     * a native call past the allowed part). Display and error
+     * text stand outside this: they judge nothing. Nothing is
+     * frozen - the page's own replacements stand for its own
+     * code; only this patch's calls go through the captures. */
+    var reflectApply = o.Reflect.apply;
+    var reflectConstruct = o.Reflect.construct;
+    function applyFn(fn, thisArg, args) {
+      return reflectApply(fn, thisArg,
+        args === null || args === undefined ? [] : args);
+    }
+    function callFn(fn, thisArg) {
+      var args = [];
+      for (var i = 2; i < arguments.length; i++) {
+        args[args.length] = arguments[i];
+      }
+      return reflectApply(fn, thisArg, args);
+    }
+    var NativeURL = o.URL;
+    var nativeCreateObjectURL = NativeURL.createObjectURL;
+    var nativeRevokeObjectURL = NativeURL.revokeObjectURL;
+    var NativeURLSearchParams = o.URLSearchParams;
+    var NativeProxy = o.Proxy;
+    var NativeWeakMap = o.WeakMap;
+    var NativeWeakSet = o.WeakSet;
+    var NativeMap = o.Map;
+    var NativeSet = o.Set;
+    var NativeError = o.Error;
+    var NativeTypeError = o.TypeError;
+    var NativeDOMException = o.DOMException;
+    var NativeEventTarget = o.EventTarget;
+    var NativeRegExp = o.RegExp;
+    var NativeString = o.String;
+    var NativeNumber = o.Number;
+    var NativeBoolean = o.Boolean;
+    var NativeSymbol = o.Symbol;
+    var NativeFormData = o.FormData;
+    var NativeBlob = o.Blob;
+    var NativeTextEncoder = o.TextEncoder;
+    var NativeTextDecoder = o.TextDecoder;
+    var NativeUint8Array = o.Uint8Array;
+    var NativeMutationObserver = o.MutationObserver;
+    var NativeRequest = o.Request;
+    var NativeDataView = o.DataView;
+    var NativeDate = o.Date;
+    var NativeFileReader = o.FileReader;
+    var SegmenterCtor = o.Intl && o.Intl.Segmenter;
+    var NativeCSSStyleSheet = o.CSSStyleSheet;
+    var NativeCSSVariableReferenceValue = o.CSSVariableReferenceValue;
+    var NativeCSSUnparsedValue = o.CSSUnparsedValue;
+    var NativeCSSStyleValue = o.CSSStyleValue;
+    var NativeMouseEvent = o.MouseEvent;
+    var NativeSpeechRecognitionErrorEvent =
+      o.SpeechRecognitionErrorEvent;
+    var NativePasswordCredential = o.PasswordCredential;
+    var NativeFederatedCredential = o.FederatedCredential;
+    /* Constructors a brand check below names, captured the same
+     * way: a page replacing window.Navigator (or its kin) must
+     * not answer for the receiver a gated method was called
+     * on. */
+    var NativeMediaStreamTrack = o.MediaStreamTrack;
+    var NativeNavigatorCtor = o.Navigator;
+    var NativeGeolocation = o.Geolocation;
+    var NativeClipboard = o.Clipboard;
+    var NativeCredentialsContainer = o.CredentialsContainer;
+    var NativeElement = o.Element;
+    var NativeScreenOrientation = o.ScreenOrientation;
+    var NativeFileSystemHandle = o.FileSystemHandle;
+    var NativeSpeechGrammarList = o.SpeechGrammarList;
+    var NativePermissions = o.Permissions;
+    var NativeHTMLMediaElement = o.HTMLMediaElement;
+    var NativeDocument = o.Document;
+    var NativeSVGElement = o.SVGElement;
+    var NativeArrayBuffer = o.ArrayBuffer;
+    var nativeNavigator = o.navigator;
+    /* This document's own history object, captured before the
+     * patch's history accessor stands: the traversal and
+     * pushState judgements compare a receiver against it, and
+     * a live o.history read answers whatever descriptor the
+     * page left standing there. */
+    var nativeOwnHistory = null;
+    try { nativeOwnHistory = o.history; } catch (err) { /* none */ }
+    var arrayIsArray = o.Array.isArray;
+    var arrayFrom = o.Array.from;
+    var arraySlice = o.Array.prototype.slice;
+    var arrayIndexOf = o.Array.prototype.indexOf;
+    var hasOwnPropertyFn = o.Object.prototype.hasOwnProperty;
+    var nativeObjectPrototype = o.Object.prototype;
+    var objectCreate = o.Object.create;
+    var objectDefineProperty = o.Object.defineProperty;
+    var objectDefineProperties = o.Object.defineProperties;
+    var objectGetOwnPropertyDescriptor =
+      o.Object.getOwnPropertyDescriptor;
+    var objectKeys = o.Object.keys;
+    var objectGetPrototypeOf = o.Object.getPrototypeOf;
+    var objectSetPrototypeOf = o.Object.setPrototypeOf;
+    var objectGetOwnPropertyNames = o.Object.getOwnPropertyNames;
+    var objectGetOwnPropertySymbols = o.Object.getOwnPropertySymbols;
+    var jsonStringify = o.JSON.stringify;
+    var jsonParse = o.JSON.parse;
+    var reflectDefineProperty = o.Reflect.defineProperty;
+    var reflectOwnKeys = o.Reflect.ownKeys;
+    var reflectGet = o.Reflect.get;
+    var reflectSet = o.Reflect.set;
+    var reflectGetOwnPropertyDescriptor =
+      o.Reflect.getOwnPropertyDescriptor;
+    var mathImul = o.Math.imul;
+    var mathFloor = o.Math.floor;
+    var mathRandom = o.Math.random;
+    var mathMin = o.Math.min;
+    var mathMax = o.Math.max;
+    var mathRound = o.Math.round;
+    var mathTrunc = o.Math.trunc;
+    var dateNow = o.Date.now;
+    var stringFromCharCode = o.String.fromCharCode;
+    var stringFromCodePoint = o.String.fromCodePoint;
+    var symbolIterator = o.Symbol.iterator;
+    var symbolToStringTag = o.Symbol.toStringTag;
+    var symbolHasInstance = o.Symbol.hasInstance;
+    var nativeHasInstance = o.Function.prototype[symbolHasInstance];
+    function isInstanceOf(value, ctor) {
+      try {
+        return !!ctor && !!nativeHasInstance &&
+          callFn(nativeHasInstance, ctor, value);
+      } catch (err) { return false; }
+    }
+    var arrayForEachFn = o.Array.prototype.forEach;
+    var arrayMapFn = o.Array.prototype.map;
+    var arrayFilterFn = o.Array.prototype.filter;
+    var arraySomeFn = o.Array.prototype.some;
+    var arrayEveryFn = o.Array.prototype.every;
+    var arrayPopFn = o.Array.prototype.pop;
+    var arraySpliceFn = o.Array.prototype.splice;
+    var arrayConcatFn = o.Array.prototype.concat;
+    var arrayJoinFn = o.Array.prototype.join;
+    var arraySortFn = o.Array.prototype.sort;
+    var mapForEachFn = o.Map.prototype.forEach;
+    var setForEachFn = o.Set.prototype.forEach;
+    var formDataForEachFn = NativeFormData &&
+      NativeFormData.prototype.forEach;
+    function listForEach(list, callback) {
+      if (isInstanceOf(list, NativeMap)) {
+        return callFn(mapForEachFn, list, callback);
+      }
+      if (isInstanceOf(list, NativeSet)) {
+        return callFn(setForEachFn, list, callback);
+      }
+      if (formDataForEachFn && isInstanceOf(list, NativeFormData)) {
+        return callFn(formDataForEachFn, list, callback);
+      }
+      return callFn(arrayForEachFn, list, callback);
+    }
+    function listMap(list, callback) {
+      return callFn(arrayMapFn, list, callback);
+    }
+    function listFilter(list, callback) {
+      return callFn(arrayFilterFn, list, callback);
+    }
+    function listSome(list, callback) {
+      return callFn(arraySomeFn, list, callback);
+    }
+    function listEvery(list, callback) {
+      return callFn(arrayEveryFn, list, callback);
+    }
+    function pushItem(list) {
+      for (var i = 1; i < arguments.length; i++) {
+        list[list.length] = arguments[i];
+      }
+      return list.length;
+    }
+    function listPop(list) { return callFn(arrayPopFn, list); }
+    function listSplice(list, start, count) {
+      return callFn(arraySpliceFn, list, start, count);
+    }
+    function listConcat(list) {
+      var args = [];
+      for (var i = 1; i < arguments.length; i++) {
+        args[args.length] = arguments[i];
+      }
+      return applyFn(arrayConcatFn, list, args);
+    }
+    function listJoin(list, separator) {
+      return callFn(arrayJoinFn, list, separator);
+    }
+    function listSort(list, compare) {
+      return callFn(arraySortFn, list, compare);
+    }
+    function listIndexOf(list, value) {
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] === value) return i;
+      }
+      return -1;
+    }
+    var stringIndexOfFn = o.String.prototype.indexOf;
+    var stringSliceFn = o.String.prototype.slice;
+    var stringToLowerCaseFn = o.String.prototype.toLowerCase;
+    var stringToUpperCaseFn = o.String.prototype.toUpperCase;
+    var stringTrimFn = o.String.prototype.trim;
+    var stringReplaceFn = o.String.prototype.replace;
+    var stringSplitFn = o.String.prototype.split;
+    var stringCharCodeAtFn = o.String.prototype.charCodeAt;
+    var stringCharAtFn = o.String.prototype.charAt;
+    var stringStartsWithFn = o.String.prototype.startsWith;
+    var stringEndsWithFn = o.String.prototype.endsWith;
+    var stringRepeatFn = o.String.prototype.repeat;
+    var stringCodePointAtFn = o.String.prototype.codePointAt;
+    function stringIndexOf(text, search, from) {
+      return callFn(stringIndexOfFn, text, search, from);
+    }
+    function indexOfOf(value, search, from) {
+      return typeof value === 'string'
+        ? stringIndexOf(value, search, from)
+        : listIndexOf(value, search);
+    }
+    var typedArraySliceFn =
+      objectGetPrototypeOf(o.Uint8Array).prototype.slice;
+    var arrayBufferSliceFn = o.ArrayBuffer.prototype.slice;
+    var arrayBufferIsView = o.ArrayBuffer.isView;
+    function sliceOf(value, start, end) {
+      if (typeof value === 'string') {
+        return callFn(stringSliceFn, value, start, end);
+      }
+      if (arrayBufferIsView(value)) {
+        return callFn(typedArraySliceFn, value, start, end);
+      }
+      if (isInstanceOf(value, NativeArrayBuffer)) {
+        return callFn(arrayBufferSliceFn, value, start, end);
+      }
+      return callFn(arraySlice, value, start, end);
+    }
+    function stringToLowerCase(text) {
+      return callFn(stringToLowerCaseFn, text);
+    }
+    function stringToUpperCase(text) {
+      return callFn(stringToUpperCaseFn, text);
+    }
+    function stringTrim(text) { return callFn(stringTrimFn, text); }
+    function stringReplace(text, search, replacement) {
+      return callFn(stringReplaceFn, text, search, replacement);
+    }
+    function stringSplit(text, separator, limit) {
+      return callFn(stringSplitFn, text, separator, limit);
+    }
+    function stringCharCodeAt(text, index) {
+      return callFn(stringCharCodeAtFn, text, index);
+    }
+    function stringCharAt(text, index) {
+      return callFn(stringCharAtFn, text, index);
+    }
+    function stringStartsWith(text, search, from) {
+      return callFn(stringStartsWithFn, text, search, from);
+    }
+    function stringEndsWith(text, search, end) {
+      return callFn(stringEndsWithFn, text, search, end);
+    }
+    function stringRepeat(text, count) {
+      return callFn(stringRepeatFn, text, count);
+    }
+    function stringCodePointAt(text, index) {
+      return callFn(stringCodePointAtFn, text, index);
+    }
+    var regexpTestFn = o.RegExp.prototype.test;
+    var regexpExecFn = o.RegExp.prototype.exec;
+    function regexpTest(regexp, text) {
+      return callFn(regexpTestFn, regexp, text);
+    }
+    function regexpExec(regexp, text) {
+      return callFn(regexpExecFn, regexp, text);
+    }
+    var numberToStringFn = o.Number.prototype.toString;
+    function numberToString(value, radix) {
+      return callFn(numberToStringFn, value, radix);
+    }
+    var urlSearchParamsToStringFn =
+      NativeURLSearchParams.prototype.toString;
+    function urlSearchParamsToString(params) {
+      return callFn(urlSearchParamsToStringFn, params);
+    }
+    /* This document's origin and activation/policy objects as
+     * they stand at install: none of them changes for a
+     * document, and a live read would answer whatever the page
+     * later defines over them. */
+    var documentOrigin = null;
+    try { documentOrigin = o.origin; } catch (err) { /* opaque */ }
+    var nativeUserActivation = nativeNavigator &&
+      nativeNavigator.userActivation;
+    var userActivationIsActive = null;
+    try {
+      var uaDesc = o.UserActivation &&
+        objectGetOwnPropertyDescriptor(
+          o.UserActivation.prototype, 'isActive');
+      userActivationIsActive = uaDesc && uaDesc.get;
+    } catch (err) { /* no activation object */ }
+    function userActivationActive() {
+      if (!nativeUserActivation) return null;
+      try {
+        return !!(userActivationIsActive
+          ? callFn(userActivationIsActive, nativeUserActivation)
+          : nativeUserActivation.isActive);
+      } catch (err) { return false; }
+    }
+    var nativePermissionsPolicy = null;
+    var policyAllowsFeature = null;
+    var policyFeaturesFn = null;
+    try {
+      nativePermissionsPolicy = o.document.permissionsPolicy ||
+        o.document.featurePolicy || null;
+      if (nativePermissionsPolicy) {
+        policyAllowsFeature =
+          nativePermissionsPolicy.allowsFeature;
+        policyFeaturesFn = nativePermissionsPolicy.features;
+      }
+    } catch (err) { /* no policy object */ }
+    var nativeSendBeacon = nativeNavigator &&
+      nativeNavigator.sendBeacon;
+    /* State containers the patch itself holds (facade and
+     * handle registries, pending plans, snapshot memos): their
+     * prototype methods are captured the same way, or a replaced
+     * Map.prototype.get answers for the registry. */
+    var mapGetFn = o.Map.prototype.get;
+    var mapSetFn = o.Map.prototype.set;
+    var mapHasFn = o.Map.prototype.has;
+    var mapDeleteFn = o.Map.prototype.delete;
+    var weakMapGetFn = o.WeakMap.prototype.get;
+    var weakMapSetFn = o.WeakMap.prototype.set;
+    var weakMapHasFn = o.WeakMap.prototype.has;
+    var weakMapDeleteFn = o.WeakMap.prototype.delete;
+    var setAddFn = o.Set.prototype.add;
+    var setHasFn = o.Set.prototype.has;
+    var setDeleteFn = o.Set.prototype.delete;
+    var weakSetAddFn = o.WeakSet.prototype.add;
+    var weakSetHasFn = o.WeakSet.prototype.has;
+    var weakSetDeleteFn = o.WeakSet.prototype.delete;
+    var typedArraySetFn =
+      objectGetPrototypeOf(o.Uint8Array).prototype.set;
+    var NativeHeaders = o.Headers;
+    var headersGetFn = NativeHeaders && NativeHeaders.prototype.get;
+    var urlSearchParamsAppendFn =
+      NativeURLSearchParams.prototype.append;
+    function stateGet(state, key) {
+      if (isInstanceOf(state, NativeWeakMap)) {
+        return callFn(weakMapGetFn, state, key);
+      }
+      if (headersGetFn &&
+          isInstanceOf(state, NativeHeaders)) {
+        return callFn(headersGetFn, state, key);
+      }
+      return callFn(mapGetFn, state, key);
+    }
+    function stateSet(state, key, value) {
+      if (arrayBufferIsView(state)) {
+        return callFn(typedArraySetFn, state, key, value);
+      }
+      if (isInstanceOf(state, NativeWeakMap)) {
+        return callFn(weakMapSetFn, state, key, value);
+      }
+      return callFn(mapSetFn, state, key, value);
+    }
+    function stateHas(state, key) {
+      if (isInstanceOf(state, NativeWeakMap)) {
+        return callFn(weakMapHasFn, state, key);
+      }
+      if (isInstanceOf(state, NativeWeakSet)) {
+        return callFn(weakSetHasFn, state, key);
+      }
+      if (isInstanceOf(state, NativeSet)) {
+        return callFn(setHasFn, state, key);
+      }
+      return callFn(mapHasFn, state, key);
+    }
+    function stateAdd(state, value) {
+      if (isInstanceOf(state, NativeWeakSet)) {
+        return callFn(weakSetAddFn, state, value);
+      }
+      return callFn(setAddFn, state, value);
+    }
+    function stateDelete(state, key) {
+      if (isInstanceOf(state, NativeWeakMap)) {
+        return callFn(weakMapDeleteFn, state, key);
+      }
+      if (isInstanceOf(state, NativeWeakSet)) {
+        return callFn(weakSetDeleteFn, state, key);
+      }
+      if (isInstanceOf(state, NativeSet)) {
+        return callFn(setDeleteFn, state, key);
+      }
+      return callFn(mapDeleteFn, state, key);
+    }
+    function paramsAppend(params, name, value) {
+      return callFn(urlSearchParamsAppendFn, params, name, value);
+    }
+
     /* Claim the document before installing anything: if the patch
      * throws part-way, the plugin must not run it again on this
      * document and double-register its wrappers and listeners over
@@ -170,6 +673,10 @@
     var patchDocument = o.document;
 
     var shell = boot.shell || null;
+    /* Gated APIs whose install failed in this document (see
+     * install below): counted from the first install call,
+     * which stands before install's own definition line. */
+    var installFailures = 0;
     var framePrefix = boot.framePrefix || '';
     var appOrigin = boot.appOrigin || null;
     var tabTop = boot.tabTop || o;
@@ -194,6 +701,22 @@
     var nativeAttrNames = boot.nativeGetAttributeNames
       ? function (el) { return callHost(boot.nativeGetAttributeNames, null, [el]); }
       : null;
+    var nativeSetNodeData = boot.nativeSetNodeData
+      ? function (node, text) {
+          return callHost(boot.nativeSetNodeData, null, [node, text]);
+        }
+      : null;
+    var nativeGetNodeData = boot.nativeGetNodeData
+      ? function (node) {
+          return callHost(boot.nativeGetNodeData, null, [node]);
+        }
+      : null;
+    var nativeAppendChild = boot.nativeAppendChild
+      ? function (parent, child) {
+          return callHost(boot.nativeAppendChild, null,
+            [parent, child]);
+        }
+      : null;
     /* The native descriptor read: the page realm's
      * Object.getOwnPropertyDescriptor answers a guarded window
      * key through the vendor descriptor layer, which reads the
@@ -215,6 +738,19 @@
     var judgeWindow = boot.judgeWindow
       ? function (w) { return callHost(boot.judgeWindow, null, [w]); }
       : function (w) { return w; };
+    /* A facade's recipient real origin, for the vendor
+     * postMessage judge's targetOrigin judgement: registered in
+     * the shared box's WeakMap through boot, never standing as
+     * a property a page can read off the facade - a cross-origin
+     * window's current origin is exactly what the facade keeps
+     * from the page holding it. */
+    function registerFacadeOrigin(facade, readOrigin) {
+      if (!boot.registerFacadeOrigin) return;
+      try {
+        callHost(boot.registerFacadeOrigin, null,
+          [facade, readOrigin]);
+      } catch (err) { /* an exact targetOrigin fails closed */ }
+    }
     /* The shell tab a tab-frame window stands in now, or null
      * when it stands in none (a pooled frame between tabs): a
      * handle facade registered for a window is that tab's only
@@ -274,9 +810,9 @@
     var STASH_ALPHABET =
       'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     function stashKeystream(bytes, nonce) {
-      var state = (0x9e3779b9 ^ Math.imul(bytes.length, 0x85ebca6b)) >>> 0;
+      var state = (0x9e3779b9 ^ mathImul(bytes.length, 0x85ebca6b)) >>> 0;
       for (var i = 0; i < 5; i++) {
-        state = Math.imul(state ^ nonce[i], 0x01000193) >>> 0;
+        state = mathImul(state ^ nonce[i], 0x01000193) >>> 0;
       }
       if (!state) state = 0x9e3779b9;
       for (var j = 0; j < bytes.length; j++) {
@@ -287,33 +823,33 @@
         bytes[j] ^= (state >>> 16) & 0xff;
       }
     }
-    var stashEncoder = new o.TextEncoder();
+    var stashEncoder = new NativeTextEncoder();
     var stashNoncePool = null;
     var stashNonceAt = 0;
     function stashEncode(value) {
-      var bytes = stashEncoder.encode(String(value));
-      var nonce = new o.Uint8Array(5);
+      var bytes = stashEncoder.encode(NativeString(value));
+      var nonce = new NativeUint8Array(5);
       try {
         /* Five fresh random bytes per stash, consumed from a
          * refilled pool: a getRandomValues call per attribute
          * dominated bulk DOM writes. */
         if (!stashNoncePool || stashNonceAt + 5 > stashNoncePool.length) {
-          stashNoncePool = new o.Uint8Array(5100);
-          o.crypto.getRandomValues(stashNoncePool);
+          stashNoncePool = new NativeUint8Array(5100);
+          callFn(nativeGetRandomValues, nativeCrypto, stashNoncePool);
           stashNonceAt = 0;
         }
-        nonce.set(stashNoncePool.subarray(stashNonceAt, stashNonceAt + 5));
+        stateSet(nonce, stashNoncePool.subarray(stashNonceAt, stashNonceAt + 5));
         stashNonceAt += 5;
       } catch (err) {
         stashNoncePool = null;
         for (var i = 0; i < 5; i++) {
-          nonce[i] = Math.floor(Math.random() * 256);
+          nonce[i] = mathFloor(mathRandom() * 256);
         }
       }
       stashKeystream(bytes, nonce);
-      var all = new o.Uint8Array(5 + bytes.length);
-      all.set(nonce);
-      all.set(bytes, 5);
+      var all = new NativeUint8Array(5 + bytes.length);
+      stateSet(all, nonce);
+      stateSet(all, bytes, 5);
       var out = '~x:';
       for (var k = 0; k < all.length; k += 3) {
         var a = all[k];
@@ -329,18 +865,18 @@
       return out;
     }
     function stashDecode(value) {
-      if (typeof value !== 'string' || value.indexOf('~x:') !== 0) {
+      if (typeof value !== 'string' || indexOfOf(value, '~x:') !== 0) {
         return value;
       }
       try {
-        var text = value.slice(3);
+        var text = sliceOf(value, 3);
         if (text.length % 4 === 1) return value;
-        var bytes = new o.Uint8Array((text.length * 6) >> 3);
+        var bytes = new NativeUint8Array((text.length * 6) >> 3);
         var used = 0;
         var acc = 0;
         var bits = 0;
         for (var i = 0; i < text.length; i++) {
-          var v = STASH_ALPHABET.indexOf(text[i]);
+          var v = indexOfOf(STASH_ALPHABET, text[i]);
           if (v < 0) return value;
           acc = (acc << 6) | v;
           bits += 6;
@@ -352,9 +888,9 @@
         if (used < 5 || (bits && (acc & ((1 << bits) - 1)) !== 0)) {
           return value;
         }
-        var payload = bytes.slice(5, used);
-        stashKeystream(payload, bytes.slice(0, 5));
-        return new o.TextDecoder('utf-8',
+        var payload = sliceOf(bytes, 5, used);
+        stashKeystream(payload, sliceOf(bytes, 0, 5));
+        return new NativeTextDecoder('utf-8',
           { fatal: true, ignoreBOM: true }).decode(payload);
       } catch (err) {
         return value;
@@ -366,22 +902,385 @@
      * Callers pass the real fragment, with or without its '#'. */
     var bootSetHash = boot.setHash
       ? function (w, hash) {
-          var u = new URL('http://hash.invalid/');
+          var u = new NativeURL('http://hash.invalid/');
           u.hash = hash;
-          var encoded = u.hash ? '#' + codecEncode(u.hash.slice(1)) : '';
+          var encoded = u.hash ? '#' + codecEncode(sliceOf(u.hash, 1)) : '';
           return callHost(boot.setHash, null, [w, encoded]);
         }
       : null;
     var nativeSetTimeout = o.setTimeout;
+    var nativeClearTimeout = o.clearTimeout;
+    /* Globals an internal judgement or load names, captured
+     * before page scripts run: the vendor fetch the patch's
+     * own loads go through (a page replacing window.fetch
+     * must not be handed the real address an internal load
+     * names, nor answer for it), the vendor postMessage
+     * wrapper a facade delivery is enveloped through (a
+     * replacement would be handed the real recipient
+     * window), atob for a data: download, and the plain
+     * conversions a CSS escape, a refresh delay, a filename
+     * and a fragment are judged by. The about: document
+     * fetch wrapper below stands in capturedFetch's place
+     * once it installs, so an internal blob: load in such a
+     * document still reaches the form the browser holds. */
+    var capturedFetch = o.fetch;
+    function internalFetch(url, init) {
+      return callFn(capturedFetch, o, url, init);
+    }
+    var nativeWrapPostMessage = o.$scramjet$wrappostmessage;
+    var nativeAtob = o.atob;
+    var nativeParseInt = o.parseInt;
+    var nativeParseFloat = o.parseFloat;
+    var nativeIsFinite = o.isFinite;
+    var nativeDecodeURIComponent = o.decodeURIComponent;
+    var nativeCrypto = o.crypto;
+    var nativeGetRandomValues = nativeCrypto &&
+      nativeCrypto.getRandomValues;
+    /* The native Promise and its statics / then, captured before
+     * page scripts run. A decision this patch makes - a shell
+     * permission answer above all - is never carried by a
+     * promise the page can replace: confirmPermission and its
+     * kin deliver by callback (below), and every promise this
+     * patch hands the page is a native one, as a native API
+     * answers whatever window.Promise the page installed. The
+     * price is identity: a page that replaced window.Promise
+     * with a subclass sees native promises from the gated
+     * APIs, not its subclass, and a then it replaced on
+     * Promise.prototype is not the then internal chains run. */
+    var NativePromise = o.Promise;
+    var nativePromiseResolve = NativePromise.resolve;
+    var nativePromiseReject = NativePromise.reject;
+    var nativePromiseAll = NativePromise.all;
+    var nativePromiseThen = NativePromise.prototype.then;
+    function promiseResolve(value) {
+      return callFn(nativePromiseResolve, NativePromise, value);
+    }
+    function promiseReject(err) {
+      return callFn(nativePromiseReject, NativePromise, err);
+    }
+    function promiseAll(values) {
+      return callFn(nativePromiseAll, NativePromise, values);
+    }
+    function promiseThen(promise, onFulfilled, onRejected) {
+      return callFn(nativePromiseThen, promise, onFulfilled, onRejected);
+    }
+    var nativeQueueMicrotask = o.queueMicrotask;
+    var nativeDispatchEvent = o.EventTarget.prototype.dispatchEvent;
+    var NativeCustomEvent = o.CustomEvent;
+    /* Native shape getters and methods for the judgements
+     * below: an own localName / nodeType / namespaceURI /
+     * isConnected a page defines, or a remove / querySelectorAll
+     * it replaces, must not answer for the element a scan is
+     * judging (a permission element, a link, a named frame). */
+    function nativeGetter(proto, key) {
+      var desc = proto && objectGetOwnPropertyDescriptor(proto, key);
+      return desc && typeof desc.get === 'function' ? desc.get : null;
+    }
+    /* The hooked getters answer only for the vendor's wrapped
+     * node; a template parse stands real, and judging it
+     * through them throws. The boot descriptor read answers
+     * for both forms, so a shape getter stands on it where
+     * it stands at all. */
+    function shapeGetter(path, proto, key) {
+      var captured = nativeGetter(proto, key);
+      if (!boot.nativeDescriptorGet) return captured;
+      return function (node) {
+        var target = node === undefined ? this : node;
+        return callHost(boot.nativeDescriptorGet, null,
+          [path, target]);
+      };
+    }
+    var nativeNodeType = shapeGetter(
+      'Node.prototype.nodeType', o.Node.prototype, 'nodeType');
+    var nativeLocalName = shapeGetter(
+      'Element.prototype.localName', o.Element.prototype, 'localName');
+    var nativeNamespaceURI = shapeGetter(
+      'Element.prototype.namespaceURI', o.Element.prototype,
+      'namespaceURI');
+    var nativeIsConnected = shapeGetter(
+      'Node.prototype.isConnected', o.Node.prototype, 'isConnected');
+    var nativeParentNode = shapeGetter(
+      'Node.prototype.parentNode', o.Node.prototype, 'parentNode');
+    function nodeTypeOf(node) {
+      try { return callFn(nativeNodeType, node); }
+      catch (err) { return undefined; }
+    }
+    function localNameOf(node) {
+      try { return callFn(nativeLocalName, node); }
+      catch (err) { return undefined; }
+    }
+    function namespaceOf(node) {
+      try { return callFn(nativeNamespaceURI, node); }
+      catch (err) { return undefined; }
+    }
+    function isConnectedOf(node) {
+      try { return !!callFn(nativeIsConnected, node); }
+      catch (err) { return false; }
+    }
+    var nativeRemove = o.Element.prototype.remove;
+    function removeNode(node) {
+      /* The hooked remove answers only for the vendor's
+       * wrapped element; a template parse stands real, and
+       * a comment stands on CharacterData's remove, not
+       * Element's. */
+      return boot.nativeNodeRemove
+        ? callHost(boot.nativeNodeRemove, null,
+            [nodeTypeOf(node), node])
+        : callFn(nativeRemove, node);
+    }
+    var nativeQueryAllByType = {
+      1: o.Element.prototype.querySelectorAll,
+      9: o.Document.prototype.querySelectorAll,
+      11: o.DocumentFragment.prototype.querySelectorAll
+    };
+    function queryAll(node, selector) {
+      var type = nodeTypeOf(node);
+      var path = type === 1 ? 'Element.prototype.querySelectorAll'
+        : type === 9 ? 'Document.prototype.querySelectorAll'
+        : type === 11
+          ? 'DocumentFragment.prototype.querySelectorAll' : null;
+      if (path && boot.nativeMethodCall) {
+        return callHost(boot.nativeMethodCall, null,
+          [path, node, [selector]]);
+      }
+      var fn = nativeQueryAllByType[type];
+      return fn ? callFn(fn, node, selector) : [];
+    }
+    var nativeFirstElementChildByType = {
+      1: shapeGetter('Element.prototype.firstElementChild',
+        o.Element.prototype, 'firstElementChild'),
+      9: shapeGetter('Document.prototype.firstElementChild',
+        o.Document.prototype, 'firstElementChild'),
+      11: shapeGetter('DocumentFragment.prototype.firstElementChild',
+        o.DocumentFragment.prototype, 'firstElementChild')
+    };
+    function firstElementChildOf(node) {
+      var get = nativeFirstElementChildByType[nodeTypeOf(node)];
+      try { return get ? callFn(get, node) : null; }
+      catch (err) { return null; }
+    }
+    /* Through the document as the page meets it, captured
+     * before page scripts run: a page replacing
+     * document.createElement must not answer for the
+     * template an insertion is judged in, and the element
+     * stands in the same form a page-created one does. */
+    var createElementDocument = patchDocument;
+    var nativeCreateElement = createElementDocument.createElement;
+    function createElement(tag) {
+      return callFn(nativeCreateElement, createElementDocument, tag);
+    }
+    var nativeGetSelection = o.getSelection;
+    var nativeGetAttributeNS = o.Element.prototype.getAttributeNS;
+    var nativeGetElementsByTagName = {
+      1: o.Element.prototype.getElementsByTagName,
+      9: o.Document.prototype.getElementsByTagName
+    };
+    function elementsByTag(node, tag) {
+      var type = nodeTypeOf(node);
+      var path = type === 1
+        ? 'Element.prototype.getElementsByTagName'
+        : type === 9 ? 'Document.prototype.getElementsByTagName'
+        : null;
+      if (path && boot.nativeMethodCall) {
+        return callHost(boot.nativeMethodCall, null,
+          [path, node, [tag]]);
+      }
+      var fn = nativeGetElementsByTagName[type];
+      return fn ? callFn(fn, node, tag) : [];
+    }
+    var nativeChildNodes = shapeGetter(
+      'Node.prototype.childNodes', o.Node.prototype, 'childNodes');
+    function childNodesOf(node) {
+      try { return callFn(nativeChildNodes, node); }
+      catch (err) { return null; }
+    }
+    var NativeEvent = o.Event;
+    var NativeHashChangeEvent = o.HashChangeEvent;
+    var nativeOwnerDocument = shapeGetter(
+      'Node.prototype.ownerDocument', o.Node.prototype,
+      'ownerDocument');
+    var nativeIsContentEditable = o.HTMLElement
+      ? shapeGetter('HTMLElement.prototype.isContentEditable',
+          o.HTMLElement.prototype, 'isContentEditable')
+      : null;
+    var nativeRangeCount = o.Selection
+      ? shapeGetter('Selection.prototype.rangeCount',
+          o.Selection.prototype, 'rangeCount') : null;
+    var nativeGetRangeAt = o.Selection
+      ? o.Selection.prototype.getRangeAt : null;
+    var nativeIsCollapsed = o.Selection
+      ? shapeGetter('Selection.prototype.isCollapsed',
+          o.Selection.prototype, 'isCollapsed') : null;
+    var nativeParentElement = shapeGetter(
+      'Node.prototype.parentElement', o.Node.prototype,
+      'parentElement');
+    var nativeContentWindowGetters = {
+      iframe: o.HTMLIFrameElement
+        ? shapeGetter('HTMLIFrameElement.prototype.contentWindow',
+            o.HTMLIFrameElement.prototype, 'contentWindow')
+        : null,
+      frame: o.HTMLFrameElement
+        ? shapeGetter('HTMLFrameElement.prototype.contentWindow',
+            o.HTMLFrameElement.prototype, 'contentWindow')
+        : null,
+      object: o.HTMLObjectElement
+        ? shapeGetter('HTMLObjectElement.prototype.contentWindow',
+            o.HTMLObjectElement.prototype, 'contentWindow')
+        : null,
+      embed: o.HTMLEmbedElement
+        ? shapeGetter('HTMLEmbedElement.prototype.contentWindow',
+            o.HTMLEmbedElement.prototype, 'contentWindow')
+        : null
+    };
+    var nativeAttrName = o.Attr
+      ? shapeGetter('Attr.prototype.name', o.Attr.prototype, 'name')
+      : null;
+    var nativeOwnerElement = o.Attr
+      ? shapeGetter('Attr.prototype.ownerElement',
+          o.Attr.prototype, 'ownerElement')
+      : null;
+    /* An Attr's namespace stands on Attr.prototype: the
+     * Element.prototype getter namespaceOf reads refuses an
+     * Attr receiver, so an attribute is judged through this
+     * one. */
+    var nativeAttrNamespace = o.Attr
+      ? shapeGetter('Attr.prototype.namespaceURI',
+          o.Attr.prototype, 'namespaceURI')
+      : null;
+    /* The boot descriptor store carries no Attr value entry,
+     * so this one stands on the captured getter itself; the
+     * brand check in the native getter rejects a forged attr. */
+    var nativeAttrValue = o.Attr
+      ? nativeGetter(o.Attr.prototype, 'value')
+      : null;
+    var nativeCommonAncestor = o.Range
+      ? shapeGetter('Range.prototype.commonAncestorContainer',
+          o.Range.prototype, 'commonAncestorContainer')
+      : null;
     /* Captured before page scripts run: a page replacing an element's
      * own addEventListener must not be able to drop the listeners the
      * link handling registers on that element. */
     var nativeAddEventListener = o.EventTarget.prototype.addEventListener;
-    var nativeRemoveEventListener = o.EventTarget.prototype.removeEventListener;
+    var nativeRemoveEventListener =
+      o.EventTarget.prototype.removeEventListener;
+    /* The drag data methods, captured the same way: a page
+     * handler running before the dragstart scrub below could
+     * otherwise replace clearData on the event's dataTransfer
+     * with a throwing or silent stand-in and keep its
+     * DownloadURL entry, which the browser downloads directly
+     * on a drop to the desktop. */
+    var nativeDataTransferClearData = o.DataTransfer
+      ? o.DataTransfer.prototype.clearData : null;
+    var nativeDataTransferGetData = o.DataTransfer
+      ? o.DataTransfer.prototype.getData : null;
+    var nativeDataTransferSetData = o.DataTransfer
+      ? o.DataTransfer.prototype.setData : null;
     var getAttr = o.Element.prototype.getAttribute;
     var setAttr = o.Element.prototype.setAttribute;
     var removeAttr = o.Element.prototype.removeAttribute;
     var hasAttr = o.Element.prototype.hasAttribute;
+    var getAttrNames = o.Element.prototype.getAttributeNames;
+    var getAttrNode = o.Element.prototype.getAttributeNode;
+    /* The native shadowRoot getter, captured the same way: a
+     * shadowRoot the page defines on a host, reading null,
+     * must not hide an open tree from the scans that enter it. */
+    var nativeShadowRoot = shapeGetter(
+      'Element.prototype.shadowRoot', o.Element.prototype,
+      'shadowRoot');
+    function getShadowRoot(el) {
+      if (!nativeShadowRoot) return null;
+      try { return callFn(nativeShadowRoot, el); }
+      catch (err) { return null; }
+    }
+    /* This document's own shape, read through the getters and
+     * methods standing at install: window.document itself
+     * cannot be replaced, but a page defining baseURI, body
+     * or documentElement on the document (or replacing
+     * querySelector on its prototype) must not answer for
+     * the base an address resolves against or the tree a
+     * scan walks. The baseURI getter captured is the vendor
+     * one, answering the real base as a live read does. */
+    var nativeBaseURI = nativeGetter(
+        o.Document && o.Document.prototype, 'baseURI') ||
+      nativeGetter(o.Node && o.Node.prototype, 'baseURI');
+    function documentBaseURI() {
+      return nativeBaseURI
+        ? callFn(nativeBaseURI, patchDocument)
+        : patchDocument.baseURI;
+    }
+    /* The same read where a failure must not escape into a
+     * caller that would then leave the address it was judging
+     * standing as written: null, and the caller judges the
+     * address on its own form instead (toAbsolute). */
+    function safeDocumentBaseURI() {
+      try { return documentBaseURI(); } catch (err) { return null; }
+    }
+    var nativeDocumentURL = nativeGetter(
+      o.Document && o.Document.prototype, 'URL');
+    function documentURL() {
+      return nativeDocumentURL
+        ? callFn(nativeDocumentURL, patchDocument)
+        : patchDocument.URL;
+    }
+    var nativeReadyState = nativeGetter(
+      o.Document && o.Document.prototype, 'readyState');
+    function documentReadyState() {
+      return nativeReadyState
+        ? callFn(nativeReadyState, patchDocument)
+        : patchDocument.readyState;
+    }
+    var nativeDocumentElement = nativeGetter(
+      o.Document && o.Document.prototype, 'documentElement');
+    function documentElementOf() {
+      try {
+        return nativeDocumentElement
+          ? callFn(nativeDocumentElement, patchDocument)
+          : patchDocument.documentElement;
+      } catch (err) { return null; }
+    }
+    var nativeDocumentBody = nativeGetter(
+        o.Document && o.Document.prototype, 'body') ||
+      nativeGetter(o.HTMLDocument && o.HTMLDocument.prototype,
+        'body');
+    function documentBodyOf() {
+      try {
+        return nativeDocumentBody
+          ? callFn(nativeDocumentBody, patchDocument)
+          : patchDocument.body;
+      } catch (err) { return null; }
+    }
+    var nativeFullscreenElement = nativeGetter(
+      o.Document && o.Document.prototype, 'fullscreenElement');
+    var nativeWebkitFullscreenElement = nativeGetter(
+      o.Document && o.Document.prototype,
+      'webkitFullscreenElement');
+    function fullscreenElementOf() {
+      try {
+        return (nativeFullscreenElement
+            ? callFn(nativeFullscreenElement, patchDocument)
+            : null) ||
+          (nativeWebkitFullscreenElement
+            ? callFn(nativeWebkitFullscreenElement, patchDocument)
+            : null);
+      } catch (err) { return null; }
+    }
+    var nativeGetElementById = patchDocument.getElementById;
+    var nativeCreateTextNode = patchDocument.createTextNode;
+    var nativeAppendChildFn = o.Node && o.Node.prototype.appendChild;
+    var nativeImplementation = null;
+    try {
+      var implementationGetter = nativeGetter(
+        o.Document && o.Document.prototype, 'implementation');
+      nativeImplementation = implementationGetter
+        ? callFn(implementationGetter, patchDocument)
+        : patchDocument.implementation;
+    } catch (err) { /* no inert document stands */ }
+    var nativeCreateHTMLDocument = nativeImplementation &&
+      nativeImplementation.createHTMLDocument;
+    var nativeImportNode = patchDocument.importNode;
+    var nativeCreateDocumentFragment =
+      patchDocument.createDocumentFragment;
+    var nativeCloneNode = o.Node && o.Node.prototype.cloneNode;
 
     /* Calls into the shell / host realm: an exception there must reach
      * the page as a page-realm Error, never as a foreign-realm object
@@ -391,7 +1290,7 @@
       try {
         if (err && typeof err.message === 'string' && err.message) message = err.message;
       } catch (ignore) { /* keep the generic message */ }
-      var out = new o.Error(message);
+      var out = new NativeError(message);
       try {
         if (err && typeof err.name === 'string' && err.name) out.name = err.name;
       } catch (ignore) { /* ignore */ }
@@ -399,7 +1298,7 @@
     }
     function callHost(fn, thisArg, args) {
       try {
-        return fn.apply(thisArg, args);
+        return applyFn(fn, thisArg, args);
       } catch (err) {
         throw pageError(err);
       }
@@ -425,7 +1324,7 @@
       var req = { opener: o, kind: kind };
       if (extra) {
         for (var key in extra) {
-          if (Object.prototype.hasOwnProperty.call(extra, key)) {
+          if (callFn(hasOwnPropertyFn, extra, key)) {
             req[key] = extra[key];
           }
         }
@@ -438,30 +1337,36 @@
      * kind is external-scheme, for a trusted click on a link whose
      * scheme is not http(s) and not one of the known external
      * schemes. respond(allowed) is called exactly once,
-     * asynchronously; no method, or any failure, is a refusal. */
-    function confirmShellAction(kind, extra) {
-      return new o.Promise(function (resolve) {
-        if (!shell || typeof shell.confirmAction !== 'function') {
-          resolve(false);
-          return;
-        }
-        var req = { opener: o, kind: kind };
-        if (extra) {
-          for (var key in extra) {
-            if (Object.prototype.hasOwnProperty.call(extra, key)) {
-              req[key] = extra[key];
-            }
+     * asynchronously; no method, or any failure, is a refusal.
+     * The answer is delivered by callback, never by a promise
+     * the page could replace (see the captured Promise above),
+     * and always asynchronously, as a promise reaction stood. */
+    function confirmShellAction(kind, extra, callback) {
+      var delivered = false;
+      var deliver = function (allowed) {
+        if (delivered) return;
+        delivered = true;
+        callFn(nativeQueueMicrotask, o, function () {
+          callback(allowed === true);
+        });
+      };
+      if (!shell || typeof shell.confirmAction !== 'function') {
+        deliver(false);
+        return;
+      }
+      var req = { opener: o, kind: kind };
+      if (extra) {
+        for (var key in extra) {
+          if (callFn(hasOwnPropertyFn, extra, key)) {
+            req[key] = extra[key];
           }
         }
-        try {
-          callShell('confirmAction', [
-            req,
-            function (allowed) { resolve(allowed === true); }
-          ]);
-        } catch (err) {
-          resolve(false);
-        }
-      });
+      }
+      try {
+        callShell('confirmAction', [req, deliver]);
+      } catch (err) {
+        deliver(false);
+      }
     }
 
 
@@ -488,7 +1393,7 @@
      * (boot.aboutDocument, the plugin below) gets no new tabs
      * and no top navigation at all. */
     function isOpaque() {
-      try { return o.origin === 'null'; } catch (err) { return true; }
+      return documentOrigin === null || documentOrigin === 'null';
     }
     function opaqueNavigation() {
       return isOpaque() && !boot.aboutDocument;
@@ -506,12 +1411,12 @@
      * DOM access: a document under a list without it reaches its
      * embedder only through the facade. Every other named
      * restriction is enforced at the points below. */
-    var sandboxRestrictions = Array.isArray(boot.sandboxRestrictions)
+    var sandboxRestrictions = arrayIsArray(boot.sandboxRestrictions)
       ? boot.sandboxRestrictions : [];
     function sandboxAllows(token) {
       for (var i = 0; i < sandboxRestrictions.length; i++) {
         var list = sandboxRestrictions[i];
-        if (!Array.isArray(list) || list.indexOf(token) === -1) return false;
+        if (!arrayIsArray(list) || indexOfOf(list, token) === -1) return false;
       }
       return true;
     }
@@ -519,19 +1424,46 @@
      * outright, allow-top-navigation-by-user-activation only with a
      * trusted gesture behind the request or transient activation
      * standing (a script click inside a real click's handler). */
+    function transientActivation(trusted) {
+      if (trusted) return true;
+      return userActivationActive() === true;
+    }
     function sandboxTopNavigationAllowed(trusted) {
       if (sandboxAllows('allow-top-navigation')) return true;
       if (!sandboxAllows('allow-top-navigation-by-user-activation')) {
         return false;
       }
-      if (trusted) return true;
-      try {
-        return !!(o.navigator && o.navigator.userActivation &&
-          o.navigator.userActivation.isActive);
-      } catch (err) { return false; }
+      return transientActivation(trusted);
     }
     function sandboxPopupAllowed() {
       return sandboxAllows('allow-popups');
+    }
+    /* A hand-off to a non-http(s) scheme under the sandbox
+     * tokens: each restriction list clears it with
+     * allow-top-navigation-to-custom-protocols, or with
+     * allow-popups or allow-top-navigation, either of which
+     * makes that token redundant, or with
+     * allow-top-navigation-by-user-activation behind a trusted
+     * gesture. A list with none of them keeps the hand-off
+     * blocked, a self target included: the external software
+     * opening is what the restriction governs, not the frame
+     * the navigation names. */
+    function sandboxCustomProtocolAllowed(trusted) {
+      for (var i = 0; i < sandboxRestrictions.length; i++) {
+        var list = sandboxRestrictions[i];
+        if (!arrayIsArray(list)) return false;
+        if (indexOfOf(list, 'allow-top-navigation-to-custom-protocols') !== -1 ||
+            indexOfOf(list, 'allow-popups') !== -1 ||
+            indexOfOf(list, 'allow-top-navigation') !== -1) {
+          continue;
+        }
+        if (indexOfOf(list, 'allow-top-navigation-by-user-activation') !== -1 &&
+            transientActivation(trusted)) {
+          continue;
+        }
+        return false;
+      }
+      return true;
     }
     /* This document stands sandbox-opaque (a list without
      * allow-same-origin): its own requests carry no cookies, an
@@ -543,9 +1475,9 @@
      * initiator headers, but the top-level cookie set a browser
      * sends there. */
     function sandboxOpaqueDocument() {
-      return sandboxRestrictions.some(function (list) {
-        return Array.isArray(list) &&
-          list.indexOf('allow-same-origin') === -1;
+      return listSome(sandboxRestrictions, function (list) {
+        return arrayIsArray(list) &&
+          indexOfOf(list, 'allow-same-origin') === -1;
       });
     }
     /* The restrictions a pop-up this document opens inherits:
@@ -556,10 +1488,10 @@
      * document (bridge-proxy.js, the plugin below). */
     function popupSandboxRestrictions() {
       var out = [];
-      sandboxRestrictions.forEach(function (list) {
-        if (Array.isArray(list) &&
-            list.indexOf('allow-popups-to-escape-sandbox') === -1) {
-          out.push(list.slice());
+      listForEach(sandboxRestrictions, function (list) {
+        if (arrayIsArray(list) &&
+            indexOfOf(list, 'allow-popups-to-escape-sandbox') === -1) {
+          pushItem(out, sliceOf(list));
         }
       });
       return out;
@@ -573,17 +1505,17 @@
 
     /* ---- user-activation bookkeeping (pop-up blocking) ----------------- */
     var gesture = { count: 0, used: 0 }; // activation from before this document does not count
-    ['pointerdown', 'keydown'].forEach(function (type) {
-      o.addEventListener(type, function (ev) {
+    listForEach(['pointerdown', 'keydown'], function (type) {
+      callFn(nativeAddEventListener, o, type, function (ev) {
         if (ev.isTrusted) gesture.count++;
       }, true);
     });
     // true = script may open a tab now (activation consumed), false = blocked,
     // null = userActivation unavailable (the shell rate-limits instead)
     function claimActivation() {
-      var ua = o.navigator && o.navigator.userActivation;
-      if (!ua) return null;
-      if (!ua.isActive || gesture.used === gesture.count) return false;
+      var active = userActivationActive();
+      if (active === null) return null;
+      if (!active || gesture.used === gesture.count) return false;
       gesture.used = gesture.count;
       return true;
     }
@@ -597,15 +1529,53 @@
     // resolves a srcdoc document's references against its embedder.
     function toAbsolute(raw) {
       try {
-        var base = o.document.baseURI;
-        if (!/^https?:\/\//i.test(base) && boot.documentBaseUrl) {
+        var base = documentBaseURI();
+        if (!regexpTest(/^https?:\/\//i, base) && boot.documentBaseUrl) {
           base = boot.documentBaseUrl;
         }
-        var u = new URL(String(raw), base);
+        var u = new NativeURL(NativeString(raw), base);
         return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
       } catch (err) {
-        return null;
+        /* An address naming its own host needs no base: where
+         * the base read itself fails (the vendor baseURI getter
+         * answers through intrinsics the page replaced), the
+         * absolute form still judges and scrubs. Judged by the
+         * URL parser against two dummy hosts, as insertUrlKind
+         * judges: an address naming its own host - the
+         * protocol-relative and backslash forms included -
+         * resolves to the same href against either, a relative
+         * reference to each dummy's own and answers null. The
+         * dummy scheme is this document's, so a protocol-
+         * relative address keeps the scheme a browser would
+         * give it. */
+        try {
+          var here = currentRealUrl();
+          var scheme = here &&
+              (here.protocol === 'http:' || here.protocol === 'https:')
+            ? here.protocol : 'https:';
+          var solo = new NativeURL(NativeString(raw),
+            scheme + '//a.invalid/');
+          if ((solo.protocol !== 'http:' &&
+              solo.protocol !== 'https:') || !solo.host) {
+            return null;
+          }
+          return solo.href === new NativeURL(NativeString(raw),
+            scheme + '//b.invalid/').href ? solo.href : null;
+        } catch (err2) {
+          return null;
+        }
       }
+    }
+
+    /* The document base as an absolute http(s) address, or
+     * null: the fallback where a submission or a refresh
+     * names no address of its own. Read through
+     * safeDocumentBaseURI, so a base read that throws answers
+     * null instead of escaping into the caller - an argument
+     * evaluated before toAbsolute could judge it. */
+    function documentBaseAbsolute() {
+      var base = safeDocumentBaseURI();
+      return base ? toAbsolute(base) : null;
     }
 
     /* The scheme a raw href / action / window.open argument names, as
@@ -616,7 +1586,7 @@
      * dummy base and reports its scheme. */
     function schemeOf(raw) {
       try {
-        return new URL(String(raw), 'http://scheme.invalid/').protocol;
+        return new NativeURL(NativeString(raw), 'http://scheme.invalid/').protocol;
       } catch (err) {
         return null;
       }
@@ -635,15 +1605,15 @@
      * non-http(s) scheme is unknown here and needs the shell's
      * confirmation on top of the trusted click; a click the page
      * itself dispatched never reaches an external scheme. */
-    var KNOWN_EXTERNAL_SCHEMES = Object.create(null);
-    ['mailto:', 'tel:', 'sms:'].forEach(function (scheme) {
+    var KNOWN_EXTERNAL_SCHEMES = objectCreate(null);
+    listForEach(['mailto:', 'tel:', 'sms:'], function (scheme) {
       KNOWN_EXTERNAL_SCHEMES[scheme] = true;
     });
 
     /* Exactly about:blank, as the URL parser reads the value. */
     function isAboutBlank(raw) {
       try {
-        return new URL(String(raw), 'http://scheme.invalid/').href === 'about:blank';
+        return new NativeURL(NativeString(raw), 'http://scheme.invalid/').href === 'about:blank';
       } catch (err) {
         return false;
       }
@@ -651,7 +1621,7 @@
 
     /* The origin of a real URL, or null when it does not parse. */
     function originOf(url) {
-      try { return new URL(url).origin; } catch (err) { return null; }
+      try { return new NativeURL(url).origin; } catch (err) { return null; }
     }
 
     /* The origin a blob: address names, or null when it names
@@ -659,9 +1629,9 @@
      * "null", as the address handed out for one does. */
     function blobEmbeddedOrigin(text) {
       try {
-        return new URL(text.slice(5)).origin;
+        return new NativeURL(sliceOf(text, 5)).origin;
       } catch (err) {
-        return /^blob:null\//i.test(text) ? 'null' : null;
+        return regexpTest(/^blob:null\//i, text) ? 'null' : null;
       }
     }
 
@@ -689,6 +1659,26 @@
         : u.origin;
     }
 
+    /* The referrer policy tokens a browser judges, the same set
+     * the vendor client getter and the service worker parse
+     * judge: a value naming none of them stands dropped and
+     * the default judges, never carried plain in a query. */
+    var REFERRER_POLICIES = {
+      'no-referrer': true,
+      'no-referrer-when-downgrade': true,
+      'same-origin': true,
+      origin: true,
+      'strict-origin': true,
+      'origin-when-cross-origin': true,
+      'strict-origin-when-cross-origin': true,
+      'unsafe-url': true
+    };
+    function referrerPolicyToken(value) {
+      if (typeof value !== 'string') return null;
+      var token = stringToLowerCase(stringTrim(value));
+      return REFERRER_POLICIES[token] ? token : null;
+    }
+
     /* `subframe` marks a navigation of a nested frame: the vendor
      * judge then carries cookies as a browser carries them into
      * a subframe, never the Lax set a top-level navigation gets.
@@ -698,22 +1688,22 @@
      * real URL in the query. */
     function proxiedTarget(url, prefix, subframe, referrerPolicy,
         opaqueMark, referrerSource) {
-      var u = new URL(url);
+      var u = new NativeURL(url);
       var hash = u.hash;
       u.hash = '';
       var params = [];
       if (cookieInitiatorOrigin) {
-        params.push('$io=' + codecEncode(cookieInitiatorOrigin));
+        pushItem(params, '$io=' + codecEncode(cookieInitiatorOrigin));
       }
-      if (subframe) params.push('$iframe=1');
+      if (subframe) pushItem(params, '$iframe=1');
       var third = cookieThirdParty;
       if (!third && subframe && cookieTopOrigin) {
         try {
-          third = cookieSiteOf(new URL(cookieTopOrigin)) !==
+          third = cookieSiteOf(new NativeURL(cookieTopOrigin)) !==
             cookieSiteOf(u);
         } catch (err) { /* no top origin to judge against */ }
       }
-      if (third) params.push('$tp=1');
+      if (third) pushItem(params, '$tp=1');
       /* An address this patch writes for a sandbox-opaque
        * document carries its mark, as an address the vendor
        * rewriting writes in that document does; without it a
@@ -724,16 +1714,17 @@
        * not this document's to judge. */
       var mark = opaqueMark === undefined
         ? (sandboxOpaqueDocument() ? '1' : null) : opaqueMark;
-      if (mark) params.push('$so=' + mark);
+      if (mark) pushItem(params, '$so=' + mark);
       /* The referrer policy stands as $rfp and the referrer
        * source as $rfs in codec form: a navigation into a frame
        * other than this one is judged by this document, never
        * by the document standing in the destination frame,
        * which the vendor judge would otherwise read as the
        * client. An empty source names no referrer. */
-      if (referrerPolicy) params.push('$rfp=' + referrerPolicy);
+      var policy = referrerPolicyToken(referrerPolicy);
+      if (policy) pushItem(params, '$rfp=' + policy);
       if (typeof referrerSource === 'string') {
-        params.push('$rfs=' +
+        pushItem(params, '$rfs=' +
           (referrerSource ? codecEncode(referrerSource) : ''));
       }
       /* Absolute on this app's origin, never a bare path: a
@@ -746,8 +1737,8 @@
         if (appOrigin && appOrigin !== 'null') origin = appOrigin;
       } catch (err) { /* the path form stands */ }
       return origin + (prefix || framePrefix) + codecEncode(u.href) +
-        (params.length ? '?' + params.join('&') : '') +
-        (hash ? '#' + codecEncode(hash.slice(1)) : '');
+        (params.length ? '?' + listJoin(params, '&') : '') +
+        (hash ? '#' + codecEncode(sliceOf(hash, 1)) : '');
     }
 
     /* A fragment in proxied form read back as the real fragment, in
@@ -757,17 +1748,17 @@
      * the codec's leading escapes are read back: %7E as '~', and
      * %257E / %25257E ... one level (url-codec.js). */
     function decodeFragment(frag) {
-      if (frag.slice(0, 3) === '%7E') return '~' + frag.slice(3);
-      return /^%25(?:25)*7E/.test(frag) ? '%' + frag.slice(3) : frag;
+      if (sliceOf(frag, 0, 3) === '%7E') return '~' + sliceOf(frag, 3);
+      return regexpTest(/^%25(?:25)*7E/, frag) ? '%' + sliceOf(frag, 3) : frag;
     }
 
     /* The real URL inside a proxied location href, or null when the
      * href is not under this tab's frame prefix. */
     function decodeProxied(href) {
-      var u = new URL(href);
-      if (!framePrefix || u.pathname.indexOf(framePrefix) !== 0) return null;
-      return new URL(codecDecode(u.pathname.slice(framePrefix.length)) +
-        (u.hash ? '#' + decodeFragment(u.hash.slice(1)) : ''));
+      var u = new NativeURL(href);
+      if (!framePrefix || indexOfOf(u.pathname, framePrefix) !== 0) return null;
+      return new NativeURL(codecDecode(sliceOf(u.pathname, framePrefix.length)) +
+        (u.hash ? '#' + decodeFragment(sliceOf(u.hash, 1)) : ''));
     }
 
     /* This document as a navigation's referrer source: its own
@@ -777,7 +1768,7 @@
     function navigationReferrerUrl() {
       if (sandboxOpaqueDocument()) return '';
       var here = currentRealUrl();
-      if (here && /^https?:$/.test(here.protocol)) return here.href;
+      if (here && regexpTest(/^https?:$/, here.protocol)) return here.href;
       return boot.documentBaseUrl || '';
     }
 
@@ -807,7 +1798,7 @@
       try {
         if (nativeReplace) nativeReplace(w, target);
         else if (nativeAssign) nativeAssign(w, target);
-        else w.location.replace(target);
+        else stringReplace(w.location, target);
       } catch (err) {
         navigateWindow(w, url);
       }
@@ -818,9 +1809,9 @@
      * A window.open name is exact: only the keywords match (ASCII
      * case-insensitively), surrounding spaces make it a named context. */
     function parseTarget(raw, trim) {
-      var t = String(raw == null ? '' : raw);
-      if (trim !== false) t = t.trim();
-      var l = t.toLowerCase();
+      var t = NativeString(raw == null ? '' : raw);
+      if (trim !== false) t = stringTrim(t);
+      var l = stringToLowerCase(t);
       if (!t || l === '_self') return { kind: 'self' };
       if (l === '_blank') return { kind: 'blank' };
       if (l === '_top') return { kind: 'top' };
@@ -831,18 +1822,18 @@
     /* rel=noopener / noreferrer on a link, area or form. noreferrer
      * implies noopener. */
     function relFlags(el) {
-      var rel = (getAttr.call(el, 'rel') || '').toLowerCase().split(/\s+/);
-      var noreferrer = rel.indexOf('noreferrer') !== -1;
-      return { noopener: noreferrer || rel.indexOf('noopener') !== -1, noreferrer: noreferrer };
+      var rel = stringSplit(stringToLowerCase((callFn(getAttr, el, 'rel') || '')), /\s+/);
+      var noreferrer = indexOfOf(rel, 'noreferrer') !== -1;
+      return { noopener: noreferrer || indexOfOf(rel, 'noopener') !== -1, noreferrer: noreferrer };
     }
 
     function elementTarget(el, attr) {
-      var t = getAttr.call(el, attr);
+      var t = callFn(getAttr, el, attr);
       /* An empty target/formtarget is _self; only an absent one falls
        * back to <base target>. */
       if (t === null && attr === 'target') {
-        var b = o.document.querySelector('base[target]');
-        if (b) t = getAttr.call(b, 'target');
+        var b = queryAll(patchDocument, 'base[target]')[0];
+        if (b) t = callFn(getAttr, b, 'target');
       }
       return t;
     }
@@ -917,7 +1908,7 @@
         try {
           if (w.name === name) return w;
           var childFrames = getFrames(w);
-          for (var i = 0; i < childFrames.length; i++) queue.push(childFrames[i]);
+          for (var i = 0; i < childFrames.length; i++) pushItem(queue, childFrames[i]);
         } catch (err) { /* inaccessible frame */ }
       }
       return null;
@@ -927,10 +1918,10 @@
     // own default action can never open a real window or navigate the shell.
     function neutralize(el, attr, value) {
       var neutral = value || '_self';
-      var had = hasAttr.call(el, attr);
-      var old = had ? getAttr.call(el, attr) : null;
+      var had = callFn(hasAttr, el, attr);
+      var old = had ? callFn(getAttr, el, attr) : null;
       var done = false;
-      setAttr.call(el, attr, neutral);
+      callFn(setAttr, el, attr, neutral);
       function restore(force) {
         if (done) return;
         /* Only undo our own change: if the page set the attribute in the
@@ -939,13 +1930,13 @@
          * timer below firing while such a value stands must not spend
          * the restore before the forced call runs. */
         try {
-          if (!force && getAttr.call(el, attr) !== neutral) return;
+          if (!force && callFn(getAttr, el, attr) !== neutral) return;
         } catch (err) { return; }
         done = true;
-        if (had) setAttr.call(el, attr, old);
-        else removeAttr.call(el, attr);
+        if (had) callFn(setAttr, el, attr, old);
+        else callFn(removeAttr, el, attr);
       }
-      nativeSetTimeout.call(o, restore, 0);
+      callFn(nativeSetTimeout, o, restore, 0);
       return restore;
     }
 
@@ -970,7 +1961,10 @@
           sandboxRestrictions: popupSandboxRestrictions()
         }]);
       } catch (err) {
-        navigateWindow(o, url);
+        /* No shell answer, no navigation: falling back to
+         * navigating this frame would take the opener to an
+         * address a new tab was asked for. The caller answers
+         * as a blocked pop-up does. */
         return null;
       }
     }
@@ -1028,20 +2022,22 @@
     }
 
     /* ---- links (<a>, <area>, SVG <a>) ---------------------------------- */
-    var pending = new WeakMap();
+    var pending = new NativeWeakMap();
     /* The temporary link triggerExternal clicks after the shell
      * confirms an external scheme: its click is synthetic, so without
      * this mark the external-scheme plan below would block the very
      * navigation the user just confirmed. Only this patch adds an
      * element here, and it is removed right after the click. */
-    var externalTriggerLinks = new WeakSet();
+    var externalTriggerLinks = new NativeWeakSet();
     var XLINK = 'http://www.w3.org/1999/xlink';
 
     function linkHref(el) {
-      if (hasAttr.call(el, 'href')) return getAttr.call(el, 'href');
-      if (el.namespaceURI === 'http://www.w3.org/2000/svg' ||
-          el.namespaceURI === 'http://www.w3.org/1998/Math/MathML') {
-        return el.getAttributeNS ? el.getAttributeNS(XLINK, 'href') : null;
+      if (callFn(hasAttr, el, 'href')) return callFn(getAttr, el, 'href');
+      var namespace = namespaceOf(el);
+      if (namespace === 'http://www.w3.org/2000/svg' ||
+          namespace === 'http://www.w3.org/1998/Math/MathML') {
+        return nativeGetAttributeNS
+          ? callFn(nativeGetAttributeNS, el, XLINK, 'href') : null;
       }
       return null;
     }
@@ -1052,17 +2048,31 @@
      * against its host below, so the element a click lands on inside
      * it can still be found and planned; a closed tree the parser
      * creates from declarative shadow DOM is never handed to script
-     * and cannot be recorded, so a link in one keeps its native
-     * behaviour. */
+     * and cannot be recorded, so its markup stands neutralised by
+     * the rewriting instead - target _self, no download attribute,
+     * an unknown-scheme or data: destination javascript:void(0)
+     * (vendor/scramjet/UPSTREAM.md) - and a modifier or middle
+     * click no planning can reach is swallowed in onLinkCapture. */
     function findLink(path) {
       for (var i = 0; i < path.length; i++) {
         var n = path[i];
-        if (!n || n.nodeType !== 1) continue;
-        var tag = n.localName;
-        var html = n.namespaceURI === 'http://www.w3.org/1999/xhtml';
-        var svg = n.namespaceURI === 'http://www.w3.org/2000/svg';
-        var mathml = n.namespaceURI === 'http://www.w3.org/1998/Math/MathML';
-        if (((tag === 'a' || tag === 'area') && html || tag === 'a' && (svg || mathml)) &&
+        if (!n || nodeTypeOf(n) !== 1) continue;
+        var tag = localNameOf(n);
+        var namespace = namespaceOf(n);
+        var html = namespace === 'http://www.w3.org/1999/xhtml';
+        var svg = namespace === 'http://www.w3.org/2000/svg';
+        var mathml = namespace === 'http://www.w3.org/1998/Math/MathML';
+        /* A MathML href is a link on any MathML element, not
+         * only an a: Firefox activates an mi / mtext href as a
+         * link (a modifier or middle click opens a new context
+         * there, an external scheme hands off), so it is planned
+         * as one here - a plain self click still stands native
+         * under planLink, as an a link's does. Chromium does not
+         * activate a MathML href at all, so a planned form there
+         * (a modifier click opening a shell tab) stands where
+         * the browser would do nothing. */
+        if (((tag === 'a' || tag === 'area') && html ||
+             tag === 'a' && svg || mathml) &&
             linkHref(n) !== null) return n;
       }
       return null;
@@ -1072,8 +2082,50 @@
      * them. The root itself is never returned to the page: it is
      * only read here to find the element a click or a submission
      * came from, which the composed path hides. */
-    var closedShadowRoots = new WeakMap();
-    (function recordClosedShadowRoots() {
+    var closedShadowRoots = new NativeWeakMap();
+    /* Shadow roots as the page creates them, open and closed
+     * alike, handed to the sections that watch a tree the
+     * document observer cannot see into (the embed / object
+     * load below): the watcher stands before the page holds
+     * the root, so an element inserted into it at once is
+     * seen, and a permission element put in a closed tree
+     * is taken off as one in an open tree is. A declarative
+     * closed tree cannot be recorded, and its markup stands
+     * rewritten already. */
+    var shadowWatchers = [];
+    function noteShadowRoot(root) {
+      listForEach(shadowWatchers, function (watch) {
+        try { watch(root); } catch (err) { /* the scan stands */ }
+      });
+    }
+    /* A permission element - camera, microphone, geolocation,
+     * usermedia - standing in a proxied document takes the
+     * browser's grant for the proxy origin on a click, and an
+     * autolocate geolocation with no interaction at all,
+     * around the shell prompt every powerful-feature request
+     * is gated by below. The tab frame's allow delegation
+     * cannot name the element apart from the native API the
+     * prompt allows, so the element itself never stands: the
+     * rewriting replaces it with a comment in markup, and
+     * one a script creates or inserts is taken off
+     * synchronously as the insertion route returns, before
+     * the inserting task can click it or name autolocate on
+     * it, the observer in the embed / object section below
+     * standing as the backstop for a route the insertion
+     * wrappers do not reach. The price is the element's own
+     * UI: a site offering one falls back to the API route,
+     * and a created element is removed from its tree
+     * instead of standing where the page put it. */
+    var PERMISSION_ELEMENTS = {
+      camera: true, microphone: true, geolocation: true,
+      usermedia: true
+    };
+    function isPermissionElement(node) {
+      return !!node && nodeTypeOf(node) === 1 &&
+        !!PERMISSION_ELEMENTS[localNameOf(node)] &&
+        namespaceOf(node) === 'http://www.w3.org/1999/xhtml';
+    }
+    install(function recordClosedShadowRoots() {
       var proto = o.Element && o.Element.prototype;
       if (!proto || typeof proto.attachShadow !== 'function') return;
       var nativeAttachShadow = proto.attachShadow;
@@ -1084,32 +2136,36 @@
         var snapshot = plainDictionary(init,
           ['mode', 'delegatesFocus', 'slotAssignment', 'clonable',
            'serializable']);
-        var root = nativeAttachShadow.call(this, snapshot);
+        var root = callFn(nativeAttachShadow, this, snapshot);
         try {
           if (snapshot && typeof snapshot === 'object' &&
-              String(snapshot.mode) === 'closed') {
-            closedShadowRoots.set(this, root);
+              NativeString(snapshot.mode) === 'closed') {
+            stateSet(closedShadowRoots, this, root);
+            noteShadowRoot(root);
+          } else if (snapshot && typeof snapshot === 'object' &&
+              NativeString(snapshot.mode) === 'open') {
+            noteShadowRoot(root);
           }
         } catch (err) { /* the root stands, unrecorded */ }
         return root;
       };
       try {
-        Object.defineProperty(wrapper, 'name',
+        objectDefineProperty(wrapper, 'name',
           { value: nativeAttachShadow.name, configurable: true });
-        Object.defineProperty(wrapper, 'length',
+        objectDefineProperty(wrapper, 'length',
           { value: nativeAttachShadow.length, configurable: true });
       } catch (err) { /* the shape is cosmetic */ }
       try {
         proto.attachShadow = wrapper;
-        if (proto.attachShadow !== wrapper) throw new o.Error('not installed');
+        if (proto.attachShadow !== wrapper) throw new NativeError('not installed');
       } catch (err) {
         try {
-          Object.defineProperty(proto, 'attachShadow', {
+          objectDefineProperty(proto, 'attachShadow', {
             value: wrapper, writable: true, configurable: true
           });
         } catch (ignore) { /* closed trees stay unrecorded */ }
       }
-    })();
+    });
 
     /* The chain of elements inside a recorded closed tree that an
      * event came from, deepest first, or null. A click with
@@ -1131,15 +2187,15 @@
       }
       if (!candidate) return null;
       var nested = null;
-      try { nested = closedShadowRoots.get(candidate); } catch (err) { /* ignore */ }
+      try { nested = stateGet(closedShadowRoots, candidate); } catch (err) { /* ignore */ }
       if (nested) {
         var inner = closedChainFrom(nested, ev, depth + 1);
-        if (inner) return inner.concat([candidate]);
+        if (inner) return listConcat(inner, [candidate]);
       }
       var chain = [];
       var node = candidate;
       while (node && node !== root) {
-        chain.push(node);
+        pushItem(chain, node);
         node = node.parentNode;
       }
       return chain.length ? chain : null;
@@ -1147,9 +2203,9 @@
     function closedShadowChain(ev, path) {
       for (var i = 0; i < path.length; i++) {
         var n = path[i];
-        if (!n || n.nodeType !== 1) continue;
+        if (!n || nodeTypeOf(n) !== 1) continue;
         var root = null;
-        try { root = closedShadowRoots.get(n); } catch (err) { /* ignore */ }
+        try { root = stateGet(closedShadowRoots, n); } catch (err) { /* ignore */ }
         if (!root) continue;
         var chain = closedChainFrom(root, ev, 0);
         if (chain) return chain;
@@ -1160,7 +2216,7 @@
     // The real URL of this document, decoded from the proxied location.
     function currentRealUrl() {
       try {
-        return decodeProxied(getLocation(o).href) || new URL(o.document.baseURI);
+        return decodeProxied(getLocation(o).href) || new NativeURL(documentBaseURI());
       } catch (err) {
         return null;
       }
@@ -1186,9 +2242,14 @@
      * back to the real one it names. Anything else - another scheme,
      * an address that does not resolve, a fetch that fails - is
      * dropped (null) rather than handed over to be fetched as
-     * written. Resolved images are cached by real address for the
-     * document's life, so artwork a page sets again is not fetched
-     * again. */
+     * written. Concurrent requests for one address share the
+     * fetch in flight; nothing is held past it, so a page
+     * naming many images does not accumulate their data:
+     * forms for the document's life, and an image that
+     * changes at its address is read as it now stands. The
+     * price is a refetch where artwork or an icon is set
+     * again, which the browser's own cache ordinarily
+     * answers. */
     /* A blob address in the form the browser holds it, on the
      * app origin: the vendor createObjectURL names the real
      * origin, and in an about: document - whose judged origin
@@ -1198,19 +2259,19 @@
      * origin it stands on changes. Null when the address is
      * not of that form. */
     function nativeBlobAddress(address) {
-      var match = /^blob:(?:https?:\/\/[^/]+|null)(\/.*)$/.exec(address);
+      var match = regexpExec(/^blob:(?:https?:\/\/[^/]+|null)(\/.*)$/, address);
       if (!match) return null;
       var origin = getLocation(o).origin;
       if (!origin || origin === 'null') origin = appOrigin;
       return origin ? 'blob:' + origin + match[1] : null;
     }
-    var browserImageCache = Object.create(null);
+    var browserImageInFlight = objectCreate(null);
     /* The real http(s) address a value names, or null. */
     function realImageUrl(value) {
       try {
-        var app = new URL(value, getLocation(o).href);
+        var app = new NativeURL(value, getLocation(o).href);
         if (framePrefix && app.origin === getLocation(o).origin &&
-            app.pathname.indexOf(framePrefix) === 0) {
+            indexOfOf(app.pathname, framePrefix) === 0) {
           var decoded = decodeProxied(app.href);
           if (decoded) return decoded.href;
         }
@@ -1237,33 +2298,33 @@
       return undefined;
     }
     function browserImageUrl(value) {
-      if (value == null || value === '') return o.Promise.resolve(null);
-      var text = String(value);
+      if (value == null || value === '') return promiseResolve(null);
+      var text = NativeString(value);
       var immediate = immediateBrowserImage(text);
-      if (immediate !== undefined) return o.Promise.resolve(immediate);
+      if (immediate !== undefined) return promiseResolve(immediate);
       var real = realImageUrl(text);
-      if (!real) return o.Promise.resolve(null);
-      if (browserImageCache[real]) return browserImageCache[real];
+      if (!real) return promiseResolve(null);
+      if (browserImageInFlight[real]) return browserImageInFlight[real];
       var fetched;
       try {
         /* credentials include, as an <img> load of the same
        * address carries the site's cookies cross-origin too;
        * a sandbox-opaque document's fetch is judged by the
        * vendor cookie layer and carries none. */
-      fetched = o.fetch(real, { credentials: 'include' });
+      fetched = internalFetch(real, { credentials: 'include' });
       } catch (err) {
-        return o.Promise.resolve(null);
+        return promiseResolve(null);
       }
-      var resolved = o.Promise.resolve(fetched).then(function (response) {
+      var resolved = promiseThen(promiseThen(promiseResolve(fetched),
+        function (response) {
         if (!response || !response.ok) return null;
-        var essence = String(
-          response.headers.get('content-type') || '')
-          .split(';')[0].trim().toLowerCase();
-        return response.blob().then(function (blob) {
+        var essence = stringToLowerCase(stringTrim(stringSplit(NativeString(
+          stateGet(response.headers, 'content-type') || ''), ';')[0]));
+        return promiseThen(response.blob(), function (blob) {
           var typed = !blob.type && essence
-            ? new o.Blob([blob], { type: essence }) : blob;
-          return new o.Promise(function (resolve) {
-            var reader = new o.FileReader();
+            ? new NativeBlob([blob], { type: essence }) : blob;
+          return new NativePromise(function (resolve) {
+            var reader = new NativeFileReader();
             reader.onload = function () {
               resolve(typeof reader.result === 'string'
                 ? reader.result : null);
@@ -1276,14 +2337,15 @@
             }
           });
         });
-      }).then(null, function () { return null; });
-      browserImageCache[real] = resolved.then(function (dataUrl) {
-        /* A failure is not cached: the next artwork or notification
-         * naming the image tries the fetch again. */
-        if (!dataUrl) delete browserImageCache[real];
+        }), null, function () { return null; });
+      var entry = promiseThen(resolved, function (dataUrl) {
+        if (browserImageInFlight[real] === entry) {
+          delete browserImageInFlight[real];
+        }
         return dataUrl;
       });
-      return browserImageCache[real];
+      browserImageInFlight[real] = entry;
+      return entry;
     }
     /* Notification options as the native call may see them: the tag
      * namespaced by the site's origin, so two sites sharing the
@@ -1294,7 +2356,7 @@
      * page's own object is not touched. */
     function namespaceNotificationTag(options) {
       var opts = {};
-      Object.keys(options || {}).forEach(function (key) {
+      listForEach(objectKeys(options || {}), function (key) {
         opts[key] = options[key];
       });
       var here = currentRealUrl();
@@ -1303,15 +2365,57 @@
       }
       return opts;
     }
+    /* A notification string member as a string, in the form
+     * the native conversion reads it: a symbol, or a value
+     * whose conversion throws, is the TypeError the native
+     * call raises, not a dropped image. Null and undefined
+     * stand as they are: the drop below is their price,
+     * already paid. */
+    function notificationStringText(value) {
+      if (value == null) return value;
+      if (typeof value === 'symbol') {
+        throw new NativeTypeError(
+          'Failed to convert value to a string.');
+      }
+      return NativeString(value);
+    }
     function resolveNotificationOptions(options) {
       var opts = namespaceNotificationTag(options);
-      return o.Promise.all(['icon', 'badge', 'image'].map(function (key) {
+      listForEach(['icon', 'badge', 'image'], function (key) {
+        if (key in opts) opts[key] = notificationStringText(opts[key]);
+      });
+      var jobs = listMap(['icon', 'badge', 'image'], function (key) {
         if (!(key in opts)) return null;
-        return browserImageUrl(opts[key]).then(function (url) {
+        return promiseThen(browserImageUrl(opts[key]), function (url) {
           if (url == null) delete opts[key];
           else opts[key] = url;
         });
-      })).then(function () { return opts; });
+      });
+      /* An action's icon is fetched by the browser as written,
+       * like the top-level images: the same data: form, dropped
+       * when it cannot be fetched that way. The entries are
+       * copied, so the page's own list stands unchanged. */
+      if (arrayIsArray(opts.actions)) {
+        opts.actions = listMap(opts.actions, function (action) {
+          if (!action || typeof action !== 'object') return action;
+          var copy = {};
+          listForEach(objectKeys(action), function (key) {
+            copy[key] = action[key];
+          });
+          return copy;
+        });
+        listForEach(opts.actions, function (action) {
+          if (!action || typeof action !== 'object' ||
+              !('icon' in action)) return;
+          action.icon = notificationStringText(action.icon);
+          pushItem(jobs, promiseThen(browserImageUrl(action.icon),
+            function (url) {
+            if (url == null) delete action.icon;
+            else action.icon = url;
+          }));
+        });
+      }
+      return promiseThen(promiseAll(jobs), function () { return opts; });
     }
 
     function modifierMode(ev, isAux) {
@@ -1325,15 +2429,15 @@
     /* ping targets are notified when the navigation is handled here,
      * since the browser's own ping only fires with its default action. */
     function sendPings(link) {
-      var ping = (typeof pingValues !== 'undefined' && pingValues.get(link)) ||
-        getAttr.call(link, 'ping');
+      var ping = (typeof pingValues !== 'undefined' && stateGet(pingValues, link)) ||
+        callFn(getAttr, link, 'ping');
       if (!ping) return;
-      ping.split(/\s+/).forEach(function (raw) {
+      listForEach(stringSplit(ping, /\s+/), function (raw) {
         var url = raw && toAbsolute(raw);
         if (!url) return;
         try {
-          if (o.navigator && typeof o.navigator.sendBeacon === 'function') {
-            o.navigator.sendBeacon(url);
+          if (typeof nativeSendBeacon === 'function') {
+            callFn(nativeSendBeacon, nativeNavigator, url);
           }
         } catch (err) { /* ignore */ }
       });
@@ -1348,31 +2452,31 @@
      * in the meantime no longer matches the neutral value and is read
      * as the page left it. */
     var NEUTRAL_HREF = 'javascript:void(0)';
-    var activeLinkPlans = new WeakMap();
+    var activeLinkPlans = new NativeWeakMap();
     function trackLinkPlan(plan) {
-      var list = activeLinkPlans.get(plan.holder);
+      var list = stateGet(activeLinkPlans, plan.holder);
       if (!list) {
         list = [];
-        activeLinkPlans.set(plan.holder, list);
+        stateSet(activeLinkPlans, plan.holder, list);
       }
-      list.push(plan);
+      pushItem(list, plan);
     }
     function untrackLinkPlan(plan) {
-      var list = activeLinkPlans.get(plan.holder);
+      var list = stateGet(activeLinkPlans, plan.holder);
       if (!list) return;
-      var i = list.indexOf(plan);
-      if (i !== -1) list.splice(i, 1);
-      if (!list.length) activeLinkPlans.delete(plan.holder);
+      var i = indexOfOf(list, plan);
+      if (i !== -1) listSplice(list, i, 1);
+      if (!list.length) stateDelete(activeLinkPlans, plan.holder);
     }
     function neutralOverride(holder) {
-      var list = activeLinkPlans.get(holder);
+      var list = stateGet(activeLinkPlans, holder);
       if (!list || !list.length) return null;
-      if (getAttr.call(holder, 'href') !== NEUTRAL_HREF) return null;
+      if (callFn(getAttr, holder, 'href') !== NEUTRAL_HREF) return null;
       var captured = list[list.length - 1].captured;
       return {
         holder: holder,
         href: captured.href,
-        target: getAttr.call(holder, 'target') === '_self'
+        target: callFn(getAttr, holder, 'target') === '_self'
           ? captured.target
           : elementTarget(holder, 'target')
       };
@@ -1389,7 +2493,7 @@
         if (closedChain) link = findLink(closedChain);
       }
       if (!link) return null;
-      if (externalTriggerLinks.has(link)) return null;
+      if (stateHas(externalTriggerLinks, link)) return null;
       var overridden = override && override.holder === link;
       var rawHref = overridden ? override.href : (linkHref(link) || '');
       var linkTarget = overridden ? override.target : elementTarget(link, 'target');
@@ -1409,12 +2513,12 @@
          * link it saves the file as a plain click does instead of
          * doing nothing. */
         if ((scheme === 'data:' || scheme === 'blob:') &&
-            hasAttr.call(link, 'download') &&
+            callFn(hasAttr, link, 'download') &&
             sandboxAllows('allow-downloads')) {
           return {
             holder: link, attr: 'target', mode: 'download',
             href: rawHref, url: null,
-            filename: String(getAttr.call(link, 'download') || ''),
+            filename: NativeString(callFn(getAttr, link, 'download') || ''),
             source: ev.isTrusted ? 'link' : 'script'
           };
         }
@@ -1440,18 +2544,32 @@
         if (!ev.isTrusted) {
           return { holder: link, attr: 'target', mode: 'blocked', reason: 'external', url: null, source: 'script' };
         }
-        /* A new-context target is a pop-up whatever the scheme: a
-         * sandboxed frame without allow-popups does not get one, and
-         * the external hand-off itself needs no new context. */
-        if ((modifierMode(ev, isAux) ||
-             parseTarget(linkTarget).kind !== 'self') &&
-            !sandboxPopupAllowed()) {
+        /* The target is judged as the navigation it names,
+         * whatever the scheme: a modifier click and _blank are
+         * pop-ups, and _top, _parent and a named target stand
+         * or fall by resolveMode, as an http(s) link's do, so
+         * allow-popups alone does not carry a _top hand-off
+         * past a missing top-navigation token and that token
+         * alone does not carry a pop-up form. The hand-off
+         * itself stands under the custom-protocols
+         * restriction besides, a self target included. */
+        var externalTarget = parseTarget(linkTarget);
+        var externalModifier = modifierMode(ev, isAux);
+        if (!sandboxCustomProtocolAllowed(ev.isTrusted) ||
+            ((externalModifier ||
+              externalTarget.kind === 'blank') &&
+             !sandboxPopupAllowed()) ||
+            (!externalModifier &&
+             externalTarget.kind !== 'self' &&
+             externalTarget.kind !== 'blank' &&
+             resolveMode(externalTarget, false, true) ===
+               'blocked')) {
           return { holder: link, attr: 'target', mode: 'blocked', reason: 'sandbox', url: null, source: 'link' };
         }
         if (KNOWN_EXTERNAL_SCHEMES[scheme]) return null;
         var externalHref = null;
         try {
-          externalHref = new URL(String(rawHref), 'http://scheme.invalid/').href;
+          externalHref = new NativeURL(NativeString(rawHref), 'http://scheme.invalid/').href;
         } catch (err) { /* unparseable: blocked below */ }
         if (!externalHref || externalHref.length > 8192) {
           return { holder: link, attr: 'target', mode: 'blocked', reason: 'external', url: null, source: 'link' };
@@ -1464,7 +2582,7 @@
       /* Resolve the attribute against the real base: the href property
        * is not hooked inside shadow trees. An absolute http(s) attribute
        * is already the real URL. */
-      var url = toAbsolute(/^https?:\/\//i.test(rawHref.trim()) ? rawHref.trim() : rawHref);
+      var url = toAbsolute(regexpTest(/^https?:\/\//i, stringTrim(rawHref)) ? stringTrim(rawHref) : rawHref);
       if (!url) return null;
       /* A download attribute, same-origin or cross-origin, is planned
        * and fetched through the proxy (startDownload), target
@@ -1478,14 +2596,14 @@
        * it here is what the attribute asked for; the price is that a
        * cross-origin download link no longer navigates as it would in
        * a browser. */
-      if (hasAttr.call(link, 'download') && !modifierMode(ev, isAux)) {
+      if (callFn(hasAttr, link, 'download') && !modifierMode(ev, isAux)) {
         if (!sandboxAllows('allow-downloads')) {
           return { holder: link, attr: 'target', mode: 'blocked', reason: 'sandbox', url: null, source: ev.isTrusted ? 'link' : 'script' };
         }
         return {
           holder: link, attr: 'target', mode: 'download',
           href: url, url: url,
-          filename: String(getAttr.call(link, 'download') || ''),
+          filename: NativeString(callFn(getAttr, link, 'download') || ''),
           source: ev.isTrusted ? 'link' : 'script'
         };
       }
@@ -1494,7 +2612,7 @@
       // here because the native click would reload the proxied document.
       try {
         var cur = currentRealUrl();
-        var next = new URL(url);
+        var next = new NativeURL(url);
         if (cur && next.hash && sameDocument(cur, next) &&
             !modifierMode(ev, isAux)) {
           var t0 = parseTarget(linkTarget);
@@ -1546,8 +2664,8 @@
         var selfPlanned = flags.noreferrer || sandboxOpaqueDocument() ||
           (!isTabTop() && (cookieThirdParty || boot.aboutDocument ||
             !cookieTopOrigin ||
-            cookieSiteOf(new URL(cookieTopOrigin)) !==
-              cookieSiteOf(new URL(url))));
+            cookieSiteOf(new NativeURL(cookieTopOrigin)) !==
+              cookieSiteOf(new NativeURL(url))));
         if (selfPlanned) {
           return {
             holder: link, attr: 'target', mode: 'self', url: url,
@@ -1576,14 +2694,15 @@
      * touches the scheme the shell confirmed. */
     function triggerExternal(href) {
       try {
-        var a = o.document.createElement('a');
+        var a = createElement('a');
         if (nativeSetAttr) nativeSetAttr(a, 'href', href);
-        else setAttr.call(a, 'href', href);
-        externalTriggerLinks.add(a);
-        (o.document.body || o.document.documentElement).appendChild(a);
+        else callFn(setAttr, a, 'href', href);
+        stateAdd(externalTriggerLinks, a);
+        callFn(nativeAppendChildFn,
+          documentBodyOf() || documentElementOf(), a);
         a.click();
-        a.remove();
-        externalTriggerLinks.delete(a);
+        removeNode(a);
+        stateDelete(externalTriggerLinks, a);
       } catch (err) { /* the handler does not run */ }
     }
 
@@ -1599,9 +2718,9 @@
      * is stopped by the cancel check on the link, or kept harmless by
      * the neutralized attributes when propagation stops before it. */
     function settleLink(ev) {
-      var plan = pending.get(ev);
+      var plan = stateGet(pending, ev);
       if (!plan) return;
-      pending.delete(ev);
+      stateDelete(pending, ev);
       untrackLinkPlan(plan);
       /* The page cancelled the click: no tab, no navigation, exactly as
        * a cancelled submit is respected. pagePrevented is a tracked
@@ -1655,8 +2774,8 @@
         return;
       }
       if (fresh.mode === 'external') {
-        confirmShellAction('external-scheme', { scheme: fresh.scheme })
-          .then(function (allowed) {
+        confirmShellAction('external-scheme', { scheme: fresh.scheme },
+          function (allowed) {
             if (allowed) triggerExternal(fresh.href);
           });
         return;
@@ -1665,9 +2784,10 @@
       if (fresh.mode === 'fragment') {
         try { if (bootSetHash) bootSetHash(o, fresh.hash); } catch (err) { /* ignore */ }
         try {
-          var id = decodeURIComponent(fresh.hash.slice(1));
-          var el = o.document.getElementById(id) ||
-            o.document.querySelector('[name="' + id.replace(/"/g, '') + '"]');
+          var id = nativeDecodeURIComponent(sliceOf(fresh.hash, 1));
+          var el = callFn(nativeGetElementById, patchDocument, id) ||
+            queryAll(patchDocument,
+              '[name="' + stringReplace(id, /"/g, '') + '"]')[0];
           if (el) el.scrollIntoView();
         } catch (err) { /* ignore */ }
         return;
@@ -1709,14 +2829,14 @@
      * keeps the extension and never splits a grapheme cluster.
      * '' means no usable name; the next source is tried, and the
      * shell's 'Download' stands last. */
-    var filenameSegmenter = typeof o.Intl !== 'undefined' &&
-        o.Intl.Segmenter
-      ? new o.Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    var filenameSegmenter = SegmenterCtor
+      ? reflectConstruct(SegmenterCtor,
+          [undefined, { granularity: 'grapheme' }])
       : null;
     function utf8ByteLength(text) {
       var bytes = 0;
       for (var i = 0; i < text.length; i++) {
-        var code = text.charCodeAt(i);
+        var code = stringCharCodeAt(text, i);
         if (code < 0x80) bytes += 1;
         else if (code < 0x800) bytes += 2;
         else if (code >= 0xd800 && code <= 0xdbff) {
@@ -1730,12 +2850,12 @@
       var text = typeof filename === 'string' ? filename : '';
       var kept = '';
       for (var i = 0; i < text.length; i++) {
-        var code = text.charCodeAt(i);
+        var code = stringCharCodeAt(text, i);
         if (code >= 0xd800 && code <= 0xdbff) {
           var next = i + 1 < text.length
-            ? text.charCodeAt(i + 1) : 0;
+            ? stringCharCodeAt(text, i + 1) : 0;
           if (next >= 0xdc00 && next <= 0xdfff) {
-            kept += text.slice(i, i + 2);
+            kept += sliceOf(text, i, i + 2);
             i++;
           }
           continue;
@@ -1747,49 +2867,44 @@
             (code >= 0x2066 && code <= 0x2069) || code === 0xfeff) {
           continue;
         }
-        kept += text.charAt(i);
+        kept += stringCharAt(text, i);
       }
-      text = kept.replace(/[/\\<>:"|?*]/g, '_').trim()
-        .replace(/[. ]+$/, '')
-        .replace(/^\.+/, '')
-        .replace(/^ /, '_')
-        .replace(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])[. ]*(?=\.|$)/i,
+      text = stringReplace(stringReplace(stringReplace(stringReplace(stringTrim(stringReplace(kept, /[/\\<>:"|?*]/g, '_')), /[. ]+$/, ''), /^\.+/, ''), /^ /, '_'), /^(con|prn|aux|nul|com[1-9]|lpt[1-9])[. ]*(?=\.|$)/i,
           '$1_');
       if (!text) return '';
       if (utf8ByteLength(text) > 255) {
         var dot = text.lastIndexOf('.');
-        var ext = dot > 0 ? text.slice(dot) : '';
+        var ext = dot > 0 ? sliceOf(text, dot) : '';
         if (utf8ByteLength(ext) >= 255) ext = '';
         var budget = 255 - utf8ByteLength(ext);
         /* The grapheme-safe cut of common/text.js truncate,
          * copied here because this code runs in the page realm;
          * the two stay in step. The cut is first made in
          * characters and then shrunk to the byte budget. */
-        var stem = text.slice(0, text.length - ext.length);
-        var cut = Math.min(stem.length, budget);
+        var stem = sliceOf(text, 0, text.length - ext.length);
+        var cut = mathMin(stem.length, budget);
         if (filenameSegmenter && cut < stem.length) {
-          var part = filenameSegmenter.segment(stem.slice(0, cut + 2))
+          var part = filenameSegmenter.segment(sliceOf(stem, 0, cut + 2))
             .containing(cut - 1);
           var end = part.index + part.segment.length;
           cut = end <= cut ? end : part.index;
         } else if (cut < stem.length) {
-          var last = stem.charCodeAt(cut - 1);
+          var last = stringCharCodeAt(stem, cut - 1);
           if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
         }
-        stem = stem.slice(0, cut);
+        stem = sliceOf(stem, 0, cut);
         while (stem && utf8ByteLength(stem) > budget) {
-          stem = stem.slice(0, -1);
-          var tail = stem.charCodeAt(stem.length - 1);
+          stem = sliceOf(stem, 0, -1);
+          var tail = stringCharCodeAt(stem, stem.length - 1);
           if (tail >= 0xd800 && tail <= 0xdbff) {
-            stem = stem.slice(0, -1);
+            stem = sliceOf(stem, 0, -1);
           }
         }
-        stem = stem.replace(/[. ]+$/, '');
+        stem = stringReplace(stem, /[. ]+$/, '');
         if (!stem) return '';
-        stem = stem.replace(
-          /^(con|prn|aux|nul|com[1-9]|lpt[1-9])[. ]*$/i, '$1_');
+        stem = stringReplace(stem, /^(con|prn|aux|nul|com[1-9]|lpt[1-9])[. ]*$/i, '$1_');
         if (utf8ByteLength(stem) > budget) {
-          stem = stem.slice(0, -2);
+          stem = sliceOf(stem, 0, -2);
         }
         text = stem + ext;
       }
@@ -1814,19 +2929,19 @@
       var i;
       var raw = true;
       for (i = 0; i < value.length; i++) {
-        var code = value.charCodeAt(i);
+        var code = stringCharCodeAt(value, i);
         if (code < 0x20 || code > 0x7e) { raw = false; break; }
       }
       if (raw) return value;
       var bytes = [];
       for (i = 0; i < value.length; i++) {
-        if (value.charCodeAt(i) > 0xff) return value;
-        bytes.push(value.charCodeAt(i));
+        if (stringCharCodeAt(value, i) > 0xff) return value;
+        pushItem(bytes, stringCharCodeAt(value, i));
       }
       var readAs = function (label, fatal) {
         try {
-          return new o.TextDecoder(label, { fatal: !!fatal })
-            .decode(new o.Uint8Array(bytes));
+          return new NativeTextDecoder(label, { fatal: !!fatal })
+            .decode(new NativeUint8Array(bytes));
         } catch (err) { return null; }
       };
       var utf8 = readAs('utf-8', true);
@@ -1834,10 +2949,10 @@
         var peeled = [];
         var control = false;
         for (i = 0; i < utf8.length; i++) {
-          var c = utf8.charCodeAt(i);
+          var c = stringCharCodeAt(utf8, i);
           if (c > 0xff) { peeled = null; break; }
           if (c >= 0x80 && c <= 0x9f) control = true;
-          peeled.push(c);
+          pushItem(peeled, c);
         }
         if (!control || !peeled) return utf8;
         bytes = peeled;
@@ -1852,25 +2967,23 @@
      * from legacy servers), so the bytes are decoded as that
      * charset rather than as UTF-8 whatever it says. */
     function starFilename(disposition) {
-      var star = /filename\*\s*=\s*([^']*)'[^']*'([^;]+)/i
-        .exec(disposition);
+      var star = regexpExec(/filename\*\s*=\s*([^']*)'[^']*'([^;]+)/i, disposition);
       if (!star) return '';
-      var encoded = star[2].trim().replace(/^"|"$/g, '');
+      var encoded = stringReplace(stringTrim(star[2]), /^"|"$/g, '');
       var bytes = [];
       for (var i = 0; i < encoded.length; i++) {
-        if (encoded[i] === '%' && /^[0-9a-f]{2}$/i
-            .test(encoded.slice(i + 1, i + 3))) {
-          bytes.push(parseInt(encoded.slice(i + 1, i + 3), 16));
+        if (encoded[i] === '%' && regexpTest(/^[0-9a-f]{2}$/i, sliceOf(encoded, i + 1, i + 3))) {
+          pushItem(bytes, nativeParseInt(sliceOf(encoded, i + 1, i + 3), 16));
           i += 2;
-        } else if (encoded.charCodeAt(i) <= 0xff) {
-          bytes.push(encoded.charCodeAt(i));
+        } else if (stringCharCodeAt(encoded, i) <= 0xff) {
+          pushItem(bytes, stringCharCodeAt(encoded, i));
         } else {
           return '';
         }
       }
       try {
-        return new o.TextDecoder(star[1].trim() || 'utf-8',
-          { fatal: true }).decode(new o.Uint8Array(bytes));
+        return new NativeTextDecoder(stringTrim(star[1]) || 'utf-8',
+          { fatal: true }).decode(new NativeUint8Array(bytes));
       } catch (err) { return ''; }
     }
     /* The name, from the first source that yields a usable one:
@@ -1886,21 +2999,20 @@
       if (name) return name;
       var disposition = '';
       try {
-        disposition = response.headers.get('content-disposition') || '';
+        disposition = stateGet(response.headers, 'content-disposition') || '';
       } catch (err) { /* the address below */ }
       name = cleanDownloadFilename(starFilename(disposition));
       if (name) return name;
-      var plain = /filename\s*=\s*("[^"]*"|[^;]+)/i.exec(disposition);
+      var plain = regexpExec(/filename\s*=\s*("[^"]*"|[^;]+)/i, disposition);
       if (plain) {
         name = cleanDownloadFilename(repairRawFilename(
-          plain[1].trim().replace(/^"|"$/g, '')));
+          stringReplace(stringTrim(plain[1]), /^"|"$/g, '')));
         if (name) return name;
       }
       if (plan.url) {
         try {
-          var base = new URL(plan.url).pathname.split('/')
-            .filter(Boolean).pop() || '';
-          try { base = decodeURIComponent(base); } catch (err) { /* raw */ }
+          var base = listPop(listFilter(stringSplit(new NativeURL(plan.url).pathname, '/'), NativeBoolean)) || '';
+          try { base = nativeDecodeURIComponent(base); } catch (err) { /* raw */ }
           name = cleanDownloadFilename(base);
           if (name) return name;
         } catch (err) { /* the shell names it Download */ }
@@ -1910,23 +3022,23 @@
     /* A data: download's bytes are already in the address; decoding
      * them here keeps the save off the fetch path entirely. */
     function dataUrlBlob(href) {
-      var comma = href.indexOf(',');
-      if (comma === -1) throw new o.Error('download failed');
-      var meta = href.slice(5, comma);
-      var data = href.slice(comma + 1);
-      var base64 = /;base64$/i.test(meta);
-      var type = (base64 ? meta.slice(0, -7) : meta) || 'text/plain';
+      var comma = indexOfOf(href, ',');
+      if (comma === -1) throw new NativeError('download failed');
+      var meta = sliceOf(href, 5, comma);
+      var data = sliceOf(href, comma + 1);
+      var base64 = regexpTest(/;base64$/i, meta);
+      var type = (base64 ? sliceOf(meta, 0, -7) : meta) || 'text/plain';
       var bytes;
       if (base64) {
-        var binary = o.atob(data.replace(/\s+/g, ''));
-        bytes = new o.Uint8Array(binary.length);
+        var binary = callFn(nativeAtob, o, stringReplace(data, /\s+/g, ''));
+        bytes = new NativeUint8Array(binary.length);
         for (var i = 0; i < binary.length; i++) {
-          bytes[i] = binary.charCodeAt(i);
+          bytes[i] = stringCharCodeAt(binary, i);
         }
       } else {
-        bytes = new o.TextEncoder().encode(decodeURIComponent(data));
+        bytes = new NativeTextEncoder().encode(nativeDecodeURIComponent(data));
       }
-      return new o.Blob([bytes], { type: type });
+      return new NativeBlob([bytes], { type: type });
     }
     function startDownload(plan, trusted) {
       if (!sandboxAllows('allow-downloads')) return;
@@ -1954,44 +3066,45 @@
       };
       var stopWatching = function () {
         try {
-          nativeRemoveEventListener.call(o, 'pagehide', onPageHide);
+          callFn(nativeRemoveEventListener, o, 'pagehide', onPageHide);
         } catch (err) { /* ignore */ }
       };
       try {
-        nativeAddEventListener.call(o, 'pagehide', onPageHide);
+        callFn(nativeAddEventListener, o, 'pagehide', onPageHide);
       } catch (err) { /* the fetch's own failure still reports */ }
       if (!shell || typeof shell.saveDownload !== 'function' ||
-          typeof o.fetch !== 'function') {
+          typeof capturedFetch !== 'function') {
         fail();
         return;
       }
       var fetched;
       try {
-        fetched = /^data:/i.test(plan.href)
-          ? o.Promise.resolve({
+        fetched = regexpTest(/^data:/i, plan.href)
+          ? promiseResolve({
               ok: true,
               headers: { get: function () { return null; } },
               blob: function () {
-                return o.Promise.resolve(dataUrlBlob(plan.href));
+                return promiseResolve(dataUrlBlob(plan.href));
               }
             })
-          : o.fetch(plan.href, { credentials: 'include' });
+          : internalFetch(plan.href, { credentials: 'include' });
       } catch (err) {
         fail();
         return;
       }
-      o.Promise.resolve(fetched).then(function (response) {
-        if (!response || !response.ok) throw new o.Error('download failed');
+      promiseThen(promiseThen(promiseResolve(fetched),
+        function (response) {
+        if (!response || !response.ok) throw new NativeError('download failed');
         var filename = downloadFilename(plan, response);
         /* A body that ends short of its declared length is a failed
          * download, not a truncated file saved as if whole. The
          * length is only comparable when no content encoding stands
          * between the wire bytes it counts and the decoded blob. */
-        var declared = Number(response.headers.get('content-length'));
-        var encoded = response.headers.get('content-encoding');
-        return response.blob().then(function (blob) {
+        var declared = NativeNumber(stateGet(response.headers, 'content-length'));
+        var encoded = stateGet(response.headers, 'content-encoding');
+        return promiseThen(response.blob(), function (blob) {
           if (declared > 0 && !encoded && blob.size < declared) {
-            throw new o.Error('download failed');
+            throw new NativeError('download failed');
           }
           var saved;
           try {
@@ -2006,15 +3119,16 @@
             stopWatching();
           }
         });
-      }).then(null, fail);
+        }), null, fail);
     }
 
     function onLinkCapture(ev) {
       if (o.document !== patchDocument) return;
       if (ev.defaultPrevented) return;
       var plan;
-      var path = ev.composedPath();
+      var path;
       try {
+        path = ev.composedPath();
         var link = findLink(path);
         if (!link) {
           var chain = closedShadowChain(ev, path);
@@ -2033,9 +3147,40 @@
           };
         }
       } catch (err) {
+        /* Planning failed: the native activation must not run
+         * unplanned, or it opens a real page for the address
+         * as it stands. The price is the click itself: a
+         * planning failure on an ordinary element swallows
+         * that click instead of letting it stand native. */
+        try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
         return;
       }
       if (!plan) {
+        /* A modifier or middle click names a new browsing
+         * context whatever target stands. With no link the
+         * planning can reach - a link in a declarative closed
+         * tree, whose target the rewriting already stands
+         * _self - the native default action would open a real
+         * page for the proxied address, so the click is
+         * swallowed. The price is that a modifier click there
+         * does nothing instead of opening a shell tab, whose
+         * address no planning can read. A visible submitter,
+         * label or other interactive element keeps its native
+         * modifier behaviour: a submitter's submission is
+         * planned at the submit event, a label's activation
+         * and a control's toggle are this document's own. */
+        if (!link && modifierMode(ev, ev.type === 'auxclick')) {
+          var seen = chain ? listConcat(chain, path) : path;
+          var interactive = listSome(seen, function (n) {
+            return n && nodeTypeOf(n) === 1 &&
+              indexOfOf(['button', 'input', 'select', 'textarea', 'label',
+                'summary', 'video', 'audio'], localNameOf(n)) !== -1;
+          });
+          if (!interactive) {
+            ev.preventDefault();
+            return;
+          }
+        }
         /* A plain click the browser handles: its ping attribute
          * stands only as the encoded stash (see ping below), so
          * send the ping through the proxy here unless the page
@@ -2045,7 +3190,7 @@
         try {
           var plainLink = findLink(path);
           if (plainLink) {
-            nativeSetTimeout.call(o, function () {
+            callFn(nativeSetTimeout, o, function () {
               if (!ev.defaultPrevented) sendPings(plainLink);
             }, 0);
           }
@@ -2063,7 +3208,7 @@
       try {
         ev.preventDefault = function () {
           plan.pagePrevented = true;
-          return nativePreventDefault.call(ev);
+          return callFn(nativePreventDefault, ev);
         };
       } catch (err) { /* a frozen event: cancellation cannot be tracked */ }
       /* An inline handler cancelling with `return false` never calls
@@ -2081,28 +3226,37 @@
           if (ev2 !== ev) return;
           if (ev.defaultPrevented) plan.pagePrevented = true;
           plan.selfPrevented = true;
-          nativePreventDefault.call(ev);
+          callFn(nativePreventDefault, ev);
         };
         /* The native registration, captured at install: an own
          * addEventListener the page put on the holder must not be able
          * to swallow the check. */
-        nativeAddEventListener.call(plan.holder, ev.type, cancelCheck);
+        callFn(nativeAddEventListener, plan.holder, ev.type, cancelCheck);
         plan.removeCancelCheck = function () {
-          try { nativeRemoveEventListener.call(plan.holder, ev.type, cancelCheck); } catch (err) { /* ignore */ }
+          try { callFn(nativeRemoveEventListener, plan.holder, ev.type, cancelCheck); } catch (err) { /* ignore */ }
         };
       } catch (err) {
         cancelCheck = null;
       }
       if (!cancelCheck) {
         plan.selfPrevented = true;
-        nativePreventDefault.call(ev);
+        callFn(nativePreventDefault, ev);
       }
-      var restoreTarget = neutralize(plan.holder, plan.attr);
-      var restoreHref = neutralize(plan.holder, 'href', NEUTRAL_HREF);
-      plan.restore = function (force) { restoreHref(force); restoreTarget(force); };
-      pending.set(ev, plan);
-      trackLinkPlan(plan);
-      nativeSetTimeout.call(o, function () { settleLink(ev); }, 0);
+      try {
+        var restoreTarget = neutralize(plan.holder, plan.attr);
+        var restoreHref = neutralize(plan.holder, 'href', NEUTRAL_HREF);
+        plan.restore = function (force) {
+          restoreHref(force); restoreTarget(force);
+        };
+        stateSet(pending, ev, plan);
+        trackLinkPlan(plan);
+        callFn(nativeSetTimeout, o, function () { settleLink(ev); }, 0);
+      } catch (err) {
+        /* Neutralizing failed after planning: the native
+         * activation must not run unplanned, as a planning
+         * failure's must not. The price is the click. */
+        try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
+      }
     }
 
     /* The window bubble listener does not settle: the settle timer
@@ -2116,7 +3270,7 @@
      * the neutralization is what keeps the default action harmless
      * when propagation stops before the cancel check. */
     function onLinkBubble(ev) {
-      var plan = pending.get(ev);
+      var plan = stateGet(pending, ev);
       if (plan) plan.restore();
     }
 
@@ -2128,26 +3282,26 @@
      * before it runs. */
     function submissionAttrLiteral(form, submitter) {
       if (!nativeGetAttr) return false;
-      var holder = submitter && hasAttr.call(submitter, 'formaction')
+      var holder = submitter && callFn(hasAttr, submitter, 'formaction')
         ? submitter : form;
       var attr = holder === submitter ? 'formaction' : 'action';
-      if (!hasAttr.call(holder, attr)) return false;
+      if (!callFn(hasAttr, holder, attr)) return false;
       var underlying = nativeGetAttr(holder, attr);
       if (!underlying) return false;
-      return !framePrefix || underlying.indexOf(framePrefix) === -1;
+      return !framePrefix || indexOfOf(underlying, framePrefix) === -1;
     }
 
     function planForm(form, submitter, trusted) {
       var holder = form;
       var attr = 'target';
-      if (submitter && hasAttr.call(submitter, 'formtarget')) {
+      if (submitter && callFn(hasAttr, submitter, 'formtarget')) {
         holder = submitter;
         attr = 'formtarget';
       }
-      var method = (submitter && hasAttr.call(submitter, 'formmethod')
-        ? getAttr.call(submitter, 'formmethod')
-        : getAttr.call(form, 'method')) || 'get';
-      method = String(method).toLowerCase();
+      var method = (submitter && callFn(hasAttr, submitter, 'formmethod')
+        ? callFn(getAttr, submitter, 'formmethod')
+        : callFn(getAttr, form, 'method')) || 'get';
+      method = stringToLowerCase(NativeString(method));
       /* method=dialog closes the dialog; it never navigates. */
       if (method === 'dialog') return null;
       var t = parseTarget(elementTarget(holder, attr));
@@ -2168,9 +3322,9 @@
       }
       /* A data: / blob: / about: action would put an unpatched document
        * in the tab; block it whatever the target. */
-      var rawAction = submitter && hasAttr.call(submitter, 'formaction')
-        ? getAttr.call(submitter, 'formaction')
-        : getAttr.call(form, 'action');
+      var rawAction = submitter && callFn(hasAttr, submitter, 'formaction')
+        ? callFn(getAttr, submitter, 'formaction')
+        : callFn(getAttr, form, 'action');
       if (rawAction && isBlockedScheme(rawAction)) {
         return {
           form: form, submitter: submitter || null, holder: holder, attr: attr,
@@ -2187,7 +3341,9 @@
        * user through the shell first, as an unknown-scheme link is.
        * That confirmation covers a self submission: a new-context
        * target on an unknown scheme would leave a real page behind
-       * the hand-off, so it is blocked instead. */
+       * the hand-off, so it is blocked instead. The hand-off
+       * itself stands under the custom-protocols restriction
+       * besides, a self target included, as a link's does. */
       var actionScheme = rawAction ? schemeOf(rawAction) : null;
       if (actionScheme && actionScheme !== 'http:' &&
           actionScheme !== 'https:' && actionScheme !== 'javascript:') {
@@ -2199,10 +3355,19 @@
             source: 'script'
           };
         }
+        if (!sandboxCustomProtocolAllowed(trusted)) {
+          return {
+            form: form, submitter: submitter || null, holder: holder,
+            attr: attr, mode: 'blocked', reason: 'sandbox',
+            name: null, method: method,
+            noopener: flags.noopener, noreferrer: flags.noreferrer,
+            source: 'link'
+          };
+        }
         if (!KNOWN_EXTERNAL_SCHEMES[actionScheme]) {
           var externalAction = null;
           try {
-            externalAction = new URL(String(rawAction),
+            externalAction = new NativeURL(NativeString(rawAction),
               'http://scheme.invalid/').href;
           } catch (err) { /* unparseable: blocked below */ }
           if (!externalAction || externalAction.length > 8192 ||
@@ -2231,7 +3396,7 @@
          * navigated to the built address, whose whole query sits
          * inside the encoded proxied path (handleFormPlan). */
         var getAction = submissionUrl(form, submitter);
-        if (getAction && /^https?:\/\//i.test(getAction)) {
+        if (getAction && regexpTest(/^https?:\/\//i, getAction)) {
           return {
             form: form, submitter: submitter || null, holder: holder,
             attr: attr, mode: 'self-get', name: null, method: method,
@@ -2288,54 +3453,55 @@
      * the submission is handled or cancelled, with a short expiry
      * behind it so a prevented submission cannot lend its modifier
      * to a later one through the same button. */
-    var formModifiers = new WeakMap();
+    var formModifiers = new NativeWeakMap();
     function takeFormModifier(submitter, trusted) {
       if (!trusted || !submitter) return null;
-      var entry = formModifiers.get(submitter);
+      var entry = stateGet(formModifiers, submitter);
       if (!entry) return null;
-      if (Date.now() - entry.at > 1000) {
-        formModifiers.delete(submitter);
+      if (dateNow() - entry.at > 1000) {
+        stateDelete(formModifiers, submitter);
         return null;
       }
       return entry.mode;
     }
     function clearFormModifier(submitter) {
-      if (submitter) formModifiers.delete(submitter);
+      if (submitter) stateDelete(formModifiers, submitter);
     }
-    var imageCoords = new WeakMap();
+    var imageCoords = new NativeWeakMap();
     function takeImageCoords(submitter) {
-      var coords = imageCoords.get(submitter) || { x: 0, y: 0 };
-      imageCoords.delete(submitter);
+      var coords = stateGet(imageCoords, submitter) || { x: 0, y: 0 };
+      stateDelete(imageCoords, submitter);
       return coords;
     }
-    o.addEventListener('click', function (ev) {
+    callFn(nativeAddEventListener, o, 'click', function (ev) {
       var path = ev.composedPath();
       for (var i = 0; i < path.length; i++) {
         var n = path[i];
-        if (n && (n.localName === 'button' || n.localName === 'input')) {
-          var submitType = String(getAttr.call(n, 'type') || '').toLowerCase();
+        if (n && (localNameOf(n) === 'button' ||
+            localNameOf(n) === 'input')) {
+          var submitType = stringToLowerCase(NativeString(callFn(getAttr, n, 'type') || ''));
           if (submitType === 'submit' || submitType === 'image' ||
-              (n.localName === 'button' && !submitType)) {
+              (localNameOf(n) === 'button' && !submitType)) {
             if (ev.isTrusted && ev.button === 0 && !ev.altKey &&
                 (ev.shiftKey || ev.ctrlKey || ev.metaKey)) {
-              formModifiers.set(n, {
-                mode: ev.shiftKey ? 'fg' : 'bg', at: Date.now()
+              stateSet(formModifiers, n, {
+                mode: ev.shiftKey ? 'fg' : 'bg', at: dateNow()
               });
             } else {
-              formModifiers.delete(n);
+              stateDelete(formModifiers, n);
             }
           }
         }
-        if (n && n.localName === 'input' &&
-            String(getAttr.call(n, 'type') || '').toLowerCase() === 'image') {
+        if (n && localNameOf(n) === 'input' &&
+            stringToLowerCase(NativeString(callFn(getAttr, n, 'type') || '')) === 'image') {
           var rect = n.getBoundingClientRect();
           var coords = {
-            x: Math.max(0, Math.round(ev.clientX - rect.left)),
-            y: Math.max(0, Math.round(ev.clientY - rect.top))
+            x: mathMax(0, mathRound(ev.clientX - rect.left)),
+            y: mathMax(0, mathRound(ev.clientY - rect.top))
           };
-          imageCoords.set(n, coords);
-          nativeSetTimeout.call(o, function () {
-            if (imageCoords.get(n) === coords) imageCoords.delete(n);
+          stateSet(imageCoords, n, coords);
+          callFn(nativeSetTimeout, o, function () {
+            if (stateGet(imageCoords, n) === coords) stateDelete(imageCoords, n);
           }, 0);
         }
       }
@@ -2348,11 +3514,11 @@
      * that against the real base instead. An empty formaction submits
      * to the document's own URL. */
     function submissionUrl(form, submitter) {
-      if (submitter && hasAttr.call(submitter, 'formaction')) {
-        var raw = getAttr.call(submitter, 'formaction');
+      if (submitter && callFn(hasAttr, submitter, 'formaction')) {
+        var raw = callFn(getAttr, submitter, 'formaction');
         if (!raw) {
           var cur = currentRealUrl();
-          return cur ? cur.href : toAbsolute(o.document.baseURI);
+          return cur ? cur.href : documentBaseAbsolute();
         }
         return toAbsolute(raw);
       }
@@ -2378,16 +3544,16 @@
      * sequences ISO-2022-JP writes cannot be built by the
      * probe encoder below. */
     function formEncoding(form) {
-      var attr = getAttr.call(form, 'accept-charset');
+      var attr = callFn(getAttr, form, 'accept-charset');
       if (!attr) return null;
-      var tokens = String(attr).split(/\s+/);
+      var tokens = stringSplit(NativeString(attr), /\s+/);
       for (var i = 0; i < tokens.length; i++) {
-        if (!tokens[i] || /^unknown$/i.test(tokens[i])) continue;
+        if (!tokens[i] || regexpTest(/^unknown$/i, tokens[i])) continue;
         var decoder;
-        try { decoder = new o.TextDecoder(tokens[i]); }
+        try { decoder = new NativeTextDecoder(tokens[i]); }
         catch (err) { continue; }
         var label = decoder.encoding;
-        if (label === 'utf-8' || label.indexOf('utf-16') === 0 ||
+        if (label === 'utf-8' || indexOfOf(label, 'utf-16') === 0 ||
             label === 'replacement' || label === 'iso-2022-jp') {
           return null;
         }
@@ -2410,19 +3576,19 @@
      * reference, and so do the yen sign and overline in
      * Shift_JIS and EUC-JP: the decoder reads 0x5C and 0x7E as
      * backslash and tilde, so probing never learns them. */
-    var formEncoders = Object.create(null);
+    var formEncoders = objectCreate(null);
     function formEncoder(label) {
       if (formEncoders[label]) return formEncoders[label];
-      var decoder = new o.TextDecoder(label, { fatal: true });
-      var map = Object.create(null);
+      var decoder = new NativeTextDecoder(label, { fatal: true });
+      var map = objectCreate(null);
       var probe = function (bytes) {
         var text;
-        try { text = decoder.decode(new o.Uint8Array(bytes)); }
+        try { text = decoder.decode(new NativeUint8Array(bytes)); }
         catch (err) { return; }
         if (text.length !== 1 &&
             !(text.length === 2 &&
-              text.charCodeAt(0) >= 0xd800 &&
-              text.charCodeAt(0) <= 0xdbff)) return;
+              stringCharCodeAt(text, 0) >= 0xd800 &&
+              stringCharCodeAt(text, 0) <= 0xdbff)) return;
         if (!map[text]) map[text] = bytes;
       };
       var lead;
@@ -2434,7 +3600,7 @@
        * names that sequence's bytes; a piece of any other length
        * is a sequence the encoding does not have. A row that does
        * not split back into its sequences is probed one by one. */
-      var rowDecoder = new o.TextDecoder(label);
+      var rowDecoder = new NativeTextDecoder(label);
       var probeRows = function (prefix) {
         /* The row template is built once: every trail byte in
          * place, only the lead byte changing per row, in a typed
@@ -2442,13 +3608,13 @@
          * array per row and converting it cost most of the pass. */
         var trails = [];
         for (var trail = 0x40; trail <= 0xff; trail++) {
-          if (trail !== 0x7f) trails.push(trail);
+          if (trail !== 0x7f) pushItem(trails, trail);
         }
         var step = prefix.length + 3;
-        var bytes = new o.Uint8Array(trails.length * step);
-        trails.forEach(function (trailByte, i) {
+        var bytes = new NativeUint8Array(trails.length * step);
+        listForEach(trails, function (trailByte, i) {
           var at = i * step;
-          prefix.forEach(function (byte) { bytes[at++] = byte; });
+          listForEach(prefix, function (byte) { bytes[at++] = byte; });
           at++; // the lead byte, filled per row below
           bytes[at++] = trailByte;
           bytes[at] = 0x0a;
@@ -2457,10 +3623,10 @@
           for (var i = 0; i < trails.length; i++) {
             bytes[i * step + prefix.length] = rowLead;
           }
-          var pieces = rowDecoder.decode(bytes).split('\n');
+          var pieces = stringSplit(rowDecoder.decode(bytes), '\n');
           if (pieces.length !== trails.length + 1) {
-            trails.forEach(function (trailByte) {
-              probe(prefix.concat([rowLead, trailByte]));
+            listForEach(trails, function (trailByte) {
+              probe(listConcat(prefix, [rowLead, trailByte]));
             });
             continue;
           }
@@ -2469,16 +3635,15 @@
             if (piece === '\ufffd') continue;
             if (piece.length !== 1 &&
                 !(piece.length === 2 &&
-                  piece.charCodeAt(0) >= 0xd800 &&
-                  piece.charCodeAt(0) <= 0xdbff)) continue;
+                  stringCharCodeAt(piece, 0) >= 0xd800 &&
+                  stringCharCodeAt(piece, 0) <= 0xdbff)) continue;
             if (!map[piece]) {
-              map[piece] = prefix.concat([rowLead, trails[j]]);
+              map[piece] = listConcat(prefix, [rowLead, trails[j]]);
             }
           }
         }
       };
-      if (['shift_jis', 'euc-jp', 'gbk', 'gb18030', 'big5', 'euc-kr']
-          .indexOf(label) !== -1) {
+      if (indexOfOf(['shift_jis', 'euc-jp', 'gbk', 'gb18030', 'big5', 'euc-kr'], label) !== -1) {
         probeRows([]);
         if (label === 'euc-jp') probeRows([0x8f]);
       }
@@ -2493,28 +3658,28 @@
     function encodeFormComponent(text, map) {
       var out = '';
       var writeByte = function (byte) {
-        var ch = String.fromCharCode(byte);
-        if (/[A-Za-z0-9*\-._]/.test(ch)) out += ch;
+        var ch = stringFromCharCode(byte);
+        if (regexpTest(/[A-Za-z0-9*\-._]/, ch)) out += ch;
         else if (byte === 0x20) out += '+';
         else {
           out += '%' + (byte < 16 ? '0' : '') +
-            byte.toString(16).toUpperCase();
+            stringToUpperCase(numberToString(byte, 16));
         }
       };
       for (var i = 0; i < text.length;) {
         var ch = text[i];
-        var code = text.charCodeAt(i);
+        var code = stringCharCodeAt(text, i);
         if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-          ch = text.slice(i, i + 2);
+          ch = sliceOf(text, i, i + 2);
         }
         i += ch.length;
         var bytes = map[ch];
         if (bytes) {
           for (var j = 0; j < bytes.length; j++) writeByte(bytes[j]);
         } else {
-          var ref = '&#' + ch.codePointAt(0) + ';';
+          var ref = '&#' + stringCodePointAt(ch, 0) + ';';
           for (var k = 0; k < ref.length; k++) {
-            writeByte(ref.charCodeAt(k));
+            writeByte(stringCharCodeAt(ref, k));
           }
         }
       }
@@ -2524,47 +3689,47 @@
     function buildGetUrl(form, submitter) {
       var real = submissionUrl(form, submitter);
       if (!real) return null;
-      var u = new URL(real);
+      var u = new NativeURL(real);
       var fd;
       try {
-        fd = submitter ? new o.FormData(form, submitter) : new o.FormData(form);
+        fd = submitter ? new NativeFormData(form, submitter) : new NativeFormData(form);
       } catch (err) {
-        fd = new o.FormData(form);
+        fd = new NativeFormData(form);
       }
       var entries = [];
-      fd.forEach(function (value, key) {
-        entries.push([key, typeof value === 'string' ? value : value.name]);
+      listForEach(fd, function (value, key) {
+        pushItem(entries, [key, typeof value === 'string' ? value : value.name]);
       });
       /* An image submitter contributes name.x / name.y (or x / y). */
       if (submitter && submitter.localName === 'input' &&
-          String(getAttr.call(submitter, 'type') || '').toLowerCase() === 'image') {
+          stringToLowerCase(NativeString(callFn(getAttr, submitter, 'type') || '')) === 'image') {
         var coords = takeImageCoords(submitter);
-        var base = getAttr.call(submitter, 'name');
+        var base = callFn(getAttr, submitter, 'name');
         var xKey = base ? base + '.x' : 'x';
         var yKey = base ? base + '.y' : 'y';
         var has = function (key) {
-          return entries.some(function (entry) { return entry[0] === key; });
+          return listSome(entries, function (entry) { return entry[0] === key; });
         };
-        if (!has(xKey)) entries.push([xKey, String(coords.x)]);
-        if (!has(yKey)) entries.push([yKey, String(coords.y)]);
+        if (!has(xKey)) pushItem(entries, [xKey, NativeString(coords.x)]);
+        if (!has(yKey)) pushItem(entries, [yKey, NativeString(coords.y)]);
       }
       var encoding = formEncoding(form);
       if (!encoding) {
-        var params = new o.URLSearchParams();
-        entries.forEach(function (entry) {
-          params.append(entry[0], entry[1]);
+        var params = new NativeURLSearchParams();
+        listForEach(entries, function (entry) {
+          paramsAppend(params, entry[0], entry[1]);
         });
-        u.search = params.toString();
+        u.search = urlSearchParamsToString(params);
       } else {
         var map = formEncoder(encoding);
-        u.search = entries.map(function (entry) {
+        u.search = listJoin(listMap(entries, function (entry) {
           /* The _charset_ field reports the submission encoding;
            * the entry list leaves it for the submission to fill. */
           var value = entry[0] === '_charset_' && entry[1] === ''
             ? encoding : entry[1];
           return encodeFormComponent(entry[0], map) + '=' +
             encodeFormComponent(value, map);
-        }).join('&');
+        }), '&');
       }
       return toAbsolute(u.href);
     }
@@ -2587,8 +3752,8 @@
       if (plan.mode === 'external') {
         if (ev) ev.preventDefault();
         plan.restore();
-        confirmShellAction('external-scheme', { scheme: plan.scheme })
-          .then(function (allowed) {
+        confirmShellAction('external-scheme', { scheme: plan.scheme },
+          function (allowed) {
             if (allowed) selfSubmitNative(plan.form, plan.submitter);
           });
         return 'handled';
@@ -2605,25 +3770,25 @@
       function repointSubmission(prefix, action, subframe,
           opaqueMark, referrerSource, referrerPolicy) {
         if (!prefix || !action) return;
-        var holder = plan.submitter && hasAttr.call(plan.submitter, 'formaction')
+        var holder = plan.submitter && callFn(hasAttr, plan.submitter, 'formaction')
           ? plan.submitter : plan.form;
         var attr = holder === plan.submitter ? 'formaction' : 'action';
         var proxiedAction = proxiedTarget(action, prefix, subframe,
           referrerPolicy || null, opaqueMark, referrerSource);
         // The hooked setAttribute would rewrite the proxied path again
         // as a path on the target origin; set it natively.
-        var hadAction = hasAttr.call(holder, attr);
-        var oldAction = hadAction ? getAttr.call(holder, attr) : null;
+        var hadAction = callFn(hasAttr, holder, attr);
+        var oldAction = hadAction ? callFn(getAttr, holder, attr) : null;
         if (nativeSetAttr) nativeSetAttr(holder, attr, proxiedAction);
-        else setAttr.call(holder, attr, proxiedAction);
-        nativeSetTimeout.call(o, function () {
+        else callFn(setAttr, holder, attr, proxiedAction);
+        callFn(nativeSetTimeout, o, function () {
           try {
             var current = nativeGetAttr
               ? nativeGetAttr(holder, attr)
-              : getAttr.call(holder, attr);
+              : callFn(getAttr, holder, attr);
             if (current !== proxiedAction) return;
-            if (hadAction) setAttr.call(holder, attr, oldAction);
-            else removeAttr.call(holder, attr);
+            if (hadAction) callFn(setAttr, holder, attr, oldAction);
+            else callFn(removeAttr, holder, attr);
           } catch (err) { /* ignore */ }
         }, 0);
       }
@@ -2642,7 +3807,7 @@
           !isTabTop(),
           sandboxOpaqueDocument() ? (isTabTop() ? '3' : '1') : null,
           navigationReferrerUrl());
-        nativeSetTimeout.call(o, function () { plan.restore(true); }, 0);
+        callFn(nativeSetTimeout, o, function () { plan.restore(true); }, 0);
         return 'native';
       }
       if (plan.mode === 'self' || !shell) {
@@ -2660,7 +3825,7 @@
           !isTabTop(),
           sandboxOpaqueDocument() ? (isTabTop() ? '3' : '1') : null,
           navigationReferrerUrl());
-        nativeSetTimeout.call(o, function () { plan.restore(true); }, 0);
+        callFn(nativeSetTimeout, o, function () { plan.restore(true); }, 0);
         return 'native';
       }
 
@@ -2722,7 +3887,7 @@
            * restored once the submission has been taken. */
           tempNameWindow = destWindow;
           tempNameOld = destWindow.name || '';
-          frameName = 'yoroxy-form-' + Math.random().toString(36).slice(2, 10);
+          frameName = 'yoroxy-form-' + sliceOf(numberToString(mathRandom(), 36), 2, 10);
           noteTempName(destWindow);
           try {
             destWindow.name = frameName;
@@ -2817,15 +3982,15 @@
         targetPrefix && plan.noreferrer ? '' : navigationReferrerUrl(),
         targetPrefix && plan.noreferrer ? 'no-referrer' : null);
       if (plan.noreferrer && !relFlags(plan.form).noreferrer) {
-        var oldRel = getAttr.call(plan.form, 'rel');
-        setAttr.call(plan.form, 'rel', oldRel ? oldRel + ' noreferrer' : 'noreferrer');
-        nativeSetTimeout.call(o, function () {
-          if (oldRel === null) removeAttr.call(plan.form, 'rel');
-          else setAttr.call(plan.form, 'rel', oldRel);
+        var oldRel = callFn(getAttr, plan.form, 'rel');
+        callFn(setAttr, plan.form, 'rel', oldRel ? oldRel + ' noreferrer' : 'noreferrer');
+        callFn(nativeSetTimeout, o, function () {
+          if (oldRel === null) callFn(removeAttr, plan.form, 'rel');
+          else callFn(setAttr, plan.form, 'rel', oldRel);
         }, 0);
       }
-      setAttr.call(plan.holder, plan.attr, frameName);
-      nativeSetTimeout.call(o, function () {
+      callFn(setAttr, plan.holder, plan.attr, frameName);
+      callFn(nativeSetTimeout, o, function () {
         plan.restore(true);
         restoreTempName();
       }, 0);
@@ -2850,26 +4015,35 @@
      * a shadow tree is found even though ev.target is retargeted to the
      * host. A form in a recorded closed shadow tree is found through
      * the tree's focused element, as a link there is; a form in a
-     * declarative closed tree cannot be found and its submission
-     * proceeds natively. */
+     * declarative closed tree cannot be found, and its submission
+     * proceeds natively into this frame: the rewriting stands its
+     * target and formtarget _self and an unknown-scheme action
+     * javascript:void(0) (vendor/scramjet/UPSTREAM.md). A GET
+     * submission there still appends its fields as a plain query
+     * after the proxied action, and the allow-forms sandbox token
+     * is not judged for it, as no planning reaches it. */
     function submitParts(ev) {
       var path = ev.composedPath();
       var form = null;
       var submitter = ev.submitter || null;
       var chain = closedShadowChain(ev, path);
-      var parts = chain ? chain.concat(path) : path;
+      var parts = chain ? listConcat(chain, path) : path;
       for (var i = 0; i < parts.length; i++) {
         var n = parts[i];
-        if (!n || n.nodeType !== 1) continue;
-        if (!submitter && (n.localName === 'button' || n.localName === 'input')) {
-          var type = String(getAttr.call(n, 'type') || '').toLowerCase();
-          if (type === 'submit' || type === 'image' || (n.localName === 'button' && !type)) {
+        if (!n || nodeTypeOf(n) !== 1) continue;
+        if (!submitter && (localNameOf(n) === 'button' ||
+            localNameOf(n) === 'input')) {
+          var type = stringToLowerCase(NativeString(callFn(getAttr, n, 'type') || ''));
+          if (type === 'submit' || type === 'image' ||
+              (localNameOf(n) === 'button' && !type)) {
             submitter = n;
           }
         }
-        if (n.localName === 'form') { form = n; break; }
+        if (localNameOf(n) === 'form') { form = n; break; }
       }
-      if (!form && ev.target && ev.target.localName === 'form') form = ev.target;
+      if (!form && ev.target && localNameOf(ev.target) === 'form') {
+        form = ev.target;
+      }
       return { form: form, submitter: submitter };
     }
 
@@ -2894,67 +4068,67 @@
          * unrewritten values getAttribute reports would submit to
          * the shell origin if set natively. */
         if (submitter) {
-          [['formaction', 'action'], ['formmethod', 'method'],
+          listForEach([['formaction', 'action'], ['formmethod', 'method'],
            ['formtarget', 'target'], ['formenctype', 'enctype']
-          ].forEach(function (pair) {
-            if (!hasAttr.call(submitter, pair[0])) return;
-            var had = hasAttr.call(form, pair[1]);
+          ], function (pair) {
+            if (!callFn(hasAttr, submitter, pair[0])) return;
+            var had = callFn(hasAttr, form, pair[1]);
             var native = pair[1] === 'action' && !!nativeGetAttr && !!nativeSetAttr;
             var oldValue = had
-              ? (native ? nativeGetAttr(form, pair[1]) : getAttr.call(form, pair[1]))
+              ? (native ? nativeGetAttr(form, pair[1]) : callFn(getAttr, form, pair[1]))
               : null;
             if (native && had && oldValue === null) {
               native = false;
-              oldValue = getAttr.call(form, pair[1]);
+              oldValue = callFn(getAttr, form, pair[1]);
             }
-            overrides.push({
+            pushItem(overrides, {
               attr: pair[1], had: had, value: oldValue, native: native
             });
             var value = native ? nativeGetAttr(submitter, pair[0]) : null;
             if (value !== null && value !== undefined) {
               nativeSetAttr(form, pair[1], value);
             } else {
-              setAttr.call(form, pair[1], getAttr.call(submitter, pair[0]));
+              callFn(setAttr, form, pair[1], callFn(getAttr, submitter, pair[0]));
             }
           });
         }
         if (submitter) {
-          var name = getAttr.call(submitter, 'name');
-          var type = String(getAttr.call(submitter, 'type') || '').toLowerCase();
+          var name = callFn(getAttr, submitter, 'name');
+          var type = stringToLowerCase(NativeString(callFn(getAttr, submitter, 'type') || ''));
           var entries = [];
-          if (submitter.localName === 'input' && type === 'image') {
+          if (localNameOf(submitter) === 'input' && type === 'image') {
             var coords = takeImageCoords(submitter);
-            entries.push([name ? name + '.x' : 'x', String(coords.x)]);
-            entries.push([name ? name + '.y' : 'y', String(coords.y)]);
+            pushItem(entries, [name ? name + '.x' : 'x', NativeString(coords.x)]);
+            pushItem(entries, [name ? name + '.y' : 'y', NativeString(coords.y)]);
           } else if (name) {
-            entries.push([name, getAttr.call(submitter, 'value') || '']);
+            pushItem(entries, [name, callFn(getAttr, submitter, 'value') || '']);
           }
-          entries.forEach(function (entry) {
-            var input = o.document.createElement('input');
+          listForEach(entries, function (entry) {
+            var input = createElement('input');
             input.type = 'hidden';
             input.name = entry[0];
             input.value = entry[1];
             form.appendChild(input);
-            added.push(input);
+            pushItem(added, input);
           });
         }
-        nativeFormSubmit.call(form);
+        callFn(nativeFormSubmit, form);
       } catch (err) { /* a disconnected form submits nowhere */ }
-      overrides.forEach(function (override) {
+      listForEach(overrides, function (override) {
         try {
           if (override.had) {
             if (override.native) {
               nativeSetAttr(form, override.attr, override.value);
             } else {
-              setAttr.call(form, override.attr, override.value);
+              callFn(setAttr, form, override.attr, override.value);
             }
           } else {
-            removeAttr.call(form, override.attr);
+            callFn(removeAttr, form, override.attr);
           }
         } catch (err) { /* ignore */ }
       });
-      added.forEach(function (input) {
-        try { input.remove(); } catch (err) { /* ignore */ }
+      listForEach(added, function (input) {
+        try { removeNode(input); } catch (err) { /* ignore */ }
       });
     }
 
@@ -2965,18 +4139,24 @@
      * the page's handlers left it. A submission the page cancelled is
      * not performed. */
     function settleSubmitTimer(ev, plan) {
-      if (pending.get(ev) !== plan) return;
-      pending.delete(ev);
+      if (stateGet(pending, ev) !== plan) return;
+      stateDelete(pending, ev);
       if (plan.removeCancelCheck) plan.removeCancelCheck();
       plan.restore();
       if (plan.pagePrevented || ev.defaultPrevented) {
         clearFormModifier(plan.submitter);
         return;
       }
-      var fresh = null;
+      var fresh;
       try {
         fresh = planForm(plan.form, plan.submitter, ev.isTrusted);
-      } catch (err) { /* ignore */ }
+      } catch (err) {
+        /* Planning failed: submitting natively would run the
+         * submission unplanned, target and all. It does not
+         * run. */
+        clearFormModifier(plan.submitter);
+        return;
+      }
       if (!fresh) {
         selfSubmitNative(plan.form, plan.submitter);
         return;
@@ -2990,12 +4170,16 @@
     function onSubmitCapture(ev) {
       if (o.document !== patchDocument) return;
       if (ev.defaultPrevented) return;
-      var parts = submitParts(ev);
-      if (!parts.form) return;
+      var parts;
       var plan;
       try {
+        parts = submitParts(ev);
+        if (!parts.form) return;
         plan = planForm(parts.form, parts.submitter, ev.isTrusted);
       } catch (err) {
+        /* Planning failed: the native submission must not run
+         * unplanned. The price is the submission itself. */
+        try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
         return;
       }
       if (!plan) return;
@@ -3009,16 +4193,16 @@
       try {
         ev.preventDefault = function () {
           plan.pagePrevented = true;
-          return nativePreventDefault.call(ev);
+          return callFn(nativePreventDefault, ev);
         };
       } catch (err) { /* a frozen event: cancellation cannot be tracked */ }
       try {
         var cancelCheck = function (ev2) {
           if (ev2 === ev && ev.defaultPrevented) plan.pagePrevented = true;
         };
-        nativeAddEventListener.call(parts.form, 'submit', cancelCheck);
+        callFn(nativeAddEventListener, parts.form, 'submit', cancelCheck);
         plan.removeCancelCheck = function () {
-          try { nativeRemoveEventListener.call(parts.form, 'submit', cancelCheck); } catch (err) { /* ignore */ }
+          try { callFn(nativeRemoveEventListener, parts.form, 'submit', cancelCheck); } catch (err) { /* ignore */ }
         };
       } catch (err) { /* ignore */ }
       /* Target and submission URL are both neutralized for the rest of
@@ -3027,24 +4211,33 @@
        * this frame instead of navigating it, and the settle timer
        * performs the real submission. Handlers reading the action or
        * formaction during the dispatch see the neutral value. */
-      var restoreTarget = neutralize(plan.holder, plan.attr);
-      var restoreAction = neutralize(plan.form, 'action', NEUTRAL_HREF);
-      var restoreFormAction = plan.submitter && hasAttr.call(plan.submitter, 'formaction')
-        ? neutralize(plan.submitter, 'formaction', NEUTRAL_HREF)
-        : null;
-      plan.restore = function (force) {
-        if (restoreFormAction) restoreFormAction(force);
-        restoreAction(force);
-        restoreTarget(force);
-      };
-      pending.set(ev, plan);
-      nativeSetTimeout.call(o, function () { settleSubmitTimer(ev, plan); }, 0);
+      try {
+        var restoreTarget = neutralize(plan.holder, plan.attr);
+        var restoreAction = neutralize(plan.form, 'action', NEUTRAL_HREF);
+        var restoreFormAction = plan.submitter && callFn(hasAttr, plan.submitter, 'formaction')
+          ? neutralize(plan.submitter, 'formaction', NEUTRAL_HREF)
+          : null;
+        plan.restore = function (force) {
+          if (restoreFormAction) restoreFormAction(force);
+          restoreAction(force);
+          restoreTarget(force);
+        };
+        stateSet(pending, ev, plan);
+        callFn(nativeSetTimeout, o, function () {
+          settleSubmitTimer(ev, plan);
+        }, 0);
+      } catch (err) {
+        /* Neutralizing failed after planning: the native
+         * submission must not run unplanned, as a planning
+         * failure's must not. The price is the submission. */
+        try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
+      }
     }
 
     function onSubmitBubble(ev) {
-      var plan = pending.get(ev);
+      var plan = stateGet(pending, ev);
       if (!plan) return;
-      pending.delete(ev);
+      stateDelete(pending, ev);
       if (plan.removeCancelCheck) plan.removeCancelCheck();
       if (ev.defaultPrevented) {
         clearFormModifier(plan.submitter);
@@ -3055,39 +4248,66 @@
        * neutralized attributes restored first so it reads the real
        * ones. */
       plan.restore();
-      var parts = submitParts(ev);
-      var fresh = null;
+      var parts;
+      var fresh;
       try {
-        fresh = parts.form ? planForm(parts.form, parts.submitter, ev.isTrusted) : null;
-      } catch (err) { /* ignore */ }
+        parts = submitParts(ev);
+        fresh = parts.form
+          ? planForm(parts.form, parts.submitter, ev.isTrusted) : null;
+      } catch (err) {
+        /* Planning failed, as in onSubmitCapture: the native
+         * submission does not run unplanned. */
+        try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
+        return;
+      }
       if (!fresh) {
         /* A plain submission proceeds natively; one whose target would
          * still open a real window does not. */
         try {
-          var holder = parts.submitter && hasAttr.call(parts.submitter, 'formtarget')
+          var holder = parts.submitter && callFn(hasAttr, parts.submitter, 'formtarget')
             ? parts.submitter : parts.form;
           var attr = holder === parts.submitter ? 'formtarget' : 'target';
           if (holder && parseTarget(elementTarget(holder, attr)).kind !== 'self') {
             ev.preventDefault();
           }
-        } catch (err) { /* ignore */ }
+        } catch (err) {
+          try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
+        }
         return;
       }
-      fresh.restore = neutralize(fresh.holder, fresh.attr);
-      handleFormPlan(fresh, ev);
+      try {
+        fresh.restore = neutralize(fresh.holder, fresh.attr);
+        handleFormPlan(fresh, ev);
+      } catch (err) {
+        /* Handling failed before the native submission was
+         * stopped or re-pointed: it must not run unplanned,
+         * target and action as they stand, as a planning
+         * failure's must not. The price is the submission. */
+        try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
+        if (fresh.restore) {
+          try { fresh.restore(); } catch (ignore) { /* ignore */ }
+        }
+      }
     }
 
-    var nativeFormSubmit = o.HTMLFormElement.prototype.submit;
-    o.HTMLFormElement.prototype.submit = function () {
-      var plan = null;
-      try {
-        plan = planForm(this, null, false);
-      } catch (err) { /* ignore */ }
-      if (!plan) return nativeFormSubmit.apply(this, arguments);
-      plan.restore = neutralize(plan.holder, plan.attr);
-      if (handleFormPlan(plan, null) === 'handled') return undefined;
-      return nativeFormSubmit.apply(this, arguments);
-    };
+    var nativeFormSubmit = null;
+    install(function () {
+      nativeFormSubmit = o.HTMLFormElement.prototype.submit;
+      o.HTMLFormElement.prototype.submit = function () {
+        var plan;
+        try {
+          plan = planForm(this, null, false);
+        } catch (err) {
+          /* Planning failed: the native submission does not run
+           * unplanned. */
+          return undefined;
+        }
+        if (!plan) return applyFn(nativeFormSubmit, this, arguments);
+        plan.restore = neutralize(plan.holder, plan.attr);
+        if (handleFormPlan(plan, null) === 'handled') return undefined;
+        return applyFn(nativeFormSubmit, this, arguments);
+      };
+    });
 
     /* ---- window.open / window.close ------------------------------------ */
     /*
@@ -3114,7 +4334,7 @@
      * site, which passing it through here would lose. */
     function facadeFunction(fn, name) {
       fn.prototype = null;
-      if (name) Object.defineProperty(fn, 'name', { value: name });
+      if (name) objectDefineProperty(fn, 'name', { value: name });
       return fn;
     }
     function realUrlOf(w) {
@@ -3124,7 +4344,12 @@
         var decoded = decodeProxied(href);
         if (decoded) return decoded.href;
       } catch (err) { /* ignore */ }
-      return w === o ? o.document.baseURI : 'about:blank';
+      /* A base read that throws answers as an unknown window
+       * does: the facade and its origin judgement stand
+       * closed instead of the throw escaping into a judge
+       * whose failure direction is not this patch's to say. */
+      return w === o
+        ? (safeDocumentBaseURI() || 'about:blank') : 'about:blank';
     }
 
     /* Whether this document may read another context's URL: same site
@@ -3137,7 +4362,7 @@
        * document, its embedder included, whatever the real origins
        * say. */
       for (var i = 0; i < sandboxRestrictions.length; i++) {
-        if (sandboxRestrictions[i].indexOf('allow-same-origin') === -1) {
+        if (indexOfOf(sandboxRestrictions[i], 'allow-same-origin') === -1) {
           return false;
         }
       }
@@ -3150,9 +4375,9 @@
     }
     function securityError() {
       try {
-        return new o.DOMException('Blocked a frame with origin from accessing a cross-origin frame.', 'SecurityError');
+        return new NativeDOMException('Blocked a frame with origin from accessing a cross-origin frame.', 'SecurityError');
       } catch (err) {
-        var e = new o.Error('Blocked a frame with origin from accessing a cross-origin frame.');
+        var e = new NativeError('Blocked a frame with origin from accessing a cross-origin frame.');
         e.name = 'SecurityError';
         return e;
       }
@@ -3170,7 +4395,13 @@
       if (boot.isSandboxOpaque) {
         try {
           if (callHost(boot.isSandboxOpaque, null, [w])) return false;
-        } catch (err) { /* the URL judgement below stands */ }
+        } catch (err) {
+          /* The sandbox judgement could not be read: the
+           * window stands unreadable, as a planning failure
+           * stands unrun, instead of the URL judgement alone
+           * handing out a sandbox-opaque document's window. */
+          return false;
+        }
       }
       return canReadUrl(realUrlOf(w));
     }
@@ -3180,6 +4411,54 @@
         return w;
       }
       return wrapWindow(w);
+    }
+    /* A child still standing on its initial about:blank
+     * document reads as same-origin, but its frame element
+     * may already name a cross-origin destination the
+     * navigation has not committed to - inside a custom
+     * element reaction the commit waits for the reaction
+     * stack, so the inserting script meets the initial
+     * document. Answering the real window there hands out a
+     * reference that stays readable after the cross-origin
+     * document commits (it stands on the app origin, as
+     * this document does). The named destination therefore
+     * judges the child while it stands blank: a cross-origin
+     * http(s) destination answers the facade, whose document
+     * stands readable only while the initial document does,
+     * as a browser answers it, and throws once the
+     * cross-origin document commits. A srcdoc or blank child
+     * keeps the usual judgement. */
+    function pendingCrossOrigin(w) {
+      try {
+        if (realUrlOf(w) !== 'about:blank') return false;
+        var tags = ['iframe', 'frame', 'object', 'embed'];
+        for (var t = 0; t < tags.length; t++) {
+          var els = elementsByTag(patchDocument, tags[t]);
+          for (var i = 0; i < els.length; i++) {
+            var getter = nativeContentWindowGetters[tags[t]];
+            var child = null;
+            try { child = getter && callFn(getter, els[i]); }
+            catch (err) { /* not this element */ }
+            if (child !== w) continue;
+            if (callFn(getAttr, els[i], 'srcdoc') !== null) return false;
+            var dest = callFn(getAttr, els[i],
+              tags[t] === 'object' ? 'data' : 'src');
+            var abs = dest ? toAbsolute(dest) : null;
+            return !!(abs && regexpTest(/^https?:/i, abs) &&
+              !canReadUrl(abs));
+          }
+        }
+      } catch (err) {
+        /* The destination could not be judged: the facade
+         * stands, as it does for a cross-origin destination,
+         * instead of the real window a committed cross-origin
+         * document would keep readable. */
+        return true;
+      }
+      return false;
+    }
+    function judgeChild(w) {
+      return pendingCrossOrigin(w) ? wrapWindow(w) : judgeWindow(w);
     }
 
     /* A page-realm Location facade. `read` gives the current real URL,
@@ -3194,12 +4473,12 @@
       }
       facadeFunction(readChecked, 'get href');
       function parsed() {
-        try { return new URL(readChecked()); } catch (err) {
+        try { return new NativeURL(readChecked()); } catch (err) {
           if (err && err.name === 'SecurityError') throw err;
           return null;
         }
       }
-      Object.defineProperty(loc, 'href', {
+      objectDefineProperty(loc, 'href', {
         get: readChecked,
         set: facadeFunction(function (value) { assign(value); },
           'set href'),
@@ -3210,30 +4489,29 @@
           var u = parsed(); return u ? u[key] : '';
         }, 'get ' + key);
       }
-      Object.defineProperty(loc, 'origin', {
+      objectDefineProperty(loc, 'origin', {
         get: componentGetter('origin'),
         enumerable: true
       });
       /* A component assignment navigates to the address with
        * that component replaced, as a browser's Location setter
        * does; cross-origin it throws, as the read does. */
-      ['protocol', 'host', 'hostname', 'port', 'pathname', 'search']
-        .forEach(function (key) {
-          Object.defineProperty(loc, key, {
+      listForEach(['protocol', 'host', 'hostname', 'port', 'pathname', 'search'], function (key) {
+          objectDefineProperty(loc, key, {
             get: componentGetter(key),
             set: facadeFunction(function (value) {
               var u = parsed();
               if (!u) return;
-              u[key] = String(value);
+              u[key] = NativeString(value);
               assign(u.href);
             }, 'set ' + key),
             enumerable: true
           });
         });
-      Object.defineProperty(loc, 'hash', {
+      objectDefineProperty(loc, 'hash', {
         get: componentGetter('hash'),
         set: facadeFunction(function (value) {
-          setHash(String(value));
+          setHash(NativeString(value));
         }, 'set hash'),
         enumerable: true
       });
@@ -3273,7 +4551,7 @@
       opener: '$scramjet__opener'
     };
     var FACADE_RAW = {};
-    Object.keys(FACADE_SJ).forEach(function (key) {
+    listForEach(objectKeys(FACADE_SJ), function (key) {
       FACADE_RAW[FACADE_SJ[key]] = key;
     });
     var FACADE_REPLACEABLE = {
@@ -3286,7 +4564,7 @@
       frameElement: true
     };
     function getterOnlyError(raw) {
-      return new o.TypeError('Cannot set property ' + raw +
+      return new NativeTypeError('Cannot set property ' + raw +
         ' of #<Window> which has only a getter');
     }
     function getterOnlySetter(raw) {
@@ -3299,13 +4577,46 @@
      * differs (top, window and document stand
      * non-configurable). */
     function defineFacadeGetter(facade, key, get, configurable) {
-      Object.defineProperty(facade, key, {
+      objectDefineProperty(facade, key, {
         get: get, enumerable: true, configurable: !!configurable
       });
     }
-    function makeFacadeProxy(canRead, childWindow, listChildren) {
+    function makeFacadeProxy(canRead, childWindow, listChildren,
+        shape) {
       var target = {};
       var constructing = true;
+      /* The facade's shape as a browser answers for the window
+       * it stands for: cross-origin, constructor and __proto__
+       * throw, the prototype is null (so instanceof Window and
+       * instanceof Object both stand false, as natively) and
+       * the toString tag is absent; readable, the tag is
+       * 'Window' and the constructor and prototype are the
+       * window's own where the caller can name them (a frame
+       * facade), a Window-named constructor of its own where
+       * it cannot (a shell handle, whose window's realm the
+       * page must not reach). The rest of the cross-origin
+       * shape - ownKeys and the Object.prototype members
+       * throwing - stands as it was: the machinery reads those
+       * routes itself, and refusing them there breaks the
+       * judging the facade exists for. */
+      var ownWindowCtor = null;
+      function shapeCtor() {
+        if (shape && shape.ctor) return shape.ctor();
+        if (!ownWindowCtor) {
+          ownWindowCtor = facadeFunction(function () {}, 'Window');
+          ownWindowCtor.prototype = {};
+          ownWindowCtor.prototype.constructor = ownWindowCtor;
+        }
+        return ownWindowCtor;
+      }
+      function shapeProto() {
+        if (!canRead()) return null;
+        return shape && shape.proto
+          ? shape.proto() : nativeObjectPrototype;
+      }
+      function isShapeProp(prop) {
+        return prop === 'constructor' || prop === '__proto__';
+      }
       function counterpart(prop) {
         return FACADE_SJ[prop] || FACADE_RAW[prop] || null;
       }
@@ -3323,7 +4634,7 @@
       }
       function defineBoth(prop, descriptor) {
         mirror(prop, function (key) {
-          Object.defineProperty(target, key, descriptor);
+          objectDefineProperty(target, key, descriptor);
           return true;
         });
       }
@@ -3331,26 +4642,51 @@
         return childWindow && typeof prop === 'string'
           ? childWindow(prop) : null;
       }
-      var facade = new o.Proxy(target, {
+      var facade = new NativeProxy(target, {
         get: function (t, prop) {
+          if (callFn(hasOwnPropertyFn, t, prop)) {
+            return t[prop];
+          }
+          if (prop === symbolToStringTag) {
+            return canRead() ? 'Window' : undefined;
+          }
+          if (isShapeProp(prop)) {
+            if (!canRead()) throw securityError();
+            return prop === 'constructor'
+              ? shapeCtor() : shapeProto();
+          }
           if (prop in t) return t[prop];
           return child(prop) || undefined;
         },
         has: function (t, prop) {
+          if (isShapeProp(prop) &&
+              !callFn(hasOwnPropertyFn, t, prop) &&
+              !canRead()) {
+            throw securityError();
+          }
           return prop in t || !!child(prop);
         },
+        getPrototypeOf: function () {
+          return shapeProto();
+        },
+        setPrototypeOf: function () {
+          return false;
+        },
+        preventExtensions: function () {
+          return false;
+        },
         ownKeys: function (t) {
-          var keys = Reflect.ownKeys(t);
+          var keys = reflectOwnKeys(t);
           if (listChildren) {
             try {
               var list = listChildren();
               for (var i = 0; i < list.length; i++) {
-                if (keys.indexOf(String(i)) === -1) {
-                  keys.push(String(i));
+                if (indexOfOf(keys, NativeString(i)) === -1) {
+                  pushItem(keys, NativeString(i));
                 }
                 var nm = list[i].name;
-                if (nm && keys.indexOf(nm) === -1 && !(nm in t)) {
-                  keys.push(nm);
+                if (nm && indexOfOf(keys, nm) === -1 && !(nm in t)) {
+                  pushItem(keys, nm);
                 }
               }
             } catch (err) { /* the facade's own keys stand */ }
@@ -3358,8 +4694,11 @@
           return keys;
         },
         getOwnPropertyDescriptor: function (t, prop) {
-          var desc = Object.getOwnPropertyDescriptor(t, prop);
+          var desc = objectGetOwnPropertyDescriptor(t, prop);
           if (desc) return desc;
+          if (isShapeProp(prop) && !canRead()) {
+            throw securityError();
+          }
           var found = child(prop);
           if (found) {
             return {
@@ -3374,12 +4713,12 @@
             return true;
           }
           var raw = FACADE_RAW[prop] || prop;
-          var desc = Object.getOwnPropertyDescriptor(t, prop);
+          var desc = objectGetOwnPropertyDescriptor(t, prop);
           /* The location and name setters stand cross-origin,
            * as a browser's location setter does. */
           if ((raw === 'location' || raw === 'name') &&
               desc && typeof desc.set === 'function') {
-            desc.set.call(facade, value);
+            callFn(desc.set, facade, value);
             return true;
           }
           if (!canRead()) throw securityError();
@@ -3423,11 +4762,11 @@
         },
         defineProperty: function (t, prop, descriptor) {
           if (constructing) {
-            return Reflect.defineProperty(t, prop, descriptor);
+            return reflectDefineProperty(t, prop, descriptor);
           }
           if (!canRead()) throw securityError();
           return mirror(prop, function (key) {
-            return Reflect.defineProperty(t, key, descriptor);
+            return reflectDefineProperty(t, key, descriptor);
           });
         }
       });
@@ -3447,15 +4786,15 @@
       // Rewritten page scripts read location through Scramjet's property
       // mapping; answer that name with the same facade location so no
       // foreign-realm location object is substituted.
-      ['location', '$scramjet__location'].forEach(function (key) {
-        Object.defineProperty(facade, key, {
+      listForEach(['location', '$scramjet__location'], function (key) {
+        objectDefineProperty(facade, key, {
           get: locationGetter, set: locationSetter,
           enumerable: true
         });
       });
       defineFacadeGetter(facade, 'closed',
         facadeFunction(closed, 'get closed'), true);
-      Object.defineProperty(facade, 'name', {
+      objectDefineProperty(facade, 'name', {
         get: facadeFunction(name.get, 'get name'),
         set: facadeFunction(name.set, 'set name'),
         enumerable: true,
@@ -3465,7 +4804,7 @@
        * is the document that opened it, as a browser answers. */
       var openerGetter = facadeFunction(opener ||
         function () { return null; }, 'get opener');
-      ['opener', '$scramjet__opener'].forEach(function (key) {
+      listForEach(['opener', '$scramjet__opener'], function (key) {
         defineFacadeGetter(facade, key, openerGetter, true);
       });
       defineFacadeGetter(facade, 'self',
@@ -3482,11 +4821,11 @@
           'get frameElement'), true);
       /* The vendor judge answers a facade as it stands, never
        * facading a facade. */
-      Object.defineProperty(facade, '__yoroxyFacade', { value: true });
+      objectDefineProperty(facade, '__yoroxyFacade', { value: true });
       var framesGetter = facadeFunction(function () {
         return facade;
       }, 'get frames');
-      ['frames', '$scramjet__frames'].forEach(function (key) {
+      listForEach(['frames', '$scramjet__frames'], function (key) {
         defineFacadeGetter(facade, key, framesGetter, true);
       });
       /* Cross-origin window surface: document and storage access
@@ -3496,8 +4835,8 @@
        * redefine it with the reading getter; the redefinition
        * and the handle path below settle it non-configurable,
        * as a browser's document stands. */
-      ['document', 'localStorage', 'sessionStorage', 'history',
-       '$scramjet__history'].forEach(function (key) {
+      listForEach(['document', 'localStorage', 'sessionStorage', 'history',
+       '$scramjet__history'], function (key) {
         defineFacadeGetter(facade, key,
           facadeFunction(function () {
             throw securityError();
@@ -3517,7 +4856,7 @@
      * tab it was registered for, or in no tab (the popup has
      * closed and its frame is pooled, and a handler reading
      * event.source after that close still names the handle). */
-    var handleFacades = new WeakMap();
+    var handleFacades = new NativeWeakMap();
     function handleWindowOf(handle) {
       try {
         return {
@@ -3534,17 +4873,17 @@
       if (!info || !info.win ||
           (typeof info.win !== 'object' &&
            typeof info.win !== 'function')) return;
-      handleFacades.set(info.win, { facade: facade, tabId: info.tabId });
+      stateSet(handleFacades, info.win, { facade: facade, tabId: info.tabId });
     }
     function handleFacadeFor(w) {
       if (!w || (typeof w !== 'object' && typeof w !== 'function')) {
         return null;
       }
-      var entry = handleFacades.get(w);
+      var entry = stateGet(handleFacades, w);
       if (!entry) return null;
       try {
         var now = tabIdOfWindow(w);
-        if (now && entry.tabId && String(now) !== String(entry.tabId)) {
+        if (now && entry.tabId && NativeString(now) !== NativeString(entry.tabId)) {
           return null;
         }
       } catch (err) { /* the registered facade stands */ }
@@ -3614,9 +4953,9 @@
           guardTarget(message.$scramjet$targetOrigin), transfer);
         return;
       }
-      if (typeof o.$scramjet$wrappostmessage === 'function') {
+      if (typeof nativeWrapPostMessage === 'function') {
         try {
-          o.$scramjet$wrappostmessage(facade)
+          nativeWrapPostMessage(facade)
             .postMessage(message, targetOrigin, transfer);
         } catch (err) { throw pageError(err); }
         return;
@@ -3627,18 +4966,18 @@
         target = target.targetOrigin;
       }
       if (target !== undefined && typeof target !== 'string') {
-        throw pageError(new o.TypeError('targetOrigin must be a string'));
+        throw pageError(new NativeTypeError('targetOrigin must be a string'));
       }
       handlePostMessage(handle, message, guardTarget(target),
         transfer);
     }
 
     /* Facade for a real frame of this tab (_self / _top / _parent / named). */
-    var wrappedWindows = new WeakMap();
+    var wrappedWindows = new NativeWeakMap();
     function wrapWindow(w) {
       var handleFacade = handleFacadeFor(w);
       if (handleFacade) return handleFacade;
-      var existing = wrappedWindows.get(w);
+      var existing = stateGet(wrappedWindows, w);
       if (existing) return existing;
       /* Indexed and named child-frame access (parent.frames[0],
        * parent.someName) answers the judged child window, as the
@@ -3648,15 +4987,18 @@
           var list = getFrames(w);
           for (var i = 0; i < list.length; i++) {
             var child = list[i];
-            if (String(i) === key || child.name === key) {
-              return judgeWindow(child);
+            if (NativeString(i) === key || child.name === key) {
+              return judgeChild(child);
             }
           }
         } catch (err) { /* no child stands */ }
         return null;
       }
       var made = makeFacadeProxy(canRead, childWindow,
-        function () { return getFrames(w); });
+        function () { return getFrames(w); }, {
+          ctor: function () { return w.Window; },
+          proto: function () { return objectGetPrototypeOf(w); }
+        });
       var facade = made.facade;
       /* Whether this document may navigate w: itself and its
        * descendants always; the tab's top document only under
@@ -3686,8 +5028,8 @@
         var abs = toAbsolute(value);
         if (!abs) return;
         try {
-          var cur = new URL(realUrlOf(w));
-          var next = new URL(abs);
+          var cur = new NativeURL(realUrlOf(w));
+          var next = new NativeURL(abs);
           if (next.hash && sameDocument(cur, next)) {
             if (bootSetHash) bootSetHash(w, next.hash);
             return;
@@ -3732,7 +5074,7 @@
            * a tab's window name, so a name set through a facade is
            * never retained at a length the registry would truncate. */
           set: function (value) {
-            try { w.name = String(value).slice(0, 200); } catch (err) { /* ignore */ }
+            try { w.name = sliceOf(NativeString(value), 0, 200); } catch (err) { /* ignore */ }
             /* The rename moves the named property in this
              * document: sync its accessors as the set returns,
              * so the new name answers the facade, not the
@@ -3743,7 +5085,7 @@
       var topGetter = facadeFunction(function () {
         return judgeDirect(tabTop);
       }, 'get top');
-      ['top', '$scramjet__top'].forEach(function (key) {
+      listForEach(['top', '$scramjet__top'], function (key) {
         defineFacadeGetter(facade, key, topGetter, false);
       });
       var parentGetter = facadeFunction(function () {
@@ -3751,7 +5093,7 @@
         try { return judgeDirect(getParent(w)); }
         catch (err) { return facade; }
       }, 'get parent');
-      ['parent', '$scramjet__parent'].forEach(function (key) {
+      listForEach(['parent', '$scramjet__parent'], function (key) {
         defineFacadeGetter(facade, key, parentGetter, true);
       });
       defineFacadeGetter(facade, 'length',
@@ -3763,8 +5105,8 @@
        * history reads stand there too, its mutations gated like
        * navigation, so a sandboxed document cannot pushState or
        * hash-write an ancestor it may otherwise read. */
-      [['document', false], ['localStorage', true],
-       ['sessionStorage', true]].forEach(function (pair) {
+      listForEach([['document', false], ['localStorage', true],
+       ['sessionStorage', true]], function (pair) {
         defineFacadeGetter(facade, pair[0],
           facadeFunction(function () {
             if (!canRead()) throw securityError();
@@ -3772,8 +5114,8 @@
           }, 'get ' + pair[0]), pair[1]);
       });
       var historyFacade = {};
-      ['length', 'state', 'scrollRestoration'].forEach(function (key) {
-        Object.defineProperty(historyFacade, key, {
+      listForEach(['length', 'state', 'scrollRestoration'], function (key) {
+        objectDefineProperty(historyFacade, key, {
           get: facadeFunction(function () {
             return w.history[key];
           }, 'get ' + key),
@@ -3784,14 +5126,13 @@
           configurable: true
         });
       });
-      ['pushState', 'replaceState', 'back', 'forward', 'go']
-        .forEach(function (key) {
+      listForEach(['pushState', 'replaceState', 'back', 'forward', 'go'], function (key) {
           historyFacade[key] = facadeFunction(function () {
             if (!canNavigate()) throw securityError();
-            return w.history[key].apply(w.history, arguments);
+            return applyFn(w.history[key], w.history, arguments);
           }, key);
         });
-      ['history', '$scramjet__history'].forEach(function (key) {
+      listForEach(['history', '$scramjet__history'], function (key) {
         defineFacadeGetter(facade, key,
           facadeFunction(function () {
             if (!canRead()) throw securityError();
@@ -3821,9 +5162,9 @@
           catch (err) { throw pageError(err); }
           return;
         }
-        if (typeof o.$scramjet$wrappostmessage === 'function') {
+        if (typeof nativeWrapPostMessage === 'function') {
           try {
-            o.$scramjet$wrappostmessage(w)
+            nativeWrapPostMessage(w)
               .postMessage(message, targetOrigin, transfer);
           } catch (err) { throw pageError(err); }
           return;
@@ -3837,7 +5178,7 @@
           target = target.targetOrigin;
         }
         if (target !== undefined && typeof target !== 'string') {
-          throw pageError(new o.TypeError('targetOrigin must be a string'));
+          throw pageError(new NativeTypeError('targetOrigin must be a string'));
         }
         if (target && target !== '*') {
           var real = realUrlOf(w);
@@ -3854,24 +5195,27 @@
         try { nativePostMessage(w, message, target, transfer); } catch (err) { throw pageError(err); }
       }, 'postMessage');
       /* The vendor postMessage judge reads the recipient's real
-       * origin off the facade: its location href throws for a
-       * sandbox-opaque sender, which is exactly the sender whose
-       * targetOrigin naming the embedder must still deliver. */
-      Object.defineProperty(facade, '__yoroxyRealOrigin', {
-        get: facadeFunction(function () {
-          if (boot.isSandboxOpaque) {
-            try {
-              if (callHost(boot.isSandboxOpaque, null, [w])) return 'null';
-            } catch (err) { /* the URL origin below stands */ }
+       * origin through the registry (registerFacadeOrigin): its
+       * location href throws for a sandbox-opaque sender, which
+       * is exactly the sender whose targetOrigin naming the
+       * embedder must still deliver. */
+      registerFacadeOrigin(facade, function () {
+        if (boot.isSandboxOpaque) {
+          try {
+            if (callHost(boot.isSandboxOpaque, null, [w])) return 'null';
+          } catch (err) {
+            /* As canReadWindow judges a failed sandbox read:
+             * the opaque origin stands. */
+            return 'null';
           }
-          var real = realUrlOf(w);
-          return real === 'about:blank'
-            ? (currentRealUrl() && currentRealUrl().origin) || 'null'
-            : originOf(real) || 'null';
-        }, 'get')
+        }
+        var real = realUrlOf(w);
+        return real === 'about:blank'
+          ? (currentRealUrl() && currentRealUrl().origin) || 'null'
+          : originOf(real) || 'null';
       });
       made.done();
-      wrappedWindows.set(w, facade);
+      stateSet(wrappedWindows, w, facade);
       return facade;
     }
     if (boot.registerWindowFacade) {
@@ -3897,14 +5241,14 @@
      * would name a child unjudged: the unclaimed value answers
      * the facade, whose indexed access judges each child. */
     var windowProperties = null;
-    try { windowProperties = Object.getPrototypeOf(o); }
+    try { windowProperties = objectGetPrototypeOf(o); }
     catch (err) { /* no backup object stands */ }
-    var frameAccessors = Object.create(null);
+    var frameAccessors = objectCreate(null);
     function ownDescriptor(obj, key) {
       try {
         return nativeDescriptor
           ? nativeDescriptor(obj, key)
-          : Object.getOwnPropertyDescriptor(obj, key);
+          : objectGetOwnPropertyDescriptor(obj, key);
       } catch (err) { return undefined; }
     }
     function namedChildValue(key) {
@@ -3921,7 +5265,7 @@
     function defineWindowProperty(key, get, set, configurable) {
       if (!windowProperties) return false;
       try {
-        Object.defineProperty(windowProperties, key, {
+        objectDefineProperty(windowProperties, key, {
           configurable: configurable !== false, enumerable: false,
           get: get, set: set
         });
@@ -3940,7 +5284,7 @@
      * name leaves a WindowProperties backup answering the
      * named child, if any, as a browser resurfaces it. */
     function installOwnReplaceable(key, sjKey, initial, raw) {
-      if (o.document.URL.indexOf('about:') === 0) return;
+      if (indexOfOf(documentURL(), 'about:') === 0) return;
       var state = { claimed: false, value: undefined };
       function getter() {
         var desc = ownDescriptor(o, key);
@@ -3966,12 +5310,11 @@
       var getFn = facadeFunction(getter, 'get ' + key);
       var setFn = facadeFunction(setter, 'set ' + key);
       function install() {
-        (raw ? [[key, true], [sjKey, false]] : [[sjKey, false]])
-          .forEach(function (pair) {
+        listForEach((raw ? [[key, true], [sjKey, false]] : [[sjKey, false]]), function (pair) {
             var desc = ownDescriptor(o, pair[0]);
             if (desc && desc.get === getFn) return;
             try {
-              Object.defineProperty(o, pair[0], {
+              objectDefineProperty(o, pair[0], {
                 configurable: true, enumerable: pair[1],
                 get: getFn, set: setFn
               });
@@ -3982,7 +5325,7 @@
       var backupGetter = facadeFunction(function () {
         return namedChildValue(key);
       }, 'get ' + key);
-      [key, sjKey].forEach(function (name) {
+      listForEach([key, sjKey], function (name) {
         defineWindowProperty(name, backupGetter, setFn);
       });
     }
@@ -4005,7 +5348,7 @@
      * in sloppy code too, where a browser stays silent, rather
      * than naming the rewritten property in strict code. */
     try {
-      Object.defineProperty(o, '$scramjet__top', {
+      objectDefineProperty(o, '$scramjet__top', {
         enumerable: false,
         get: facadeFunction(function () {
           return judgeDirect(tabTop);
@@ -4015,7 +5358,7 @@
     } catch (err) { /* the prototype accessor stands */ }
     try {
       var ownLocation = o.location;
-      Object.defineProperty(o, '$scramjet__location', {
+      objectDefineProperty(o, '$scramjet__location', {
         enumerable: false,
         get: facadeFunction(function () { return ownLocation; },
           'get location'),
@@ -4037,11 +5380,11 @@
      * as a browser's does. */
     try {
       var ownLocationForOrigins = o.location;
-      var ancestorOrigins = Array.isArray(boot.ancestorOrigins)
-        ? boot.ancestorOrigins.slice() : [];
+      var ancestorOrigins = arrayIsArray(boot.ancestorOrigins)
+        ? sliceOf(boot.ancestorOrigins) : [];
       var listProto = o.DOMStringList && o.DOMStringList.prototype;
-      var originList = listProto ? Object.create(listProto) : {};
-      Object.defineProperties(originList, {
+      var originList = listProto ? objectCreate(listProto) : {};
+      objectDefineProperties(originList, {
         length: {
           get: facadeFunction(function () {
             return ancestorOrigins.length;
@@ -4060,42 +5403,63 @@
         },
         contains: {
           value: facadeFunction(function (origin) {
-            return ancestorOrigins.indexOf(String(origin)) !== -1;
+            return indexOfOf(ancestorOrigins, NativeString(origin)) !== -1;
           }, 'contains'),
           writable: true,
           enumerable: true,
           configurable: true
         }
       });
-      ancestorOrigins.forEach(function (origin, index) {
-        Object.defineProperty(originList, index, {
+      listForEach(ancestorOrigins, function (origin, index) {
+        objectDefineProperty(originList, index, {
           value: origin,
           writable: false,
           enumerable: true,
           configurable: true
         });
       });
-      Object.defineProperty(originList, o.Symbol.iterator, {
+      objectDefineProperty(originList, symbolIterator, {
         value: facadeFunction(function () {
-          return ancestorOrigins[o.Symbol.iterator]();
+          return ancestorOrigins[symbolIterator]();
         }, 'values'),
         writable: true,
         configurable: true
       });
       if (!listProto) {
-        Object.defineProperty(originList, o.Symbol.toStringTag,
+        objectDefineProperty(originList, symbolToStringTag,
           { value: 'DOMStringList' });
       }
-      Object.defineProperty(ownLocationForOrigins, 'ancestorOrigins', {
+      objectDefineProperty(ownLocationForOrigins, 'ancestorOrigins', {
         enumerable: true,
         value: originList
       });
     } catch (err) { /* the standing list, where there is one, stands */ }
+    /* document.referrer answers the referrer the plugin
+     * judged for this document (boot.documentReferrer): the
+     * vendor trap answers from a per-client history a
+     * same-frame navigation does not carry across, so it
+     * stands empty there. Another document of this realm (a
+     * DOMParser or createHTMLDocument one) has no referrer,
+     * as a browser answers for it. */
+    try {
+      var documentReferrer = typeof boot.documentReferrer === 'string'
+        ? boot.documentReferrer : '';
+      objectDefineProperty(o.Document.prototype, 'referrer', {
+        configurable: true,
+        enumerable: true,
+        get: facadeFunction(function () {
+          if (!NativeDocument || !(isInstanceOf(this, NativeDocument))) {
+            throw new NativeTypeError('Illegal invocation');
+          }
+          return this === patchDocument ? documentReferrer : '';
+        }, 'get referrer')
+      });
+    } catch (err) { /* the vendor trap stands */ }
     /* History is getter-only and deletable: the property and
      * its rewritten name stand or fall together. An initial
      * about document gets no accessor, as above. */
-    (function installOwnHistory() {
-      if (o.document.URL.indexOf('about:') === 0) return;
+    install(function installOwnHistory() {
+      if (indexOfOf(documentURL(), 'about:') === 0) return;
       var nativeHistory = null;
       try { nativeHistory = o.history; } catch (err) { /* none */ }
       function getter() {
@@ -4108,9 +5472,9 @@
       var getFn = facadeFunction(getter, 'get history');
       var setFn = getterOnlySetter('history');
       var pairs = [['history', true], ['$scramjet__history', false]];
-      pairs.forEach(function (pair) {
+      listForEach(pairs, function (pair) {
         try {
-          Object.defineProperty(o, pair[0], {
+          objectDefineProperty(o, pair[0], {
             configurable: true, enumerable: pair[1],
             get: getFn, set: setFn
           });
@@ -4124,20 +5488,20 @@
          * claims an own data property, as a browser answers
          * for a deleted getter-only property. */
         var backupSetter = facadeFunction(function (value) {
-          pairs.forEach(function (pair) {
+          listForEach(pairs, function (pair) {
             try {
-              Object.defineProperty(o, pair[0], {
+              objectDefineProperty(o, pair[0], {
                 configurable: true, enumerable: pair[1],
                 writable: true, value: value
               });
             } catch (err) { /* the named property stands */ }
           });
         }, 'set history');
-        ['history', '$scramjet__history'].forEach(function (key) {
+        listForEach(['history', '$scramjet__history'], function (key) {
           defineWindowProperty(key, backupGetter, backupSetter);
         });
       }
-    })();
+    });
 
     /* This window's own named child-frame properties
      * (window.someName) answer the judged child, as frames[0]
@@ -4168,8 +5532,24 @@
      * value is a window - or undefined, and the name stands
      * in `in` and in the WindowProperties descriptor for the
      * document's life (see SECURITY.md). */
-    function syncFrameAccessors() {
-      var wanted = Object.create(null);
+    function syncFrameAccessors(extraNames) {
+      var wanted = objectCreate(null);
+      /* Names a markup insertion is about to bring in, seeded
+       * by the insertion routes the browser itself performs
+       * (execCommand insertHTML, a paste or drop): the child
+       * stands in the document, and its input event fires,
+       * before any observer or returning call could sync, so
+       * the accessor stands judged from before the insertion
+       * and its getter answers the child once it stands. */
+      /* Only the seeded call passes names; the event and
+       * observer registrations pass their own argument. */
+      if (arrayIsArray(extraNames)) {
+        listForEach(extraNames, function (name) {
+          if (typeof name === 'string' && name) {
+            wanted[name] = true;
+          }
+        });
+      }
       try {
         var list = getFrames(o);
         for (var i = 0; i < list.length; i++) {
@@ -4192,12 +5572,11 @@
        * presence or absence. */
       try {
         var namedProto = windowProperties &&
-          Object.getPrototypeOf(windowProperties);
-        ['iframe', 'frame', 'object', 'embed'].forEach(
-          function (tag) {
-            var els = o.document.getElementsByTagName(tag);
+          objectGetPrototypeOf(windowProperties);
+        listForEach(['iframe', 'frame', 'object', 'embed'], function (tag) {
+            var els = elementsByTag(patchDocument, tag);
             for (var i = 0; i < els.length; i++) {
-              var attrName = els[i].getAttribute('name');
+              var attrName = callFn(getAttr, els[i], 'name');
               if (!attrName || wanted[attrName]) continue;
               var desc = namedProto &&
                 ownDescriptor(namedProto, attrName);
@@ -4210,7 +5589,7 @@
             }
           });
       } catch (err) { /* the child names above stand */ }
-      Object.keys(frameAccessors).forEach(function (key) {
+      listForEach(objectKeys(frameAccessors), function (key) {
         if (!wanted[key]) {
           var desc = windowProperties &&
             ownDescriptor(windowProperties, key);
@@ -4232,7 +5611,7 @@
         }
       });
       if (!windowProperties) return;
-      Object.keys(wanted).forEach(function (key) {
+      listForEach(objectKeys(wanted), function (key) {
         var desc = ownDescriptor(windowProperties, key);
         if (frameAccessors[key] && desc &&
             desc.get === frameAccessors[key]) return;
@@ -4247,12 +5626,12 @@
            * named property itself answers it on every object
            * in the chain, and Window.prototype itself carries
            * the named descriptor, so the walk starts past it. */
-          var proto = Object.getPrototypeOf(
-            Object.getPrototypeOf(windowProperties));
+          var proto = objectGetPrototypeOf(
+            objectGetPrototypeOf(windowProperties));
           var inherited = false;
           while (proto && !inherited) {
             inherited = !!ownDescriptor(proto, key);
-            proto = Object.getPrototypeOf(proto);
+            proto = objectGetPrototypeOf(proto);
           }
           if (inherited) return;
         }
@@ -4262,7 +5641,7 @@
               var list = getFrames(o);
               for (var i = 0; i < list.length; i++) {
                 if (list[i].name === key) {
-                  return judgeWindow(list[i]);
+                  return judgeChild(list[i]);
                 }
               }
             } catch (err) { /* the named value below stands */ }
@@ -4274,13 +5653,13 @@
             if (key === 'parent' || key === 'frames' ||
                 key === 'history') return undefined;
             var proto = windowProperties &&
-              Object.getPrototypeOf(windowProperties);
+              objectGetPrototypeOf(windowProperties);
             var desc = proto && ownDescriptor(proto, key);
             if (desc && 'value' in desc) {
               var value = desc.value;
               try {
                 if (value && value.window === value) {
-                  return judgeWindow(value);
+                  return judgeChild(value);
                 }
               } catch (err) { /* the value stands as it is */ }
               return value;
@@ -4289,7 +5668,7 @@
           }, 'get');
         var setter = facadeFunction(function (value) {
           try {
-            Object.defineProperty(o, key, {
+            objectDefineProperty(o, key, {
               configurable: true, enumerable: true,
               writable: true, value: value
             });
@@ -4300,15 +5679,15 @@
         }
       });
     }
-    syncFrameAccessors();
+    install(function () { syncFrameAccessors(); });
     try {
-      new o.MutationObserver(function () { syncFrameAccessors(); })
-        .observe(o.document, {
+      new NativeMutationObserver(function () { syncFrameAccessors(); })
+        .observe(patchDocument, {
           childList: true, subtree: true,
           attributes: true, attributeFilter: ['name']
         });
     } catch (err) { /* the load-time sync below stands */ }
-    o.addEventListener('DOMContentLoaded', syncFrameAccessors);
+    callFn(nativeAddEventListener, o, 'DOMContentLoaded', syncFrameAccessors);
     /* The observer answers after the inserting script, so a
      * named child probed in the same script that inserted it -
      * still on its initial document, before load - would meet
@@ -4330,8 +5709,8 @@
      * mutation in this document, so the child's patch reports
      * the rename to its parent document and this patch syncs
      * on that report. */
-    o.addEventListener('yoroxy-frame-name', syncFrameAccessors);
-    (function syncFrameAccessorsOnInsert() {
+    callFn(nativeAddEventListener, o, 'yoroxy-frame-name', syncFrameAccessors);
+    install(function syncFrameAccessorsOnInsert() {
       var FRAME_TAGS = {
         iframe: true, frame: true, object: true, embed: true
       };
@@ -4341,23 +5720,86 @@
        * native call then throws its own TypeError, and no sync
        * runs behind a failed call. */
       function isFrameElement(node) {
-        try {
-          return !!node && node.nodeType === 1 &&
-            !!FRAME_TAGS[String(node.localName).toLowerCase()];
-        } catch (err) { return false; }
+        return !!node && nodeTypeOf(node) === 1 &&
+          !!FRAME_TAGS[stringToLowerCase(NativeString(localNameOf(node)))];
       }
       function containsFrame(node) {
         try {
           if (!node) return false;
           if (isFrameElement(node)) return true;
-          if ((node.nodeType === 1 || node.nodeType === 9 ||
-               node.nodeType === 11) && node.firstElementChild &&
-              node.querySelector) {
-            return !!node.querySelector(
-              'iframe,frame,object,embed');
+          var type = nodeTypeOf(node);
+          if ((type === 1 || type === 9 || type === 11) &&
+              firstElementChildOf(node)) {
+            return queryAll(node, 'iframe,frame,object,embed').length > 0;
           }
           return false;
         } catch (err) { return true; }
+      }
+      /* A custom-element reaction running inside a native
+       * insertion can insert a named frame elsewhere in the
+       * document while the outer call is still on the stack:
+       * the inner insertion's own sync then stands before the
+       * child is in the frames list it judges from, and the
+       * outer call's pre-insertion judgement saw no frame at
+       * all, so neither sync installs the accessor and the
+       * inserting script holds the real child window. The
+       * routes below therefore re-judge after the native call
+       * where a reaction can have run - a custom element, a
+       * subtree that can hold one, a shadow host, markup
+       * naming one - comparing the child frame names before
+       * and after, and syncing where they moved or the
+       * post-insertion tree now contains a frame. A leaf
+       * insertion with no custom element in reach pays no
+       * re-judgement; a subtree insertion pays the frame-name
+       * walk (the child frames, usually none) beside the
+       * containsFrame scan it already paid. */
+      function frameNames() {
+        try {
+          var list = getFrames(o);
+          var names = [];
+          for (var i = 0; i < list.length; i++) {
+            if (list[i].name) pushItem(names, list[i].name);
+          }
+          listSort(names);
+          return jsonStringify(names);
+        } catch (err) { return null; }
+      }
+      function isCustomElement(node) {
+        var tag = localNameOf(node);
+        return typeof tag === 'string' && indexOfOf(tag, '-') !== -1;
+      }
+      function markupHasCustom(value) {
+        return typeof value === 'string' &&
+          regexpTest(/<[a-z][a-z0-9._-]*-[a-z0-9._-]*[\s/>]/i, value);
+      }
+      function nodeMayTriggerReaction(node, includeSubtree) {
+        if (!node || typeof node !== 'object') return false;
+        if (isCustomElement(node)) return true;
+        if (nodeTypeOf(node) === 1 && getShadowRoot(node)) return true;
+        if (nodeTypeOf(node) === 2 && nativeOwnerElement) {
+          try {
+            return isCustomElement(callFn(nativeOwnerElement, node));
+          } catch (err) { return false; }
+        }
+        return !!includeSubtree && !!firstElementChildOf(node);
+      }
+      function mayTriggerReaction(self, args, includeSelfSubtree) {
+        if (nodeMayTriggerReaction(self, includeSelfSubtree)) {
+          return true;
+        }
+        if (nativeCommonAncestor && self &&
+            typeof self === 'object' && nodeTypeOf(self) === undefined) {
+          try {
+            var container = callFn(nativeCommonAncestor, self);
+            if (nodeMayTriggerReaction(container, true)) return true;
+          } catch (err) { /* not a range */ }
+        }
+        for (var i = 0; i < args.length; i++) {
+          var arg = args[i];
+          if (markupHasCustom(arg)) return true;
+          if (nodeMayTriggerReaction(arg, true)) return true;
+        }
+        return false;
       }
       function argsContainFrame(args) {
         for (var i = 0; i < args.length; i++) {
@@ -4372,39 +5814,82 @@
          * than the one that lands, so it syncs unconditionally
          * instead. */
         return typeof value !== 'string' ||
-          /<(?:iframe|frame|object|embed)[\s/>]/i.test(value);
+          regexpTest(/<(?:iframe|frame|object|embed)[\s/>]/i, value);
       }
       function anyAccessor() {
-        return Object.keys(frameAccessors).length > 0;
+        return objectKeys(frameAccessors).length > 0;
       }
       function removalMayMatter(node) {
         return anyAccessor() && containsFrame(node);
       }
-      function after(obj, key, needsSync) {
+      /* A permission element an insertion route below puts
+       * in a tree is taken off as the route returns, in the
+       * inserting task itself: left to the embed / object
+       * observer, it stands connected until the observer
+       * reports, and the inserting script can click it or
+       * name autolocate on it in between. A leaf node that
+       * is no permission element pays no scan. */
+      function scrubPermissionElements(args) {
+        for (var i = 0; i < args.length; i++) {
+          var node = args[i];
+          try {
+            var type = nodeTypeOf(node);
+            if (!node || (type !== 1 && type !== 11)) continue;
+            if (isPermissionElement(node)) {
+              removeNode(node);
+              continue;
+            }
+            if (!firstElementChildOf(node)) continue;
+            var els = queryAll(node,
+              'camera,microphone,geolocation,usermedia');
+            for (var j = 0; j < els.length; j++) {
+              if (isPermissionElement(els[j])) removeNode(els[j]);
+            }
+          } catch (err) { /* the observer backstop stands */ }
+        }
+      }
+      function after(obj, key, needsSync, selfSubtree) {
         if (!obj) return;
         var nativeFn = obj[key];
         if (typeof nativeFn !== 'function') return;
         installWrapper(obj, key, function () {
           var sync = !needsSync || needsSync(this, arguments);
-          var result = nativeFn.apply(this, arguments);
-          if (sync) syncFrameAccessors();
+          var trigger = !sync &&
+            mayTriggerReaction(this, arguments, selfSubtree);
+          var namesBefore = trigger ? frameNames() : null;
+          var result = applyFn(nativeFn, this, arguments);
+          scrubPermissionElements(arguments);
+          if (sync || (trigger &&
+              ((needsSync && needsSync(this, arguments)) ||
+               frameNames() !== namesBefore))) {
+            syncFrameAccessors();
+          }
           return result;
         }, nativeFn);
       }
       function afterSet(obj, key, needsSync) {
         if (!obj) return;
-        var desc = Object.getOwnPropertyDescriptor(obj, key);
+        var desc = objectGetOwnPropertyDescriptor(obj, key);
         if (!desc || typeof desc.set !== 'function' ||
             !desc.configurable) return;
         try {
-          Object.defineProperty(obj, key, {
+          objectDefineProperty(obj, key, {
             configurable: true,
             enumerable: desc.enumerable,
             get: desc.get,
             set: facadeFunction(function (value) {
               var sync = !needsSync || needsSync(this, value);
-              desc.set.call(this, value);
-              if (sync) syncFrameAccessors();
+              var trigger = !sync && (markupHasCustom(value) ||
+                nodeMayTriggerReaction(this,
+                  key === 'textContent' || key === 'innerText' ||
+                  key === 'outerText'));
+              var namesBefore = trigger ? frameNames() : null;
+              callFn(desc.set, this, value);
+              if (sync || (trigger &&
+                  ((needsSync && needsSync(this, value)) ||
+                   frameNames() !== namesBefore))) {
+                syncFrameAccessors();
+              }
             }, 'set ' + key)
           });
         } catch (err) { /* the native setter stands */ }
@@ -4426,6 +5911,15 @@
         return containsFrame(args[0]) ||
           removalMayMatter(args[1]);
       });
+      /* moveBefore moves a node whole, state and browsing
+       * context included: a named frame moved in or out, and
+       * a permission element moved in, stand as an insertion
+       * and a removal do. Where the browser has no moveBefore
+       * the wrapper installs nothing. */
+      after(node, 'moveBefore', function (self, args) {
+        return containsFrame(args[0]) ||
+          removalMayMatter(args[0]);
+      });
       /* Removal routes sync in the same task, so a removed
        * child's name is absent at once, not at the observer:
        * removeChild, the ChildNode remove on each prototype
@@ -4437,28 +5931,26 @@
         return removalMayMatter(args[0]);
       });
       var element = o.Element && o.Element.prototype;
-      [element, o.CharacterData && o.CharacterData.prototype,
-       o.DocumentType && o.DocumentType.prototype]
-        .forEach(function (proto) {
+      listForEach([element, o.CharacterData && o.CharacterData.prototype,
+       o.DocumentType && o.DocumentType.prototype], function (proto) {
           after(proto, 'remove', function (self) {
             return removalMayMatter(self);
-          });
+          }, true);
         });
-      [[node, 'textContent'],
+      listForEach([[node, 'textContent'],
        [o.HTMLElement && o.HTMLElement.prototype, 'innerText'],
-       [o.HTMLElement && o.HTMLElement.prototype, 'outerText']]
-        .forEach(function (pair) {
+       [o.HTMLElement && o.HTMLElement.prototype, 'outerText']], function (pair) {
           afterSet(pair[0], pair[1], function (self) {
             return removalMayMatter(self);
           });
         });
-      ['deleteContents', 'extractContents'].forEach(function (key) {
-        after(o.Range && o.Range.prototype, key, anyAccessor);
+      listForEach(['deleteContents', 'extractContents'], function (key) {
+        after(o.Range && o.Range.prototype, key, anyAccessor, true);
       });
-      ['append', 'prepend', 'before', 'after']
-        .forEach(function (key) { after(element, key, inserted); });
-      ['replaceWith', 'replaceChildren']
-        .forEach(function (key) { after(element, key, replaced); });
+      listForEach(['append', 'prepend', 'before', 'after'], function (key) { after(element, key, inserted); });
+      listForEach(['replaceWith', 'replaceChildren'], function (key) {
+          after(element, key, replaced, true);
+        });
       after(element, 'insertAdjacentElement',
         function (self, args) { return containsFrame(args[1]); });
       after(element, 'insertAdjacentHTML',
@@ -4468,32 +5960,36 @@
       after(element, 'setHTMLUnsafe', function (self, args) {
         return markupMayContainFrame(args[0]) ||
           removalMayMatter(self);
-      });
+      }, true);
+      after(element, 'setHTML', function (self, args) {
+        return markupMayContainFrame(args[0]) ||
+          removalMayMatter(self);
+      }, true);
       var fragment = o.DocumentFragment &&
         o.DocumentFragment.prototype;
-      ['append', 'prepend']
-        .forEach(function (key) { after(fragment, key, inserted); });
-      after(fragment, 'replaceChildren', replaced);
+      listForEach(['append', 'prepend'], function (key) { after(fragment, key, inserted); });
+      after(fragment, 'replaceChildren', replaced, true);
       var characterData = o.CharacterData &&
         o.CharacterData.prototype;
-      ['before', 'after']
-        .forEach(function (key) {
+      listForEach(['before', 'after'], function (key) {
           after(characterData, key, inserted);
         });
-      after(characterData, 'replaceWith', replaced);
+      after(characterData, 'replaceWith', replaced, true);
       var shadow = o.ShadowRoot && o.ShadowRoot.prototype;
       after(shadow, 'setHTMLUnsafe', function (self, args) {
         return markupMayContainFrame(args[0]);
       });
+      after(shadow, 'setHTML', function (self, args) {
+        return markupMayContainFrame(args[0]);
+      });
       after(o.Range && o.Range.prototype, 'insertNode',
         function (self, args) { return containsFrame(args[0]); });
+      after(o.Range && o.Range.prototype, 'surroundContents',
+        function (self, args) { return containsFrame(args[0]); });
       var doc = o.Document && o.Document.prototype;
-      ['write', 'writeln']
-        .forEach(function (key) { after(doc, key, null); });
-      after(doc, 'setHTMLUnsafe', function (self, args) {
-        return markupMayContainFrame(args[0]) ||
-          removalMayMatter(self);
-      });
+      listForEach(['write', 'writeln'], function (key) { after(doc, key, null); });
+      listForEach(['append', 'prepend'], function (key) { after(doc, key, inserted); });
+      after(doc, 'replaceChildren', replaced, true);
       var markupSet = function (self, value) {
         return markupMayContainFrame(value) ||
           removalMayMatter(self);
@@ -4503,10 +5999,9 @@
       afterSet(shadow, 'innerHTML', function (self, value) {
         return markupMayContainFrame(value);
       });
-      var connected = function (self) { return !!self.isConnected; };
-      [o.HTMLIFrameElement, o.HTMLFrameElement,
-       o.HTMLObjectElement, o.HTMLEmbedElement]
-        .forEach(function (ctor) {
+      var connected = function (self) { return isConnectedOf(self); };
+      listForEach([o.HTMLIFrameElement, o.HTMLFrameElement,
+       o.HTMLObjectElement, o.HTMLEmbedElement], function (ctor) {
           afterSet(ctor && ctor.prototype, 'name', connected);
         });
       /* Naming by attribute: only the name attribute of a
@@ -4520,45 +6015,56 @@
         var nativeFn = element[key];
         if (typeof nativeFn !== 'function') return;
         installWrapper(element, key, function () {
-          var result = nativeFn.apply(this, arguments);
+          var trigger = isCustomElement(this);
+          var namesBefore = trigger ? frameNames() : null;
+          var result = applyFn(nativeFn, this, arguments);
           var attrName = readName(arguments);
-          if ((typeof attrName !== 'string' ||
-                attrName.toLowerCase() === 'name') &&
-              isFrameElement(this) && this.isConnected) {
+          if (((typeof attrName !== 'string' ||
+                stringToLowerCase(attrName) === 'name') &&
+              isFrameElement(this) && isConnectedOf(this)) ||
+              (trigger && frameNames() !== namesBefore)) {
             syncFrameAccessors();
           }
           return result;
         }, nativeFn);
       }
-      [['setAttribute', 0], ['setAttributeNS', 1],
+      listForEach([['setAttribute', 0], ['setAttributeNS', 1],
        ['removeAttribute', 0], ['removeAttributeNS', 1],
-       ['toggleAttribute', 0]]
-        .forEach(function (pair) {
+       ['toggleAttribute', 0]], function (pair) {
           afterAttribute(pair[0], function (args) {
             return args[pair[1]];
           });
         });
-      ['setAttributeNode', 'setAttributeNodeNS',
-       'removeAttributeNode'].forEach(function (key) {
+      listForEach(['setAttributeNode', 'setAttributeNodeNS',
+       'removeAttributeNode'], function (key) {
         afterAttribute(key, function (args) {
-          try { return args[0] && args[0].name; }
-          catch (err) { return null; }
+          try {
+            return args[0] && nativeAttrName
+              ? callFn(nativeAttrName, args[0]) : null;
+          } catch (err) { return null; }
         });
       });
       var namedNodeMap = o.NamedNodeMap &&
         o.NamedNodeMap.prototype;
-      ['setNamedItem', 'setNamedItemNS', 'removeNamedItem',
-       'removeNamedItemNS'].forEach(function (key) {
+      listForEach(['setNamedItem', 'setNamedItemNS', 'removeNamedItem',
+       'removeNamedItemNS'], function (key) {
         after(namedNodeMap, key, anyAccessor);
       });
-    })();
+    });
 
     /* Facade for the shell's handle on another tab. The handle and its
      * location stay inside these closures; only strings and booleans cross
      * back to the page. */
-    var wrappedHandles = new WeakMap();
-    function wrapHandle(handle) {
-      var existing = wrappedHandles.get(handle);
+    var wrappedHandles = new NativeWeakMap();
+    /* `asOpener` stands the facade as window.opener rather
+     * than a window.open result: its own opener is null (the
+     * opener's opener is not this document), and a blank
+     * opener document names no origin of this document's. The
+     * shape is otherwise the handle's whole shape, as a
+     * browser's cross-origin WindowProxy stands for opener
+     * and open result alike, so the two are one object. */
+    function wrapHandle(handle, asOpener) {
+      var existing = stateGet(wrappedHandles, handle);
       if (existing) return existing;
       /* Opening the same tab again answers the same facade, as
        * a browser answers the same WindowProxy: the earlier
@@ -4567,7 +6073,7 @@
       if (info && info.win) {
         var standing = handleFacadeFor(info.win);
         if (standing) {
-          wrappedHandles.set(handle, standing);
+          stateSet(wrappedHandles, handle, standing);
           return standing;
         }
       }
@@ -4616,8 +6122,8 @@
         function (hash) {
           var cur = shellHref();
           if (cur && cur !== 'about:blank') {
-            var u = new URL(cur);
-            u.hash = hash.charAt(0) === '#' ? hash : '#' + hash;
+            var u = new NativeURL(cur);
+            u.hash = stringCharAt(hash, 0) === '#' ? hash : '#' + hash;
             assign(u.href);
           }
         },
@@ -4626,17 +6132,16 @@
       defineFacade(facade, loc, assign,
         function () { return !!callHost(function () { return handle.closed; }, null, []); },
         { get: function () { return callHost(function () { return handle.name; }, null, []) || ''; },
-          set: function (value) { callHost(function () { handle.name = String(value).slice(0, 200); }, null, []); } },
-        function () { return o; });
+          set: function (value) { callHost(function () { handle.name = sliceOf(NativeString(value), 0, 200); }, null, []); } },
+        asOpener ? null : function () { return o; });
       var documentDesc =
-        Object.getOwnPropertyDescriptor(facade, 'document');
+        objectGetOwnPropertyDescriptor(facade, 'document');
       if (documentDesc) {
         documentDesc.configurable = false;
-        Object.defineProperty(facade, 'document', documentDesc);
+        objectDefineProperty(facade, 'document', documentDesc);
       }
-      [['top', false], ['$scramjet__top', false],
-       ['parent', true], ['$scramjet__parent', true]]
-        .forEach(function (pair) {
+      listForEach([['top', false], ['$scramjet__top', false],
+       ['parent', true], ['$scramjet__parent', true]], function (pair) {
           defineFacadeGetter(facade, pair[0],
             facadeFunction(function () { return facade; },
               'get ' + (FACADE_RAW[pair[0]] || pair[0])),
@@ -4652,19 +6157,18 @@
         postToHandle(handle, facade, message, targetOrigin, transfer);
       }, 'postMessage');
       /* The vendor postMessage judge reads the recipient's real
-       * origin off the facade, as it does a frame facade's:
+       * origin through the registry, as it does a frame facade's:
        * the document in the tab now, never the tab's pending
        * destination, so an exact targetOrigin naming the popup
        * delivers and one naming any other site does not. */
-      Object.defineProperty(facade, '__yoroxyRealOrigin', {
-        get: facadeFunction(function () {
-          var cur = currentRealUrl();
-          return handleRealOrigin(handle, cur && cur.origin);
-        }, 'get')
+      registerFacadeOrigin(facade, function () {
+        if (asOpener) return handleRealOrigin(handle, null);
+        var cur = currentRealUrl();
+        return handleRealOrigin(handle, cur && cur.origin);
       });
       made.done();
       registerHandleFacade(info, facade);
-      wrappedHandles.set(handle, facade);
+      stateSet(wrappedHandles, handle, facade);
       return facade;
     }
 
@@ -4675,10 +6179,10 @@
     function parseFeatures(features) {
       var out = { noopener: false, noreferrer: false };
       if (features == null) return out;
-      String(features).split(/[\s,]+/).forEach(function (part) {
-        var eq = part.indexOf('=');
-        var key = (eq === -1 ? part : part.slice(0, eq)).trim().toLowerCase();
-        var value = eq === -1 ? null : part.slice(eq + 1).trim().toLowerCase();
+      listForEach(stringSplit(NativeString(features), /[\s,]+/), function (part) {
+        var eq = indexOfOf(part, '=');
+        var key = stringToLowerCase(stringTrim((eq === -1 ? part : sliceOf(part, 0, eq))));
+        var value = eq === -1 ? null : stringToLowerCase(stringTrim(sliceOf(part, eq + 1)));
         if ((key === 'noopener' || key === 'noreferrer') &&
             value !== '0' && value !== 'false' && value !== 'no') {
           out[key] = true;
@@ -4688,84 +6192,88 @@
       return out;
     }
 
-    o.open = function (url, name, features) {
-      var flags = parseFeatures(features);
-      var urlText = url === undefined || url === null ? '' : String(url);
-      var isBlank = urlText === '' || isAboutBlank(urlText);
-      var abs = isBlank ? 'about:blank' : toAbsolute(urlText);
-      if (!abs) return null; // javascript:, data:, blob: ... are not supported
+    install(function () {
+      o.open = function (url, name, features) {
+        var flags = parseFeatures(features);
+        var urlText = url === undefined || url === null ? '' : NativeString(url);
+        var isBlank = urlText === '' || isAboutBlank(urlText);
+        var abs = isBlank ? 'about:blank' : toAbsolute(urlText);
+        if (!abs) return null; // javascript:, data:, blob: ... are not supported
 
-      var nameText = name == null ? '' : String(name);
-      var t = nameText === '' ? { kind: 'blank' } : parseTarget(nameText, false);
+        var nameText = name == null ? '' : NativeString(name);
+        var t = nameText === '' ? { kind: 'blank' } : parseTarget(nameText, false);
 
-      if (t.kind === 'self' || t.kind === 'top' || t.kind === 'parent') {
-        /* At the tab's top document _parent is the document itself; the
-         * shell above it is never navigated or handed out. */
-        var w = t.kind === 'top' ? tabTop
-          : t.kind === 'parent' ? (isTabTop() ? o : getParent(o))
-          : o;
-        if (t.kind !== 'self' && !isTabTop() && opaqueNavigation()) return null;
-        if (!isTabTop() &&
-            (t.kind === 'top' ||
-             (t.kind === 'parent' && getParent(o) === tabTop)) &&
-            !sandboxTopNavigationAllowed(false)) return null;
-        if (isBlank) {
-          /* An empty URL is about:blank, and naming an existing context
-           * navigates it there, _self included. */
-          try { nativeAssign(w, 'about:blank'); } catch (err) { /* ignore */ }
-        } else {
-          navigateWindow(w, abs,
-            flags.noreferrer ? 'no-referrer' : null);
-        }
-        return wrapWindow(w);
-      }
-      if (opaqueNavigation()) return null;
-      if (!shell) {
-        if (!isBlank) navigateWindow(o, abs);
-        return null;
-      }
-      if (t.kind === 'named') {
-        /* As with a link or form, noopener / noreferrer sever
-         * only a context the call creates: a frame already
-         * standing under the name is navigated as it stands. */
-        var frame = findNavigableFrameByName(t.name);
-        if (frame === tabTop && !isTabTop() &&
-            !sandboxTopNavigationAllowed(false)) return null;
-        if (frame) {
+        if (t.kind === 'self' || t.kind === 'top' || t.kind === 'parent') {
+          /* At the tab's top document _parent is the document itself; the
+           * shell above it is never navigated or handed out. */
+          var w = t.kind === 'top' ? tabTop
+            : t.kind === 'parent' ? (isTabTop() ? o : getParent(o))
+            : o;
+          if (t.kind !== 'self' && !isTabTop() && opaqueNavigation()) return null;
+          if (!isTabTop() &&
+              (t.kind === 'top' ||
+               (t.kind === 'parent' && getParent(o) === tabTop)) &&
+              !sandboxTopNavigationAllowed(false)) return null;
           if (isBlank) {
-            try { nativeAssign(frame, 'about:blank'); } catch (err) { /* ignore */ }
+            /* An empty URL is about:blank, and naming an existing context
+             * navigates it there, _self included. */
+            try { nativeAssign(w, 'about:blank'); } catch (err) { /* ignore */ }
           } else {
-            navigateWindow(frame, abs,
+            navigateWindow(w, abs,
               flags.noreferrer ? 'no-referrer' : null);
           }
-          return flags.noopener ? null : wrapWindow(frame);
+          return wrapWindow(w);
         }
-      }
-      if (!sandboxPopupAllowed()) return null;
-      var res = openInShell(abs, true, t.kind === 'named' ? t.name : null, 'script', flags);
-      if (flags.noopener) return null;
-      return res && res.window ? wrapHandle(res.window) : null;
-    };
+        if (opaqueNavigation()) return null;
+        if (!shell) {
+          if (!isBlank) navigateWindow(o, abs);
+          return null;
+        }
+        if (t.kind === 'named') {
+          /* As with a link or form, noopener / noreferrer sever
+           * only a context the call creates: a frame already
+           * standing under the name is navigated as it stands. */
+          var frame = findNavigableFrameByName(t.name);
+          if (frame === tabTop && !isTabTop() &&
+              !sandboxTopNavigationAllowed(false)) return null;
+          if (frame) {
+            if (isBlank) {
+              try { nativeAssign(frame, 'about:blank'); } catch (err) { /* ignore */ }
+            } else {
+              navigateWindow(frame, abs,
+                flags.noreferrer ? 'no-referrer' : null);
+            }
+            return flags.noopener ? null : wrapWindow(frame);
+          }
+        }
+        if (!sandboxPopupAllowed()) return null;
+        var res = openInShell(abs, true, t.kind === 'named' ? t.name : null, 'script', flags);
+        if (flags.noopener) return null;
+        return res && res.window ? wrapHandle(res.window) : null;
+      };
+    });
 
     var nativeClose = o.close;
-    o.close = function () {
-      if (this === undefined || this === null || this === o) {
-        /* Only the tab's top document may close the tab; a nested frame
-         * closing itself does nothing. */
-        if (shell && isTabTop()) {
-          try { callShell('closeTabOf', [o]); } catch (err) { /* ignore */ }
+    install(function () {
+      o.close = function () {
+        if (this === undefined || this === null || this === o) {
+          /* Only the tab's top document may close the tab; a nested frame
+           * closing itself does nothing. */
+          if (shell && isTabTop()) {
+            try { callShell('closeTabOf', [o]); } catch (err) { /* ignore */ }
+          }
+          return undefined;
         }
-        return undefined;
-      }
-      return nativeClose.apply(this, arguments);
-    };
+        return applyFn(nativeClose, this, arguments);
+      };
+    });
 
     /* ---- history.back / forward / go ----------------------------------- */
     // The tab's Back / Forward are the shell's own history, so the top
     // document's history traversal is routed there. go(0) is a reload and
     // stays native; nested frames keep native behaviour.
     function shellTraverse(that, delta) {
-      if (that !== o.history || !isTabTop()) return false;
+      if (that !== nativeOwnHistory || !isTabTop()) return false;
       if (!shell) return false;
       // A traversal the shell itself started runs natively. Once the
       // shell is involved the call never falls back to the native
@@ -4782,7 +6290,8 @@
       } catch (err) { /* the shell history stays authoritative */ }
       return true;
     }
-    if (o.History && o.History.prototype) {
+    install(function () {
+      if (!o.History || !o.History.prototype) return;
       var nativeBack = o.History.prototype.back;
       var nativeForward = o.History.prototype.forward;
       var nativeGo = o.History.prototype.go;
@@ -4790,20 +6299,20 @@
        * method, another frame's history) goes to the native method, which
        * applies its own brand check. */
       var back = function () {
-        if (this !== o.history) return nativeBack.apply(this, arguments);
-        if (shellTraverse(o.history, -1)) return undefined;
-        return nativeBack.apply(o.history, arguments);
+        if (this !== nativeOwnHistory) return applyFn(nativeBack, this, arguments);
+        if (shellTraverse(nativeOwnHistory, -1)) return undefined;
+        return applyFn(nativeBack, nativeOwnHistory, arguments);
       };
       var forward = function () {
-        if (this !== o.history) return nativeForward.apply(this, arguments);
-        if (shellTraverse(o.history, 1)) return undefined;
-        return nativeForward.apply(o.history, arguments);
+        if (this !== nativeOwnHistory) return applyFn(nativeForward, this, arguments);
+        if (shellTraverse(nativeOwnHistory, 1)) return undefined;
+        return applyFn(nativeForward, nativeOwnHistory, arguments);
       };
       var go = function (n) {
-        if (this !== o.history) return nativeGo.apply(this, arguments);
-        var delta = arguments.length ? Number(n) : 0;
-        if (delta && isFinite(delta) && shellTraverse(o.history, Math.trunc(delta))) return undefined;
-        return nativeGo.apply(o.history, arguments);
+        if (this !== nativeOwnHistory) return applyFn(nativeGo, this, arguments);
+        var delta = arguments.length ? NativeNumber(n) : 0;
+        if (delta && nativeIsFinite(delta) && shellTraverse(nativeOwnHistory, mathTrunc(delta))) return undefined;
+        return applyFn(nativeGo, nativeOwnHistory, arguments);
       };
       var nativePushState = o.History.prototype.pushState;
       var nativeReplaceState = o.History.prototype.replaceState;
@@ -4841,13 +6350,13 @@
       try { lastProxiedUrl = getLocation(o).href; } catch (err) { /* ignore */ }
       function withoutHash(url) {
         if (!url) return url;
-        var at = url.indexOf('#');
-        return at === -1 ? url : url.slice(0, at);
+        var at = indexOfOf(url, '#');
+        return at === -1 ? url : sliceOf(url, 0, at);
       }
       try {
-        o.addEventListener('popstate', function (event) {
+        callFn(nativeAddEventListener, o, 'popstate', function (event) {
           inPopstate = true;
-          setTimeout(function () { inPopstate = false; }, 0);
+          callFn(nativeSetTimeout, o, function () { inPopstate = false; }, 0);
           var nowReal = previousUrl();
           var nowProxied = null;
           try { nowProxied = getLocation(o).href; } catch (err) { /* ignore */ }
@@ -4857,17 +6366,18 @@
               withoutHash(lastProxiedUrl) !== withoutHash(nowProxied)) {
             var oldURL = lastRealUrl;
             var newURL = nowReal;
-            setTimeout(function () {
+            callFn(nativeSetTimeout, o, function () {
               try {
-                o.dispatchEvent(new o.HashChangeEvent('hashchange',
-                  { oldURL: oldURL, newURL: newURL }));
+                callFn(nativeDispatchEvent, o,
+                  new NativeHashChangeEvent('hashchange',
+                    { oldURL: oldURL, newURL: newURL }));
               } catch (err) { /* ignore */ }
             }, 0);
           }
           lastRealUrl = nowReal;
           lastProxiedUrl = nowProxied;
         });
-        o.addEventListener('hashchange', function (event) {
+        callFn(nativeAddEventListener, o, 'hashchange', function (event) {
           if (!event.isTrusted) return;
           lastRealUrl = previousUrl();
           try { lastProxiedUrl = getLocation(o).href; } catch (err) { /* ignore */ }
@@ -4876,15 +6386,75 @@
       function noteHistory(type, previous) {
         if (!isTabTop() || !shell) return;
         var state = null;
-        try { state = o.history.state; } catch (err) { /* ignore */ }
+        try { state = nativeOwnHistory.state; } catch (err) { /* ignore */ }
         try {
           callShell('noteHistory', [o, type, previous, state, inPopstate]);
         } catch (err) { /* ignore */ }
       }
+      /* A pushState / replaceState URL is judged as a browser
+       * judges it: resolved against the document base, and a
+       * target on another origin than the document's (an
+       * about: document standing on its embedder's), or one
+       * that does not parse, throws the native SecurityError
+       * instead of standing silently dropped. The judged
+       * string is the one handed on, so a value answering
+       * differently on a second read cannot pass as one
+       * address and land as another; on an http(s) document
+       * the resolved form is handed on, so an empty or
+       * fragment-only URL under a base element lands where a
+       * browser lands it. */
+      function judgedHistoryArgs(method, args) {
+        var out = callFn(arraySlice, args);
+        if (out.length < 3 || out[2] === null || out[2] === undefined) {
+          return out;
+        }
+        var raw = NativeString(out[2]);
+        var current = currentRealUrl();
+        /* A base read that throws falls back to the document's
+         * own address, as toAbsolute falls back to the
+         * address's own form: an absolute target still judges
+         * against the document origin, and a relative one
+         * resolves against the document where the base element
+         * it cannot read might have pointed elsewhere. */
+        var base = safeDocumentBaseURI() ||
+          (current ? current.href : null);
+        if ((!base || !regexpTest(/^https?:\/\//i, base)) &&
+            boot.documentBaseUrl) {
+          base = boot.documentBaseUrl;
+        }
+        var docOrigin = current && regexpTest(/^https?:$/, current.protocol)
+          ? current.origin : originOf(boot.documentBaseUrl || base);
+        var target = null;
+        try {
+          target = base ? new NativeURL(raw, base)
+            : new NativeURL(toAbsolute(raw) || raw);
+        } catch (err) { /* judged below */ }
+        if (!target || (docOrigin && target.origin !== docOrigin)) {
+          var message = 'Failed to execute \'' + method +
+            '\' on \'History\': A history state object with URL \'' +
+            (target ? target.href : raw) +
+            '\' cannot be created in a document with origin \'' +
+            (docOrigin || 'null') + '\' and URL \'' +
+            (current ? current.href : base) + '\'.';
+          try {
+            throw new NativeDOMException(message, 'SecurityError');
+          } catch (err) {
+            if (err && err.name === 'SecurityError') throw err;
+            var fallback = new NativeError(message);
+            fallback.name = 'SecurityError';
+            throw fallback;
+          }
+        }
+        out[2] = current && regexpTest(/^https?:$/, current.protocol)
+          ? target.href : raw;
+        return out;
+      }
       o.History.prototype.pushState = function () {
-        var previous = this === o.history ? previousUrl() : null;
-        var result = nativePushState.apply(this, arguments);
-        if (this === o.history) {
+        var previous = this === nativeOwnHistory ? previousUrl() : null;
+        var args = this === nativeOwnHistory
+          ? judgedHistoryArgs('pushState', arguments) : arguments;
+        var result = applyFn(nativePushState, this, args);
+        if (this === nativeOwnHistory) {
           lastRealUrl = previousUrl();
           try { lastProxiedUrl = getLocation(o).href; } catch (err) { /* ignore */ }
           noteHistory('push', previous);
@@ -4892,9 +6462,11 @@
         return result;
       };
       o.History.prototype.replaceState = function () {
-        var previous = this === o.history ? previousUrl() : null;
-        var result = nativeReplaceState.apply(this, arguments);
-        if (this === o.history) {
+        var previous = this === nativeOwnHistory ? previousUrl() : null;
+        var args = this === nativeOwnHistory
+          ? judgedHistoryArgs('replaceState', arguments) : arguments;
+        var result = applyFn(nativeReplaceState, this, args);
+        if (this === nativeOwnHistory) {
           lastRealUrl = previousUrl();
           try { lastProxiedUrl = getLocation(o).href; } catch (err) { /* ignore */ }
           noteHistory('replace', previous);
@@ -4903,13 +6475,13 @@
       };
       /* The replacements carry the native name and length, so page
        * scripts inspecting them see the usual shape. */
-      [[back, nativeBack], [forward, nativeForward], [go, nativeGo],
+      listForEach([[back, nativeBack], [forward, nativeForward], [go, nativeGo],
        [o.History.prototype.pushState, nativePushState],
        [o.History.prototype.replaceState, nativeReplaceState]
-      ].forEach(function (pair) {
+      ], function (pair) {
         try {
-          Object.defineProperty(pair[0], 'name', { value: pair[1].name, configurable: true });
-          Object.defineProperty(pair[0], 'length', { value: pair[1].length, configurable: true });
+          objectDefineProperty(pair[0], 'name', { value: pair[1].name, configurable: true });
+          objectDefineProperty(pair[0], 'length', { value: pair[1].length, configurable: true });
         } catch (err) { /* ignore */ }
       });
       o.History.prototype.back = back;
@@ -4926,11 +6498,11 @@
           var initial = current &&
             callShell('initialHistoryState', [o, current]);
           if (initial && 'state' in initial) {
-            nativeReplaceState.call(o.history, initial.state, '');
+            callFn(nativeReplaceState, nativeOwnHistory, initial.state, '');
           }
         } catch (err) { /* ignore */ }
       }
-    }
+    });
 
     /* ---- worker WebSocket relay ---------------------------------------- */
     // A worker the page starts has no transport of its own: its
@@ -4953,51 +6525,106 @@
     // sockets close with the worker: terminate, the shared
     // port's close, and the worker's own self.close (which the
     // inject script reports over the relay port) all close them.
-    (function workerTransportRelay() {
+    install(function workerTransportRelay() {
       if (!o.MessageChannel || !o.WebSocket) return;
+      /* The transport message carries the shell's token and
+       * the relay port, and every call that hands it over -
+       * the channel's ports, the worker's or shared port's
+       * postMessage - is the captured native, taken before
+       * page scripts run: a page replacing
+       * Worker.prototype.postMessage (or the MessagePort one,
+       * or the SharedWorker port getter) otherwise stands in
+       * the hand-over and takes the token and the port for
+       * itself. The relay's own port and socket calls stand
+       * on captured natives for the same reason. */
+      var NativeMessageChannel = o.MessageChannel;
+      var NativeWebSocket = o.WebSocket;
+      var nativePortPostMessage =
+        o.MessagePort.prototype.postMessage;
+      var nativePortClose = o.MessagePort.prototype.close;
+      var nativePortStart = o.MessagePort.prototype.start;
+      var nativePortOnmessage = objectGetOwnPropertyDescriptor(
+        o.MessagePort.prototype, 'onmessage');
+      var nativeChannelPort1 = nativeGetter(
+        o.MessageChannel.prototype, 'port1');
+      var nativeChannelPort2 = nativeGetter(
+        o.MessageChannel.prototype, 'port2');
+      var nativeWsClose = o.WebSocket.prototype.close;
+      var nativeWsSend = o.WebSocket.prototype.send;
+      var nativeWsBinaryType = objectGetOwnPropertyDescriptor(
+        o.WebSocket.prototype, 'binaryType');
+      var nativeWorkerTerminate = o.Worker
+        ? o.Worker.prototype.terminate : null;
+      function portPost(port, message, transfer) {
+        return boot.nativePortPostMessage
+          ? callHost(boot.nativePortPostMessage, null,
+              [port, message, transfer])
+          : callFn(nativePortPostMessage, port, message, transfer);
+      }
+      function portClose(port) {
+        return boot.nativePortClose
+          ? callHost(boot.nativePortClose, null, [port])
+          : callFn(nativePortClose, port);
+      }
+      function portStart(port) {
+        return boot.nativePortStart
+          ? callHost(boot.nativePortStart, null, [port])
+          : nativePortStart && callFn(nativePortStart, port);
+      }
+      /* The socket stands as the constructor answered it,
+       * and the captured prototype methods answer for that
+       * form; the port above stands real, so its calls take
+       * the boot natives instead. */
+      function wsClose(ws, code, reason) {
+        return callFn(nativeWsClose, ws, code, reason);
+      }
+      function wsSend(ws, data) {
+        return callFn(nativeWsSend, ws, data);
+      }
       /* One worker's relayed sockets at once. The server caps
        * streams at 256 per connection; a relay past that could
        * only hold sockets the server refuses, so the connect is
        * refused here in the same shape as a failed handshake. */
       var MAX_RELAY_SOCKETS = 256;
       function relay(port) {
-        var sockets = Object.create(null);
+        var sockets = objectCreate(null);
         var count = 0;
         var closed = false;
         function fail(id) {
           try {
-            port.postMessage({ type: 'error', id: id });
-            port.postMessage({ type: 'close', id: id, code: 1006,
+            portPost(port, { type: 'error', id: id });
+            portPost(port, { type: 'close', id: id, code: 1006,
               reason: '', wasClean: false });
           } catch (err) { /* the port is gone */ }
         }
         function closeAll() {
           if (closed) return;
           closed = true;
-          Object.keys(sockets).forEach(function (id) {
+          listForEach(objectKeys(sockets), function (id) {
             /* 1001, as the server sees when a worker is
              * terminated or closes itself, not a normal 1000. */
-            try { sockets[id].close(1001); } catch (err) { /* closed */ }
+            try { wsClose(sockets[id], 1001); }
+            catch (err) { /* closed */ }
           });
-          sockets = Object.create(null);
+          sockets = objectCreate(null);
           count = 0;
-          try { port.close(); } catch (err) { /* closed */ }
+          try { portClose(port); }
+          catch (err) { /* closed */ }
         }
-        port.onmessage = function (ev) {
+        var onRelayMessage = function (ev) {
           var m = ev.data;
           if (!m || typeof m !== 'object' || closed) return;
           if (m.type === 'shutdown') {
             closeAll();
             return;
           }
-          if (typeof m.id !== 'number' || !isFinite(m.id) ||
-              Math.floor(m.id) !== m.id || m.id < 1) return;
+          if (typeof m.id !== 'number' || !nativeIsFinite(m.id) ||
+              mathFloor(m.id) !== m.id || m.id < 1) return;
           if (m.type === 'connect') {
             var protocols = m.protocols;
             var protocolsOk = protocols === undefined ||
               typeof protocols === 'string' ||
-              (Array.isArray(protocols) && protocols.every(
-                function (protocol) {
+              (arrayIsArray(protocols) && listEvery(protocols, function (protocol) {
                   return typeof protocol === 'string';
                 }));
             if (typeof m.url !== 'string' || !protocolsOk ||
@@ -5007,49 +6634,102 @@
             }
             var ws;
             try {
-              ws = new o.WebSocket(m.url, protocols);
+              ws = new NativeWebSocket(m.url, protocols);
             } catch (err) {
               fail(m.id);
               return;
             }
             sockets[m.id] = ws;
             count++;
-            ws.binaryType = 'arraybuffer';
+            if (nativeWsBinaryType && nativeWsBinaryType.set) {
+              callFn(nativeWsBinaryType.set, ws, 'arraybuffer');
+            }
             ws.onopen = function () {
-              port.postMessage({ type: 'open', id: m.id,
+              portPost(port, { type: 'open', id: m.id,
                 protocol: ws.protocol, extensions: ws.extensions });
             };
             ws.onmessage = function (e) {
               var data = e.data;
-              port.postMessage({ type: 'message', id: m.id, data: data },
-                data instanceof ArrayBuffer ? [data] : []);
+              portPost(port, { type: 'message', id: m.id, data: data },
+                isInstanceOf(data, NativeArrayBuffer) ? [data] : []);
             };
             ws.onerror = function () {
-              port.postMessage({ type: 'error', id: m.id });
+              portPost(port, { type: 'error', id: m.id });
             };
             ws.onclose = function (e) {
               if (sockets[m.id] === ws) {
                 delete sockets[m.id];
                 count--;
               }
-              port.postMessage({ type: 'close', id: m.id, code: e.code,
+              portPost(port, { type: 'close', id: m.id, code: e.code,
                 reason: e.reason, wasClean: e.wasClean });
             };
           } else if (m.type === 'send') {
             var sending = sockets[m.id];
             if (sending) {
-              try { sending.send(m.data); } catch (err) { /* closed */ }
+              try { wsSend(sending, m.data); }
+              catch (err) { /* closed */ }
             }
           } else if (m.type === 'close') {
             var closing = sockets[m.id];
             if (closing) {
-              try { closing.close(m.code, m.reason); }
+              try { wsClose(closing, m.code, m.reason); }
               catch (err) { /* closed */ }
             }
           }
         };
-        if (port.start) port.start();
+        if (nativePortOnmessage && nativePortOnmessage.set) {
+          callFn(nativePortOnmessage.set, port, onRelayMessage);
+        } else {
+          port.onmessage = onRelayMessage;
+        }
+        portStart(port);
         return closeAll;
+      }
+      /* Closing the relay stands on the prototype, not on an
+       * own property of the worker / port: an own terminate /
+       * close is deleted in one statement, and the prototype's
+       * called directly, and either left the relayed sockets
+       * standing past the worker. The registry (boot, shared
+       * by every install in the tab) names each relayed
+       * worker / port's closers; the wrapper on a prototype
+       * runs them for its receiver and otherwise stands as
+       * the native method, brand check included. Both the
+       * object's own prototype and this realm's stand wrapped:
+       * a worker constructed through an earlier install of
+       * the window stands on that realm's prototype, while a
+       * page calling this realm's prototype method on it
+       * names this one. A prototype of some other realm a
+       * page reaches still answers natively. */
+      var relayState = boot.workerRelayState;
+      function registerRelay(obj, closeRelay, realmProto, method) {
+        var list = stateGet(relayState.relays, obj);
+        if (!list) {
+          list = [];
+          stateSet(relayState.relays, obj, list);
+        }
+        pushItem(list, closeRelay);
+        listForEach([objectGetPrototypeOf(obj), realmProto], function (proto) {
+            if (!proto || stateHas(relayState.patched, proto)) return;
+            var native = method === 'terminate' &&
+                nativeWorkerTerminate
+              ? nativeWorkerTerminate
+              : method === 'close'
+                ? function () { return portClose(this); }
+              : proto[method];
+            if (typeof native !== 'function') return;
+            var installed = installWrapper(proto, method,
+              function () {
+                var closers = stateGet(relayState.relays, this);
+                if (closers) {
+                  listForEach(sliceOf(closers), function (close) {
+                    close();
+                  });
+                }
+                return applyFn(native, this, arguments);
+              });
+            if (installed) stateAdd(relayState.patched, proto);
+          });
       }
       /* The script address the page named, judged against the
        * document's real origin: another origin's script is the
@@ -5087,16 +6767,16 @@
         return {
           embedderBase: embedderBase,
           here: committed || (embedderBase
-            ? new URL(embedderBase) : currentRealUrl())
+            ? new NativeURL(embedderBase) : currentRealUrl())
         };
       }
       function checkWorkerScript(name, raw) {
-        var text = String(raw);
-        if (/^data:/i.test(text)) return text;
+        var text = NativeString(raw);
+        if (regexpTest(/^data:/i, text)) return text;
         var judgement = workerJudgement();
         var embedderBase = judgement.embedderBase;
         var here = judgement.here;
-        if (/^blob:/i.test(text)) {
+        if (regexpTest(/^blob:/i, text)) {
           var embedded = blobEmbeddedOrigin(text);
           /* A sandbox-opaque document's own blob names "null",
            * the opaque origin it stands on, beside the site-named
@@ -5104,7 +6784,7 @@
           var sandboxedNull = sandboxOpaqueDocument() &&
             embedded === 'null';
           if (here && embedded !== here.origin && !sandboxedNull) {
-            throw new o.DOMException(
+            throw new NativeDOMException(
               "Failed to construct '" + name + "': Script at '" +
               text + "' cannot be accessed from origin '" +
               here.origin + "'.", 'SecurityError');
@@ -5113,16 +6793,40 @@
         }
         var target;
         try {
-          target = new URL(text, embedderBase || o.document.baseURI);
+          target = new NativeURL(text, embedderBase || documentBaseURI());
         } catch (err) {
-          return text; /* the constructor judges a malformed address */
+          /* The base read failed, not necessarily the address:
+           * an address naming its own host still judges on its
+           * own form (toAbsolute), so a cross-origin worker is
+           * refused however the page replaced the intrinsics
+           * the base read answers through. A relative reference
+           * whose base could not be read is refused too: left
+           * standing, the constructor resolves it against the
+           * real base - a base element naming another origin
+           * included - unjudged. Only an address no parser
+           * reads stands, for the constructor to refuse as a
+           * browser refuses it. The price is a relative worker
+           * in a document whose base read the page broke. */
+          var abs = toAbsolute(text);
+          if (abs) {
+            target = new NativeURL(abs);
+          } else {
+            var readable = true;
+            try { new NativeURL(text, 'https://a.invalid/'); }
+            catch (err2) { readable = false; }
+            if (!readable) return text;
+            throw new NativeDOMException(
+              "Failed to construct '" + name + "': Script at '" +
+              text + "' cannot be accessed from origin '" +
+              (here ? here.origin : 'null') + "'.", 'SecurityError');
+          }
         }
         if (!here || !target) return text;
         if (target.protocol !== 'http:' && target.protocol !== 'https:') {
           return text;
         }
         if (target.origin !== here.origin) {
-          throw new o.DOMException(
+          throw new NativeDOMException(
             "Failed to construct '" + name + "': Script at '" +
             target.href + "' cannot be accessed from origin '" +
             here.origin + "'.", 'SecurityError');
@@ -5145,7 +6849,7 @@
         for (var i = 0; node && node !== o && i < 32; i++) {
           var href;
           try { href = getLocation(node).href; } catch (err) { break; }
-          if (!/^about:/i.test(href || '')) {
+          if (!regexpTest(/^about:/i, href || '')) {
             var ctor = null;
             try { ctor = node[name]; } catch (err) { /* none */ }
             return typeof ctor === 'function' && ctor !== o[name]
@@ -5180,21 +6884,25 @@
       function wrap(name, shared) {
         var Original = o[name];
         if (typeof Original !== 'function') return;
+        var nativeWorkerPostMessage = shared
+          ? null : Original.prototype.postMessage;
+        var nativeSharedPort = shared
+          ? nativeGetter(Original.prototype, 'port') : null;
         var slot = wrapState && wrapState[name] &&
           typeof wrapState[name] === 'object'
           ? wrapState[name] : null;
-        var wrapped = new Proxy(Original, {
+        var wrapped = new NativeProxy(Original, {
           construct: function (target, args, newTarget) {
             if (slot && slot.passThrough !== null &&
                 args[0] === slot.passThrough) {
               slot.passThrough = null;
-              return Reflect.construct(target, args, newTarget);
+              return reflectConstruct(target, args, newTarget);
             }
-            var judged = args.slice();
+            var judged = sliceOf(args);
             judged[0] = checkWorkerScript(name, args[0]);
             var judgement = workerJudgement();
             var delegated = judgement.embedderBase &&
-              /^blob:/i.test(judged[0])
+              regexpTest(/^blob:/i, judged[0])
               ? embedderWorkerConstructor(name) : null;
             /* A site-named blob stands as the page named it:
              * the vendor rewrite takes it into proxied form
@@ -5216,55 +6924,98 @@
              * stands as it was, unconverted. */
             if (!delegated && !judgement.embedderBase &&
                 judgement.here && sandboxOpaqueDocument() &&
-                /^blob:null\//i.test(judged[0])) {
+                regexpTest(/^blob:null\//i, judged[0])) {
               judged[0] = 'blob:' + judgement.here.origin +
-                judged[0].slice('blob:null'.length);
+                sliceOf(judged[0], 'blob:null'.length);
             }
             var worker;
             if (slot && !delegated) slot.passThrough = judged[0];
             try {
-              worker = Reflect.construct(
+              worker = reflectConstruct(
                 delegated || target, judged, newTarget);
             } finally {
               if (slot) slot.passThrough = null;
             }
             if (delegated) return worker;
             try {
-              var channel = new o.MessageChannel();
-              var closeRelay = relay(channel.port1);
+              var channel = new NativeMessageChannel();
+              var port1 = callFn(nativeChannelPort1, channel);
+              var port2 = callFn(nativeChannelPort2, channel);
+              var closeRelay = relay(port1);
               var message = {
                 __yoroxyWorkerTransport: boot.workerTransportToken || null
               };
               if (shared) {
-                worker.port.postMessage(message, [channel.port2]);
-                var nativePortClose = worker.port.close;
-                worker.port.close = function () {
-                  closeRelay();
-                  return nativePortClose.apply(this, arguments);
-                };
+                var sharedPort = callFn(nativeSharedPort, worker);
+                portPost(sharedPort, message, [port2]);
+                registerRelay(sharedPort, closeRelay,
+                  o.MessagePort && o.MessagePort.prototype, 'close');
               } else {
-                worker.postMessage(message, [channel.port2]);
-                var nativeTerminate = worker.terminate;
-                worker.terminate = function () {
-                  closeRelay();
-                  return nativeTerminate.apply(this, arguments);
-                };
+                if (boot.nativeWorkerPostMessage) {
+                  callHost(boot.nativeWorkerPostMessage, null,
+                    [worker, message, [port2]]);
+                } else {
+                  callFn(nativeWorkerPostMessage, worker, message,
+                    [port2]);
+                }
+                registerRelay(worker, closeRelay,
+                  o.Worker && o.Worker.prototype, 'terminate');
               }
             } catch (err) { /* the worker runs without the relay */ }
+            /* A worker error's filename is the address the
+             * browser holds the worker script under - the
+             * proxied form, or the rewritten data: script it
+             * runs as - never the site's own address a browser
+             * answers, and its message names that same form
+             * where a load failure spells the address out, an
+             * importScripts failure in a blob worker included.
+             * The wrap knows the address the page
+             * named, resolved against this document's real
+             * base, and stands it on the trusted error event
+             * before the page's own handlers read it, the
+             * message's proxied addresses put back to the real
+             * ones they name; an event
+             * the page itself dispatches keeps both. */
+            try {
+              var realBase = null;
+              try {
+                realBase = decodeProxied(documentBaseURI());
+              } catch (err) { /* the judged base stands below */ }
+              var realScript = new NativeURL(
+                judged[0],
+                (realBase || judgement.here || undefined) &&
+                  (realBase || judgement.here).href).href;
+              callFn(nativeAddEventListener, worker, 'error', function (event) {
+                if (!event.isTrusted) return;
+                try {
+                  objectDefineProperty(event, 'filename', {
+                    value: realScript, configurable: true
+                  });
+                } catch (err) { /* the filename stands as it was */ }
+                try {
+                  var message = realUrlInText(event.message);
+                  if (message !== event.message) {
+                    objectDefineProperty(event, 'message', {
+                      value: message, configurable: true
+                    });
+                  }
+                } catch (err) { /* the message stands as it was */ }
+              });
+            } catch (err) { /* the filename stands as it was */ }
             return worker;
           }
         });
         try { o[name] = wrapped; } catch (err) { /* ignore */ }
         if (o[name] !== wrapped) {
           try {
-            Object.defineProperty(o, name,
+            objectDefineProperty(o, name,
               { value: wrapped, writable: true, configurable: true });
           } catch (err) { /* the constructor stays as it was */ }
         }
       }
       wrap('Worker', false);
       wrap('SharedWorker', true);
-    })();
+    });
 
     /* A blob: address an about: document creates names its
      * embedder's origin in a browser, the origin the document
@@ -5281,21 +7032,21 @@
      * in its own reads. */
     install(function () {
       if (!boot.aboutDocument || sandboxOpaqueDocument() ||
-          !boot.documentBaseUrl || !o.URL) return;
+          !boot.documentBaseUrl || !NativeURL) return;
       var baseOrigin = originOf(boot.documentBaseUrl);
-      var nativeCreate = o.URL.createObjectURL;
+      var nativeCreate = nativeCreateObjectURL;
       if (!baseOrigin || baseOrigin === 'null' ||
           typeof nativeCreate !== 'function') return;
-      installWrapper(o.URL, 'createObjectURL', function (blob) {
-        var created = nativeCreate.call(this, blob);
+      installWrapper(NativeURL, 'createObjectURL', function (blob) {
+        var created = callFn(nativeCreate, this, blob);
         return typeof created === 'string' &&
-          /^blob:null\//i.test(created)
-          ? 'blob:' + baseOrigin + created.slice('blob:null'.length)
+          regexpTest(/^blob:null\//i, created)
+          ? 'blob:' + baseOrigin + sliceOf(created, 'blob:null'.length)
           : created;
       });
-      var nativeFetch = o.fetch;
+      var nativeFetch = capturedFetch;
       if (typeof nativeFetch !== 'function') return;
-      installWrapper(o, 'fetch', function (input, init) {
+      var aboutFetch = function (input, init) {
         var address = typeof input === 'string' ? input
           : input && typeof input.url === 'string' ? input.url
           : input && typeof input.href === 'string' ? input.href
@@ -5306,16 +7057,19 @@
             if (typeof input === 'string' ||
                 (input && typeof input.href === 'string' &&
                  typeof input.url !== 'string')) {
-              return nativeFetch.call(this, held, init);
+              return callFn(nativeFetch, this, held, init);
             }
             try {
-              return nativeFetch.call(this,
-                new o.Request(held, input), init);
+              return callFn(nativeFetch, this,
+                new NativeRequest(held, input), init);
             } catch (err) { /* the standing fetch judges it */ }
           }
         }
-        return nativeFetch.apply(this, arguments);
-      });
+        return applyFn(nativeFetch, this, arguments);
+      };
+      if (installWrapper(o, 'fetch', aboutFetch)) {
+        capturedFetch = aboutFetch;
+      }
     });
 
     /* ---- meta refresh ---------------------------------------------------- */
@@ -5332,7 +7086,7 @@
     // the browser to schedule natively; taking the meta over here is
     // what makes the navigation a replace. The first
     // valid refresh wins, as in a browser.
-    (function metaRefresh() {
+    install(function metaRefresh() {
       var done = false;
       var observer = null;
       var ATTRS = ['http-equiv', 'content',
@@ -5347,7 +7101,7 @@
           value = stashDecode(value);
           return value;
         }
-        return el.getAttribute(name);
+        return callFn(getAttr, el, name);
       }
 
       function disconnect() {
@@ -5358,23 +7112,31 @@
        * that is not connected to the document schedules nothing: one
        * inserted and removed before the observer ran was withdrawn. */
       function take(meta) {
-        if (!meta.isConnected) return false;
+        if (!isConnectedOf(meta)) return false;
         var equiv = attr(meta, 'http-equiv');
-        if (!equiv || equiv.toLowerCase() !== 'refresh') return false;
+        if (!equiv || stringToLowerCase(equiv) !== 'refresh') return false;
         var content = attr(meta, 'content') || '';
         /* "5", "5; url=/next", "0; http://example.com/" are all refreshes;
          * no URL means reload the current one. */
-        var match = /^\s*(\d+(?:\.\d+)?)\s*(?:;\s*(?:url\s*=\s*)?(.+?))?\s*$/i.exec(content);
+        var match = regexpExec(/^\s*(\d+(?:\.\d+)?)\s*(?:;\s*(?:url\s*=\s*)?(.+?))?\s*$/i, content);
         if (!match) return false;
         /* The stated delay stands; only the timer's own range caps it. */
-        var delay = Math.min(parseFloat(match[1]) || 0, 2147483);
-        var rawUrl = match[2] ? match[2].replace(/^['"]|['"]$/g, '') : null;
+        var delay = mathMin(nativeParseFloat(match[1]) || 0, 2147483);
+        var rawUrl = match[2] ? stringReplace(match[2], /^['"]|['"]$/g, '') : null;
+        /* The element comes off before the target is worked
+         * out, not after: a failure in that work left the meta
+         * standing with its native timer, navigating to the
+         * address as written. Removed first, the same failure
+         * schedules nothing. */
+        try { removeNode(meta); } catch (err) { /* ignore */ }
+        done = true;
+        disconnect();
         var target = null;
         if (rawUrl) {
           // The stash original may itself stand in proxied form (the
           // markup Scramjet rewrote); unwrap it back to the real URL.
-          var proxied = framePrefix && rawUrl.indexOf(framePrefix) >= 0
-            ? rawUrl.slice(rawUrl.indexOf(framePrefix) + framePrefix.length)
+          var proxied = framePrefix && indexOfOf(rawUrl, framePrefix) >= 0
+            ? sliceOf(rawUrl, indexOfOf(rawUrl, framePrefix) + framePrefix.length)
             : null;
           if (proxied) {
             /* The proxied form is the encoded URL, then any parameters
@@ -5383,29 +7145,26 @@
              * as the target's fragment; a '?' inside it is fragment
              * text, not the start of the query, so the split is at the
              * first '#' first and at the '?' before it. */
-            var hashAt = proxied.indexOf('#');
-            var beforeHash = hashAt === -1 ? proxied : proxied.slice(0, hashAt);
-            var frag = hashAt === -1 ? null : proxied.slice(hashAt + 1);
+            var hashAt = indexOfOf(proxied, '#');
+            var beforeHash = hashAt === -1 ? proxied : sliceOf(proxied, 0, hashAt);
+            var frag = hashAt === -1 ? null : sliceOf(proxied, hashAt + 1);
             try {
-              target = toAbsolute(codecDecode(beforeHash.split('?')[0]) +
+              target = toAbsolute(codecDecode(stringSplit(beforeHash, '?')[0]) +
                 (frag === null ? '' : '#' + decodeFragment(frag)));
             } catch (err) { /* ignore */ }
           }
           if (!target) target = toAbsolute(rawUrl);
         } else {
           var cur = currentRealUrl();
-          target = cur ? cur.href : toAbsolute(o.document.baseURI);
+          target = cur ? cur.href : documentBaseAbsolute();
         }
-        /* The element is removed so no native or Scramjet refresh
-         * also fires: a refresh meta left in the document keeps its
-         * native timer even with its content emptied or the element
-         * later removed. The isConnected check above is what makes a
-         * meta withdrawn before the observer ran schedule nothing. */
-        try { meta.remove(); } catch (err) { /* ignore */ }
-        done = true;
-        disconnect();
+        /* A refresh meta left in the document keeps its native
+         * timer even with its content emptied or the element
+         * later removed, which is why it came off above. The
+         * isConnected check at the top is what makes a meta
+         * withdrawn before the observer ran schedule nothing. */
         if (!target) return true;
-        o.setTimeout(function () {
+        callFn(nativeSetTimeout, o, function () {
           if (isTabTop()) {
             if (shell) {
               try { callShell('replaceNext', [o]); } catch (err) { /* ignore */ }
@@ -5418,56 +7177,85 @@
         return true;
       }
 
+      /* One meta's failure does not skip the metas after it in
+       * the same scan: the first failure is rethrown once the
+       * scan stands processed, as the record batch below does. */
+      function takeEach(metas) {
+        var failure = null;
+        for (var i = 0; i < metas.length && !done; i++) {
+          try { take(metas[i]); }
+          catch (err) { if (!failure) failure = err; }
+        }
+        if (failure) throw failure;
+      }
+
       function scanNode(node) {
-        if (done || !node || node.nodeType !== 1) return;
-        if (node.localName === 'meta') {
+        if (done || !node || nodeTypeOf(node) !== 1) return;
+        if (localNameOf(node) === 'meta') {
           take(node);
           return;
         }
-        if (!node.firstElementChild || !node.getElementsByTagName) return;
-        var metas = node.getElementsByTagName('meta');
-        for (var i = 0; i < metas.length && !done; i++) take(metas[i]);
+        if (!firstElementChildOf(node)) return;
+        takeEach(elementsByTag(node, 'meta'));
       }
 
       function scanDocument() {
         var metas;
-        try { metas = o.document.querySelectorAll('meta'); } catch (err) { return; }
-        for (var i = 0; i < metas.length && !done; i++) take(metas[i]);
+        try { metas = queryAll(patchDocument, 'meta'); }
+        catch (err) { return; }
+        takeEach(metas);
       }
 
       function onRecords(records) {
+        /* One record's failure does not skip the rest of the
+         * batch: a refresh meta standing after it is still
+         * taken over. The first failure is rethrown once the
+         * batch stands processed, so it is reported as it
+         * was. */
+        var failure = null;
         for (var i = 0; i < records.length && !done; i++) {
           var record = records[i];
-          if (record.type === 'attributes') {
-            scanNode(record.target);
-          } else {
-            for (var j = 0; j < record.addedNodes.length && !done; j++) {
-              scanNode(record.addedNodes[j]);
+          try {
+            if (record.type === 'attributes') {
+              scanNode(record.target);
+            } else {
+              for (var j = 0; j < record.addedNodes.length && !done; j++) {
+                scanNode(record.addedNodes[j]);
+              }
             }
+          } catch (err) {
+            if (!failure) failure = err;
           }
         }
+        if (failure) throw failure;
       }
 
-      scanDocument();
-      if (done) return;
       try {
-        observer = new o.MutationObserver(onRecords);
+        observer = new NativeMutationObserver(onRecords);
         /* The document itself, not its document element: the
          * element standing at install time is not guaranteed to be
          * the one the finished document keeps, and an observer on a
          * replaced element sees nothing ever again, while the
          * document node covers whichever element stands under it. */
-        observer.observe(o.document, {
+        observer.observe(patchDocument, {
           childList: true, subtree: true,
           attributes: true, attributeFilter: ATTRS
         });
       } catch (err) { /* ignore */ }
-      if (o.document.readyState === 'loading') {
-        o.document.addEventListener('DOMContentLoaded', function () {
-          if (!done) scanDocument();
-        });
+      /* The observer stands before the first scan: a failure in
+       * that scan is counted by install and must not leave the
+       * document with no watcher for a refresh meta arriving
+       * after it. */
+      try {
+        scanDocument();
+      } finally {
+        if (!done && documentReadyState() === 'loading') {
+          callFn(nativeAddEventListener, patchDocument, 'DOMContentLoaded', function () {
+            if (!done) scanDocument();
+          });
+        }
       }
-    })();
+    });
 
     /* ---- powerful-feature permission requests --------------------------- */
     /*
@@ -5520,9 +7308,18 @@
      * decision at that granularity. The feature list alone decides
      * what is asked when no detail is understood.
      *
+     * A permission element (camera, microphone, geolocation,
+     * usermedia) is not a request route here at all: it never
+     * stands in a proxied document (PERMISSION_ELEMENTS
+     * above), so the browser's grant for the proxy origin
+     * cannot be taken through one around this prompt. A site
+     * offering the element falls back to the API route below.
+     *
      * Not prompted on: pointer lock, picture-in-picture, print and
-     * the file / contact pickers. Their browser UI is the
-     * confirmation and they need the page's transient activation,
+     * the file pickers (the contact picker stands removed with
+     * its types, as a browser without it answers). Their browser
+     * UI is the confirmation and they need the page's transient
+     * activation,
      * which an asynchronous shell prompt would spend. Share is the
      * same: the browser's share sheet is the confirmation, so the
      * wrapper below only fixes the shared URL to the real site's
@@ -5539,8 +7336,12 @@
      * policy-denied form itself. Sensor readings and the other
      * features with no request API here (accelerometer, gyroscope,
      * magnetometer, ...) are left to that delegation, which
-     * denies them. A request from a frame whose embedding
-     * delegation denies the feature (an iframe allow list naming
+     * denies them; the motion and orientation events, whose
+     * features have no Permissions-Policy name for the delegation
+     * to deny, are held back below until the document's own
+     * request for that feature is allowed. A request from a frame
+     * whose embedding delegation denies the feature (an iframe
+     * allow list naming
      * it 'none', or a Permissions-Policy that does not allow it
      * here) is refused at once, without a shell prompt the native
      * call could only refuse after an Allow.
@@ -5552,10 +7353,16 @@
      * without a prompt: permissions.query answers 'prompt' for a
      * gated feature (never a grant another site earned), the
      * usb / hid / serial / bluetooth device lists are empty,
-     * Notification is refused as a denied request is, and
+     * Notification is refused as a denied request is,
      * getBattery, where a browser exposes it in a worker at all,
-     * is refused as it is here; where it does not, it stays
-     * absent. A service worker's
+     * is refused as it is here (where it does not, it stays
+     * absent), navigator.serviceWorker is the facade below, so
+     * a worker cannot list or unregister the shell's own
+     * worker where a browser exposes the container there,
+     * setAppBadge / clearAppBadge resolve without badging the
+     * shell, and navigator.managed and FileSystemObserver
+     * stand absent, as they do in the page below. A service
+     * worker's
      * showNotification runs in the service worker's own scope,
      * which neither patch reaches. Push subscription, and
      * ServiceWorkerRegistration.showNotification and
@@ -5573,10 +7380,17 @@
      * member naming one of these (a signal, a credential to store, a
      * promise of payment details, a stream in notification data, ...)
      * must reach the native call as itself, so the snapshot passes it
-     * by reference. Everything else that is not an array, a buffer, a
-     * Date, a RegExp, a Map or a Set is plain-copied below, whatever
-     * its prototype: the native dictionary conversion reads members
-     * off a class instance exactly as off a plain object, and a copy
+     * by reference. A promise-like or iterable that is not such a
+     * host object is plain-copied like everything else: a dictionary
+     * carrying a then or a Symbol.iterator member would otherwise
+     * pass by reference with live getters, and the price is that a
+     * non-native thenable in a promise position, or a generator in
+     * a sequence position, reaches the native call as the plain
+     * copy and is refused there. Everything else that is not an
+     * array, a buffer, a Date, a RegExp, a Map or a Set is
+     * plain-copied below, whatever its prototype: the native
+     * dictionary conversion reads members off a class instance
+     * exactly as off a plain object, and a copy
      * is the only form whose members cannot answer differently when
      * the native call reads them. A dictionary position whose
      * members decide the request is plain-copied even when the value
@@ -5590,19 +7404,73 @@
       'MediaStreamTrack', 'Node', 'MessagePort', 'ImageBitmap',
       'OffscreenCanvas', 'VideoFrame', 'AudioData', 'CryptoKey',
       'ReadableStream', 'WritableStream', 'TransformStream',
-      'FileSystemHandle', 'URL', 'Error', 'Event', 'Window', 'Location'
+      'FileSystemHandle', 'CaptureController', 'URL', 'Error',
+      'Event', 'Window', 'Location'
     ];
     /* Captured as the patch installs, before page scripts run: a
      * constructor the page later replaces (or gives a
      * Symbol.hasInstance that answers true for everything) must not
-     * decide what passes by reference. */
-    var HOST_CTORS = HOST_TYPES.map(function (name) { return o[name]; })
-      .filter(function (ctor) { return typeof ctor === 'function'; });
+     * decide what passes by reference. The native hasInstance is
+     * called directly, so a Symbol.hasInstance the page defines on
+     * a host constructor is never consulted, and where the
+     * interface carries an attribute whose getter brand-checks its
+     * receiver, that getter is called too: a plain object wearing
+     * the interface's prototype (Object.setPrototypeOf) passes the
+     * prototype-chain test alone and would otherwise pass by
+     * reference with its live getters, as a dictionary that
+     * answers one way for the request derivation and another for
+     * the native call. A promise has no such attribute; its brand
+     * check is then, which attaches a no-op reaction to a real
+     * promise the snapshot passes on. Error and
+     * CaptureController carry no brand-checking attribute this
+     * patch can call without a side effect, so the prototype
+     * chain alone judges them. */
+    var HOST_BRAND = {
+      AbortSignal: 'aborted', Blob: 'size', Credential: 'id',
+      PasswordCredential: 'password',
+      FederatedCredential: 'provider',
+      PublicKeyCredential: 'rawId', OTPCredential: 'code',
+      DigitalCredential: 'protocol', MediaStream: 'id',
+      MediaStreamTrack: 'id', Node: 'nodeType',
+      MessagePort: 'onmessage', ImageBitmap: 'width',
+      OffscreenCanvas: 'width', VideoFrame: 'codedWidth',
+      AudioData: 'numberOfFrames', CryptoKey: 'type',
+      ReadableStream: 'locked', WritableStream: 'locked',
+      TransformStream: 'readable', FileSystemHandle: 'kind',
+      URL: 'href', Event: 'type', Window: 'self', Location: 'href'
+    };
+    var HOST_CTORS = listFilter(listMap(HOST_TYPES, function (name) {
+      var ctor = o[name];
+      if (typeof ctor !== 'function') return null;
+      var brand = null;
+      var prop = HOST_BRAND[name];
+      if (prop && ctor.prototype) {
+        var desc = objectGetOwnPropertyDescriptor(ctor.prototype, prop);
+        if (desc && typeof desc.get === 'function') brand = desc.get;
+      }
+      return { ctor: ctor, brand: brand, promise: name === 'Promise' };
+    }), function (entry) { return !!entry; });
+    /* Facades this patch hands the page wearing a host
+     * interface's prototype (the credential facade below) carry
+     * no internal slots, so the brand check refuses them; the
+     * snapshot plain-copies one and puts its prototype back on
+     * the copy, so a later wrapper still recognises the
+     * interface while the fields it reads are the snapshot's,
+     * not live getters the page defined on the facade. */
+    var hostFacades = new NativeWeakSet();
     function isHostObject(value) {
       for (var i = 0; i < HOST_CTORS.length; i++) {
+        var entry = HOST_CTORS[i];
         try {
-          if (value instanceof HOST_CTORS[i]) return true;
-        } catch (err) { /* a revoked proxy: not a host object */ }
+          if (!isInstanceOf(value, entry.ctor)) continue;
+          if (entry.promise) {
+            callFn(nativePromiseThen, value,
+              function () {}, function () {});
+          } else if (entry.brand) {
+            callFn(entry.brand, value);
+          }
+          return true;
+        } catch (err) { /* not this host type, or a revoked proxy */ }
       }
       return false;
     }
@@ -5612,89 +7480,83 @@
      * which the wrappers shape as the API's own rejection.
      * `forcePlain` plain-copies this one value even when it is a host
      * object; nested values keep the usual rule. */
-    function snapshotValue(value, memo, depth, budget, forcePlain) {
+    function snapshotValue(value, memo, depth, budget, forcePlain,
+        skipKeys) {
       if (value === null || typeof value !== 'object') return value;
-      if (memo.has(value)) return memo.get(value);
+      if (stateHas(memo, value)) return stateGet(memo, value);
       if (depth > 64 || --budget.count < 0) {
-        throw new o.TypeError('The argument is too large to confirm.');
+        throw new NativeTypeError('The argument is too large to confirm.');
       }
       var copy;
-      if (o.ArrayBuffer && value instanceof o.ArrayBuffer) {
-        copy = value.slice(0);
-        memo.set(value, copy);
+      if (isInstanceOf(value, NativeArrayBuffer)) {
+        copy = sliceOf(value, 0);
+        stateSet(memo, value, copy);
         return copy;
       }
       if (typeof o.ArrayBuffer !== 'undefined' && o.ArrayBuffer.isView &&
           o.ArrayBuffer.isView(value)) {
-        if (o.DataView && value instanceof o.DataView) {
-          copy = new o.DataView(value.buffer.slice(
-            value.byteOffset, value.byteOffset + value.byteLength));
+        if (isInstanceOf(value, NativeDataView)) {
+          copy = new NativeDataView(sliceOf(value.buffer, value.byteOffset, value.byteOffset + value.byteLength));
         } else {
-          copy = value.slice();
+          copy = sliceOf(value);
         }
-        memo.set(value, copy);
+        stateSet(memo, value, copy);
         return copy;
       }
-      if (o.Date && value instanceof o.Date) {
-        copy = new o.Date(value.getTime());
-        memo.set(value, copy);
+      if (isInstanceOf(value, NativeDate)) {
+        copy = new NativeDate(value.getTime());
+        stateSet(memo, value, copy);
         return copy;
       }
-      if (o.RegExp && value instanceof o.RegExp) {
-        copy = new o.RegExp(value.source, value.flags);
-        memo.set(value, copy);
+      if (isInstanceOf(value, NativeRegExp)) {
+        copy = new NativeRegExp(value.source, value.flags);
+        stateSet(memo, value, copy);
         return copy;
       }
-      if (o.Map && value instanceof o.Map) {
-        copy = new o.Map();
-        memo.set(value, copy);
-        value.forEach(function (v, k) {
-          copy.set(snapshotValue(k, memo, depth + 1, budget),
+      if (isInstanceOf(value, NativeMap)) {
+        copy = new NativeMap();
+        stateSet(memo, value, copy);
+        listForEach(value, function (v, k) {
+          stateSet(copy, snapshotValue(k, memo, depth + 1, budget),
             snapshotValue(v, memo, depth + 1, budget));
         });
         return copy;
       }
-      if (o.Set && value instanceof o.Set) {
-        copy = new o.Set();
-        memo.set(value, copy);
-        value.forEach(function (v) {
-          copy.add(snapshotValue(v, memo, depth + 1, budget));
+      if (isInstanceOf(value, NativeSet)) {
+        copy = new NativeSet();
+        stateSet(memo, value, copy);
+        listForEach(value, function (v) {
+          stateAdd(copy, snapshotValue(v, memo, depth + 1, budget));
         });
         return copy;
       }
-      if (!forcePlain && !Array.isArray(value) && isHostObject(value)) {
+      var facadeProto = !forcePlain && stateHas(hostFacades, value)
+        ? objectGetPrototypeOf(value) : null;
+      if (!facadeProto && !forcePlain && !arrayIsArray(value) &&
+          isHostObject(value)) {
         return value;
       }
-      /* An iterable or thenable the native conversion consumes as
-       * one (a sequence given as a generator, payment details given
-       * as a promise-like) keeps its identity for the same reason; a
-       * dictionary position that decides a request is forced plain
-       * by plainDictionary, iterator or not. */
-      if (!forcePlain && !Array.isArray(value) &&
-          ((typeof o.Symbol === 'function' && o.Symbol.iterator &&
-            typeof value[o.Symbol.iterator] === 'function') ||
-           typeof value.then === 'function')) {
-        return value;
-      }
-      copy = Array.isArray(value) ? [] : {};
-      memo.set(value, copy);
-      if (Array.isArray(value)) copy.length = value.length;
+      copy = arrayIsArray(value) ? [] : {};
+      if (facadeProto) objectSetPrototypeOf(copy, facadeProto);
+      stateSet(memo, value, copy);
+      if (arrayIsArray(value)) copy.length = value.length;
       /* Own keys plus inherited enumerable keys: a dictionary member
        * may live on the prototype, and reading it here evaluates its
        * getter exactly once. */
-      var keys = Object.keys(value);
+      var keys = objectKeys(value);
       for (var inherited in value) {
-        if (keys.indexOf(inherited) === -1) keys.push(inherited);
+        if (indexOfOf(keys, inherited) === -1) pushItem(keys, inherited);
       }
-      if (typeof Object.getOwnPropertySymbols === 'function') {
-        Object.getOwnPropertySymbols(value).forEach(function (sym) {
-          var desc = Object.getOwnPropertyDescriptor(value, sym);
-          if (desc && desc.enumerable) keys.push(sym);
+      if (typeof objectGetOwnPropertySymbols === 'function') {
+        listForEach(objectGetOwnPropertySymbols(value), function (sym) {
+          var desc = objectGetOwnPropertyDescriptor(value, sym);
+          if (desc && desc.enumerable) pushItem(keys, sym);
         });
       }
-      keys.forEach(function (key) {
-        if (Array.isArray(value) && key === 'length') return;
-        Object.defineProperty(copy, key, {
+      listForEach(keys, function (key) {
+        if (arrayIsArray(value) && key === 'length') return;
+        if (skipKeys && indexOfOf(skipKeys, key) !== -1) return;
+        objectDefineProperty(copy, key, {
           value: snapshotValue(value[key], memo, depth + 1, budget),
           writable: true, enumerable: true, configurable: true
         });
@@ -5702,9 +7564,9 @@
       return copy;
     }
     function snapshotArgs(args) {
-      var memo = new WeakMap();
+      var memo = new NativeWeakMap();
       var budget = { count: 50000 };
-      return args.map(function (arg) {
+      return listMap(args, function (arg) {
         return snapshotValue(arg, memo, 0, budget);
       });
     }
@@ -5725,12 +7587,20 @@
      */
     function plainDictionary(value, members) {
       if (!value || typeof value !== 'object') return value;
-      var copy = snapshotValue(value, new WeakMap(), 0,
-        { count: 50000 }, true);
-      (members || []).forEach(function (member) {
+      /* The named members are left out of the snapshot's own
+       * walk and read once, here: read in both places, a
+       * member getter ran twice for one conversion. Their
+       * reads therefore stand after the other keys', the
+       * price of reading each exactly once while still
+       * taking a non-enumerable member the walk cannot see. */
+      var copy = snapshotValue(value, new NativeWeakMap(), 0,
+        { count: 50000 }, true, members || []);
+      listForEach((members || []), function (member) {
         try {
-          if (member in value) copy[member] = snapshotArg(value[member]);
-          else delete copy[member];
+          if (member in value) {
+            var memberValue = value[member];
+            copy[member] = snapshotArg(memberValue);
+          } else delete copy[member];
         } catch (err) {
           try { delete copy[member]; } catch (ignore) { /* keep the copy */ }
         }
@@ -5745,7 +7615,7 @@
      * undefined stays undefined, so an omitted argument keeps the
      * native default (or the native missing-argument error). */
     function stringPosition(value) {
-      return value === undefined ? undefined : String(value);
+      return value === undefined ? undefined : NativeString(value);
     }
 
     /* A sequence-of-strings position, fixed as an array of converted
@@ -5763,9 +7633,9 @@
       var size = typeof value.length === 'number' ? value.length
         : (typeof value.size === 'number' ? value.size : null);
       if (size !== null && size > 10000) {
-        throw new o.TypeError('The argument is too large to confirm.');
+        throw new NativeTypeError('The argument is too large to confirm.');
       }
-      return Array.from(value, function (item) { return String(item); });
+      return arrayFrom(value, function (item) { return NativeString(item); });
     }
 
     /* The detail object sent with a request: only strings, booleans
@@ -5786,14 +7656,14 @@
     function detailItemOk(text) {
       if (!text || text.length > DETAIL_MAX_ITEM) return false;
       for (var i = 0; i < text.length; i++) {
-        var code = text.charCodeAt(i);
+        var code = stringCharCodeAt(text, i);
         if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
             (code >= 0x200b && code <= 0x200f) ||
             (code >= 0x202a && code <= 0x202e) ||
             code === 0x2060 || (code >= 0x2066 && code <= 0x2069) ||
             code === 0xfeff) return false;
         if (code >= 0xd800 && code <= 0xdbff) {
-          var next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+          var next = i + 1 < text.length ? stringCharCodeAt(text, i + 1) : 0;
           if (next < 0xdc00 || next > 0xdfff) return false;
           i++;
         } else if (code >= 0xdc00 && code <= 0xdfff) {
@@ -5804,8 +7674,8 @@
     }
     function cleanDetail(detail) {
       if (detail === null || detail === undefined) return null;
-      if (typeof detail !== 'object' || Array.isArray(detail)) return undefined;
-      var keys = Object.keys(detail);
+      if (typeof detail !== 'object' || arrayIsArray(detail)) return undefined;
+      var keys = objectKeys(detail);
       if (!keys.length) return null;
       if (keys.length > 9) return undefined;
       var out = {};
@@ -5816,14 +7686,14 @@
         } else if (typeof value === 'string') {
           if (value.length > DETAIL_MAX_STRING) return undefined;
           out[keys[i]] = value;
-        } else if (Array.isArray(value)) {
+        } else if (arrayIsArray(value)) {
           if (value.length > DETAIL_MAX_LIST) return undefined;
           for (var j = 0; j < value.length; j++) {
             if (typeof value[j] !== 'string' || !detailItemOk(value[j])) {
               return undefined;
             }
           }
-          out[keys[i]] = value.slice();
+          out[keys[i]] = sliceOf(value);
         } else {
           return undefined;
         }
@@ -5836,16 +7706,16 @@
     function sameRequest(a, b) {
       if (!a || !b) return false;
       if ((a.policy || null) !== (b.policy || null)) return false;
-      var features = function (list) { return list.slice().sort().join(','); };
+      var features = function (list) { return listJoin(listSort(sliceOf(list)), ','); };
       if (features(a.features) !== features(b.features)) return false;
       var detailA = cleanDetail(a.detail);
       var detailB = cleanDetail(b.detail);
       if (detailA === undefined || detailB === undefined) return false;
       var canonical = function (detail) {
         if (!detail) return '';
-        return Object.keys(detail).sort().map(function (key) {
-          return key + '=' + JSON.stringify(detail[key]);
-        }).join('\n');
+        return listJoin(listMap(listSort(objectKeys(detail)), function (key) {
+          return key + '=' + jsonStringify(detail[key]);
+        }), '\n');
       };
       return canonical(detailA) === canonical(detailB);
     }
@@ -5903,16 +7773,16 @@
     /* Allowances held for this document, by feature set and detail.
      * A denial is never held: the shell's block cooldown, not this
      * patch, decides how soon a refused request may ask again. */
-    var sessionGrants = Object.create(null);
+    var sessionGrants = objectCreate(null);
     function sessionGrantKey(features, cleaned) {
       /* Canonical: the same detail built in a different key
        * order is the same grant, as sameRequest already judges
        * it. List order stands - it is part of the detail as
        * named, and widening past it is not this key's to do. */
-      var detail = cleaned ? Object.keys(cleaned).sort().map(function (key) {
-        return key + '=' + JSON.stringify(cleaned[key]);
-      }).join('\n') : '';
-      return features.slice().sort().join(',') + '\n' + detail;
+      var detail = cleaned ? listJoin(listMap(listSort(objectKeys(cleaned)), function (key) {
+        return key + '=' + jsonStringify(cleaned[key]);
+      }), '\n') : '';
+      return listJoin(listSort(sliceOf(features)), ',') + '\n' + detail;
     }
 
     /*
@@ -5928,14 +7798,21 @@
      * list. A policy object that does not know the feature name
      * at all is not read as a denial: the name is only judged
      * where the browser lists it among its policy features.
+     * A policy read that throws denies: the delegation cannot
+     * be shown to allow the feature, and asking the shell
+     * could only end in a native refusal after an Allow. The
+     * price is a feature the policy object throws on for a
+     * reason other than denying it - an unrecognised name
+     * where no feature list stands to filter it first -
+     * standing denied without a prompt.
      */
     var NO_POLICY_NAME = {
       'notifications': true, 'credential-management': true,
       'device-motion': true, 'device-orientation': true,
       'persistent-storage': true, 'device-enumeration': true
     };
-    var delegationDenied = Object.create(null);
-    (boot.delegationDeniedFeatures || []).forEach(function (feature) {
+    var delegationDenied = objectCreate(null);
+    listForEach((boot.delegationDeniedFeatures || []), function (feature) {
       delegationDenied[feature] = true;
     });
     var policyFeatures = null; // null: not read yet; false: no list
@@ -5943,28 +7820,30 @@
       if (NO_POLICY_NAME[feature]) return false;
       if (delegationDenied[feature]) return true;
       try {
-        var policy = o.document.permissionsPolicy ||
-          o.document.featurePolicy;
-        if (!policy || typeof policy.allowsFeature !== 'function') {
+        if (!nativePermissionsPolicy ||
+            typeof policyAllowsFeature !== 'function') {
           return false;
         }
         if (policyFeatures === null) {
-          policyFeatures = typeof policy.features === 'function'
-            ? policy.features() : false;
+          policyFeatures = typeof policyFeaturesFn === 'function'
+            ? callFn(policyFeaturesFn, nativePermissionsPolicy)
+            : false;
         }
-        if (Array.isArray(policyFeatures) &&
-            policyFeatures.indexOf(feature) === -1) {
+        if (arrayIsArray(policyFeatures) &&
+            indexOfOf(policyFeatures, feature) === -1) {
           return false;
         }
-        return !policy.allowsFeature(feature);
+        return !callFn(policyAllowsFeature,
+          nativePermissionsPolicy, feature);
       } catch (err) {
-        return false;
+        return true;
       }
     }
 
     /*
-     * Asks the shell about a feature request and resolves with the
-     * per-feature result { allowed: [...], denied: [...] } naming
+     * Asks the shell about a feature request and delivers, by
+     * callback and always asynchronously, the per-feature
+     * result { allowed: [...], denied: [...] } naming
      * every feature asked for: a request for several features can
      * be partly allowed, and a caller that can proceed with part
      * of it (getUserMedia with one of camera / microphone) does.
@@ -5973,82 +7852,128 @@
      * delegation already denies (delegationDenies) is refused
      * here and never reaches the shell's prompt; the rest of a
      * multi-feature request is asked about as usual.
+     *
+     * A decision the shell answers here is also a change of the
+     * standing a permissions.query facade for that feature
+     * reports (an always-allow stored, a block cooldown started,
+     * a session allowance taken): the browser's own status for
+     * the proxy origin does not move for it, so no native change
+     * event stands to refresh the facade, and the refreshers the
+     * query section registers below are run for the features
+     * decided. A change made elsewhere - a stored grant revoked
+     * in the shell's settings, a block cooldown expiring, a
+     * decision in another document - reaches a standing facade
+     * only on its next query or native change; no poll stands
+     * for it.
      */
-    function confirmPermission(features, detail, policy) {
+    var permissionStatusRefreshers = [];
+    function refreshPermissionStatuses(features) {
+      listForEach(permissionStatusRefreshers, function (entry) {
+        if (indexOfOf(features, entry.feature) === -1) return;
+        try { entry.refresh(); } catch (err) { /* the facade stands */ }
+      });
+    }
+    function confirmPermission(features, detail, policy, callback) {
+      if (typeof policy === 'function') {
+        callback = policy;
+        policy = null;
+      }
+      if (typeof detail === 'function') {
+        callback = detail;
+        detail = null;
+        policy = null;
+      }
+      var delivered = false;
+      var deliver = function (outcome) {
+        if (delivered) return;
+        delivered = true;
+        callFn(nativeQueueMicrotask, o, function () {
+          callback(outcome);
+        });
+      };
       var result = function (allowed) {
-        var granted = features.filter(function (feature) {
-          return allowed.indexOf(feature) !== -1;
+        var granted = listFilter(features, function (feature) {
+          return indexOfOf(allowed, feature) !== -1;
         });
         return {
           allowed: granted,
-          denied: features.filter(function (feature) {
-            return granted.indexOf(feature) === -1;
+          denied: listFilter(features, function (feature) {
+            return indexOfOf(granted, feature) === -1;
           })
         };
       };
-      return new o.Promise(function (resolve) {
-        if (!shell || isOpaque()) {
-          resolve(result([]));
+      if (!shell || isOpaque()) {
+        deliver(result([]));
+        return;
+      }
+      try {
+        var cleaned = cleanDetail(detail);
+        /* An invalid detail is denied here, not asked about in a
+         * truncated form (see cleanDetail). */
+        if (cleaned === undefined) {
+          deliver(result([]));
           return;
         }
-        try {
-          var cleaned = cleanDetail(detail);
-          /* An invalid detail is denied here, not asked about in a
-           * truncated form (see cleanDetail). */
-          if (cleaned === undefined) {
-            resolve(result([]));
-            return;
-          }
-          var askable = features.filter(function (feature) {
-            return !delegationDenies(feature);
-          });
-          if (!askable.length) {
-            resolve(result([]));
-            return;
-          }
-          var how = permissionPolicy(askable, cleaned, policy);
-          if (how === 'auto') {
-            resolve(result(askable));
-            return;
-          }
-          var key = sessionGrantKey(askable, cleaned);
-          if (how === 'session' && sessionGrants[key]) {
-            resolve(result(askable));
-            return;
-          }
-          var req = { opener: o, features: askable.slice() };
-          if (cleaned) req.detail = cleaned;
-          callShell('requestPermission', [
-            req,
-            function (answer) {
-              var allowed = answer === true ? askable
-                : (answer && Array.isArray(answer.allowed)
-                  ? answer.allowed : []);
-              var outcome = result(allowed);
-              if (!outcome.denied.length && how === 'session') {
-                sessionGrants[key] = true;
-              }
-              resolve(outcome);
-            }
-          ]);
-        } catch (err) {
-          resolve(result([]));
+        var askable = listFilter(features, function (feature) {
+          return !delegationDenies(feature);
+        });
+        if (!askable.length) {
+          deliver(result([]));
+          return;
         }
-      });
+        var how = permissionPolicy(askable, cleaned, policy);
+        if (how === 'auto') {
+          deliver(result(askable));
+          return;
+        }
+        var key = sessionGrantKey(askable, cleaned);
+        if (how === 'session' && sessionGrants[key]) {
+          deliver(result(askable));
+          return;
+        }
+        var req = { opener: o, features: sliceOf(askable) };
+        if (cleaned) req.detail = cleaned;
+        callShell('requestPermission', [
+          req,
+          function (answer) {
+            var allowed = answer === true ? askable
+              : (answer && arrayIsArray(answer.allowed)
+                ? answer.allowed : []);
+            var outcome = result(allowed);
+            if (!outcome.denied.length && how === 'session') {
+              sessionGrants[key] = true;
+            }
+            refreshPermissionStatuses(askable);
+            deliver(outcome);
+          }
+        ]);
+      } catch (err) {
+        deliver(result([]));
+      }
     }
 
     /* confirmPermission for a caller that needs every feature:
      * true only when none was denied. */
-    function confirmAll(features, detail, policy) {
-      return confirmPermission(features, detail, policy)
-        .then(function (outcome) { return !outcome.denied.length; });
+    function confirmAll(features, detail, policy, callback) {
+      if (typeof policy === 'function') {
+        callback = policy;
+        policy = null;
+      }
+      if (typeof detail === 'function') {
+        callback = detail;
+        detail = null;
+        policy = null;
+      }
+      confirmPermission(features, detail, policy, function (outcome) {
+        callback(!outcome.denied.length);
+      });
     }
 
     function deniedError(name, message) {
       try {
-        return new o.DOMException(message, name);
+        return new NativeDOMException(message, name);
       } catch (err) {
-        var e = new o.Error(message);
+        var e = new NativeError(message);
         e.name = name;
         return e;
       }
@@ -6067,7 +7992,7 @@
      * without it a partly allowed request is denied whole. */
     function normalizeRequest(result) {
       if (!result) return null;
-      if (Array.isArray(result)) return { features: result, detail: null };
+      if (arrayIsArray(result)) return { features: result, detail: null };
       return result;
     }
     /* Runs the native call only when the shell allows the request.
@@ -6080,17 +8005,28 @@
       try {
         snapshot = snapshotArgs(args);
       } catch (err) {
-        return o.Promise.reject(err);
+        return promiseReject(err);
       }
-      return confirmAll(features, detail).then(function (allowed) {
-        if (!allowed) return onDeny(snapshot);
-        if (verify && !verify(snapshot)) return onDeny(snapshot);
-        return nativeFn.apply(thisArg, snapshot);
+      return new NativePromise(function (resolve, reject) {
+        confirmAll(features, detail, function (allowed) {
+          try {
+            if (!allowed || (verify && !verify(snapshot))) {
+              resolve(onDeny(snapshot));
+              return;
+            }
+            resolve(applyFn(nativeFn, thisArg, snapshot));
+          } catch (err) {
+            reject(err);
+          }
+        });
       });
     }
 
+    /* The native hasInstance, captured above: a Symbol.hasInstance
+     * the page defines on an interface must not answer for the
+     * brand checks the wrappers below make. */
     function isInstance(value, ctor) {
-      try { return !!ctor && value instanceof ctor; } catch (err) { return false; }
+      return isInstanceOf(value, ctor);
     }
 
     /*
@@ -6123,13 +8059,13 @@
      * facade is a plain EventTarget: its events still behave,
      * only instanceof the interface is lost.
      */
-    var facadeProtos = new WeakMap();
+    var facadeProtos = new NativeWeakMap();
     function eventFacade(proto) {
-      var facade = new o.EventTarget();
-      var intermediate = Object.create(proto || o.EventTarget.prototype);
+      var facade = new NativeEventTarget();
+      var intermediate = objectCreate(proto || o.EventTarget.prototype);
       try {
-        Object.setPrototypeOf(facade, intermediate);
-        facadeProtos.set(facade, intermediate);
+        objectSetPrototypeOf(facade, intermediate);
+        stateSet(facadeProtos, facade, intermediate);
       } catch (err) { /* a plain EventTarget still carries the events */ }
       return facade;
     }
@@ -6145,22 +8081,20 @@
      * the facade's own addEventListener cannot move or lose the
      * handler. */
     function defineEventHandler(facade, key, type) {
-      var handler;
+      var handler = null;
       var registered = false;
       function trampoline(ev) {
-        if (handler) handler.call(facade, ev);
+        if (handler) callFn(handler, facade, ev);
       }
-      Object.defineProperty(facadeProtos.get(facade) || facade, key, {
+      objectDefineProperty(stateGet(facadeProtos, facade) || facade, key, {
         get: function () { return handler; },
         set: function (value) {
           handler = typeof value === 'function' ? value : null;
           if (handler && !registered) {
-            o.EventTarget.prototype.addEventListener.call(
-              facade, type, trampoline);
+            callFn(nativeAddEventListener, facade, type, trampoline);
             registered = true;
           } else if (!handler && registered) {
-            o.EventTarget.prototype.removeEventListener.call(
-              facade, type, trampoline);
+            callFn(nativeRemoveEventListener, facade, type, trampoline);
             registered = false;
           }
         },
@@ -6173,16 +8107,33 @@
      * dispatch whatever the page shadowed on the facade itself. */
     function fireOnFacade(facade, type) {
       try {
-        o.EventTarget.prototype.dispatchEvent.call(
-          facade, new o.Event(type));
+        callFn(nativeDispatchEvent, facade, new NativeEvent(type));
       } catch (err) { /* ignore */ }
     }
 
-    /* Installs one gated API; a failure installing it (a throwing
-     * getter on the prototype chain, a missing interface) must not
-     * take the APIs after it down with it. */
+    /* A gated API that could not be installed stays ungated;
+     * that is counted and told to the shell side, which names
+     * it in its own console, instead of standing silent. The
+     * count is this document's running total; no page data
+     * crosses with it. */
+    function reportPatchInstallFailure() {
+      installFailures++;
+      if (boot.reportInstallFailure) {
+        try {
+          callHost(boot.reportInstallFailure, null,
+            [installFailures]);
+        } catch (err) { /* the count stands in this realm */ }
+      }
+    }
+
+    /* Installs one section of the patch; a failure installing it
+     * (a throwing getter on the prototype chain, a missing
+     * interface, a property a realm stands non-writable) must not
+     * take the sections after it - the link and form listeners
+     * at the end included - down with it. The failure is counted
+     * and told to the shell (above), not silent. */
     function install(fn) {
-      try { fn(); } catch (err) { /* this API stays ungated */ }
+      try { fn(); } catch (err) { reportPatchInstallFailure(); }
     }
 
     /* Replaces obj[key] with wrapper, keeping the native name and
@@ -6200,14 +8151,15 @@
       try {
         nativeFn = obj[key];
       } catch (err) {
+        reportPatchInstallFailure();
         return null;
       }
       if (typeof nativeFn !== 'function') return null;
-      [wrapper, denyStub].forEach(function (fn) {
+      listForEach([wrapper, denyStub], function (fn) {
         if (typeof fn !== 'function') return;
         try {
-          Object.defineProperty(fn, 'name', { value: nativeFn.name, configurable: true });
-          Object.defineProperty(fn, 'length', { value: nativeFn.length, configurable: true });
+          objectDefineProperty(fn, 'name', { value: nativeFn.name, configurable: true });
+          objectDefineProperty(fn, 'length', { value: nativeFn.length, configurable: true });
         } catch (err) { /* the shape is cosmetic */ }
       });
       function attempt(fn) {
@@ -6217,7 +8169,7 @@
           if (obj[key] === fn) return true;
         } catch (err) { /* fall through to defineProperty */ }
         try {
-          Object.defineProperty(obj, key, {
+          objectDefineProperty(obj, key, {
             value: fn, writable: true, configurable: true
           });
           return obj[key] === fn;
@@ -6226,7 +8178,12 @@
         }
       }
       if (attempt(wrapper)) return nativeFn;
-      if (attempt(denyStub)) return nativeFn;
+      /* A deny stub that is the native function itself is no
+       * stub: installing it succeeds by standing where it
+       * already stood, the API ungated, and counted as no
+       * failure. It is a failure, and counted as one. */
+      if (denyStub !== nativeFn && attempt(denyStub)) return nativeFn;
+      reportPatchInstallFailure();
       return null;
     }
 
@@ -6246,22 +8203,27 @@
      * the arguments the native call receives (showNotification
      * resolving its image addresses through the proxy); it cannot
      * widen the confirmed request, which was derived and re-derived
-     * before it runs.
+     * before it runs. transformResult, when given, receives the
+     * native result and the confirmed snapshot and returns (or
+     * resolves to) what the page is handed: the form in which a
+     * result naming the shared proxy origin - another site's
+     * notifications, the browser's own device ids - is narrowed to
+     * this site's before it crosses.
      */
     function wrapPromiseMethod(obj, key, ctor, featuresFor, onDeny,
-      normalizeArgs, prepareArgs) {
+      normalizeArgs, prepareArgs, transformResult) {
       install(function () {
         if (!obj || typeof obj[key] !== 'function') return;
         var nativeFn = obj[key];
         function denyFor(request, args) {
           var deny = onDeny || function () {
-            throw notAllowed(request.features.join(' and '));
+            throw notAllowed(listJoin(request.features, ' and '));
           };
           return deny(args);
         }
         function run(that, args, stubOnly) {
           if (ctor && !isInstance(that, ctor)) {
-            return o.Promise.reject(new o.TypeError('Illegal invocation'));
+            return promiseReject(new NativeTypeError('Illegal invocation'));
           }
           var snapshot;
           var request;
@@ -6270,68 +8232,111 @@
             snapshot = snapshotArgs(args);
             request = normalizeRequest(featuresFor(snapshot));
           } catch (err) {
-            return o.Promise.reject(err);
+            return promiseReject(err);
           }
+          /* The page is handed a native promise (see the
+           * captured Promise above); the shell's answer arrives
+           * by callback, so no promise the page replaced can
+           * carry a forged allow into the native call. */
+          var finish = function (result, resolve, reject) {
+            if (!transformResult) {
+              resolve(result);
+              return;
+            }
+            promiseThen(promiseResolve(result), function (value) {
+              try {
+                resolve(transformResult(value, snapshot));
+              } catch (err) { reject(err); }
+            }, reject);
+          };
           if (!request) {
             if (stubOnly) {
-              return o.Promise.reject(notAllowed('this feature'));
+              return promiseReject(notAllowed('this feature'));
             }
             try {
-              return o.Promise.resolve(nativeFn.apply(that, snapshot));
+              var nativeResult = applyFn(nativeFn, that, snapshot);
+              if (!transformResult) return nativeResult;
+              return promiseThen(promiseResolve(nativeResult),
+                function (value) {
+                  return transformResult(value, snapshot);
+                });
             } catch (err) {
-              return o.Promise.reject(err);
+              return promiseReject(err);
             }
           }
           if (stubOnly) {
-            return o.Promise.resolve().then(function () {
-              return denyFor(request, snapshot);
+            return new NativePromise(function (resolve, reject) {
+              callFn(nativeQueueMicrotask, o, function () {
+                try { resolve(denyFor(request, snapshot)); }
+                catch (err) { reject(err); }
+              });
             });
           }
-          return confirmPermission(request.features, request.detail,
-            request.policy)
-            .then(function (outcome) {
-              if (!outcome.allowed.length) {
-                return denyFor(request, snapshot);
-              }
-              var confirmed = request;
-              if (outcome.denied.length) {
-                /* Partly allowed: only a request that can narrow
-                 * its arguments to the allowed part proceeds, and
-                 * only with that part. */
-                if (typeof request.partial !== 'function') {
-                  return denyFor(request, snapshot);
+          return new NativePromise(function (resolve, reject) {
+            confirmPermission(request.features, request.detail,
+              request.policy, function (outcome) {
+                try {
+                  if (!outcome.allowed.length) {
+                    resolve(denyFor(request, snapshot));
+                    return;
+                  }
+                  var confirmed = request;
+                  if (outcome.denied.length) {
+                    /* Partly allowed: only a request that can
+                     * narrow its arguments to the allowed part
+                     * proceeds, and only with that part. */
+                    if (typeof request.partial !== 'function') {
+                      resolve(denyFor(request, snapshot));
+                      return;
+                    }
+                    var narrowed =
+                      request.partial(snapshot, outcome.allowed);
+                    if (!narrowed) {
+                      resolve(denyFor(request, snapshot));
+                      return;
+                    }
+                    snapshot = narrowed;
+                    confirmed = {
+                      features: outcome.allowed,
+                      detail: request.detail,
+                      policy: request.policy
+                    };
+                  }
+                  /* Re-derive from the snapshot: the request
+                   * that reaches the native API must be the
+                   * confirmed one, features and detail alike. */
+                  var again;
+                  try {
+                    again = normalizeRequest(featuresFor(snapshot));
+                  } catch (err) {
+                    resolve(denyFor(request, snapshot));
+                    return;
+                  }
+                  if (!sameRequest(again, confirmed)) {
+                    resolve(denyFor(request, snapshot));
+                    return;
+                  }
+                  if (!prepareArgs) {
+                    finish(applyFn(nativeFn, that, snapshot),
+                      resolve, reject);
+                    return;
+                  }
+                  promiseThen(promiseResolve(prepareArgs(snapshot)),
+                    function (prepared) {
+                      try {
+                        finish(applyFn(nativeFn, that, prepared),
+                          resolve, reject);
+                      } catch (err) { reject(err); }
+                    }, reject);
+                } catch (err) {
+                  reject(err);
                 }
-                var narrowed = request.partial(snapshot, outcome.allowed);
-                if (!narrowed) return denyFor(request, snapshot);
-                snapshot = narrowed;
-                confirmed = {
-                  features: outcome.allowed,
-                  detail: request.detail,
-                  policy: request.policy
-                };
-              }
-              /* Re-derive from the snapshot: the request that
-               * reaches the native API must be the confirmed one,
-               * features and detail alike. */
-              var again;
-              try {
-                again = normalizeRequest(featuresFor(snapshot));
-              } catch (err) {
-                return denyFor(request, snapshot);
-              }
-              if (!sameRequest(again, confirmed)) {
-                return denyFor(request, snapshot);
-              }
-              if (!prepareArgs) return nativeFn.apply(that, snapshot);
-              return o.Promise.resolve(prepareArgs(snapshot))
-                .then(function (prepared) {
-                  return nativeFn.apply(that, prepared);
-                });
-            });
+              });
+          });
         }
         installWrapper(obj, key,
-          function () { return run(this, Array.prototype.slice.call(arguments), false); },
-          function () { return run(this, Array.prototype.slice.call(arguments), true); });
+          function () { return run(this, callFn(arraySlice, arguments), false); },
+          function () { return run(this, callFn(arraySlice, arguments), true); });
       });
     }
 
@@ -6350,18 +8355,249 @@
     }
     function emptyDeviceList() { return []; }
 
+    /*
+     * Media device identity is namespaced by the site's origin.
+     * The browser's deviceId and groupId are the same for every
+     * site sharing the proxy origin, so a list handed over as
+     * written lets two sites correlate the same device (and a
+     * label another site's camera or microphone grant exposed
+     * names the device to a site that was granted neither). The
+     * id a site sees is a stable hash of its origin and the
+     * browser's id: the same device reads the same on every
+     * visit from this site and unrelated from another. The hash
+     * is synchronous because sinkId and a track's settings are
+     * read synchronously; two seeded 53-bit hashes stand where
+     * one would leave collisions within reach of a device list.
+     * An empty id stays empty, as a browser with no grant
+     * answers it. The mapping back is held for the document, so
+     * an id the page was handed can be named again - in
+     * getUserMedia constraints, setSinkId, an AudioContext's
+     * sinkId - and reaches the native call as the browser's
+     * own; an id this document never handed out stands as
+     * written, for the native call to refuse on its own terms
+     * - the AudioContext constructor's sinkId apart, whose
+     * native call refuses nothing and which the constructor
+     * wrap below therefore refuses itself.
+     * The price is that an id stored by the site and named in a
+     * later document is not in that document's mapping: it
+     * reaches the native call as written and is refused there,
+     * so a site must enumerate again before it can name a
+     * device it stored. A label is handed over only for a kind
+     * this site holds the grant for: camera for a video input,
+     * microphone for an audio input, microphone or a speaker
+     * selection made in this document for an audio output.
+     * The grant is the one this document obtained, or a stored
+     * always-allow the shell reports for the site; another
+     * site's grant, which is what made the browser fill the
+     * label in, does not count.
+     */
+    var rawBySiteDeviceId = objectCreate(null);
+    var siteByRawDeviceId = objectCreate(null);
+    var mediaGrants = { camera: false, microphone: false, speaker: false };
+    function deviceIdHash(text, seed) {
+      var h1 = 0xdeadbeef ^ seed;
+      var h2 = 0x41c6ce57 ^ seed;
+      for (var i = 0; i < text.length; i++) {
+        var ch = stringCharCodeAt(text, i);
+        h1 = mathImul(h1 ^ ch, 2654435761);
+        h2 = mathImul(h2 ^ ch, 1597334677);
+      }
+      h1 = mathImul(h1 ^ (h1 >>> 16), 2246822507) ^
+        mathImul(h2 ^ (h2 >>> 13), 3266489909);
+      h2 = mathImul(h2 ^ (h2 >>> 16), 2246822507) ^
+        mathImul(h1 ^ (h1 >>> 13), 3266489909);
+      var hex = numberToString(h2 >>> 0, 16);
+      return sliceOf('00000000', hex.length) + hex;
+    }
+    function siteDeviceId(raw) {
+      if (typeof raw !== 'string' || raw === '') return raw;
+      if (siteByRawDeviceId[raw]) return siteByRawDeviceId[raw];
+      var here = currentRealUrl();
+      var origin = here && here.origin && here.origin !== 'null'
+        ? here.origin : '';
+      if (!origin && boot.documentBaseUrl) {
+        try { origin = new NativeURL(boot.documentBaseUrl).origin; }
+        catch (err) { origin = ''; }
+      }
+      var text = origin + '\n' + raw;
+      var id = deviceIdHash(text, 0) + deviceIdHash(text, 1) +
+        deviceIdHash(text, 2) + deviceIdHash(text, 3);
+      rawBySiteDeviceId[id] = raw;
+      siteByRawDeviceId[raw] = id;
+      return id;
+    }
+    function rawDeviceId(siteId) {
+      return typeof siteId === 'string' && rawBySiteDeviceId[siteId]
+        ? rawBySiteDeviceId[siteId] : siteId;
+    }
+    /* A constraint value naming devices - a string, a list, or
+     * an exact / ideal dictionary of either - with each id put
+     * through map. Anything else stands for the native
+     * conversion to judge. */
+    function mapDeviceIdValue(value, map) {
+      if (typeof value === 'string') return map(value);
+      if (arrayIsArray(value)) {
+        return listMap(value, function (item) {
+          return typeof item === 'string' ? map(item) : item;
+        });
+      }
+      if (value && typeof value === 'object') {
+        var copy = {};
+        listForEach(objectKeys(value), function (key) {
+          copy[key] = (key === 'exact' || key === 'ideal')
+            ? mapDeviceIdValue(value[key], map) : value[key];
+        });
+        return copy;
+      }
+      return value;
+    }
+    /* The deviceId / groupId members of one track-constraints
+     * dictionary, put through map in place. */
+    function mapConstraintDeviceIds(constraints, map) {
+      if (!constraints || typeof constraints !== 'object') return;
+      listForEach(['deviceId', 'groupId'], function (key) {
+        if (key in constraints) {
+          constraints[key] = mapDeviceIdValue(constraints[key], map);
+        }
+      });
+    }
+    /* A settings / capabilities dictionary's ids, in this
+     * site's form, in place. */
+    function siteSettingsIds(settings) {
+      if (settings && typeof settings === 'object') {
+        if (typeof settings.deviceId === 'string') {
+          settings.deviceId = siteDeviceId(settings.deviceId);
+        }
+        if (typeof settings.groupId === 'string') {
+          settings.groupId = siteDeviceId(settings.groupId);
+        }
+      }
+      return settings;
+    }
+    /* The camera / microphone grant this site holds: obtained
+     * in this document, or a stored always-allow the shell
+     * reports. A stored entry answers granted for an https
+     * origin alone, as permissions.query answers it. */
+    function shellMediaGrant(feature, callback) {
+      var delivered = false;
+      var deliver = function (granted) {
+        if (delivered) return;
+        delivered = true;
+        callFn(nativeQueueMicrotask, o, function () {
+          callback(granted);
+        });
+      };
+      if (mediaGrants[feature]) {
+        deliver(true);
+        return;
+      }
+      if (!shell || isOpaque() ||
+          typeof shell.permissionState !== 'function') {
+        deliver(false);
+        return;
+      }
+      try {
+        callShell('permissionState', [
+          { opener: o, features: [feature] },
+          function (state) {
+            var here = null;
+            try { here = currentRealUrl(); } catch (err) { /* no site */ }
+            deliver(state === 'granted' && !!here &&
+              here.protocol === 'https:');
+          }
+        ]);
+      } catch (err) {
+        deliver(false);
+      }
+    }
+    function siteMediaGrants(callback) {
+      var grants = {};
+      var pending = 2;
+      var done = function () {
+        if (--pending === 0) callback(grants);
+      };
+      shellMediaGrant('camera', function (granted) {
+        grants.camera = granted;
+        done();
+      });
+      shellMediaGrant('microphone', function (granted) {
+        grants.microphone = granted;
+        done();
+      });
+    }
+    function deviceLabelAllowed(kind, grants) {
+      if (kind === 'videoinput') return grants.camera;
+      if (kind === 'audioinput') return grants.microphone;
+      if (kind === 'audiooutput') {
+        return grants.microphone || mediaGrants.speaker;
+      }
+      return false;
+    }
+    /* One device as the page may see it: a facade on the
+     * device's own prototype (so instanceof holds), carrying
+     * the namespaced ids and the label this site may read.
+     * toJSON and getCapabilities are the facade's own, as the
+     * native ones brand-check against the device the page is
+     * not handed. */
+    function siteDeviceInfo(device, grants) {
+      var fields = {
+        deviceId: siteDeviceId(device.deviceId),
+        kind: device.kind,
+        label: deviceLabelAllowed(device.kind, grants)
+          ? device.label : '',
+        groupId: siteDeviceId(device.groupId)
+      };
+      var facade = objectCreate(objectGetPrototypeOf(device));
+      var descriptors = {};
+      listForEach(objectKeys(fields), function (key) {
+        descriptors[key] = {
+          value: fields[key], enumerable: true
+        };
+      });
+      descriptors.toJSON = {
+        value: function () {
+          return {
+            deviceId: fields.deviceId, kind: fields.kind,
+            label: fields.label, groupId: fields.groupId
+          };
+        },
+        writable: true
+      };
+      if (typeof device.getCapabilities === 'function') {
+        descriptors.getCapabilities = {
+          value: function () {
+            return siteSettingsIds(device.getCapabilities());
+          },
+          writable: true
+        };
+      }
+      objectDefineProperties(facade, descriptors);
+      return facade;
+    }
+    /* A stream this document obtained is the grant its tracks
+     * name, for the labels above. */
+    function noteMediaStream(stream) {
+      try {
+        listForEach(stream.getTracks(), function (track) {
+          if (track.kind === 'video') mediaGrants.camera = true;
+          if (track.kind === 'audio') mediaGrants.microphone = true;
+        });
+      } catch (err) { /* no tracks to read */ }
+      return stream;
+    }
+
     /* getUserMedia asks for camera and/or microphone as its
      * constraints name them, in one prompt. */
     function mediaFeatures(args) {
       var constraints = args[0];
       if (!constraints || typeof constraints !== 'object') {
-        throw new o.TypeError('getUserMedia requires a constraints object.');
+        throw new NativeTypeError('getUserMedia requires a constraints object.');
       }
       var features = [];
-      if (constraints.video) features.push('camera');
-      if (constraints.audio) features.push('microphone');
+      if (constraints.video) pushItem(features, 'camera');
+      if (constraints.audio) pushItem(features, 'microphone');
       if (!features.length) {
-        throw new o.TypeError('getUserMedia requires at least one of audio and video.');
+        throw new NativeTypeError('getUserMedia requires at least one of audio and video.');
       }
       return features;
     }
@@ -6374,21 +8610,33 @@
       var constraints = args[0];
       if (!constraints || typeof constraints !== 'object') return null;
       var narrowed = {};
-      if (constraints.video && allowed.indexOf('camera') !== -1) {
+      if (constraints.video && indexOfOf(allowed, 'camera') !== -1) {
         narrowed.video = constraints.video;
       }
-      if (constraints.audio && allowed.indexOf('microphone') !== -1) {
+      if (constraints.audio && indexOfOf(allowed, 'microphone') !== -1) {
         narrowed.audio = constraints.audio;
       }
       if (!narrowed.video && !narrowed.audio) return null;
       return [narrowed];
     }
 
+    /* The constraints as the native call may see them: the
+     * dictionary fixed as dictionaryArg fixes it, and a device
+     * this site named by its namespaced id named by the
+     * browser's own. */
+    function mediaConstraintsArg(args) {
+      dictionaryArg(['video', 'audio'])(args);
+      var constraints = args[0];
+      if (constraints && typeof constraints === 'object') {
+        mapConstraintDeviceIds(constraints.video, rawDeviceId);
+        mapConstraintDeviceIds(constraints.audio, rawDeviceId);
+      }
+    }
     install(function () {
       wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
         'getUserMedia', o.MediaDevices, function (args) {
           return { features: mediaFeatures(args), partial: partialMediaArgs };
-        }, null, dictionaryArg(['video', 'audio']));
+        }, null, mediaConstraintsArg, null, noteMediaStream);
     });
     install(function () {
       wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
@@ -6400,30 +8648,135 @@
     });
     install(function () {
       wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
-        'selectAudioOutput', o.MediaDevices, fixedFeatures(['speaker-selection']));
+        'selectAudioOutput', o.MediaDevices,
+        fixedFeatures(['speaker-selection']), null, function (args) {
+          dictionaryArg(['deviceId'])(args);
+          if (args[0] && typeof args[0] === 'object' &&
+              'deviceId' in args[0]) {
+            args[0].deviceId = rawDeviceId(
+              stringPosition(args[0].deviceId));
+          }
+        }, null, function (device) {
+          mediaGrants.speaker = true;
+          return siteDeviceInfo(device, mediaGrants);
+        });
     });
     /* Choosing an output device directly is the same speaker-selection
-     * request as the picker above, on both elements that offer it. */
+     * request as the picker above, on both elements that offer it.
+     * The device is named by the id this site was handed, so it
+     * reaches the native call as the browser's own. */
+    function sinkIdArg(args) {
+      args[0] = rawDeviceId(stringPosition(args[0]));
+    }
     install(function () {
       wrapPromiseMethod(o.HTMLMediaElement && o.HTMLMediaElement.prototype,
-        'setSinkId', o.HTMLMediaElement, fixedFeatures(['speaker-selection']));
+        'setSinkId', o.HTMLMediaElement,
+        fixedFeatures(['speaker-selection']), null, sinkIdArg);
     });
     install(function () {
       wrapPromiseMethod(o.AudioContext && o.AudioContext.prototype,
-        'setSinkId', o.AudioContext, fixedFeatures(['speaker-selection']));
+        'setSinkId', o.AudioContext,
+        fixedFeatures(['speaker-selection']), null, sinkIdArg);
+    });
+    /* The sink an element or context stands on, read back in
+     * this site's form, as the enumeration handed it out. */
+    install(function () {
+      listForEach([o.HTMLMediaElement, o.AudioContext], function (ctor) {
+        var proto = ctor && ctor.prototype;
+        if (!proto) return;
+        var desc = objectGetOwnPropertyDescriptor(proto, 'sinkId');
+        if (!desc || typeof desc.get !== 'function' ||
+            !desc.configurable) return;
+        var nativeGet = desc.get;
+        objectDefineProperty(proto, 'sinkId', {
+          get: function () {
+            var value = callFn(nativeGet, this);
+            return typeof value === 'string'
+              ? siteDeviceId(value) : value;
+          },
+          enumerable: desc.enumerable,
+          configurable: true
+        });
+      });
+    });
+    /* A track's settings and capabilities name its device, and
+     * its constraints name the device asked for: the ids cross
+     * in this site's form in both directions, as the
+     * enumeration's do. */
+    install(function () {
+      var proto = o.MediaStreamTrack && o.MediaStreamTrack.prototype;
+      if (!proto) return;
+      listForEach(['getSettings', 'getCapabilities'], function (key) {
+        if (typeof proto[key] !== 'function') return;
+        var nativeFn = proto[key];
+        var wrapper = function () {
+          if (!isInstance(this, NativeMediaStreamTrack)) {
+            throw new NativeTypeError('Illegal invocation');
+          }
+          return siteSettingsIds(callFn(nativeFn, this));
+        };
+        installWrapper(proto, key, wrapper, wrapper);
+      });
+      if (typeof proto.getConstraints === 'function') {
+        var nativeGetConstraints = proto.getConstraints;
+        var getConstraints = function () {
+          if (!isInstance(this, NativeMediaStreamTrack)) {
+            throw new NativeTypeError('Illegal invocation');
+          }
+          var constraints = callFn(nativeGetConstraints, this);
+          mapConstraintDeviceIds(constraints, siteDeviceId);
+          return constraints;
+        };
+        installWrapper(proto, 'getConstraints',
+          getConstraints, getConstraints);
+      }
+      if (typeof proto.applyConstraints === 'function') {
+        var nativeApplyConstraints = proto.applyConstraints;
+        var applyConstraints = function (constraints) {
+          if (!isInstance(this, NativeMediaStreamTrack)) {
+            return promiseReject(new NativeTypeError('Illegal invocation'));
+          }
+          var snapshot;
+          try {
+            snapshot = snapshotArg(constraints);
+          } catch (err) {
+            return promiseReject(err);
+          }
+          mapConstraintDeviceIds(snapshot, rawDeviceId);
+          try {
+            return promiseResolve(
+              callFn(nativeApplyConstraints, this, snapshot));
+          } catch (err) {
+            return promiseReject(err);
+          }
+        };
+        installWrapper(proto, 'applyConstraints',
+          applyConstraints, applyConstraints);
+      }
     });
     /* The device list is its own feature, not camera or microphone:
      * an always-allow for the list must not cover capturing from a
      * device. Labels appear once a media permission exists for the
      * proxy origin, which another site's grant can have created, so
-     * the list is confirmed before it is handed over; a denial is
-     * an empty list. The allowance is held for the document
-     * (confirmPermission's session class), so a page rebuilding its
-     * device picker is asked once. */
+     * the list is confirmed before it is handed over, and handed
+     * over with this site's ids and only the labels this site's
+     * own camera / microphone grant covers (siteDeviceInfo); a
+     * denial is an empty list. The allowance is held for the
+     * document (confirmPermission's session class), so a page
+     * rebuilding its device picker is asked once. */
     install(function () {
       wrapPromiseMethod(o.MediaDevices && o.MediaDevices.prototype,
         'enumerateDevices', o.MediaDevices,
-        fixedFeatures(['device-enumeration']), emptyDeviceList);
+        fixedFeatures(['device-enumeration']), emptyDeviceList,
+        null, null, function (devices) {
+          return new NativePromise(function (resolve) {
+            siteMediaGrants(function (grants) {
+              resolve(listMap(devices, function (device) {
+                return siteDeviceInfo(device, grants);
+              }));
+            });
+          });
+        });
     });
     /* Gamepads: getGamepads is synchronous, so it cannot wait for
      * the shell. While no gamepad is connected it answers natively
@@ -6433,9 +8786,15 @@
      * document. The connected / disconnected events are held back
      * the same way, so a page is not told a gamepad exists before
      * it may read it; a page that polls sees the gamepad once
-     * allowed. Reading the native list to decide whether to ask
-     * exposes nothing to the page: only empty slots cross until
-     * the allowance. */
+     * allowed. A page that only listens for the events starts the
+     * same confirmation from the event itself, judged by the
+     * native list as a poll is, so a synthetic event with no
+     * gamepad present asks for nothing; the event that started
+     * the confirmation is still held, and the page reads the
+     * gamepad by polling once allowed, as a polling page does.
+     * Reading the native list to decide whether to ask exposes
+     * nothing to the page: only empty slots cross until the
+     * allowance. */
     install(function () {
       var proto = o.Navigator && o.Navigator.prototype;
       if (!proto || typeof proto.getGamepads !== 'function') return;
@@ -6445,47 +8804,60 @@
       var gamepadDeniedUntil = 0;
       function emptySlots(list) {
         var out = [];
-        for (var i = 0; i < list.length; i++) out.push(null);
+        for (var i = 0; i < list.length; i++) pushItem(out, null);
         return out;
       }
-      installWrapper(proto, 'getGamepads', function () {
-        if (!isInstance(this, o.Navigator)) {
-          throw new o.TypeError('Illegal invocation');
-        }
-        var list = nativeGetGamepads.call(this);
-        if (gamepadAllowed) return list;
-        var present = false;
+      function gamepadPresent(list) {
         for (var i = 0; i < list.length; i++) {
-          if (list[i]) { present = true; break; }
+          if (list[i]) return true;
         }
-        if (!present) return list;
+        return false;
+      }
+      function askGamepad() {
         /* A page polls this in its animation loop: a denial is
          * held here for a while instead of re-asking on every
          * poll, on top of the shell's own block cooldown. */
-        if (!gamepadAsking && Date.now() >= gamepadDeniedUntil) {
-          gamepadAsking = true;
-          confirmAll(['gamepad']).then(function (allowed) {
-            gamepadAsking = false;
-            if (allowed) gamepadAllowed = true;
-            else gamepadDeniedUntil = Date.now() + 30000;
-          });
+        if (gamepadAsking || dateNow() < gamepadDeniedUntil) return;
+        gamepadAsking = true;
+        confirmAll(['gamepad'], function (allowed) {
+          gamepadAsking = false;
+          if (allowed) gamepadAllowed = true;
+          else gamepadDeniedUntil = dateNow() + 30000;
+        });
+      }
+      installWrapper(proto, 'getGamepads', function () {
+        if (!isInstance(this, NativeNavigatorCtor)) {
+          throw new NativeTypeError('Illegal invocation');
         }
+        var list = callFn(nativeGetGamepads, this);
+        if (gamepadAllowed) return list;
+        if (!gamepadPresent(list)) return list;
+        askGamepad();
         return emptySlots(list);
       }, function () { return []; });
-      ['gamepadconnected', 'gamepaddisconnected'].forEach(function (type) {
-        o.addEventListener(type, function (ev) {
+      listForEach(['gamepadconnected', 'gamepaddisconnected'], function (type) {
+        callFn(nativeAddEventListener, o, type, function (ev) {
           if (gamepadAllowed) return;
           ev.stopPropagation();
           if (typeof ev.stopImmediatePropagation === 'function') {
             ev.stopImmediatePropagation();
           }
+          /* The event alone is the request a listening page
+           * makes; a disconnected event with no gamepad left
+           * present, and a synthetic event likewise, asks for
+           * nothing. */
+          try {
+            if (gamepadPresent(callFn(nativeGetGamepads, nativeNavigator))) {
+              askGamepad();
+            }
+          } catch (err) { /* no list to judge by */ }
         }, true);
       });
     });
     /* Legacy callback form, where a browser still has it. The
      * constraints are snapshotted before the shell is asked, and the
      * snapshot is what the native call receives. */
-    ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia'].forEach(function (key) {
+    listForEach(['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia'], function (key) {
       install(function () {
         var navProto = o.Navigator && o.Navigator.prototype;
         if (!navProto || typeof navProto[key] !== 'function') return;
@@ -6495,46 +8867,53 @@
           var features;
           try {
             snapshot = plainDictionary(constraints, ['video', 'audio']);
+            if (snapshot && typeof snapshot === 'object') {
+              mapConstraintDeviceIds(snapshot.video, rawDeviceId);
+              mapConstraintDeviceIds(snapshot.audio, rawDeviceId);
+            }
             features = mediaFeatures([snapshot]);
           } catch (err) {
             if (typeof error === 'function') {
-              nativeSetTimeout.call(o, function () { error(err); }, 0);
+              callFn(nativeSetTimeout, o, function () { error(err); }, 0);
             }
             return;
           }
           if (stubOnly) {
             if (typeof error === 'function') {
-              nativeSetTimeout.call(o, function () {
-                error(notAllowed(features.join(' and ')));
+              callFn(nativeSetTimeout, o, function () {
+                error(notAllowed(listJoin(features, ' and ')));
               }, 0);
             }
             return;
           }
-          confirmPermission(features).then(function (outcome) {
+          confirmPermission(features, function (outcome) {
             if (!outcome.allowed.length) {
-              if (typeof error === 'function') error(notAllowed(features.join(' and ')));
+              if (typeof error === 'function') error(notAllowed(listJoin(features, ' and ')));
               return;
             }
             var narrowed = outcome.denied.length
               ? partialMediaArgs([snapshot], outcome.allowed)
               : [snapshot];
             if (!narrowed) {
-              if (typeof error === 'function') error(notAllowed(features.join(' and ')));
+              if (typeof error === 'function') error(notAllowed(listJoin(features, ' and ')));
               return;
             }
             var again;
             try {
               again = mediaFeatures(narrowed);
             } catch (err) {
-              if (typeof error === 'function') error(notAllowed(features.join(' and ')));
+              if (typeof error === 'function') error(notAllowed(listJoin(features, ' and ')));
               return;
             }
             if (!sameRequest({ features: again },
               { features: outcome.allowed })) {
-              if (typeof error === 'function') error(notAllowed(features.join(' and ')));
+              if (typeof error === 'function') error(notAllowed(listJoin(features, ' and ')));
               return;
             }
-            nativeLegacy.call(that, narrowed[0], success, error);
+            callFn(nativeLegacy, that, narrowed[0], function (stream) {
+              noteMediaStream(stream);
+              if (typeof success === 'function') success(stream);
+            }, error);
           });
         }
         installWrapper(navProto, key,
@@ -6567,16 +8946,16 @@
           };
           try {
             if (o.GeolocationPositionError) {
-              Object.setPrototypeOf(e, o.GeolocationPositionError.prototype);
+              objectSetPrototypeOf(e, o.GeolocationPositionError.prototype);
             }
           } catch (err) { /* a plain object still carries the shape */ }
           return e;
         };
         if (typeof nativeGetPosition === 'function') {
           installWrapper(geoProto, 'getCurrentPosition', function (success, error, options) {
-            if (!isInstance(this, o.Geolocation)) throw new o.TypeError('Illegal invocation');
+            if (!isInstance(this, NativeGeolocation)) throw new NativeTypeError('Illegal invocation');
             if (typeof success !== 'function') {
-              throw new o.TypeError('getCurrentPosition requires a success callback.');
+              throw new NativeTypeError('getCurrentPosition requires a success callback.');
             }
             var self = this;
             var snapshot = snapshotArg(options);
@@ -6585,17 +8964,17 @@
             /* The caller's timeout covers the wait for the shell too:
              * a prompt nobody answers is a timeout, not a hang. */
             if (snapshot && typeof snapshot.timeout === 'number' &&
-                isFinite(snapshot.timeout) && snapshot.timeout >= 0) {
-              timer = nativeSetTimeout.call(o, function () {
+                nativeIsFinite(snapshot.timeout) && snapshot.timeout >= 0) {
+              timer = callFn(nativeSetTimeout, o, function () {
                 if (settled) return;
                 settled = true;
                 if (typeof error === 'function') error(geoError(3, 'Timeout expired.'));
               }, snapshot.timeout);
             }
-            confirmAll(['geolocation']).then(function (allowed) {
+            confirmAll(['geolocation'], function (allowed) {
               if (settled) return;
               settled = true;
-              if (timer !== null) o.clearTimeout(timer);
+              if (timer !== null) callFn(nativeClearTimeout, o, timer);
               if (!allowed) {
                 if (typeof error === 'function') {
                   error(geoError(1, 'The request to use geolocation was denied.'));
@@ -6603,18 +8982,18 @@
                 return;
               }
               try {
-                nativeGetPosition.call(self, success, error, snapshot);
+                callFn(nativeGetPosition, self, success, error, snapshot);
               } catch (err) {
                 if (typeof error === 'function') error(geoError(2, 'Position unavailable.'));
               }
             });
           }, function (success, error) {
-            if (!isInstance(this, o.Geolocation)) throw new o.TypeError('Illegal invocation');
+            if (!isInstance(this, NativeGeolocation)) throw new NativeTypeError('Illegal invocation');
             if (typeof success !== 'function') {
-              throw new o.TypeError('getCurrentPosition requires a success callback.');
+              throw new NativeTypeError('getCurrentPosition requires a success callback.');
             }
             if (typeof error === 'function') {
-              nativeSetTimeout.call(o, function () {
+              callFn(nativeSetTimeout, o, function () {
                 error(geoError(1, 'The request to use geolocation was denied.'));
               }, 0);
             }
@@ -6622,18 +9001,41 @@
         }
         if (typeof nativeWatch === 'function' && typeof nativeClearWatch === 'function') {
           var watchSeq = 0;
-          var watches = Object.create(null); // patch id -> { realId, cancelled }
+          var watches = objectCreate(null); // patch id -> { realId, cancelled }
           installWrapper(geoProto, 'watchPosition', function (success, error, options) {
-            if (!isInstance(this, o.Geolocation)) throw new o.TypeError('Illegal invocation');
+            if (!isInstance(this, NativeGeolocation)) throw new NativeTypeError('Illegal invocation');
             if (typeof success !== 'function') {
-              throw new o.TypeError('watchPosition requires a success callback.');
+              throw new NativeTypeError('watchPosition requires a success callback.');
             }
             var self = this;
             var snapshot = snapshotArg(options);
             var id = ++watchSeq;
-            var entry = { realId: null, cancelled: false };
+            var entry = { realId: null, cancelled: false, timer: null };
             watches[id] = entry;
-            confirmAll(['geolocation']).then(function (allowed) {
+            /* The caller's timeout covers the wait for the shell
+             * too, as getCurrentPosition's does: a prompt nobody
+             * answers is a timeout error, not a hang. A watch
+             * timeout does not end the watch natively, so this
+             * one does not either: the confirmation still stands,
+             * an allow starts the native watch (whose own timeout
+             * then covers its acquisition), and a denial after
+             * the timeout error is a second error, as the
+             * decision it reports is a second fact. */
+            if (snapshot && typeof snapshot.timeout === 'number' &&
+                nativeIsFinite(snapshot.timeout) && snapshot.timeout >= 0) {
+              entry.timer = callFn(nativeSetTimeout, o, function () {
+                entry.timer = null;
+                if (entry.cancelled) return;
+                if (typeof error === 'function') {
+                  error(geoError(3, 'Timeout expired.'));
+                }
+              }, snapshot.timeout);
+            }
+            confirmAll(['geolocation'], function (allowed) {
+              if (entry.timer !== null) {
+                callFn(nativeClearTimeout, o, entry.timer);
+                entry.timer = null;
+              }
               if (entry.cancelled) return;
               if (!allowed) {
                 delete watches[id];
@@ -6643,7 +9045,7 @@
                 return;
               }
               try {
-                entry.realId = nativeWatch.call(self, success, error, snapshot);
+                entry.realId = callFn(nativeWatch, self, success, error, snapshot);
               } catch (err) {
                 delete watches[id];
                 if (typeof error === 'function') error(geoError(2, 'Position unavailable.'));
@@ -6651,16 +9053,16 @@
             });
             return id;
           }, function (success, error) {
-            if (!isInstance(this, o.Geolocation)) throw new o.TypeError('Illegal invocation');
+            if (!isInstance(this, NativeGeolocation)) throw new NativeTypeError('Illegal invocation');
             if (typeof success !== 'function') {
-              throw new o.TypeError('watchPosition requires a success callback.');
+              throw new NativeTypeError('watchPosition requires a success callback.');
             }
             /* No watch is started, so none is recorded: a stub
              * entry per call would accumulate for the document's
              * life. The id is still this patch's own. */
             var id = ++watchSeq;
             if (typeof error === 'function') {
-              nativeSetTimeout.call(o, function () {
+              callFn(nativeSetTimeout, o, function () {
                 error(geoError(1, 'The request to use geolocation was denied.'));
               }, 0);
             }
@@ -6675,8 +9077,12 @@
               return;
             }
             entry.cancelled = true;
+            if (entry.timer !== null) {
+              callFn(nativeClearTimeout, o, entry.timer);
+              entry.timer = null;
+            }
             delete watches[id];
-            if (entry.realId !== null) nativeClearWatch.call(this, entry.realId);
+            if (entry.realId !== null) callFn(nativeClearWatch, this, entry.realId);
           });
         }
       }
@@ -6690,30 +9096,30 @@
     install(function () {
       var proto = o.Clipboard && o.Clipboard.prototype;
       if (!proto) return;
-      ['write', 'writeText'].forEach(function (key) {
+      listForEach(['write', 'writeText'], function (key) {
         if (typeof proto[key] !== 'function') return;
         var nativeWrite = proto[key];
         installWrapper(proto, key, function () {
-          if (!isInstance(this, o.Clipboard)) {
-            return o.Promise.reject(new o.TypeError('Illegal invocation'));
+          if (!isInstance(this, NativeClipboard)) {
+            return promiseReject(new NativeTypeError('Illegal invocation'));
           }
           /* A cross-origin embed its page did not delegate
            * clipboard-write to cannot write, as natively. */
           if (delegationDenies('clipboard-write')) {
-            return o.Promise.reject(notAllowed('clipboard-write'));
+            return promiseReject(notAllowed('clipboard-write'));
           }
           var result;
           try {
-            result = nativeWrite.apply(this, arguments);
+            result = applyFn(nativeWrite, this, arguments);
           } catch (err) {
-            return o.Promise.reject(err);
+            return promiseReject(err);
           }
-          return o.Promise.resolve(result).then(function (value) {
+          return promiseThen(promiseResolve(result), function (value) {
             notifyShell('clipboard-write');
             return value;
           });
         }, function () {
-          return o.Promise.reject(notAllowed('clipboard-write'));
+          return promiseReject(notAllowed('clipboard-write'));
         });
       });
     });
@@ -6743,18 +9149,31 @@
         var snapshot = plainDictionary(data,
           ['title', 'text', 'url', 'files']);
         if (snapshot && typeof snapshot === 'object') {
-          ['title', 'text'].forEach(function (member) {
+          listForEach(['title', 'text'], function (member) {
             if (member in snapshot) {
               snapshot[member] = stringPosition(snapshot[member]);
             }
           });
           if ('url' in snapshot && snapshot.url !== undefined) {
-            var raw = String(snapshot.url);
+            var raw = NativeString(snapshot.url);
             var resolved = isOpaque() ? null : toAbsolute(raw);
             /* toAbsolute resolves against the real base the document
              * reports; a URL it cannot read as http(s) is handed on
              * as written for the native conversion to judge. */
             snapshot.url = resolved || raw;
+          } else if (!isOpaque() &&
+              ('title' in snapshot || 'text' in snapshot ||
+               'files' in snapshot)) {
+            /* No url named: the native call would share the
+             * document's own address, which the browser holds in
+             * proxied form, so the real address stands in its
+             * place. An empty dictionary names nothing and keeps
+             * the native refusal, as does an opaque document,
+             * whose address is no site's to share. */
+            var here = currentRealUrl();
+            if (here && regexpTest(/^https?:$/, here.protocol)) {
+              snapshot.url = here.href;
+            }
           }
         }
         return snapshot;
@@ -6762,35 +9181,35 @@
       if (typeof proto.share === 'function') {
         var nativeShare = proto.share;
         installWrapper(proto, 'share', function (data) {
-          if (!isInstance(this, o.Navigator)) {
-            return o.Promise.reject(new o.TypeError('Illegal invocation'));
+          if (!isInstance(this, NativeNavigatorCtor)) {
+            return promiseReject(new NativeTypeError('Illegal invocation'));
           }
           if (delegationDenies('web-share')) {
-            return o.Promise.reject(notAllowed('share'));
+            return promiseReject(notAllowed('share'));
           }
           var snapshot;
           try {
             snapshot = shareData(data);
           } catch (err) {
-            return o.Promise.reject(err);
+            return promiseReject(err);
           }
           try {
-            return o.Promise.resolve(nativeShare.call(this, snapshot));
+            return promiseResolve(callFn(nativeShare, this, snapshot));
           } catch (err) {
-            return o.Promise.reject(err);
+            return promiseReject(err);
           }
         }, function () {
-          return o.Promise.reject(notAllowed('share'));
+          return promiseReject(notAllowed('share'));
         });
       }
       if (typeof proto.canShare === 'function') {
         var nativeCanShare = proto.canShare;
         installWrapper(proto, 'canShare', function (data) {
-          if (!isInstance(this, o.Navigator)) {
-            throw new o.TypeError('Illegal invocation');
+          if (!isInstance(this, NativeNavigatorCtor)) {
+            throw new NativeTypeError('Illegal invocation');
           }
           if (delegationDenies('web-share')) return false;
-          return nativeCanShare.call(this, shareData(data));
+          return callFn(nativeCanShare, this, shareData(data));
         }, function () { return false; });
       }
     });
@@ -6804,9 +9223,8 @@
     install(function () {
       var wasFullscreen = false;
       var onFullscreenChange = function () {
-        var el = o.document.fullscreenElement ||
-          o.document.webkitFullscreenElement || null;
-        if (el && el.localName !== 'iframe') {
+        var el = fullscreenElementOf();
+        if (el && localNameOf(el) !== 'iframe') {
           wasFullscreen = true;
           notifyShell('fullscreen');
         } else if (!el && wasFullscreen) {
@@ -6814,8 +9232,8 @@
           notifyShell('fullscreen-exit');
         }
       };
-      o.document.addEventListener('fullscreenchange', onFullscreenChange);
-      o.document.addEventListener('webkitfullscreenchange',
+      callFn(nativeAddEventListener, patchDocument, 'fullscreenchange', onFullscreenChange);
+      callFn(nativeAddEventListener, patchDocument, 'webkitfullscreenchange',
         onFullscreenChange);
     });
 
@@ -6828,23 +9246,23 @@
     function dictionarySequence(value, members) {
       if (!value || typeof value !== 'object') return value;
       var list;
-      if (Array.isArray(value)) {
-        list = value.slice();
-      } else if (typeof o.Symbol === 'function' && o.Symbol.iterator &&
-          typeof value[o.Symbol.iterator] === 'function') {
+      if (arrayIsArray(value)) {
+        list = sliceOf(value);
+      } else if (typeof NativeSymbol === 'function' && symbolIterator &&
+          typeof value[symbolIterator] === 'function') {
         list = [];
-        var iterator = value[o.Symbol.iterator]();
+        var iterator = value[symbolIterator]();
         var step;
         while (!(step = iterator.next()).done) {
-          list.push(step.value);
+          pushItem(list, step.value);
           if (list.length > 10000) {
-            throw new o.TypeError('The argument is too large to confirm.');
+            throw new NativeTypeError('The argument is too large to confirm.');
           }
         }
       } else {
         return value;
       }
-      return list.map(function (entry) {
+      return listMap(list, function (entry) {
         return plainDictionary(entry, members);
       });
     }
@@ -6854,13 +9272,13 @@
      * native call judges it itself. */
     function urlOrigins(values) {
       var origins = [];
-      values.forEach(function (value) {
+      listForEach(values, function (value) {
         if (typeof value !== 'string') return;
         var absolute = toAbsolute(value);
         var origin = absolute ? originOf(absolute) : null;
-        if (origin && origins.indexOf(origin) === -1) origins.push(origin);
+        if (origin && indexOfOf(origins, origin) === -1) pushItem(origins, origin);
       });
-      return origins.sort();
+      return listSort(origins);
     }
 
     /*
@@ -6887,20 +9305,20 @@
     install(function () {
       var NativePaymentRequest = o.PaymentRequest;
       if (typeof NativePaymentRequest !== 'function') return;
-      var paymentDetails = new WeakMap();
+      var paymentDetails = new NativeWeakMap();
       function detailOf(request) {
-        return paymentDetails.has(request)
-          ? paymentDetails.get(request) : undefined;
+        return stateHas(paymentDetails, request)
+          ? stateGet(paymentDetails, request) : undefined;
       }
       function PaymentRequest(_methodData, _details, _options) {
-        if (!(this instanceof PaymentRequest)) {
-          throw new o.TypeError(
+        if (!(isInstanceOf(this, NativePaymentRequest))) {
+          throw new NativeTypeError(
             "Failed to construct 'PaymentRequest': Please use the 'new' operator.");
         }
-        var args = Array.prototype.slice.call(arguments);
+        var args = callFn(arraySlice, arguments);
         args[0] = dictionarySequence(args[0], ['supportedMethods', 'data']);
-        if (Array.isArray(args[0])) {
-          args[0].forEach(function (entry) {
+        if (arrayIsArray(args[0])) {
+          listForEach(args[0], function (entry) {
             if (entry && typeof entry === 'object' &&
                 'supportedMethods' in entry) {
               entry.supportedMethods = stringPosition(entry.supportedMethods);
@@ -6910,31 +9328,43 @@
         var snapshot = snapshotArgs(args);
         var request = new NativePaymentRequest(
           snapshot[0], snapshot[1], snapshot[2]);
-        var methods = Array.isArray(snapshot[0])
-          ? snapshot[0].map(function (entry) {
+        var methods = arrayIsArray(snapshot[0])
+          ? listMap(snapshot[0], function (entry) {
               return entry && typeof entry === 'object'
                 ? entry.supportedMethods : undefined;
             }) : [];
-        var origins = urlOrigins(methods.filter(function (method) {
+        /* A modifier names its method the same way, and a
+         * URL-form one is fetched the same way: its origin
+         * stands in the detail beside the method data's. */
+        var modifiers = snapshot[1] &&
+          typeof snapshot[1] === 'object' &&
+          arrayIsArray(snapshot[1].modifiers)
+          ? snapshot[1].modifiers : [];
+        listForEach(modifiers, function (modifier) {
+          if (modifier && typeof modifier === 'object') {
+            pushItem(methods, modifier.supportedMethods);
+          }
+        });
+        var origins = urlOrigins(listFilter(methods, function (method) {
           /* Only an absolute URL is a URL-form method identifier; a
            * relative string is a standardized identifier the browser
            * does not fetch, however it resolves against the page. */
           return typeof method === 'string' && !!originOf(method);
         }));
-        paymentDetails.set(request,
+        stateSet(paymentDetails, request,
           origins.length ? { paymentMethods: origins } : null);
         return request;
       }
       PaymentRequest.prototype = NativePaymentRequest.prototype;
       try {
-        Object.defineProperty(PaymentRequest, 'length',
+        objectDefineProperty(PaymentRequest, 'length',
           { value: NativePaymentRequest.length, configurable: true });
       } catch (err) { /* the shape is cosmetic */ }
-      Object.getOwnPropertyNames(NativePaymentRequest).forEach(function (key) {
+      listForEach(objectGetOwnPropertyNames(NativePaymentRequest), function (key) {
         if (key === 'prototype' || key === 'length' || key === 'name') return;
         try {
-          Object.defineProperty(PaymentRequest, key,
-            Object.getOwnPropertyDescriptor(NativePaymentRequest, key));
+          objectDefineProperty(PaymentRequest, key,
+            objectGetOwnPropertyDescriptor(NativePaymentRequest, key));
         } catch (err) { /* ignore */ }
       });
       var installed = false;
@@ -6944,7 +9374,7 @@
       } catch (err) { /* fall through to defineProperty */ }
       if (!installed) {
         try {
-          Object.defineProperty(o, 'PaymentRequest', {
+          objectDefineProperty(o, 'PaymentRequest', {
             value: PaymentRequest, writable: true, configurable: true
           });
         } catch (err) { /* requests stay unknown and ask unnamed */ }
@@ -6954,46 +9384,61 @@
         var nativeShow = proto.show;
         installWrapper(proto, 'show', function () {
           if (!isInstance(this, NativePaymentRequest)) {
-            return o.Promise.reject(new o.TypeError('Illegal invocation'));
+            return promiseReject(new NativeTypeError('Illegal invocation'));
           }
           var self = this;
           var snapshot;
           try {
-            snapshot = snapshotArgs(Array.prototype.slice.call(arguments));
+            snapshot = snapshotArgs(callFn(arraySlice, arguments));
           } catch (err) {
-            return o.Promise.reject(err);
+            return promiseReject(err);
           }
-          return confirmAll(['payment'], detailOf(self) || null)
-            .then(function (allowed) {
-              if (!allowed) throw notAllowed('payment');
-              return nativeShow.apply(self, snapshot);
-            });
+          return new NativePromise(function (resolve, reject) {
+            confirmAll(['payment'], detailOf(self) || null,
+              function (allowed) {
+                if (!allowed) {
+                  reject(notAllowed('payment'));
+                  return;
+                }
+                try {
+                  resolve(applyFn(nativeShow, self, snapshot));
+                } catch (err) { reject(err); }
+              });
+          });
         }, function () {
-          return o.Promise.reject(notAllowed('payment'));
+          return promiseReject(notAllowed('payment'));
         });
       }
-      ['canMakePayment', 'hasEnrolledInstrument'].forEach(function (key) {
+      listForEach(['canMakePayment', 'hasEnrolledInstrument'], function (key) {
         if (typeof proto[key] !== 'function') return;
         var nativeCheck = proto[key];
         installWrapper(proto, key, function () {
           if (!isInstance(this, NativePaymentRequest)) {
-            return o.Promise.reject(new o.TypeError('Illegal invocation'));
+            return promiseReject(new NativeTypeError('Illegal invocation'));
           }
           var self = this;
           var detail = detailOf(self);
           if (detail === null) {
             try {
-              return o.Promise.resolve(nativeCheck.call(self));
+              return promiseResolve(callFn(nativeCheck, self));
             } catch (err) {
-              return o.Promise.reject(err);
+              return promiseReject(err);
             }
           }
-          return confirmAll(['payment'], detail || null)
-            .then(function (allowed) {
-              return allowed ? nativeCheck.call(self) : false;
-            });
+          return new NativePromise(function (resolve, reject) {
+            confirmAll(['payment'], detail || null,
+              function (allowed) {
+                if (!allowed) {
+                  resolve(false);
+                  return;
+                }
+                try {
+                  resolve(callFn(nativeCheck, self));
+                } catch (err) { reject(err); }
+              });
+          });
         }, function () {
-          return o.Promise.resolve(false);
+          return promiseResolve(false);
         });
       });
     });
@@ -7065,12 +9510,11 @@
              * origin; the native call refuses it itself. */
             var identity = options.identity;
             var providers = identity && typeof identity === 'object' &&
-              Array.isArray(identity.providers) ? identity.providers : [];
+              arrayIsArray(identity.providers) ? identity.providers : [];
             return {
               features: ['identity-credentials-get'],
               detail: {
-                identityProviders: urlOrigins(providers.map(
-                  function (provider) {
+                identityProviders: urlOrigins(listMap(providers, function (provider) {
                     return provider && typeof provider === 'object'
                       ? provider.configURL : undefined;
                   }))
@@ -7101,15 +9545,15 @@
         identity.providers = dictionarySequence(identity.providers,
           ['configURL', 'clientId', 'nonce', 'loginHint', 'domainHint',
            'params', 'fields', 'accountLabel']);
-        if (Array.isArray(identity.providers)) {
-          identity.providers.forEach(function (provider) {
+        if (arrayIsArray(identity.providers)) {
+          listForEach(identity.providers, function (provider) {
             if (provider && typeof provider === 'object' &&
                 'configURL' in provider) {
               provider.configURL = stringPosition(provider.configURL);
             }
           });
         }
-        ['context', 'mode'].forEach(function (member) {
+        listForEach(['context', 'mode'], function (member) {
           if (member in identity) {
             identity[member] = stringPosition(identity[member]);
           }
@@ -7117,6 +9561,122 @@
         args[0].identity = identity;
       }
     };
+    /*
+     * A password or federated credential's iconURL is an address
+     * the browser fetches as written when it shows the
+     * credential, as a notification's icon is, so before the
+     * native call it is fetched through the proxy and handed
+     * over as a data: address, and dropped when it cannot be
+     * fetched that way (browserImageUrl). The credential the
+     * page is handed back carries the address it wrote on
+     * create, and on get only a data: address or none: a stored
+     * icon naming a real address - another site's, or the
+     * browser's own autofill record for the shared proxy
+     * origin - is not handed to the page. The credential store
+     * itself stands on the proxy origin and is not namespaced
+     * by site; what that leaves shared is stated in
+     * SECURITY.md.
+     */
+    function isPasswordCredential(value) {
+      return !!NativePasswordCredential &&
+        isInstanceOf(value, NativePasswordCredential);
+    }
+    function isFederatedCredential(value) {
+      return !!NativeFederatedCredential &&
+        isInstanceOf(value, NativeFederatedCredential);
+    }
+    function siteCredential(credential, iconURL) {
+      if (!isPasswordCredential(credential) &&
+          !isFederatedCredential(credential)) {
+        return credential;
+      }
+      var fields = {
+        id: credential.id,
+        type: credential.type,
+        name: credential.name,
+        iconURL: iconURL
+      };
+      if (isPasswordCredential(credential)) {
+        fields.password = credential.password;
+      } else {
+        fields.provider = credential.provider;
+        fields.protocol = credential.protocol;
+      }
+      var facade = objectCreate(objectGetPrototypeOf(credential));
+      var descriptors = {};
+      listForEach(objectKeys(fields), function (key) {
+        descriptors[key] = {
+          value: fields[key], enumerable: true
+        };
+      });
+      objectDefineProperties(facade, descriptors);
+      stateAdd(hostFacades, facade);
+      return facade;
+    }
+    /* create's options with each icon resolved, on a copy: the
+     * confirmed snapshot keeps the address the page wrote, for
+     * the credential handed back. */
+    function prepareCredentialCreate(args) {
+      var options = args[0];
+      if (!options || typeof options !== 'object') return args;
+      var prepared = {};
+      listForEach(objectKeys(options), function (key) {
+        prepared[key] = options[key];
+      });
+      var jobs = listMap(['password', 'federated'], function (kind) {
+        var credential = prepared[kind];
+        if (!credential || typeof credential !== 'object' ||
+            !('iconURL' in credential)) {
+          return null;
+        }
+        var copy = {};
+        listForEach(objectKeys(credential), function (key) {
+          copy[key] = credential[key];
+        });
+        prepared[kind] = copy;
+        return promiseThen(browserImageUrl(copy.iconURL),
+          function (url) {
+          if (url == null) delete copy.iconURL;
+          else copy.iconURL = url;
+        });
+      });
+      return promiseThen(promiseAll(jobs), function () {
+        var out = sliceOf(args);
+        out[0] = prepared;
+        return out;
+      });
+    }
+    /* store's credential rebuilt with its icon resolved. The
+     * rebuild is unconditional: the credential the page hands
+     * back may be the facade create or get returned, which
+     * the native call brand-checks against. */
+    function prepareCredentialStore(args) {
+      var credential = args[0];
+      if (!isPasswordCredential(credential) &&
+          !isFederatedCredential(credential)) {
+        return args;
+      }
+      return promiseThen(browserImageUrl(credential.iconURL),
+        function (url) {
+        var init = {
+          id: credential.id,
+          name: credential.name,
+          iconURL: url || ''
+        };
+        var rebuilt;
+        if (isPasswordCredential(credential)) {
+          init.password = credential.password;
+          rebuilt = new NativePasswordCredential(init);
+        } else {
+          init.provider = credential.provider;
+          if (credential.protocol) init.protocol = credential.protocol;
+          rebuilt = new NativeFederatedCredential(init);
+        }
+        var out = sliceOf(args);
+        out[0] = rebuilt;
+        return out;
+      });
+    }
     install(function () {
       wrapPromiseMethod(
         o.CredentialsContainer && o.CredentialsContainer.prototype, 'get',
@@ -7133,25 +9693,46 @@
             if (options.otp) throw notAllowed('otp-credentials');
           }
           return null;
-        }, credentialArgs);
+        }, credentialArgs, null, function (credential) {
+          if (!credential || typeof credential !== 'object') {
+            return credential;
+          }
+          var icon = credential.iconURL;
+          return siteCredential(credential,
+            typeof icon === 'string' && schemeOf(icon) === 'data:'
+              ? icon : '');
+        });
     });
     install(function () {
       wrapPromiseMethod(
         o.CredentialsContainer && o.CredentialsContainer.prototype, 'create',
         o.CredentialsContainer, credentialFeatures('create'), null,
-        credentialArgs);
+        credentialArgs, prepareCredentialCreate,
+        function (credential, snapshot) {
+          var options = snapshot[0];
+          var kind = options && typeof options === 'object'
+            ? (options.password ? 'password'
+              : options.federated ? 'federated' : null) : null;
+          if (!kind || !credential) return credential;
+          var written = options[kind] &&
+            typeof options[kind] === 'object'
+            ? options[kind].iconURL : undefined;
+          return siteCredential(credential,
+            typeof written === 'string' ? written : '');
+        });
     });
     install(function () {
       wrapPromiseMethod(
         o.CredentialsContainer && o.CredentialsContainer.prototype, 'store',
-        o.CredentialsContainer, credentialFeatures('store'));
+        o.CredentialsContainer, credentialFeatures('store'), null,
+        null, prepareCredentialStore);
     });
     /* The WebAuthn signal methods report credential state to the
      * authenticator; they are confirmed as credential creation, the
      * ceremony whose stored credentials they describe, and refused
      * with it where that ceremony cannot run. */
-    ['signalAllAcceptedCredentials', 'signalCurrentUserDetails',
-     'signalUnknownCredential'].forEach(function (key) {
+    listForEach(['signalAllAcceptedCredentials', 'signalCurrentUserDetails',
+     'signalUnknownCredential'], function (key) {
       install(function () {
         wrapPromiseMethod(o.PublicKeyCredential, key, null,
           function () {
@@ -7162,6 +9743,63 @@
             return ['publickey-credentials-create'];
           });
       });
+    });
+    /* IdentityCredential.disconnect asks the browser to tell the
+     * identity provider the account is disconnected: the browser
+     * connects to the provider itself, as it does for a federated
+     * sign-in, so it stands where credentials.get's identity form
+     * stands - refused without a prompt where that ceremony cannot
+     * run (the provider would be told the proxy origin is the
+     * relying party), and confirmed as identity-credentials-get,
+     * naming the provider's origin, where it can. */
+    install(function () {
+      wrapPromiseMethod(o.IdentityCredential, 'disconnect', null,
+        function (args) {
+          if (ceremonyUnavailable()) {
+            throw deniedError('NetworkError',
+              'Error disconnecting account.');
+          }
+          var options = args[0];
+          return {
+            features: ['identity-credentials-get'],
+            detail: {
+              identityProviders: urlOrigins([
+                options && typeof options === 'object'
+                  ? options.configURL : undefined
+              ])
+            }
+          };
+        }, null, function (args) {
+          args[0] = plainDictionary(args[0],
+            ['configURL', 'clientId', 'accountHint']);
+          if (args[0] && typeof args[0] === 'object') {
+            listForEach(['configURL', 'clientId', 'accountHint'], function (member) {
+                if (member in args[0]) {
+                  args[0][member] = stringPosition(args[0][member]);
+                }
+              });
+          }
+        });
+    });
+    /* navigator.credentials.preventSilentAccess sets the mediation
+     * state for this origin: here that origin is the shell, shared
+     * by every site, so one site calling it would change what a
+     * silent credential request from another site answers. It
+     * resolves without touching that state, as the app-badge
+     * methods below resolve without badging the shell. */
+    install(function () {
+      var proto = o.CredentialsContainer &&
+        o.CredentialsContainer.prototype;
+      if (!proto || typeof proto.preventSilentAccess !== 'function') {
+        return;
+      }
+      installWrapper(proto, 'preventSilentAccess', function () {
+        if (!isInstance(this, NativeCredentialsContainer)) {
+          return promiseReject(
+            new NativeTypeError('Illegal invocation'));
+        }
+        return promiseResolve();
+      }, function () { return promiseResolve(); });
     });
     /* navigator.login.setStatus only declares the site's login state
      * for federated credential prompts; the credential access itself
@@ -7179,25 +9817,83 @@
     install(function () {
       var proto = o.Navigator && o.Navigator.prototype;
       if (!proto) return;
-      ['setAppBadge', 'clearAppBadge'].forEach(function (key) {
+      listForEach(['setAppBadge', 'clearAppBadge'], function (key) {
         if (typeof proto[key] !== 'function') return;
         installWrapper(proto, key, function (contents) {
-          if (!isInstance(this, o.Navigator)) {
-            return o.Promise.reject(new o.TypeError('Illegal invocation'));
+          if (!isInstance(this, NativeNavigatorCtor)) {
+            return promiseReject(new NativeTypeError('Illegal invocation'));
           }
           if (key === 'setAppBadge' && contents !== undefined) {
             if (typeof contents === 'bigint') {
-              return o.Promise.reject(new o.TypeError(
+              return promiseReject(new NativeTypeError(
                 'The provided value is not of type \'unsigned long long\'.'));
             }
             try {
-              Number(contents);
+              NativeNumber(contents);
             } catch (err) {
-              return o.Promise.reject(err);
+              return promiseReject(err);
             }
           }
-          return o.Promise.resolve();
-        }, function () { return o.Promise.resolve(); });
+          return promiseResolve();
+        }, function () { return promiseResolve(); });
+      });
+    });
+
+    /* Managed configuration: navigator.managed hands a page
+     * the enterprise configuration an administrator set for
+     * this origin, and here that origin is the shell, shared
+     * by every site and naming none of them, so a proxied
+     * page could read a configuration set for the shell
+     * itself. There is no permission feature in the shell's
+     * list to confirm it under. The property is removed
+     * instead, as EyeDropper stands removed below: it is
+     * absent in Firefox, so feature detection reads as it
+     * does there; the price is that a site built to read its
+     * managed configuration does not get one in a proxied
+     * page. */
+    install(function () {
+      var proto = o.Navigator && o.Navigator.prototype;
+      if (!proto) return;
+      try { delete proto.managed; } catch (err) {
+        /* defined below */
+      }
+      if (typeof proto.managed !== 'undefined') {
+        try {
+          objectDefineProperty(proto, 'managed', {
+            value: undefined, writable: true, configurable: true
+          });
+        } catch (err) {
+          /* neither deletable nor definable */
+        }
+      }
+    });
+
+    /* Delegated ink and the virtual keyboard stand removed the
+     * same way: navigator.ink.requestPresenter hands the page
+     * an ink trail the browser draws over the shell around the
+     * tab, and navigator.virtualKeyboard shows and hides the
+     * keyboard over the shell and reports its geometry, each
+     * with no permission feature in the shell's list to
+     * confirm it under and no prompt naming the site. Both are
+     * absent in Firefox, so feature detection reads as it does
+     * there; the price is that a page built on either does not
+     * get it in a proxied page. */
+    install(function () {
+      var proto = o.Navigator && o.Navigator.prototype;
+      if (!proto) return;
+      listForEach(['ink', 'virtualKeyboard'], function (key) {
+        try { delete proto[key]; } catch (err) {
+          /* defined below */
+        }
+        if (typeof proto[key] !== 'undefined') {
+          try {
+            objectDefineProperty(proto, key, {
+              value: undefined, writable: true, configurable: true
+            });
+          } catch (err) {
+            /* neither deletable nor definable */
+          }
+        }
       });
     });
 
@@ -7205,12 +9901,13 @@
      * methods with no-ops, so a handler is never registered for
      * the proxy origin. Left there, an invalid scheme or a
      * cross-origin handler address is silently accepted where a
-     * browser tab refuses it. The registration is judged as the
-     * native call judges it against the site's own origin - the
-     * scheme syntax, the scheme allowlist (or a web+ scheme), a
-     * handler address carrying %s on the site's origin - and a
-     * valid registration then stands as the no-op it is: nothing
-     * is registered, and the scheme is never handed to the site. */
+     * browser tab refuses it. Both calls are judged as the
+     * native call judges them against the site's own origin -
+     * the scheme syntax, the scheme allowlist (or a web+
+     * scheme), a handler address carrying %s on the site's
+     * origin - and a valid call then stands as the no-op it is:
+     * nothing is registered or unregistered, and the scheme is
+     * never handed to the site. */
     install(function () {
       var proto = o.Navigator && o.Navigator.prototype;
       if (!proto ||
@@ -7222,52 +9919,71 @@
         sms: true, smsto: true, ssh: true, tel: true, urn: true,
         webcal: true, xmpp: true
       };
-      installWrapper(proto, 'registerProtocolHandler',
-        function (scheme, url) {
-          if (!isInstance(this, o.Navigator)) {
-            throw new o.TypeError('Illegal invocation');
-          }
-          scheme = String(scheme);
-          if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme)) {
-            throw deniedError('SecurityError',
-              "Failed to execute 'registerProtocolHandler' on " +
-              "'Navigator': The scheme name '" + scheme +
-              "' is not allowed by URI syntax (RFC3986).");
-          }
-          var lower = scheme.toLowerCase();
-          if (!HANDLER_SCHEMES[lower] &&
-              lower.indexOf('web+') !== 0) {
-            throw deniedError('SecurityError',
-              "Failed to execute 'registerProtocolHandler' on " +
-              "'Navigator': The scheme '" + scheme +
-              "' doesn't belong to the scheme allowlist. Please " +
-              "prefix non-allowlisted schemes with the string 'web+'.");
-          }
-          var real = currentRealUrl();
-          var handler;
-          try {
-            handler = new URL(String(url), real ? real.href : undefined);
-          } catch (err) {
-            throw deniedError('SyntaxError',
-              "Failed to execute 'registerProtocolHandler' on " +
-              "'Navigator': The url provided ('" + String(url) +
-              "') is not a valid URL.");
-          }
-          if (handler.href.indexOf('%s') === -1) {
-            throw deniedError('SyntaxError',
-              "Failed to execute 'registerProtocolHandler' on " +
-              "'Navigator': The url provided ('" + handler.href +
-              "') does not contain '%s'.");
-          }
-          if (!real || handler.origin !== real.origin) {
-            throw deniedError('SecurityError',
-              "Failed to execute 'registerProtocolHandler' on " +
-              "'Navigator': Can only register custom handler in " +
-              "the document's origin.");
-          }
-          return undefined;
-        },
-        function () { return undefined; });
+      function judgeProtocolHandler(method, thisArg, args) {
+        if (!isInstance(thisArg, NativeNavigatorCtor)) {
+          throw new NativeTypeError('Illegal invocation');
+        }
+        if (args.length < 2) {
+          throw new NativeTypeError(
+            "Failed to execute '" + method + "' on 'Navigator': " +
+            '2 arguments required, but only ' + args.length +
+            ' present.');
+        }
+        var scheme = args[0];
+        var url = args[1];
+        if (typeof scheme === 'symbol' ||
+            typeof url === 'symbol') {
+          throw new NativeTypeError(
+            "Failed to execute '" + method + "' on 'Navigator': " +
+            'Cannot convert a Symbol value to a string');
+        }
+        scheme = NativeString(scheme);
+        url = NativeString(url);
+        if (!regexpTest(/^[A-Za-z][A-Za-z0-9+.-]*$/, scheme)) {
+          throw deniedError('SecurityError',
+            "Failed to execute '" + method + "' on " +
+            "'Navigator': The scheme name '" + scheme +
+            "' is not allowed by URI syntax (RFC3986).");
+        }
+        var lower = stringToLowerCase(scheme);
+        if (!HANDLER_SCHEMES[lower] &&
+            indexOfOf(lower, 'web+') !== 0) {
+          throw deniedError('SecurityError',
+            "Failed to execute '" + method + "' on " +
+            "'Navigator': The scheme '" + scheme +
+            "' doesn't belong to the scheme allowlist. Please " +
+            "prefix non-allowlisted schemes with the string 'web+'.");
+        }
+        var real = currentRealUrl();
+        var handler;
+        try {
+          handler = new NativeURL(url, real ? real.href : undefined);
+        } catch (err) {
+          throw deniedError('SyntaxError',
+            "Failed to execute '" + method + "' on " +
+            "'Navigator': The url provided ('" + url +
+            "') is not a valid URL.");
+        }
+        if (indexOfOf(handler.href, '%s') === -1) {
+          throw deniedError('SyntaxError',
+            "Failed to execute '" + method + "' on " +
+            "'Navigator': The url provided ('" + handler.href +
+            "') does not contain '%s'.");
+        }
+        if (!real || handler.origin !== real.origin) {
+          throw deniedError('SecurityError',
+            "Failed to execute '" + method + "' on " +
+            "'Navigator': Can only register custom handler in " +
+            "the document's origin.");
+        }
+        return undefined;
+      }
+      listForEach(['registerProtocolHandler', 'unregisterProtocolHandler'], function (method) {
+          if (typeof proto[method] !== 'function') return;
+          installWrapper(proto, method, function () {
+            return judgeProtocolHandler(method, this, arguments);
+          }, function () { return undefined; });
+        });
     });
 
     /* MIDI access, with sysex named in the detail: sysex is the
@@ -7293,8 +10009,8 @@
     install(function () {
       wrapPromiseMethod(o.Navigator && o.Navigator.prototype,
         'requestMediaKeySystemAccess', o.Navigator, function (args) {
-          var configs = Array.isArray(args[1]) ? args[1] : [];
-          var identifying = configs.some(function (config) {
+          var configs = arrayIsArray(args[1]) ? args[1] : [];
+          var identifying = listSome(configs, function (config) {
             return !!config && typeof config === 'object' &&
               (config.persistentState === 'required' ||
                config.distinctiveIdentifier === 'required');
@@ -7309,23 +10025,22 @@
            * so the configurations derived from are the ones the
            * native call receives. */
           if (args[1] && typeof args[1] === 'object' &&
-              !Array.isArray(args[1]) &&
-              typeof o.Symbol === 'function' && o.Symbol.iterator &&
-              typeof args[1][o.Symbol.iterator] === 'function') {
-            args[1] = Array.from(args[1]);
+              !arrayIsArray(args[1]) &&
+              typeof NativeSymbol === 'function' && symbolIterator &&
+              typeof args[1][symbolIterator] === 'function') {
+            args[1] = arrayFrom(args[1]);
             if (args[1].length > 10000) {
-              throw new o.TypeError('The argument is too large to confirm.');
+              throw new NativeTypeError('The argument is too large to confirm.');
             }
           }
-          if (Array.isArray(args[1])) {
-            args[1] = args[1].map(function (config) {
+          if (arrayIsArray(args[1])) {
+            args[1] = listMap(args[1], function (config) {
               var copy = plainDictionary(config,
                 ['persistentState', 'distinctiveIdentifier',
                  'sessionTypes', 'initDataTypes',
                  'audioCapabilities', 'videoCapabilities']);
               if (copy && typeof copy === 'object') {
-                ['persistentState', 'distinctiveIdentifier'].forEach(
-                  function (member) {
+                listForEach(['persistentState', 'distinctiveIdentifier'], function (member) {
                     if (member in copy) {
                       copy[member] = stringPosition(copy[member]);
                     }
@@ -7349,12 +10064,141 @@
       var proto = o.Navigator && o.Navigator.prototype;
       if (!proto || typeof proto.getBattery !== 'function') return;
       installWrapper(proto, 'getBattery', function () {
-        if (!isInstance(this, o.Navigator)) {
-          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+        if (!isInstance(this, NativeNavigatorCtor)) {
+          return promiseReject(new NativeTypeError('Illegal invocation'));
         }
-        return o.Promise.reject(notAllowed('battery'));
+        return promiseReject(notAllowed('battery'));
       }, function () {
-        return o.Promise.reject(notAllowed('battery'));
+        return promiseReject(notAllowed('battery'));
+      });
+    });
+
+    /*
+     * Four APIs are removed outright rather than gated, as
+     * IdleDetector stands removed in a proxied document.
+     *
+     * XSLTProcessor: the browser itself fetches a stylesheet's
+     * xsl:include and xsl:import hrefs when the sheet is
+     * imported, cross-origin and outside the service worker,
+     * so a sheet naming a real address sends the browser to
+     * it directly; document() loads through the same channel.
+     * Scrubbing the sheet handed to importStylesheet cannot
+     * hold the line, because an included sheet is fetched by
+     * the browser and its own includes are never seen here.
+     * The constructor is absent in Chromium, so a page's
+     * feature detection reads in Firefox as it does there;
+     * the price is that XSLT transforms do not run in a
+     * proxied page at all.
+     *
+     * NDEFReader (Web NFC): there is no permission feature in
+     * the shell's list to confirm it under, and no
+     * Permissions-Policy name in the tab frame's delegation
+     * to deny it with, so left standing it would ask the
+     * browser under the shared proxy origin with no shell
+     * prompt naming the site. Gating it would take a new
+     * feature through the settings and dialog wording, not a
+     * wrapper alone. It is absent on desktop browsers, so
+     * feature detection reads as it does there; the price is
+     * that NFC does not work in a proxied page where the
+     * browser has it. Its permissions.query name answers
+     * denied below, as battery's does.
+     *
+     * EyeDropper: open() hands the page the colour of any
+     * pixel the user picks on the screen, the shell around
+     * the tab included, under no shell prompt naming the
+     * site; there is no permission feature in the shell's
+     * list to confirm it under. It is absent in Firefox and
+     * Safari, so feature detection reads as it does there;
+     * the price is that a colour picker built on it does not
+     * work in a proxied page where the browser has it.
+     *
+     * FileSystemObserver: observe() reports changes to a
+     * file or directory handle with no shell prompt naming
+     * the site, and there is no permission feature in the
+     * shell's list to confirm it under. It is absent in
+     * Firefox, so feature detection reads as it does there;
+     * the price is that a page watching a handle for changes
+     * does not get those reports in a proxied page where
+     * the browser has it.
+     */
+    install(function () {
+      listForEach(['XSLTProcessor', 'NDEFReader', 'EyeDropper',
+        'FileSystemObserver'], function (name) {
+        try { delete o[name]; } catch (err) { /* defined below */ }
+        if (typeof o[name] !== 'undefined') {
+          try {
+            objectDefineProperty(o, name, {
+              value: undefined, writable: true, configurable: true
+            });
+          } catch (err) { /* neither deletable nor definable */ }
+        }
+      });
+    });
+
+    /* ariaNotify: the aria-notify feature stands denied in
+     * the tab frame's delegation and the Permissions-Policy
+     * header, but a browser that does not gate the method on
+     * that policy still announces through it, so the method
+     * is removed from the two prototypes that carry it, as
+     * EyeDropper stands removed above. Feature detection
+     * reads as it does in a browser without the method; the
+     * price is that a page's live-region announcements
+     * through ariaNotify do not reach assistive technology
+     * in a proxied page. */
+    install(function () {
+      listForEach([o.Element, o.Document], function (ctor) {
+        if (!ctor || !ctor.prototype) return;
+        try { delete ctor.prototype.ariaNotify; } catch (err) {
+          /* defined below */
+        }
+        if (typeof ctor.prototype.ariaNotify !== 'undefined') {
+          try {
+            objectDefineProperty(ctor.prototype, 'ariaNotify', {
+              value: undefined, writable: true, configurable: true
+            });
+          } catch (err) { /* neither deletable nor definable */ }
+        }
+      });
+    });
+
+    /* Streaming HTML insertion (streamHTMLUnsafe and
+     * streamAppendHTMLUnsafe, on Element and ShadowRoot): the
+     * browser's parser inserts each chunk as it arrives, so a
+     * destination in the markup - an image, link, frame, form
+     * or stylesheet naming the real address - loads directly
+     * and an event handler attribute stands as written, across
+     * no rewriting hook; scrubbing after insertion races the
+     * load the chunk already started. Buffering the whole
+     * stream and inserting it rewritten at close would keep
+     * the name while losing the thing itself: nothing renders
+     * progressively, a mid-stream read sees none of it, an
+     * abort discards what a browser keeps, and an append has
+     * no context-faithful rewritten form for every element
+     * and shadow root it can target. The methods are removed
+     * instead, as EyeDropper stands removed above: they are
+     * absent in Firefox, so feature detection reads as it
+     * does there and a page falls back to innerHTML or
+     * setHTMLUnsafe, whose markup stands rewritten; the
+     * price is that a page requiring the streaming form does
+     * not render that content in a proxied page. */
+    install(function () {
+      listForEach([o.Element, o.ShadowRoot], function (ctor) {
+        if (!ctor || !ctor.prototype) return;
+        listForEach(['streamHTMLUnsafe', 'streamAppendHTMLUnsafe'], function (key) {
+            try { delete ctor.prototype[key]; } catch (err) {
+              /* defined below */
+            }
+            if (typeof ctor.prototype[key] !== 'undefined') {
+              try {
+                objectDefineProperty(ctor.prototype, key, {
+                  value: undefined, writable: true,
+                  configurable: true
+                });
+              } catch (err) {
+                /* neither deletable nor definable */
+              }
+            }
+          });
       });
     });
 
@@ -7400,34 +10244,169 @@
       wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype, 'requestLEScan',
         o.Bluetooth, fixedFeatures(['bluetooth']));
     });
+    /* The availability check names the same hardware the picker
+     * does, so it is gated as the picker is; a denial reads as
+     * no adapter available. */
+    install(function () {
+      wrapPromiseMethod(o.Bluetooth && o.Bluetooth.prototype,
+        'getAvailability', o.Bluetooth, fixedFeatures(['bluetooth']),
+        function () { return false; });
+    });
 
-    /* Idle detection: asking for the permission and starting the
-     * detector are both requests; either alone would bypass the
-     * other once the browser permission exists for this origin. */
+    /* Device connect / disconnect events are held back outright.
+     * The event hands over a usable device or port a grant made
+     * available to the shared proxy origin, so delivered as
+     * written it lets a site open a device another site was
+     * granted, with no prompt naming this site - the lists above
+     * are gated for exactly that hand-over. Unlike gamepads,
+     * whose allowance is held for the document, usb / serial /
+     * hid are prompted on every call, so no document allowance
+     * stands for an event to be let through under, and an event
+     * arriving unasked cannot prompt. The price is that a site
+     * is not told when a device it may use connects or
+     * disconnects; it finds the device through the gated list
+     * or picker, as it does before any grant. The listener is
+     * registered before page scripts run, on the device object
+     * itself, so a page listener and an onconnect / ondisconnect
+     * handler alike stand after it in the dispatch order. */
     install(function () {
-      if (o.IdleDetector) {
-        wrapPromiseMethod(o.IdleDetector, 'requestPermission', null,
-          fixedFeatures(['idle-detection']), function () { return 'denied'; });
-      }
+      var nav = nativeNavigator;
+      if (!nav) return;
+      listForEach(['usb', 'serial', 'hid'], function (name) {
+        var target;
+        try { target = nav[name]; } catch (err) { return; }
+        if (!target) return;
+        listForEach(['connect', 'disconnect'], function (type) {
+          callFn(nativeAddEventListener, target, type, function (ev) {
+            ev.stopPropagation();
+            if (typeof ev.stopImmediatePropagation === 'function') {
+              ev.stopImmediatePropagation();
+            }
+          }, true);
+        });
+      });
     });
+
+    /* The change events beside those devices are held the same
+     * way: clipboardchange tells a site the user copied
+     * something - in another site or in the shell - while
+     * reading the clipboard is prompted on, the XR devicechange
+     * tells it an immersive device came or went while a
+     * session is prompted on, and Bluetooth
+     * availabilitychanged tells it the adapter's state while
+     * the availability check itself is prompted on. An event
+     * arriving unasked cannot prompt, and no document
+     * allowance stands for any of the three to be let through
+     * under, so each is held outright, on its target before
+     * page scripts run, as the connect events above stand.
+     * The price is that a site is not told when any of the
+     * three changes; it learns through the gated call, as it
+     * does before any grant. */
     install(function () {
-      if (o.IdleDetector) {
-        wrapPromiseMethod(o.IdleDetector.prototype, 'start', o.IdleDetector,
-          fixedFeatures(['idle-detection']));
-      }
+      var nav = nativeNavigator;
+      if (!nav) return;
+      listForEach([
+        ['clipboard', 'clipboardchange'],
+        ['xr', 'devicechange'],
+        ['bluetooth', 'availabilitychanged']
+      ], function (pair) {
+        var target;
+        try { target = nav[pair[0]]; } catch (err) { return; }
+        if (!target) return;
+        callFn(nativeAddEventListener, target, pair[1], function (ev) {
+          ev.stopPropagation();
+          if (typeof ev.stopImmediatePropagation === 'function') {
+            ev.stopImmediatePropagation();
+          }
+        }, true);
+      });
     });
-    /* Device motion / orientation permission (the iOS request API):
-     * a denial resolves 'denied', as the native call does. */
+
+    /* The media devicechange stands beside those: it tells a
+     * site a camera or microphone came or went while the device
+     * list itself is confirmed before it is handed over. The
+     * list's allowance is held for the document, so the event is
+     * held only until that allowance stands, as the gamepad and
+     * sensor events are held until theirs; a site that has not
+     * enumerated in this document is not told, and learns
+     * through the gated list, as it does before any grant. */
     install(function () {
+      var nav = nativeNavigator;
+      var target;
+      try { target = nav && nav.mediaDevices; } catch (err) { return; }
+      if (!target) return;
+      callFn(nativeAddEventListener, target, 'devicechange', function (ev) {
+        if (sessionGrants[sessionGrantKey(['device-enumeration'], null)]) {
+          return;
+        }
+        ev.stopPropagation();
+        if (typeof ev.stopImmediatePropagation === 'function') {
+          ev.stopImmediatePropagation();
+        }
+      }, true);
+    });
+
+    /* Idle detection has no wrap here: the vendor bundle deletes
+     * IdleDetector in window scope, so no request API stands to
+     * gate. The idle-detection feature name stays in the shell's
+     * list for its permissions.query answer alone (denied, below),
+     * so the browser's proxy-origin state never answers for it. */
+    /* Device motion / orientation: the request API (the iOS form,
+     * which Chromium also carries) is confirmed as its feature, a
+     * denial resolving 'denied' as the native call does, and the
+     * events themselves are held back until that request is
+     * allowed in this document. Neither feature has a
+     * Permissions-Policy name, so the tab frame's delegation
+     * cannot deny them, and in a browser that does not gate the
+     * events on a policy (iOS Safari among them) a listener alone
+     * would read sensor values a grant for another site made
+     * available on the shared proxy origin, with no prompt naming
+     * this site. The allowance is the shell's, held for the
+     * document per feature: it stands from the allow, before the
+     * native call answers, and a native denial still governs
+     * whether the browser fires the events at all. The price is
+     * that a site which never calls requestPermission receives
+     * no such events in a proxied document - and, where the
+     * browser has no request API to call (Firefox), neither does
+     * any site. The listener is registered before page scripts
+     * run, in the capture phase on the window the events are
+     * fired at, so a page listener and an ondevicemotion /
+     * ondeviceorientation handler alike stand after it in the
+     * dispatch order, as the device connect events above stand
+     * on their target. */
+    install(function () {
+      var sensorAllowed = {
+        'device-motion': false, 'device-orientation': false
+      };
+      listForEach([
+        ['devicemotion', 'device-motion'],
+        ['deviceorientation', 'device-orientation'],
+        ['deviceorientationabsolute', 'device-orientation'],
+        ['compassneedscalibration', 'device-orientation']
+      ], function (pair) {
+        callFn(nativeAddEventListener, o, pair[0], function (ev) {
+          if (sensorAllowed[pair[1]]) return;
+          ev.stopPropagation();
+          if (typeof ev.stopImmediatePropagation === 'function') {
+            ev.stopImmediatePropagation();
+          }
+        }, true);
+      });
       if (o.DeviceMotionEvent) {
         wrapPromiseMethod(o.DeviceMotionEvent, 'requestPermission', null,
-          fixedFeatures(['device-motion']), function () { return 'denied'; });
+          fixedFeatures(['device-motion']),
+          function () { return 'denied'; }, null, function (args) {
+            sensorAllowed['device-motion'] = true;
+            return args;
+          });
       }
-    });
-    install(function () {
       if (o.DeviceOrientationEvent) {
-        wrapPromiseMethod(o.DeviceOrientationEvent, 'requestPermission', null,
-          fixedFeatures(['device-orientation']), function () { return 'denied'; });
+        wrapPromiseMethod(o.DeviceOrientationEvent, 'requestPermission',
+          null, fixedFeatures(['device-orientation']),
+          function () { return 'denied'; }, null, function (args) {
+            sensorAllowed['device-orientation'] = true;
+            return args;
+          });
       }
     });
 
@@ -7474,14 +10453,67 @@
            * handed over as data: form (browserImageUrl), after the
            * allow, so a refused notification fetches nothing. */
           if (!args[1] || typeof args[1] !== 'object') return args;
-          return resolveNotificationOptions(args[1])
-            .then(function (opts) {
-              var prepared = args.slice();
+          return promiseThen(resolveNotificationOptions(args[1]),
+            function (opts) {
+              var prepared = sliceOf(args);
               prepared[1] = opts;
               return prepared;
             });
         });
     });
+    /* One shown notification as the page may see it: a facade
+     * on Notification's prototype carrying the native fields,
+     * with the tag in the form the page wrote it. close and
+     * the event handlers are the facade's own, as the
+     * constructor facade's are; the native notification's
+     * events are forwarded to it. An image address reads as
+     * the native call was handed it - the data: form
+     * resolveNotificationOptions made of the page's address -
+     * not as the address the page wrote. */
+    function siteNotification(real, tag) {
+      var facade = eventFacade(
+        o.Notification && o.Notification.prototype);
+      var fields = {
+        title: real.title || '',
+        dir: real.dir || 'auto',
+        lang: real.lang || '',
+        body: real.body || '',
+        tag: tag,
+        icon: real.icon || '',
+        badge: real.badge || '',
+        image: real.image || '',
+        data: real.data === undefined ? null : real.data,
+        renotify: !!real.renotify,
+        requireInteraction: !!real.requireInteraction,
+        silent: real.silent === undefined ? null : !!real.silent,
+        vibrate: arrayIsArray(real.vibrate) ? sliceOf(real.vibrate) : [],
+        timestamp: typeof real.timestamp === 'number'
+          ? real.timestamp : 0,
+        actions: arrayIsArray(real.actions) ? sliceOf(real.actions) : []
+      };
+      var descriptors = {};
+      listForEach(objectKeys(fields), function (key) {
+        descriptors[key] = {
+          value: fields[key], enumerable: true
+        };
+      });
+      descriptors.close = {
+        value: function () {
+          try { real.close(); } catch (err) { /* already closed */ }
+        },
+        writable: true
+      };
+      objectDefineProperties(facade, descriptors);
+      listForEach(['click', 'show', 'error', 'close'], function (type) {
+        defineEventHandler(facade, 'on' + type, type);
+        try {
+          real.addEventListener(type, function () {
+            fireOnFacade(facade, type);
+          });
+        } catch (err) { /* no events to forward */ }
+      });
+      return facade;
+    }
     install(function () {
       wrapPromiseMethod(
         o.ServiceWorkerRegistration && o.ServiceWorkerRegistration.prototype,
@@ -7494,31 +10526,67 @@
           if (here && args[0] && typeof args[0] === 'object' &&
               typeof args[0].tag === 'string' && args[0].tag) {
             var filter = {};
-            Object.keys(args[0]).forEach(function (key) {
+            listForEach(objectKeys(args[0]), function (key) {
               filter[key] = args[0][key];
             });
             filter.tag = here.origin + '\n' + filter.tag;
             args[0] = filter;
           }
+        }, null, function (list) {
+          /* The registration stands on the shared proxy origin,
+           * so the native list holds every site's notifications.
+           * Only this site's - the tag carrying its origin, as
+           * namespaceNotificationTag wrote it - are handed over,
+           * with the origin stripped back off. An untagged
+           * notification names no site and cannot be told apart
+           * from another site's, so it is dropped with the rest:
+           * a site reading back a notification it showed without
+           * a tag does not find it. */
+          var here = currentRealUrl();
+          if (!here || !arrayIsArray(list)) return [];
+          var prefix = here.origin + '\n';
+          return listMap(listFilter(list, function (notification) {
+            return notification &&
+              typeof notification.tag === 'string' &&
+              indexOfOf(notification.tag, prefix) === 0;
+          }), function (notification) {
+            return siteNotification(
+              notification, sliceOf(notification.tag, prefix.length));
+          });
         });
     });
-    /* Immersive XR sessions only: an inline session asks for no
-     * sensor and needs no confirmation. The required and optional
-     * session features are named in the detail, since an optional
-     * feature such as camera access is a wider grant than the
-     * session alone. */
+    /* Immersive XR sessions, and an inline session asking for a
+     * feature beyond the ones that read nothing off the device
+     * (viewer, local and dom-overlay): an inline session with no
+     * feature, or only those, asks for no sensor and needs no
+     * confirmation. The required and optional session features
+     * are named in the detail, since an optional feature such as
+     * camera access is a wider grant than the session alone. */
     install(function () {
       wrapPromiseMethod(o.XRSystem && o.XRSystem.prototype, 'requestSession',
         o.XRSystem, function (args) {
-          if (args[0] !== 'immersive-vr' && args[0] !== 'immersive-ar') return null;
           var options = args[1] && typeof args[1] === 'object' ? args[1] : {};
+          if (args[0] === 'inline') {
+            var asked = listConcat([], arrayIsArray(options.requiredFeatures)
+                ? options.requiredFeatures : [],
+              arrayIsArray(options.optionalFeatures)
+                ? options.optionalFeatures : []);
+            var wider = listSome(asked, function (feature) {
+              return feature !== 'viewer' && feature !== 'local' &&
+                feature !== 'dom-overlay';
+            });
+            if (!wider) return null;
+          } else if (args[0] !== 'immersive-vr' &&
+              args[0] !== 'immersive-ar') {
+            return null;
+          }
           return {
             features: ['xr-spatial-tracking'],
             detail: {
               xrMode: args[0],
-              xrRequiredFeatures: Array.isArray(options.requiredFeatures)
+              xrRequiredFeatures: arrayIsArray(options.requiredFeatures)
                 ? options.requiredFeatures : [],
-              xrOptionalFeatures: Array.isArray(options.optionalFeatures)
+              xrOptionalFeatures: arrayIsArray(options.optionalFeatures)
                 ? options.optionalFeatures : []
             }
           };
@@ -7539,16 +10607,39 @@
         });
     });
 
+    /* The support check for an immersive mode names the same
+     * sensor access the session does, so it is gated as the
+     * session is; an inline check asks for nothing and runs
+     * natively. A denial reads as unsupported. */
+    install(function () {
+      wrapPromiseMethod(o.XRSystem && o.XRSystem.prototype,
+        'isSessionSupported', o.XRSystem, function (args) {
+          if (args[0] !== 'immersive-vr' && args[0] !== 'immersive-ar') {
+            return null;
+          }
+          return {
+            features: ['xr-spatial-tracking'],
+            detail: {
+              xrMode: args[0],
+              xrRequiredFeatures: [],
+              xrOptionalFeatures: []
+            }
+          };
+        }, function () { return false; }, function (args) {
+          args[0] = stringPosition(args[0]);
+        });
+    });
+
     /* Window-level request APIs, wrapped on the window itself. */
     install(function () {
       if (typeof o.queryLocalFonts !== 'function') return;
       var nativeQueryLocalFonts = o.queryLocalFonts;
       installWrapper(o, 'queryLocalFonts', function () {
         return gated(this, nativeQueryLocalFonts,
-          Array.prototype.slice.call(arguments), ['local-fonts'],
+          callFn(arraySlice, arguments), ['local-fonts'],
           function () { throw notAllowed('local-fonts'); });
       }, function () {
-        return o.Promise.reject(notAllowed('local-fonts'));
+        return promiseReject(notAllowed('local-fonts'));
       });
     });
     install(function () {
@@ -7556,21 +10647,156 @@
       var nativeGetScreenDetails = o.getScreenDetails;
       installWrapper(o, 'getScreenDetails', function () {
         return gated(this, nativeGetScreenDetails,
-          Array.prototype.slice.call(arguments), ['window-management'],
+          callFn(arraySlice, arguments), ['window-management'],
           function () { throw notAllowed('window-management'); });
       }, function () {
-        return o.Promise.reject(notAllowed('window-management'));
+        return promiseReject(notAllowed('window-management'));
+      });
+    });
+    /* The sandbox tokens the vendor's removal of the sandbox
+     * attribute would otherwise drop for these APIs:
+     * allow-pointer-lock, allow-orientation-lock and
+     * allow-storage-access-by-user-activation (the storage
+     * request below). Each refusal reproduces the native
+     * error shape and the order a browser judges in -
+     * invocation and argument conversion before the sandbox
+     * flag. allow-modals is judged at the dialogs below; it
+     * does not govern a <dialog> element's showModal, which
+     * stands native as a browser leaves it. */
+    install(function () {
+      var proto = o.Element && o.Element.prototype;
+      if (!proto || typeof proto.requestPointerLock !== 'function') {
+        return;
+      }
+      var nativeRequestPointerLock = proto.requestPointerLock;
+      var sandboxError = function () {
+        return deniedError('SecurityError',
+          "Failed to execute 'requestPointerLock' on 'Element': " +
+          "Blocked pointer lock on an element because the " +
+          "element's frame is sandboxed and the " +
+          "'allow-pointer-lock' permission is not set.");
+      };
+      installWrapper(proto, 'requestPointerLock', function (options) {
+        if (sandboxAllows('allow-pointer-lock')) {
+          return applyFn(nativeRequestPointerLock, this, arguments);
+        }
+        if (!isInstance(this, NativeElement)) {
+          return promiseReject(new NativeTypeError(
+            "Failed to execute 'requestPointerLock' on " +
+            "'Element': Illegal invocation"));
+        }
+        if (options !== undefined && options !== null &&
+            typeof options !== 'object' &&
+            typeof options !== 'function') {
+          return promiseReject(new NativeTypeError(
+            "Failed to execute 'requestPointerLock' on " +
+            "'Element': The provided value is not of type " +
+            "'PointerLockOptions'."));
+        }
+        try {
+          if (options !== undefined && options !== null) {
+            void NativeBoolean(options.unadjustedMovement);
+          }
+        } catch (err) {
+          return promiseReject(err);
+        }
+        var doc = null;
+        try { doc = callFn(nativeOwnerDocument, this); }
+        catch (err) { /* no event */ }
+        /* The error event follows the rejection, as a
+         * browser fires it. It is synthetic: no page script
+         * can mint a trusted one. */
+        callFn(nativeSetTimeout, o, function () {
+          try {
+            if (doc) {
+              callFn(nativeDispatchEvent, doc,
+                new NativeEvent('pointerlockerror'));
+            }
+          } catch (err) { /* the rejection stands */ }
+        }, 0);
+        if (!isConnectedOf(this)) {
+          return promiseReject(deniedError('WrongDocumentError',
+            "Failed to execute 'requestPointerLock' on " +
+            "'Element': Target Element removed from DOM"));
+        }
+        return promiseReject(sandboxError());
+      }, function () {
+        return promiseReject(sandboxError());
       });
     });
     install(function () {
+      var proto = o.ScreenOrientation && o.ScreenOrientation.prototype;
+      if (!proto || typeof proto.lock !== 'function') return;
+      var nativeLock = proto.lock;
+      var LOCK_TYPES = {
+        any: true, natural: true, landscape: true, portrait: true,
+        'portrait-primary': true, 'portrait-secondary': true,
+        'landscape-primary': true, 'landscape-secondary': true
+      };
+      var sandboxError = function () {
+        return deniedError('SecurityError',
+          "Failed to execute 'lock' on 'ScreenOrientation': " +
+          'The window is sandboxed and lacks the ' +
+          "'allow-orientation-lock' flag.");
+      };
+      installWrapper(proto, 'lock', function (value) {
+        if (!isInstance(this, NativeScreenOrientation)) {
+          return promiseReject(new NativeTypeError(
+            "Failed to execute 'lock' on 'ScreenOrientation': " +
+            'Illegal invocation'));
+        }
+        if (arguments.length === 0) {
+          return promiseReject(new NativeTypeError(
+            "Failed to execute 'lock' on 'ScreenOrientation': " +
+            '1 argument required, but only 0 present.'));
+        }
+        var text;
+        try {
+          text = NativeString(value);
+        } catch (err) {
+          return promiseReject(new NativeTypeError(
+            "Failed to execute 'lock' on 'ScreenOrientation': " +
+            err.message));
+        }
+        if (!LOCK_TYPES[text]) {
+          return promiseReject(new NativeTypeError(
+            "Failed to execute 'lock' on 'ScreenOrientation': " +
+            "The provided value '" + text + "' is not a valid " +
+            'enum value of type OrientationLockType.'));
+        }
+        if (!sandboxAllows('allow-orientation-lock')) {
+          return promiseReject(sandboxError());
+        }
+        return callFn(nativeLock, this, text);
+      }, function () {
+        return promiseReject(sandboxError());
+      });
+    });
+    /* Whether this document's storage-access request has been
+     * allowed, for the hasStorageAccess answers below: the
+     * allowance stands from the shell's allow, before the native
+     * call answers, as the sensor allowances above stand. */
+    var storageAccessAllowed = false;
+    install(function () {
       wrapPromiseMethod(o.Document && o.Document.prototype,
         'requestStorageAccess', o.Document, function (args) {
+          /* A sandboxed document without the token is refused
+           * before the shell prompt, as a browser refuses it:
+           * the embedding site chose the restriction. */
+          if (!sandboxAllows(
+            'allow-storage-access-by-user-activation')) {
+            throw deniedError('NotAllowedError',
+              'requestStorageAccess not allowed');
+          }
           var options = args[0];
           return {
             features: ['storage-access'],
             detail: { all: !!(options && typeof options === 'object' && options.all) }
           };
-        }, null, dictionaryArg(['all']));
+        }, null, dictionaryArg(['all']), function (args) {
+          storageAccessAllowed = true;
+          return args;
+        });
     });
     /* The origin whose storage access is requested is named in the
      * detail, so the prompt can show which site's storage the page
@@ -7578,6 +10804,11 @@
     install(function () {
       wrapPromiseMethod(o.Document && o.Document.prototype,
         'requestStorageAccessFor', o.Document, function (args) {
+          if (!sandboxAllows(
+            'allow-storage-access-by-user-activation')) {
+            throw deniedError('NotAllowedError',
+              'requestStorageAccess not allowed');
+          }
           var target = typeof args[0] === 'string' ? originOf(args[0]) : null;
           return {
             features: ['storage-access'],
@@ -7587,6 +10818,40 @@
           args[0] = stringPosition(args[0]);
         });
     });
+    /* hasStorageAccess / hasUnpartitionedCookieAccess answer for
+     * the embedding context judged for this document, not for the
+     * shared proxy origin the native answers name - natively
+     * every proxied document stands on that one origin and both
+     * read true, a cross-site embed included. True at the top
+     * and in a same-site embed, false in a third-party context
+     * (cookieThirdParty, the context the cookie judge already
+     * reads) until this document's storage-access request is
+     * allowed, and false in a sandbox-opaque document, whose
+     * cookies read empty. A stored always-allow reads false
+     * until the document makes the request it covers, which then
+     * runs unprompted; an allowance granted through
+     * requestStorageAccessFor in the top document stands in that
+     * document, not in the embed's, whose answer follows its own
+     * request. The allowance does not widen the cookie set a
+     * third-party context carries: the answers state the
+     * permission, as permissions.query states it, and the set
+     * itself stands as the cookie judge carries it. */
+    listForEach(['hasStorageAccess', 'hasUnpartitionedCookieAccess'], function (key) {
+        install(function () {
+          var proto = o.Document && o.Document.prototype;
+          if (!proto || typeof proto[key] !== 'function') return;
+          installWrapper(proto, key, function () {
+            if (!isInstance(this, NativeDocument)) {
+              return promiseReject(
+                new NativeTypeError('Illegal invocation'));
+            }
+            return promiseResolve(!sandboxOpaqueDocument() &&
+              (!cookieThirdParty || storageAccessAllowed));
+          }, function () {
+            return promiseResolve(false);
+          });
+        });
+      });
 
     /* Keyboard lock captures system keys for the page; it is
      * confirmed as window management, with the lock named in the
@@ -7629,24 +10894,24 @@
       var proto = o.FileSystemHandle && o.FileSystemHandle.prototype;
       if (!proto || typeof proto.queryPermission !== 'function') return;
       installWrapper(proto, 'queryPermission', function (descriptor) {
-        if (!isInstance(this, o.FileSystemHandle)) {
-          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+        if (!isInstance(this, NativeFileSystemHandle)) {
+          return promiseReject(new NativeTypeError('Illegal invocation'));
         }
         var snapshot;
         try {
           snapshot = plainDictionary(descriptor, ['mode']);
         } catch (err) {
-          return o.Promise.reject(err);
+          return promiseReject(err);
         }
         var mode = snapshot && typeof snapshot === 'object' && 'mode' in snapshot
           ? stringPosition(snapshot.mode) : undefined;
         if (mode !== undefined && mode !== 'read' && mode !== 'readwrite') {
-          return o.Promise.reject(new o.TypeError(
-            "The provided value '" + String(mode) +
+          return promiseReject(new NativeTypeError(
+            "The provided value '" + NativeString(mode) +
             "' is not a valid enum value of type FileSystemPermissionMode."));
         }
-        return o.Promise.resolve('prompt');
-      }, function () { return o.Promise.resolve('prompt'); });
+        return promiseResolve('prompt');
+      }, function () { return promiseResolve('prompt'); });
     });
 
     /* Speech recognition is microphone access with a start/stop shape:
@@ -7654,46 +10919,47 @@
      * stop / abort while the prompt is up cancels the pending start. */
     install(function () {
       var speechCtors = [];
-      [o.SpeechRecognition, o.webkitSpeechRecognition].forEach(function (ctor) {
-        if (typeof ctor === 'function' && speechCtors.indexOf(ctor) === -1) {
-          speechCtors.push(ctor);
+      listForEach([o.SpeechRecognition, o.webkitSpeechRecognition], function (ctor) {
+        if (typeof ctor === 'function' && indexOfOf(speechCtors, ctor) === -1) {
+          pushItem(speechCtors, ctor);
         }
       });
-      speechCtors.forEach(function (ctor) {
+      listForEach(speechCtors, function (ctor) {
         install(function () {
           var proto = ctor.prototype;
           if (!proto || typeof proto.start !== 'function') return;
           var nativeStart = proto.start;
           var nativeStop = proto.stop;
           var nativeAbort = proto.abort;
-          var pendingStarts = new WeakMap(); // instance -> { cancelled }
+          var pendingStarts = new NativeWeakMap(); // instance -> { cancelled }
           var fireSpeech = function (instance, type, errorName) {
             var ev;
             if (type === 'error') {
               try {
-                ev = new o.SpeechRecognitionErrorEvent('error',
+                ev = new NativeSpeechRecognitionErrorEvent('error',
                   { error: errorName, message: 'The request to use microphone was denied.' });
               } catch (err) {
-                ev = new o.Event('error');
-                Object.defineProperty(ev, 'error', { value: errorName });
-                Object.defineProperty(ev, 'message',
+                ev = new NativeEvent('error');
+                objectDefineProperty(ev, 'error', { value: errorName });
+                objectDefineProperty(ev, 'message',
                   { value: 'The request to use microphone was denied.' });
               }
             } else {
-              ev = new o.Event(type);
+              ev = new NativeEvent(type);
             }
-            try { instance.dispatchEvent(ev); } catch (err) { /* ignore */ }
+            try { callFn(nativeDispatchEvent, instance, ev); }
+            catch (err) { /* ignore */ }
           };
           installWrapper(proto, 'start', function () {
-            if (!isInstance(this, ctor)) throw new o.TypeError('Illegal invocation');
-            if (pendingStarts.has(this)) {
+            if (!isInstance(this, ctor)) throw new NativeTypeError('Illegal invocation');
+            if (stateHas(pendingStarts, this)) {
               throw deniedError('InvalidStateError', 'Speech recognition has already started.');
             }
             var self = this;
             var state = { cancelled: false };
-            pendingStarts.set(this, state);
-            confirmAll(['microphone']).then(function (allowed) {
-              if (pendingStarts.get(self) === state) pendingStarts.delete(self);
+            stateSet(pendingStarts, this, state);
+            confirmAll(['microphone'], function (allowed) {
+              if (stateGet(pendingStarts, self) === state) stateDelete(pendingStarts, self);
               if (state.cancelled) return;
               if (!allowed) {
                 fireSpeech(self, 'error', 'not-allowed');
@@ -7701,50 +10967,123 @@
                 return;
               }
               try {
-                nativeStart.call(self);
+                callFn(nativeStart, self);
               } catch (err) {
                 fireSpeech(self, 'error', 'service-not-allowed');
                 fireSpeech(self, 'end');
               }
             });
           }, function () {
-            if (!isInstance(this, ctor)) throw new o.TypeError('Illegal invocation');
+            if (!isInstance(this, ctor)) throw new NativeTypeError('Illegal invocation');
             var self = this;
-            nativeSetTimeout.call(o, function () {
+            callFn(nativeSetTimeout, o, function () {
               fireSpeech(self, 'error', 'not-allowed');
               fireSpeech(self, 'end');
             }, 0);
           });
           if (typeof nativeStop === 'function') {
             installWrapper(proto, 'stop', function () {
-              var state = pendingStarts.get(this);
+              var state = stateGet(pendingStarts, this);
               if (state) {
                 state.cancelled = true;
-                pendingStarts.delete(this);
+                stateDelete(pendingStarts, this);
                 var self = this;
-                nativeSetTimeout.call(o, function () { fireSpeech(self, 'end'); }, 0);
+                callFn(nativeSetTimeout, o, function () { fireSpeech(self, 'end'); }, 0);
                 return;
               }
-              return nativeStop.apply(this, arguments);
+              return applyFn(nativeStop, this, arguments);
             });
           }
           if (typeof nativeAbort === 'function') {
             installWrapper(proto, 'abort', function () {
-              var state = pendingStarts.get(this);
+              var state = stateGet(pendingStarts, this);
               if (state) {
                 state.cancelled = true;
-                pendingStarts.delete(this);
+                stateDelete(pendingStarts, this);
                 var self = this;
-                nativeSetTimeout.call(o, function () {
+                callFn(nativeSetTimeout, o, function () {
                   fireSpeech(self, 'error', 'aborted');
                   fireSpeech(self, 'end');
                 }, 0);
                 return;
               }
-              return nativeAbort.apply(this, arguments);
+              return applyFn(nativeAbort, this, arguments);
             });
           }
         });
+      });
+    });
+
+    /* A grammar address is a load destination the browser's
+     * speech service is handed as written, so an http(s) address
+     * named through addFromUri or a SpeechGrammar src assignment
+     * stands in proxied form, as a destination attribute does,
+     * and reads back as the real address. A relative address
+     * resolves against the site, as the native call resolves it
+     * against the document. Another scheme (the data: address
+     * addFromString makes included) stands as written. */
+    install(function () {
+      var grammarProxied = function (text) {
+        if (typeof text !== 'string') return null;
+        if (framePrefix && indexOfOf(text, framePrefix) === 0) {
+          return text;
+        }
+        try {
+          if (decodeProxied(text)) return text;
+        } catch (err) { /* not a proxied address */ }
+        var abs = toAbsolute(text);
+        return abs ? proxiedTarget(abs) : null;
+      };
+      var listProto = o.SpeechGrammarList &&
+        o.SpeechGrammarList.prototype;
+      if (listProto && typeof listProto.addFromUri === 'function') {
+        var nativeAddFromUri = listProto.addFromUri;
+        installWrapper(listProto, 'addFromUri', function (uri, weight) {
+          if (!isInstance(this, NativeSpeechGrammarList)) {
+            throw new NativeTypeError('Illegal invocation');
+          }
+          if (!arguments.length || typeof uri === 'symbol') {
+            return applyFn(nativeAddFromUri, this, arguments);
+          }
+          var text = stringPosition(uri);
+          var converted = grammarProxied(text);
+          return arguments.length === 1
+            ? callFn(nativeAddFromUri, this, converted === null ? text : converted)
+            : callFn(nativeAddFromUri, this, converted === null ? text : converted, weight);
+        });
+      }
+      var grammarProto = o.SpeechGrammar && o.SpeechGrammar.prototype;
+      var desc = grammarProto &&
+        objectGetOwnPropertyDescriptor(grammarProto, 'src');
+      if (!desc || typeof desc.get !== 'function' ||
+          typeof desc.set !== 'function' || !desc.configurable) {
+        return;
+      }
+      var nativeGet = desc.get;
+      var nativeSet = desc.set;
+      objectDefineProperty(grammarProto, 'src', {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get: function () {
+          var value = callFn(nativeGet, this);
+          if (typeof value !== 'string' || !value) return value;
+          try {
+            var real = decodeProxied(value);
+            return real ? real.href : value;
+          } catch (err) {
+            return value;
+          }
+        },
+        set: function (value) {
+          if (typeof value === 'symbol') {
+            callFn(nativeSet, this, value);
+            return;
+          }
+          var text = stringPosition(value);
+          var converted = text === undefined
+            ? null : grammarProxied(text);
+          callFn(nativeSet, this, converted === null ? text : converted);
+        }
       });
     });
 
@@ -7776,9 +11115,12 @@
      * here. Without the method the answer
      * is 'prompt', which leads a site that checks first to the
      * request API, where the shell asks. The returned status
-     * carries that state, and a browser change event re-asks the
-     * shell before the change is forwarded, so the state a handler
-     * reads is the shell's current one. A feature this document's
+     * carries that state, and a browser change event, a fresh
+     * query and a shell decision for the feature in this document
+     * each re-ask the shell before a change is forwarded, so the
+     * state a handler reads is the shell's current one; a change
+     * made elsewhere stands until one of those (confirmPermission
+     * above). A feature this document's
      * delegation denies answers 'denied', as do battery, whose
      * request API is refused outright above, and the motion
      * sensors the delegation denies. Features outside the
@@ -7793,8 +11135,8 @@
        * this function runs in the page realm and cannot read the
        * shell's config. The query names that differ from the
        * feature they ask about are mapped to it. */
-      var FEATURE_OF_QUERY = Object.create(null);
-      (boot.permissionFeatures || []).forEach(function (name) {
+      var FEATURE_OF_QUERY = objectCreate(null);
+      listForEach((boot.permissionFeatures || []), function (name) {
         FEATURE_OF_QUERY[name] = name;
       });
       FEATURE_OF_QUERY['payment-handler'] = 'payment';
@@ -7804,11 +11146,38 @@
        * so their query answers say so instead of the browser's
        * grant or prompt for the proxy origin. */
       FEATURE_OF_QUERY.battery = 'battery';
+      /* Web NFC is removed above with no feature to confirm it
+       * under; its query answers denied the same way. */
+      FEATURE_OF_QUERY.nfc = 'nfc';
+      FEATURE_OF_QUERY['ambient-light-sensor'] =
+        'ambient-light-sensor';
       FEATURE_OF_QUERY.accelerometer = 'accelerometer';
       FEATURE_OF_QUERY.gyroscope = 'gyroscope';
       FEATURE_OF_QUERY.magnetometer = 'magnetometer';
+      /* Query names whose grant is another feature's: background
+       * sync rides on the notifications grant, and top-level
+       * storage access on storage-access. Unmapped, they answered
+       * with the proxy origin's native state - a grant another
+       * site earned, readable without the shell prompt. */
+      FEATURE_OF_QUERY['background-sync'] = 'notifications';
+      FEATURE_OF_QUERY['periodic-background-sync'] = 'notifications';
+      FEATURE_OF_QUERY['top-level-storage-access'] = 'storage-access';
+      /* Query names with no shell feature of their own: mapped to
+       * themselves, the shell answers prompt for a feature it does
+       * not know, so a native grant on the proxy origin (a
+       * background-fetch registration, a transient pointer or
+       * keyboard lock) is not readable either. */
+      FEATURE_OF_QUERY['background-fetch'] = 'background-fetch';
+      FEATURE_OF_QUERY['pointer-lock'] = 'pointer-lock';
+      FEATURE_OF_QUERY['keyboard-lock'] = 'keyboard-lock';
+      /* A clipboard write runs natively under the browser's
+       * gesture rules and is reported to the shell, with no
+       * shell feature to store a grant under; mapped to itself
+       * its query answers prompt, as the worker form answers,
+       * instead of the proxy origin's native grant. */
+      FEATURE_OF_QUERY['clipboard-write'] = 'clipboard-write';
       function shellPermissionState(feature, detail) {
-        return new o.Promise(function (resolve) {
+        return new NativePromise(function (resolve) {
           if (!shell || isOpaque() ||
               typeof shell.permissionState !== 'function') {
             resolve('prompt');
@@ -7839,41 +11208,42 @@
        * so a persisted() the page replaces cannot answer the
        * persistent-storage query for it. The storage manager is
        * the shared origin's, as persist() itself is. */
-      var storageManager = o.navigator && o.navigator.storage;
+      var storageManager = nativeNavigator && nativeNavigator.storage;
       var nativePersisted = storageManager &&
         typeof storageManager.persisted === 'function'
         ? storageManager.persisted : null;
       function persistedState() {
-        if (!nativePersisted) return o.Promise.resolve('prompt');
+        if (!nativePersisted) return promiseResolve('prompt');
         try {
-          return nativePersisted.call(storageManager).then(
+          return promiseThen(callFn(nativePersisted, storageManager),
             function (persisted) {
               return persisted ? 'granted' : 'prompt';
             },
             function () { return 'prompt'; });
         } catch (err) {
-          return o.Promise.resolve('prompt');
+          return promiseResolve('prompt');
         }
       }
       function permissionStateOf(feature, detail) {
-        if (feature === 'battery' || delegationDenies(feature)) {
-          return o.Promise.resolve('denied');
+        if (feature === 'battery' || feature === 'nfc' ||
+            delegationDenies(feature)) {
+          return promiseResolve('denied');
         }
         /* A feature whose request API this document does not have
          * or cannot complete answers denied, as its request does:
          * idle detection is not exposed in a frame, and the
          * passkey and federated ceremonies are refused above. */
         if (feature === 'idle-detection' && !o.IdleDetector) {
-          return o.Promise.resolve('denied');
+          return promiseResolve('denied');
         }
         if ((feature === 'publickey-credentials-get' ||
              feature === 'publickey-credentials-create' ||
              feature === 'identity-credentials-get') &&
             ceremonyUnavailable()) {
-          return o.Promise.resolve('denied');
+          return promiseResolve('denied');
         }
         var cleaned = cleanDetail(detail);
-        if (cleaned === undefined) return o.Promise.resolve('prompt');
+        if (cleaned === undefined) return promiseResolve('prompt');
         var how = permissionPolicy([feature], cleaned, null);
         if (how === 'auto') {
           if (feature === 'persistent-storage') {
@@ -7882,11 +11252,11 @@
           if (feature === 'encrypted-media') {
             return shellPermissionState(feature, cleaned);
           }
-          return o.Promise.resolve('granted');
+          return promiseResolve('granted');
         }
         if (how === 'session' &&
             sessionGrants[sessionGrantKey([feature], cleaned)]) {
-          return o.Promise.resolve('granted');
+          return promiseResolve('granted');
         }
         return shellPermissionState(feature, cleaned);
       }
@@ -7894,10 +11264,11 @@
        * answers with one status per descriptor. The setter that
        * refreshes a standing facade's state is kept beside it here,
        * never on the facade a page is handed. */
-      var facades = Object.create(null);
-      function wrapStatus(nativeStatus, name, feature, detail, state) {
+      var facades = objectCreate(null);
+      function wrapStatus(nativeStatus, name, feature, detail, state,
+          variant) {
         var facadeKey = name + '\n' + sessionGrantKey([feature],
-          cleanDetail(detail));
+          cleanDetail(detail)) + '\n' + (variant || '');
         var existing = facades[facadeKey];
         if (existing) {
           existing.setState(state);
@@ -7906,7 +11277,7 @@
         var current = state;
         var facade = eventFacade(
           o.PermissionStatus && o.PermissionStatus.prototype);
-        Object.defineProperties(facade, {
+        objectDefineProperties(facade, {
           name: { value: name, enumerable: true },
           state: {
             get: function () { return current; },
@@ -7927,11 +11298,18 @@
           current = next;
           fireOnFacade(facade, 'change');
         }
+        function refresh() {
+          promiseThen(permissionStateOf(feature, detail), setState);
+        }
         try {
-          nativeStatus.addEventListener('change', function () {
-            permissionStateOf(feature, detail).then(setState);
-          });
+          nativeStatus.addEventListener('change', refresh);
         } catch (err) { /* no change events to forward */ }
+        /* A shell decision for this feature in this document
+         * refreshes the facade the same way (confirmPermission
+         * above); the native status does not move for it. */
+        pushItem(permissionStatusRefreshers, {
+          feature: feature, refresh: refresh
+        });
         facades[facadeKey] = {
           facade: facade,
           setState: setState
@@ -7956,15 +11334,29 @@
         }
         return null;
       }
+      /* The descriptor member that names a distinct status
+       * without naming a narrower grant: push's
+       * userVisibleOnly. It stands in the facade's identity
+       * alone, never in the detail the shell judges - the
+       * shell's detail definition has no such key, and a
+       * detail carrying it would be refused whole. Two
+       * descriptors differing only there answer two facades,
+       * as the native query answers two statuses. */
+      function queryVariant(snapshot, name) {
+        return name === 'push'
+          ? 'userVisibleOnly=' +
+            !!(snapshot && snapshot.userVisibleOnly)
+          : '';
+      }
       installWrapper(proto, 'query', function (descriptor) {
-        if (!isInstance(this, o.Permissions)) {
-          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+        if (!isInstance(this, NativePermissions)) {
+          return promiseReject(new NativeTypeError('Illegal invocation'));
         }
         var snapshot;
         try {
           snapshot = queryDescriptor(descriptor);
         } catch (err) {
-          return o.Promise.reject(err);
+          return promiseReject(err);
         }
         var name = snapshot && typeof snapshot === 'object'
           ? snapshot.name : undefined;
@@ -7973,23 +11365,33 @@
         var self = this;
         var result;
         try {
-          result = nativeQuery.call(self, snapshot);
+          result = callFn(nativeQuery, self, snapshot);
         } catch (err) {
-          if (!feature) return o.Promise.reject(err);
+          if (!feature) return promiseReject(err);
           result = null;
         }
-        if (!feature) return o.Promise.resolve(result);
+        if (!feature) return promiseResolve(result);
         var detail = queryDetail(snapshot, feature);
         /* A gated name the browser does not know as a query name
          * still answers with the shell's state, on a status of this
          * patch's own; a name outside the confirmed set keeps the
          * native answer, rejection included. */
-        return o.Promise.resolve(result).catch(function () {
-          return new o.EventTarget();
-        }).then(function (status) {
-          return permissionStateOf(feature, detail).then(function (state) {
-            return wrapStatus(status || new o.EventTarget(), name,
-              feature, detail, state);
+        return promiseThen(promiseThen(promiseResolve(result), null,
+          function (err) {
+          /* Push without userVisibleOnly is a descriptor the
+           * browser itself refuses where it does not support
+           * it (Chromium rejects NotSupportedError): that
+           * refusal stands, not a shell-state facade in its
+           * place. Where the browser answers it, the facade
+           * below stands under its own variant. */
+          if (name === 'push' &&
+              !(snapshot && snapshot.userVisibleOnly)) throw err;
+          return new NativeEventTarget();
+          }), function (status) {
+          return promiseThen(permissionStateOf(feature, detail),
+            function (state) {
+            return wrapStatus(status || new NativeEventTarget(), name,
+              feature, detail, state, queryVariant(snapshot, name));
           });
         });
       }, function (descriptor) {
@@ -7997,14 +11399,14 @@
          * its place: gated features still answer with the shell's
          * state, anything else is denied the query rather than
          * answered natively. */
-        if (!isInstance(this, o.Permissions)) {
-          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+        if (!isInstance(this, NativePermissions)) {
+          return promiseReject(new NativeTypeError('Illegal invocation'));
         }
         var snapshot;
         try {
           snapshot = queryDescriptor(descriptor);
         } catch (err) {
-          return o.Promise.reject(err);
+          return promiseReject(err);
         }
         var name = snapshot && typeof snapshot === 'object'
           ? snapshot.name : undefined;
@@ -8012,12 +11414,13 @@
           ? FEATURE_OF_QUERY[name] : undefined;
         if (feature) {
           var detail = queryDetail(snapshot, feature);
-          return permissionStateOf(feature, detail).then(function (state) {
-            return wrapStatus(new o.EventTarget(), name, feature,
-              detail, state);
+          return promiseThen(permissionStateOf(feature, detail),
+            function (state) {
+            return wrapStatus(new NativeEventTarget(), name, feature,
+              detail, state, queryVariant(snapshot, name));
           });
         }
-        return o.Promise.reject(new o.TypeError(
+        return promiseReject(new NativeTypeError(
           'The provided value is not a valid permission name.'));
       });
     });
@@ -8040,27 +11443,26 @@
         'onshippingmethodselected', 'onshippingcontactselected',
         'onpaymentauthorized', 'oncancel'];
       function ApplePaySession(version, paymentRequest) {
-        if (!(this instanceof ApplePaySession)) {
-          throw new o.TypeError(
+        if (!(isInstanceOf(this, NativeApplePay))) {
+          throw new NativeTypeError(
             "Failed to construct 'ApplePaySession': Please use the 'new' operator.");
         }
         var snapshot = snapshotArg(paymentRequest);
         var real = new NativeApplePay(version, snapshot);
         var facade = this;
-        var handlers = Object.create(null);
+        var handlers = objectCreate(null);
         var begun = false;
         var aborted = false;
-        HANDLERS.forEach(function (key) {
-          Object.defineProperty(facade, key, {
+        listForEach(HANDLERS, function (key) {
+          objectDefineProperty(facade, key, {
             get: function () { return handlers[key] || null; },
             set: function (value) { handlers[key] = value; },
-            enumerable: true,
-            configurable: true
+            enumerable: true
           });
           try {
             real[key] = function (ev) {
               var handler = handlers[key];
-              if (typeof handler === 'function') handler.call(facade, ev);
+              if (typeof handler === 'function') callFn(handler, facade, ev);
             };
           } catch (err) { /* the native session keeps its own handler */ }
         });
@@ -8070,13 +11472,13 @@
               'The Apple Pay session has already begun.');
           }
           begun = true;
-          confirmAll(['payment'], { applePay: true })
-            .then(function (allowed) {
+          confirmAll(['payment'], { applePay: true },
+            function (allowed) {
               if (aborted) return;
               if (!allowed) {
                 var handler = handlers.oncancel;
                 if (typeof handler === 'function') {
-                  try { handler.call(facade, new o.Event('cancel')); }
+                  try { callFn(handler, facade, new NativeEvent('cancel')); }
                   catch (err) { /* ignore */ }
                 }
                 return;
@@ -8088,25 +11490,25 @@
           aborted = true;
           try { return real.abort(); } catch (err) { return undefined; }
         };
-        ['completeMerchantValidation', 'completePaymentMethodSelection',
+        listForEach(['completeMerchantValidation', 'completePaymentMethodSelection',
          'completeShippingMethodSelection', 'completeShippingContactSelection',
          'completePayment', 'completeCouponCodeChange'
-        ].forEach(function (key) {
+        ], function (key) {
           facade[key] = function () {
-            var args = snapshotArgs(Array.prototype.slice.call(arguments));
-            return real[key].apply(real, args);
+            var args = snapshotArgs(callFn(arraySlice, arguments));
+            return applyFn(real[key], real, args);
           };
         });
       }
-      ApplePaySession.prototype = Object.create(NativeApplePay.prototype);
-      Object.defineProperty(ApplePaySession.prototype, 'constructor',
+      ApplePaySession.prototype = objectCreate(NativeApplePay.prototype);
+      objectDefineProperty(ApplePaySession.prototype, 'constructor',
         { value: ApplePaySession, writable: true, configurable: true });
       /* Statics and status constants carry over as they are. */
-      Object.getOwnPropertyNames(NativeApplePay).forEach(function (key) {
+      listForEach(objectGetOwnPropertyNames(NativeApplePay), function (key) {
         if (key === 'prototype' || key === 'length' || key === 'name') return;
         try {
-          Object.defineProperty(ApplePaySession, key,
-            Object.getOwnPropertyDescriptor(NativeApplePay, key));
+          objectDefineProperty(ApplePaySession, key,
+            objectGetOwnPropertyDescriptor(NativeApplePay, key));
         } catch (err) { /* ignore */ }
       });
       var installed = false;
@@ -8116,7 +11518,7 @@
       } catch (err) { /* fall through to defineProperty */ }
       if (!installed) {
         try {
-          Object.defineProperty(o, 'ApplePaySession', {
+          objectDefineProperty(o, 'ApplePaySession', {
             value: ApplePaySession, writable: true, configurable: true
           });
         } catch (err) { /* neither writable nor configurable */ }
@@ -8141,36 +11543,66 @@
       if (typeof NativeNotification === 'function' &&
           typeof NativeNotification.requestPermission === 'function') {
         var nativeRequestPermission = NativeNotification.requestPermission;
-        var browserNotificationPermission = function () {
-          return new o.Promise(function (resolve) {
-            var done = false;
-            var finish = function (result) {
-              if (done) return;
-              done = true;
-              resolve(typeof result === 'string' ? result : 'denied');
-            };
-            try {
-              var returned = nativeRequestPermission.call(NativeNotification, finish);
-              if (returned && typeof returned.then === 'function') {
-                returned.then(finish, function () { finish('denied'); });
-              }
-            } catch (err) {
-              finish('denied');
+        var browserNotificationPermission = function (callback) {
+          var done = false;
+          var finish = function (result) {
+            if (done) return;
+            done = true;
+            callback(typeof result === 'string' ? result : 'denied');
+          };
+          try {
+            var returned =
+              callFn(nativeRequestPermission, NativeNotification, finish);
+            if (returned && typeof returned === 'object') {
+              promiseThen(returned, finish, function () {
+                finish('denied');
+              });
             }
-          });
+          } catch (err) {
+            finish('denied');
+          }
         };
         function Notification(title, options) {
-          if (!(this instanceof Notification)) {
-            throw new o.TypeError(
+          if (!(isInstanceOf(this, NativeNotification))) {
+            throw new NativeTypeError(
               "Failed to construct 'Notification': Please use the 'new' operator.");
           }
           /* Title and options are snapshotted before the shell is
            * asked; the snapshot is what the native constructor
            * receives, so mutating the original while the prompt is
            * up cannot change the notification that was confirmed. */
-          var titleText = String(title);
+          if (typeof title === 'symbol') {
+            throw new NativeTypeError(
+              'Failed to convert value to a string.');
+          }
+          var titleText = NativeString(title);
           var opts = options && typeof options === 'object'
             ? snapshotArg(options) : {};
+          /* The string members are converted here, where the
+           * snapshot stands, as the native constructor converts
+           * them: a symbol, or a value whose conversion throws,
+           * is a synchronous TypeError from the constructor, not
+           * a facade that stands silent while the conversion
+           * fails behind the shell prompt, uncatchable. The
+           * image members then reach resolveNotificationOptions
+           * already strings. */
+          listForEach(['dir', 'lang', 'body', 'tag', 'icon',
+           'badge', 'image'], function (key) {
+            if (opts[key] != null) {
+              opts[key] = notificationStringText(opts[key]);
+            }
+          });
+          if (arrayIsArray(opts.actions)) {
+            listForEach(opts.actions, function (action) {
+              if (!action || typeof action !== 'object') return;
+              listForEach(['action', 'title', 'icon'],
+                function (key) {
+                  if (action[key] != null) {
+                    action[key] = notificationStringText(action[key]);
+                  }
+                });
+            });
+          }
           /* The facade returned below is itself an EventTarget
            * wearing this constructor's prototype, so its events
            * name it as target, currentTarget and this, and its
@@ -8181,7 +11613,12 @@
           var closed = false;
           /* Own data properties, as the native attributes are
            * getter-only on the prototype: assigning through them
-           * throws in strict mode. */
+           * throws in strict mode. Non-configurable, as every
+           * facade field and method here stands: deleting one
+           * would uncover the prototype's brand-checking getter
+           * or method, and the read after it would throw
+           * Illegal invocation where a native instance reads
+           * its field. */
           var fields = {
             title: titleText,
             dir: opts.dir || 'auto',
@@ -8195,26 +11632,26 @@
             renotify: !!opts.renotify,
             requireInteraction: !!opts.requireInteraction,
             silent: opts.silent === undefined ? null : !!opts.silent,
-            vibrate: Array.isArray(opts.vibrate) ? opts.vibrate.slice() : [],
-            timestamp: Date.now(),
+            vibrate: arrayIsArray(opts.vibrate) ? sliceOf(opts.vibrate) : [],
+            timestamp: dateNow(),
             actions: []
           };
           var descriptors = {};
-          Object.keys(fields).forEach(function (key) {
+          listForEach(objectKeys(fields), function (key) {
             descriptors[key] = {
-              value: fields[key], enumerable: true, configurable: true
+              value: fields[key], enumerable: true
             };
           });
-          Object.defineProperties(facade, descriptors);
+          objectDefineProperties(facade, descriptors);
           var fire = function (type) { fireOnFacade(facade, type); };
-          ['click', 'show', 'error', 'close'].forEach(function (type) {
+          listForEach(['click', 'show', 'error', 'close'], function (type) {
             defineEventHandler(facade, 'on' + type, type);
           });
           /* close is the facade's own: the native one brand-checks
            * against Notification's internal slots, which the
            * facade does not carry. addEventListener and kin are
            * EventTarget's own, inherited as natively. */
-          Object.defineProperties(facade, {
+          objectDefineProperties(facade, {
             close: {
               value: function () {
                 closed = true;
@@ -8224,13 +11661,13 @@
               }
             }
           });
-          confirmAll(['notifications']).then(function (allowed) {
+          confirmAll(['notifications'], function (allowed) {
             if (closed) return;
             if (!allowed) {
               fire('error');
               return;
             }
-            return browserNotificationPermission().then(function (result) {
+            browserNotificationPermission(function (result) {
               if (closed) return;
               if (result !== 'granted') {
                 fire('error');
@@ -8240,8 +11677,8 @@
                * and handed over as data: form (browserImageUrl),
                * after the allow, so a refused notification fetches
                * nothing. */
-              return resolveNotificationOptions(opts)
-                .then(function (resolved) {
+              promiseThen(resolveNotificationOptions(opts),
+                function (resolved) {
                   if (closed) return;
                   try {
                     real = new NativeNotification(titleText, resolved);
@@ -8249,8 +11686,7 @@
                     fire('error');
                     return;
                   }
-                  ['show', 'error', 'close', 'click']
-                    .forEach(function (type) {
+                  listForEach(['show', 'error', 'close', 'click'], function (type) {
                       try {
                         real.addEventListener(type, function () {
                           fire(type);
@@ -8262,10 +11698,10 @@
           });
           return facade;
         }
-        Notification.prototype = Object.create(NativeNotification.prototype);
-        Object.defineProperty(Notification.prototype, 'constructor',
+        Notification.prototype = objectCreate(NativeNotification.prototype);
+        objectDefineProperty(Notification.prototype, 'constructor',
           { value: Notification, writable: true, configurable: true });
-        Object.defineProperty(Notification, 'permission', {
+        objectDefineProperty(Notification, 'permission', {
           get: function () {
             try {
               return NativeNotification.permission === 'denied' ? 'denied' : 'default';
@@ -8278,16 +11714,21 @@
         });
         Notification.maxActions = NativeNotification.maxActions || 0;
         Notification.requestPermission = function (callback) {
-          return confirmAll(['notifications']).then(function (allowed) {
-            if (!allowed) {
-              if (typeof callback === 'function') {
-                nativeSetTimeout.call(o, function () { callback('denied'); }, 0);
+          return new NativePromise(function (resolve) {
+            confirmAll(['notifications'], function (allowed) {
+              if (!allowed) {
+                if (typeof callback === 'function') {
+                  callFn(nativeSetTimeout, o, function () {
+                    callback('denied');
+                  }, 0);
+                }
+                resolve('denied');
+                return;
               }
-              return 'denied';
-            }
-            return browserNotificationPermission().then(function (result) {
-              if (typeof callback === 'function') callback(result);
-              return result;
+              browserNotificationPermission(function (result) {
+                if (typeof callback === 'function') callback(result);
+                resolve(result);
+              });
             });
           });
         };
@@ -8298,7 +11739,7 @@
         } catch (err) { /* fall through to defineProperty */ }
         if (!installedNotification) {
           try {
-            Object.defineProperty(o, 'Notification', {
+            objectDefineProperty(o, 'Notification', {
               value: Notification, writable: true, configurable: true
             });
           } catch (err) { /* neither writable nor configurable */ }
@@ -8317,47 +11758,72 @@
      * failure. The facade keeps the shape - no controller, a
      * register() that rejects, no registrations - without giving
      * the site a worker, offline support or push.
+     *
+     * The facade stands in every document the patch runs in,
+     * not only where the vendor deleted the property: an
+     * about:blank child keeps the real container (the vendor's
+     * deletion lands on the realm that loaded it, not the
+     * child's), and that container is a cookie-sync recipient
+     * in Firefox, where the child stands as a controlled
+     * client - a listener the site puts on it would hear every
+     * cookie the sync carries, HttpOnly values and real
+     * addresses included. The prototype accessor is replaced
+     * with the facade as well, so reading the descriptor off
+     * Navigator.prototype and calling its getter answers the
+     * facade, not the real container the own property shadows.
+     * The inject script's cookie-sync listener stands on the
+     * real container it registered on before the patch ran, so
+     * replacing what the page can read does not move it; the
+     * worker likewise sends the sync only to the documents
+     * whose jar it updates (sw.js), an about:blank child not
+     * among them - its jar stands as the copy taken when its
+     * frame was hooked, and the sync never updated it.
      */
     install(function () {
-      if (!o.navigator) return;
-      try {
-        if (o.navigator.serviceWorker) return;
-      } catch (err) { /* install the facade below */ }
+      if (!nativeNavigator) return;
       var container = eventFacade(
         o.ServiceWorkerContainer && o.ServiceWorkerContainer.prototype);
       var rejectRegister = function () {
-        return o.Promise.reject(new o.TypeError(
+        return promiseReject(new NativeTypeError(
           "Failed to register a ServiceWorker: the site's service " +
           'worker cannot run under the proxy origin.'));
       };
-      Object.defineProperties(container, {
-        controller: { value: null, enumerable: true, configurable: true },
+      objectDefineProperties(container, {
+        controller: { value: null, enumerable: true },
         ready: {
-          value: new o.Promise(function () { /* never settles */ }),
-          enumerable: true, configurable: true
+          value: new NativePromise(function () { /* never settles */ }),
+          enumerable: true
         },
-        register: { value: rejectRegister, configurable: true },
+        register: { value: rejectRegister, writable: true },
         getRegistration: {
-          value: function () { return o.Promise.resolve(undefined); },
-          configurable: true
+          value: function () { return promiseResolve(undefined); },
+          writable: true
         },
         getRegistrations: {
-          value: function () { return o.Promise.resolve([]); },
-          configurable: true
+          value: function () { return promiseResolve([]); },
+          writable: true
         },
         startMessages: {
           value: function () { /* no worker to start */ },
-          configurable: true
+          writable: true
         }
       });
-      ['controllerchange', 'message', 'messageerror'].forEach(function (type) {
+      listForEach(['controllerchange', 'message', 'messageerror'], function (type) {
         defineEventHandler(container, 'on' + type, type);
       });
       try {
-        Object.defineProperty(o.navigator, 'serviceWorker', {
+        objectDefineProperty(nativeNavigator, 'serviceWorker', {
           value: container, enumerable: true, configurable: true
         });
       } catch (err) { /* the property stays absent */ }
+      try {
+        if (o.Navigator && o.Navigator.prototype) {
+          objectDefineProperty(o.Navigator.prototype, 'serviceWorker', {
+            get: function () { return container; },
+            enumerable: true, configurable: true
+          });
+        }
+      } catch (err) { /* the own property above still stands */ }
     });
 
     /* ---- beforeunload ---------------------------------------------------- */
@@ -8370,52 +11836,284 @@
      * would actually warn cannot be known without running it, so a
      * page that always registers one is asked about even when it
      * would have let the tab close. A handler in a nested frame is
-     * not reported.
+     * not reported. The handlers themselves stand registered
+     * natively - an addEventListener handler through its wrapper,
+     * the onbeforeunload handler through the native accessor the
+     * locked property delegates to - so a navigation or reload
+     * inside the page prompts as a browser's does, once; the
+     * shell's question stands only for the close, where removing
+     * the iframe runs no native prompt, so the two never stack.
+     *
+     * The report is kept matching the registrations the browser
+     * holds, in the browser's own identity: a registration is a
+     * (listener, capture) pair, so a bubble removal does not drop
+     * a capture handler, a once handler leaves the report as it
+     * fires, and a signal handler leaves it on abort (an
+     * already-aborted signal registers nothing and reports
+     * nothing). The options are read once, in the native
+     * conversion's order, and the snapshot is what the native
+     * call receives, so a getter answering differently on a
+     * second read cannot split the report from the registration.
+     * Each handler is registered through a wrapper of its own -
+     * the one place listener identity does not stand as
+     * written. A registration standing under the page's own
+     * identity cannot be removed reliably once a removal naming
+     * the other capture, or a removal of the same listener's
+     * other-capture registration, has passed through the
+     * rewriting layer: the matching removal after it leaves the
+     * handler standing while the report drops it. Per-entry
+     * wrappers keep each registration's removal identity apart;
+     * removal by the page's own listener identity is mapped to
+     * the entry's wrapper, a once entry drops from the report
+     * as its wrapper fires, and this, the event and the
+     * registration order stand as natively.
+     *
+     * The tracking stands where a page cannot drop it by
+     * deleting or redefining the window's own properties: the
+     * wrapper is installed on EventTarget.prototype, judging
+     * only this window's beforeunload registrations and passing
+     * every other call through untouched, and the same wrapper
+     * stands on the window as a locked own property
+     * (non-writable, non-configurable, enumerable), as
+     * onbeforeunload stands locked (non-configurable,
+     * enumerable, as the native own accessor stands but for
+     * the configurability). The price is that a page
+     * monkey-patching window.addEventListener /
+     * removeEventListener, or deleting or redefining those or
+     * onbeforeunload, finds the assignment refused (a throw in
+     * strict code) where a browser tab lets it shadow the
+     * native methods; the prototype methods keep their native
+     * writable, configurable shape, so a page replacing
+     * EventTarget.prototype.addEventListener itself, or calling
+     * another realm's prototype method on this window, still
+     * registers outside the report.
      */
     install(function () {
       if (!shell || typeof shell.noteBeforeUnload !== 'function') return;
       if (tabTop !== o) return;
-      var handlers = [];
+      var handlers = []; // { listener, capture, registered }
       var attrHandler = false;
+      /* The native onbeforeunload accessor, captured before the
+       * locked property below stands over it: the handler the
+       * document was parsed with (a body attribute) is read
+       * through it, a handler set through the property is
+       * registered through it, and a body attribute set or
+       * removed after load moves the same native handler, so
+       * the property reads back what the browser holds. */
+      var nativeOnBeforeUnload = null;
+      try {
+        var holder = o;
+        while (holder && !nativeOnBeforeUnload) {
+          var desc = objectGetOwnPropertyDescriptor(
+            holder, 'onbeforeunload');
+          if (desc && typeof desc.get === 'function' &&
+              typeof desc.set === 'function') {
+            nativeOnBeforeUnload = desc;
+          }
+          holder = objectGetPrototypeOf(holder);
+        }
+      } catch (err) { /* the patch value below stands */ }
       function report() {
         try {
+          /* A document sandboxed without allow-modals shows no
+           * beforeunload dialog in a browser, so its handler is
+           * not reported and the shell does not ask either. */
           callShell('noteBeforeUnload', [{
-            opener: o, present: handlers.length > 0 || attrHandler ||
-              typeof o.onbeforeunload === 'function'
+            opener: o, present: sandboxAllows('allow-modals') &&
+              (handlers.length > 0 || attrHandler ||
+              typeof o.onbeforeunload === 'function')
           }]);
         } catch (err) { /* the shell is gone */ }
       }
-      var nativeAdd = o.addEventListener;
-      var nativeRemove = o.removeEventListener;
-      o.addEventListener = function (type, listener, options) {
-        if (type === 'beforeunload' && listener &&
-            (typeof listener === 'function' ||
-             typeof listener.handleEvent === 'function') &&
-            handlers.indexOf(listener) === -1) {
-          handlers.push(listener);
-          report();
+      function findHandler(listener, capture) {
+        for (var i = 0; i < handlers.length; i++) {
+          if (handlers[i].listener === listener &&
+              handlers[i].capture === capture) return handlers[i];
         }
-        return nativeAdd.call(o, type, listener, options);
-      };
-      o.removeEventListener = function (type, listener, options) {
-        if (type === 'beforeunload') {
-          var at = handlers.indexOf(listener);
-          if (at !== -1) {
-            handlers.splice(at, 1);
-            nativeSetTimeout.call(o, report, 0);
+        return null;
+      }
+      function dropHandler(entry) {
+        var at = indexOfOf(handlers, entry);
+        if (at !== -1) listSplice(handlers, at, 1);
+        /* The abort listener stands only while the entry
+         * does: a handler removed by hand, or a once handler
+         * that fired, leaves nothing on the signal for an
+         * abort that may never come. */
+        if (entry.detachAbort) {
+          var detach = entry.detachAbort;
+          entry.detachAbort = null;
+          detach();
+        }
+      }
+      function isListener(listener) {
+        return typeof listener === 'function' ||
+          (typeof listener === 'object' && listener !== null);
+      }
+      /* The type as the native DOMString conversion reads it,
+       * read once: a symbol stands as itself, so the native
+       * call refuses it in its own words. */
+      function typeName(type) {
+        return typeof type === 'symbol' ? type : NativeString(type);
+      }
+      /* The options as the native dictionary conversion reads
+       * them - capture, once, passive, signal, in that order;
+       * a removal reads capture alone. A signal left undefined
+       * stands absent from the snapshot, as natively; a null
+       * one stands in it, for the native call to refuse. */
+      function snapshotOptions(options, remove) {
+        if (typeof options === 'boolean') return { capture: options };
+        if (options === null || options === undefined) return {};
+        var snapshot = { capture: !!options.capture };
+        if (!remove) {
+          snapshot.once = !!options.once;
+          snapshot.passive = !!options.passive;
+          var signal = options.signal;
+          if (signal !== undefined) snapshot.signal = signal;
+        }
+        return snapshot;
+      }
+      var nativeAdd = nativeAddEventListener;
+      var nativeRemove = o.removeEventListener;
+      function addEventListener(type, listener, options) {
+        if (this !== o) {
+          return callFn(nativeAddEventListener, this, type, listener, options);
+        }
+        var name = typeName(type);
+        if (name !== 'beforeunload' ||
+            (listener !== null && listener !== undefined &&
+             !isListener(listener))) {
+          /* Not this report's registration, or a listener the
+           * native conversion refuses before it reads the
+           * options: the native call judges it as written. */
+          return callFn(nativeAdd, o, name, listener, options);
+        }
+        var snapshot = snapshotOptions(options, false);
+        var capture = !!snapshot.capture;
+        var entry = isListener(listener)
+          ? findHandler(listener, capture) : null;
+        if (entry) {
+          /* The registration already stands: a duplicate add
+           * registers nothing a second time, as natively - the
+           * wrapper standing in the browser would otherwise be
+           * registered again and fire twice. A signal naming
+           * no AbortSignal is still refused as the native
+           * conversion refuses it. */
+          if (snapshot.signal !== undefined &&
+              o.AbortSignal && o.AbortSignal.prototype) {
+            var abortedDesc = objectGetOwnPropertyDescriptor(
+              o.AbortSignal.prototype, 'aborted');
+            if (abortedDesc && abortedDesc.get) {
+              callFn(abortedDesc.get, snapshot.signal);
+            }
+          }
+          return undefined;
+        }
+        var fresh = null;
+        var registered = listener;
+        if (isListener(listener)) {
+          fresh = {
+            listener: listener, capture: capture,
+            registered: null
+          };
+          registered = function (ev) {
+            if (snapshot.once) dropHandler(fresh);
+            try {
+              if (typeof listener === 'function') {
+                callFn(listener, this, ev);
+              } else {
+                listener.handleEvent(ev);
+              }
+            } finally {
+              if (snapshot.once) report();
+            }
+          };
+          fresh.registered = registered;
+        }
+        callFn(nativeAdd, o, name, registered, snapshot);
+        if (!isListener(listener)) return undefined;
+        if (snapshot.signal && snapshot.signal.aborted) {
+          return undefined;
+        }
+        pushItem(handlers, fresh);
+        if (snapshot.signal) {
+          var signal = snapshot.signal;
+          var onAbort = function () {
+            if (indexOfOf(handlers, fresh) !== -1) {
+              dropHandler(fresh);
+              report();
+            }
+          };
+          fresh.detachAbort = function () {
+            try {
+              callFn(nativeRemoveEventListener, signal, 'abort', onAbort);
+            } catch (err) { /* the signal stands as it was */ }
+          };
+          try {
+            callFn(nativeAddEventListener, signal, 'abort', onAbort, { once: true });
+          } catch (err) {
+            try {
+              signal.addEventListener(
+                'abort', onAbort, { once: true });
+            } catch (err2) { /* the entry stands until removed */ }
           }
         }
-        return nativeRemove.call(o, type, listener, options);
-      };
+        report();
+        return undefined;
+      }
+      function removeEventListener(type, listener, options) {
+        if (this !== o) {
+          return callFn(nativeRemoveEventListener, this, type, listener, options);
+        }
+        var name = typeName(type);
+        if (name !== 'beforeunload' ||
+            (listener !== null && listener !== undefined &&
+             !isListener(listener))) {
+          return callFn(nativeRemove, o, name, listener, options);
+        }
+        var snapshot = snapshotOptions(options, true);
+        var entry = isListener(listener)
+          ? findHandler(listener, !!snapshot.capture) : null;
+        callFn(nativeRemove, o, name, entry ? entry.registered : listener, snapshot);
+        if (entry) {
+          dropHandler(entry);
+          report();
+        }
+        return undefined;
+      }
+      installWrapper(
+        o.EventTarget.prototype, 'addEventListener', addEventListener);
+      installWrapper(o.EventTarget.prototype, 'removeEventListener',
+        removeEventListener);
+      try {
+        objectDefineProperty(o, 'addEventListener', {
+          value: addEventListener, writable: false,
+          configurable: false, enumerable: true
+        });
+      } catch (err) { /* the prototype wrapper still stands */ }
+      try {
+        objectDefineProperty(o, 'removeEventListener', {
+          value: removeEventListener, writable: false,
+          configurable: false, enumerable: true
+        });
+      } catch (err) { /* the prototype wrapper still stands */ }
       var onbeforeunloadValue = null;
       try {
-        Object.defineProperty(o, 'onbeforeunload', {
-          configurable: true,
+        objectDefineProperty(o, 'onbeforeunload', {
+          configurable: false,
           enumerable: true,
-          get: function () { return onbeforeunloadValue; },
+          get: function () {
+            return nativeOnBeforeUnload
+              ? callFn(nativeOnBeforeUnload.get, o)
+              : onbeforeunloadValue;
+          },
           set: function (value) {
-            onbeforeunloadValue =
+            var handler =
               typeof value === 'function' ? value : null;
+            if (nativeOnBeforeUnload) {
+              callFn(nativeOnBeforeUnload.set, o, handler);
+            } else {
+              onbeforeunloadValue = handler;
+            }
             report();
           }
         });
@@ -8431,21 +12129,26 @@
       } catch (err) { /* ignore */ }
       var checkAttr = function () {
         try {
-          var body = o.document &&
-            (o.document.body || o.document.documentElement);
-          var present = !!(body && hasAttr.call(body, 'onbeforeunload'));
+          if (nativeOnBeforeUnload) {
+            /* The attribute moved the native handler itself;
+             * the report reads it through the property. */
+            report();
+            return;
+          }
+          var body = documentBodyOf() || documentElementOf();
+          var present = !!(body && callFn(hasAttr, body, 'onbeforeunload'));
           if (present !== attrHandler) {
             attrHandler = present;
             report();
           }
         } catch (err) { /* ignore */ }
       };
-      nativeSetTimeout.call(o, checkAttr, 0);
+      callFn(nativeSetTimeout, o, checkAttr, 0);
       try {
-        o.document.addEventListener('DOMContentLoaded', checkAttr);
-        nativeAdd.call(o, 'load', checkAttr);
-        var attrObserver = new o.MutationObserver(checkAttr);
-        attrObserver.observe(o.document, {
+        callFn(nativeAddEventListener, patchDocument, 'DOMContentLoaded', checkAttr);
+        callFn(nativeAdd, o, 'load', checkAttr);
+        var attrObserver = new NativeMutationObserver(checkAttr);
+        attrObserver.observe(patchDocument, {
           attributes: true, subtree: true,
           attributeFilter: ['onbeforeunload']
         });
@@ -8473,7 +12176,7 @@
      * handed over as a blob: that would be an unpatched document
      * on the proxy origin. It stands in an iframe on the proxied
      * address instead, patched as any framed page is, with the
-     * element's own attributes carried over. Where the type is
+     * element's carried attributes (below) on it. Where the type is
      * known before the fetch (the type attribute), no fetch is
      * spent learning it; where only the response says, the
      * iframe fetches the document again.
@@ -8485,16 +12188,16 @@
      * address, so the viewer's save stays refused as the sandbox
      * asks instead of saving from the blob.
      */
-    (function embedObject() {
-      var handled = new o.WeakMap(); // element -> { url, objectUrl }
+    install(function embedObject() {
+      var handled = new NativeWeakMap(); // element -> { url, objectUrl }
       function scriptable(essence) {
         return essence === 'text/html' ||
           essence === 'application/xhtml+xml' ||
           essence === 'image/svg+xml' || essence === 'text/xml' ||
-          essence === 'application/xml' || /\+xml$/.test(essence);
+          essence === 'application/xml' || regexpTest(/\+xml$/, essence);
       }
       function essenceOf(value) {
-        return String(value || '').split(';')[0].trim().toLowerCase();
+        return stringToLowerCase(stringTrim(stringSplit(NativeString(value || ''), ';')[0]));
       }
       /* The native form of an object address this document
        * creates: the vendor createObjectURL hands the page a
@@ -8502,17 +12205,31 @@
        * on the proxy origin being the address the browser holds
        * (the vendor patch in scramjet.js; vendor/scramjet/UPSTREAM.md). */
       function nativeObjectUrl(blob) {
-        var created = o.URL.createObjectURL(blob);
+        var created = callFn(nativeCreateObjectURL, NativeURL, blob);
         return nativeBlobAddress(created) || created;
       }
+      /* Only the attributes that keep their meaning on an iframe
+       * and carry no destination or delegation of their own are
+       * carried over. Anything else the element stands with -
+       * srcdoc (a document the browser would load as written,
+       * real addresses inside it included), sandbox, csp,
+       * credentialless, nonce, integrity, an event handler, a
+       * data-* value - stays behind: copying by exclusion let
+       * every attribute nobody had named yet through, srcdoc
+       * first. allow / allowfullscreen stay behind too: an
+       * embed / object delegates nothing, so carrying them would
+       * invent a permissions delegation (autoplay, fullscreen
+       * and the rest of the unprompted features) the element
+       * never had; the prompted features stay prompted either
+       * way. referrerpolicy, loading and fetchpriority keep the
+       * load meaning they had on the element. */
+      var IFRAME_CARRIED_ATTRS = [
+        'id', 'class', 'style', 'title', 'name', 'width', 'height',
+        'referrerpolicy', 'loading', 'fetchpriority'
+      ];
       function replaceWithIframe(el, url) {
-        var iframe = o.document.createElement('iframe');
-        var names = nativeAttrNames ? nativeAttrNames(el) : [];
-        (names || []).forEach(function (name) {
-          if (name.indexOf('scramjet-attr-') === 0) return;
-          if (['src', 'data', 'type', 'codebase', 'archive',
-            'classid', 'pluginspage', 'pluginurl', 'href']
-            .indexOf(name) !== -1) return;
+        var iframe = createElement('iframe');
+        listForEach(IFRAME_CARRIED_ATTRS, function (name) {
           var value = nativeGetAttr ? nativeGetAttr(el, name) : null;
           if (value != null && nativeSetAttr) {
             nativeSetAttr(iframe, name, value);
@@ -8526,36 +12243,62 @@
           nativeSetAttr(iframe, 'scramjet-attr-src', stashEncode(url));
           nativeSetAttr(iframe, 'src', proxiedTarget(url, null, true));
         } else {
-          setAttr.call(iframe, 'src', proxiedTarget(url, null, true));
+          callFn(setAttr, iframe, 'src', proxiedTarget(url, null, true));
         }
-        if (el.parentNode) {
-          el.parentNode.insertBefore(iframe, el);
-          el.remove();
+        var parent = callFn(nativeParentNode, el);
+        if (parent) {
+          parent.insertBefore(iframe, el);
+          removeNode(el);
         }
       }
       function fail(el) {
         try {
-          el.dispatchEvent(new o.Event('error'));
+          callFn(nativeDispatchEvent, el, new NativeEvent('error'));
         } catch (err) { /* ignore */ }
       }
+      /* The blob address an element stands on is this patch's
+       * own, minted for that element's load: when the element
+       * leaves the document, or its address is taken off it,
+       * the blob is revoked and the entry dropped, so the
+       * resource does not stand in memory for the document's
+       * life past the element that showed it, and a later
+       * reinsertion loads afresh instead of standing on a
+       * revoked address. A fetch still in flight for the
+       * dropped entry lands nowhere (handled no longer names
+       * it). */
+      function releaseEntry(el) {
+        var entry = stateGet(handled, el);
+        if (!entry) return;
+        stateDelete(handled, el);
+        if (entry.objectUrl) {
+          try { callFn(nativeRevokeObjectURL, NativeURL, entry.objectUrl); }
+          catch (err) { /* ignore */ }
+        }
+      }
       function load(el) {
-        if (!el.isConnected) return;
-        var attr = el.localName === 'embed' ? 'src' : 'data';
-        var raw = getAttr.call(el, attr);
-        if (!raw) return;
+        if (!isConnectedOf(el)) return;
+        var attr = localNameOf(el) === 'embed' ? 'src' : 'data';
+        var raw = callFn(getAttr, el, attr);
+        if (!raw) {
+          releaseEntry(el);
+          return;
+        }
         var scheme = schemeOf(raw);
         var url = scheme === 'http:' || scheme === 'https:'
           ? toAbsolute(raw)
           : scheme === 'blob:' || scheme === 'data:' ? raw : null;
-        if (!url) return;
-        var prev = handled.get(el);
+        if (!url) {
+          releaseEntry(el);
+          return;
+        }
+        var prev = stateGet(handled, el);
         if (prev && prev.url === url) return;
         var entry = { url: url, objectUrl: prev && prev.objectUrl };
-        handled.set(el, entry);
-        var essence = essenceOf(getAttr.call(el, 'type'));
+        stateSet(handled, el, entry);
+        var essence = essenceOf(callFn(getAttr, el, 'type'));
         var isHttp = scheme === 'http:' || scheme === 'https:';
         var pdf = essence === 'application/pdf' ||
-          (isHttp && /\.pdf$/i.test(new URL(url).pathname));
+          (isHttp && regexpTest(/\.pdf$/i, new NativeURL(url).pathname));
         if (isHttp && scriptable(essence)) {
           replaceWithIframe(el, url);
           return;
@@ -8571,24 +12314,25 @@
         var fetched;
         try {
           fetched = scheme === 'data:'
-            ? o.Promise.resolve({
+            ? promiseResolve({
                 ok: true,
                 headers: { get: function () { return null; } },
                 blob: function () {
-                  return o.Promise.resolve(dataUrlBlob(url));
+                  return promiseResolve(dataUrlBlob(url));
                 }
               })
-            : o.fetch(url, { credentials: 'include' });
+            : internalFetch(url, { credentials: 'include' });
         } catch (err) {
           fail(el);
           return;
         }
-        o.Promise.resolve(fetched).then(function (response) {
-          if (!response || !response.ok) throw new o.Error('load failed');
+        promiseThen(promiseThen(promiseResolve(fetched),
+          function (response) {
+          if (!response || !response.ok) throw new NativeError('load failed');
           var responseEssence = essenceOf(
-            response.headers.get('content-type'));
-          return response.blob().then(function (blob) {
-            if (!el.isConnected || handled.get(el) !== entry) return;
+            stateGet(response.headers, 'content-type'));
+          return promiseThen(response.blob(), function (blob) {
+            if (!isConnectedOf(el) || stateGet(handled, el) !== entry) return;
             var blobEssence = essenceOf(blob.type) || responseEssence;
             if (scriptable(blobEssence) || scriptable(responseEssence)) {
               if (isHttp) replaceWithIframe(el, url);
@@ -8597,7 +12341,7 @@
             }
             var objectUrl = nativeObjectUrl(blob);
             if (entry.objectUrl) {
-              try { o.URL.revokeObjectURL(entry.objectUrl); }
+              try { callFn(nativeRevokeObjectURL, NativeURL, entry.objectUrl); }
               catch (err) { /* ignore */ }
             }
             entry.objectUrl = objectUrl;
@@ -8605,51 +12349,160 @@
               nativeSetAttr(el, 'type', blobEssence);
             }
             if (nativeSetAttr) nativeSetAttr(el, attr, objectUrl);
-            else setAttr.call(el, attr, objectUrl);
+            else callFn(setAttr, el, attr, objectUrl);
           });
-        }).then(null, function () {
-          if (handled.get(el) === entry) fail(el);
+          }), null, function () {
+          if (stateGet(handled, el) === entry) fail(el);
         });
       }
-      function scanNode(node) {
-        if (!node || node.nodeType !== 1) return;
-        if (node.localName === 'embed' || node.localName === 'object') {
+      /* An embed / object in an open shadow tree stands
+       * outside the document observer's sight, so the scan
+       * enters open roots it finds - a declarative tree in
+       * inserted markup included - and each root found is
+       * handed to the shadow watchers (noteShadowRoot), as a
+       * root the page creates through attachShadow, open or
+       * closed, is, and watched with the same observer. A
+       * declarative closed tree cannot
+       * be entered or watched and its embed / object does
+       * not load: the address stands taken off the element,
+       * so nothing loads directly either. The same scan
+       * takes a permission element off wherever it stands
+       * (PERMISSION_ELEMENTS above): one built by script
+       * and put in the document or a shadow tree is removed
+       * as the observer reports it, before a click can land
+       * on it or an autolocate request can answer. */
+      var observer = null;
+      var watchedRoots = new NativeWeakSet();
+      function watchRoot(root) {
+        if (!root) return;
+        if (observer && !stateHas(watchedRoots, root)) {
+          stateAdd(watchedRoots, root);
+          try {
+            observer.observe(root, {
+              childList: true, subtree: true, attributes: true,
+              attributeFilter: ['src', 'data', 'type',
+                'scramjet-attr-src', 'scramjet-attr-data']
+            });
+          } catch (err) { /* the scan below stands */ }
+        }
+        var kids = childNodesOf(root);
+        if (kids) scanEach(kids);
+      }
+      /* One element's failure does not skip the elements after
+       * it in the same scan: the first failure is rethrown once
+       * the scan stands processed, as the record batch below
+       * does. An embed whose load failed stands with its
+       * address taken off by the vendor table, loading nothing
+       * directly; what the isolation saves is every element
+       * after it. */
+      function scanEach(nodes) {
+        var failure = null;
+        for (var i = 0; i < nodes.length; i++) {
+          try { scanNode(nodes[i]); }
+          catch (err) { if (!failure) failure = err; }
+        }
+        if (failure) throw failure;
+      }
+      function scanOne(node) {
+        if (isPermissionElement(node)) {
+          removeNode(node);
+          return true;
+        }
+        if (localNameOf(node) === 'embed' ||
+            localNameOf(node) === 'object') {
           load(node);
         }
-        if (node.firstElementChild && node.querySelectorAll) {
-          var found = node.querySelectorAll('embed, object');
-          for (var i = 0; i < found.length; i++) load(found[i]);
+        var nodeShadow = getShadowRoot(node);
+        if (nodeShadow) noteShadowRoot(nodeShadow);
+        return false;
+      }
+      function scanNode(node) {
+        if (!node || nodeTypeOf(node) !== 1) return;
+        var failure = null;
+        var removed = false;
+        try { removed = scanOne(node); }
+        catch (err) { failure = err; }
+        if (!removed && firstElementChildOf(node)) {
+          /* One scan for every element: an embed / object is
+           * loaded, a permission element is taken off and an
+           * open shadow host is entered, as the meta scrub
+           * above walks an inserted subtree. */
+          var els = queryAll(node, '*');
+          for (var i = 0; i < els.length; i++) {
+            try { scanOne(els[i]); }
+            catch (err) { if (!failure) failure = err; }
+          }
         }
+        if (failure) throw failure;
+      }
+      /* Every embed / object in a removed subtree, open
+       * shadow trees included, releases its blob (above). */
+      function releaseNode(node) {
+        var stack = [node];
+        var failure = null;
+        while (stack.length) {
+          var current = listPop(stack);
+          try {
+            var type = nodeTypeOf(current);
+            if (!current || (type !== 1 && type !== 11)) continue;
+            if (localNameOf(current) === 'embed' ||
+                localNameOf(current) === 'object') {
+              releaseEntry(current);
+            }
+            var shadow = type === 1 ? getShadowRoot(current) : null;
+            if (shadow) pushItem(stack, shadow);
+            var kids = childNodesOf(current);
+            if (kids) {
+              for (var i = 0; i < kids.length; i++) pushItem(stack, kids[i]);
+            }
+          } catch (err) {
+            if (!failure) failure = err;
+          }
+        }
+        if (failure) throw failure;
       }
       function scanDocument() {
         try {
-          var found = o.document.querySelectorAll('embed, object');
-          for (var i = 0; i < found.length; i++) load(found[i]);
+          var scanRoot = documentElementOf();
+          if (scanRoot) scanNode(scanRoot);
         } catch (err) { /* ignore */ }
       }
-      scanDocument();
       try {
-        var observer = new o.MutationObserver(function (records) {
-          records.forEach(function (record) {
-            if (record.type === 'attributes') {
-              scanNode(record.target);
-            } else {
-              for (var i = 0; i < record.addedNodes.length; i++) {
-                scanNode(record.addedNodes[i]);
+        observer = new NativeMutationObserver(function (records) {
+          /* As the meta refresh observer: one record's failure
+           * does not skip the rest of the batch, and the first
+           * failure is rethrown once it stands processed. */
+          var failure = null;
+          listForEach(records, function (record) {
+            try {
+              if (record.type === 'attributes') {
+                scanNode(record.target);
+              } else {
+                for (var i = 0; i < record.removedNodes.length; i++) {
+                  releaseNode(record.removedNodes[i]);
+                }
+                for (var j = 0; j < record.addedNodes.length; j++) {
+                  scanNode(record.addedNodes[j]);
+                }
               }
+            } catch (err) {
+              if (!failure) failure = err;
             }
           });
+          if (failure) throw failure;
         });
-        observer.observe(o.document, {
+        observer.observe(patchDocument, {
           childList: true, subtree: true, attributes: true,
           attributeFilter: ['src', 'data', 'type',
             'scramjet-attr-src', 'scramjet-attr-data']
         });
-      } catch (err) { /* the scan above stands */ }
-      if (o.document.readyState === 'loading') {
-        o.document.addEventListener('DOMContentLoaded', scanDocument);
+      } catch (err) { /* the scan below stands */ }
+      pushItem(shadowWatchers, watchRoot);
+      scanDocument();
+      if (documentReadyState() === 'loading') {
+        callFn(nativeAddEventListener, patchDocument, 'DOMContentLoaded', scanDocument);
       }
-    })();
+    });
 
     /* ---- drag, copy and cut ---------------------------------------------- */
     /*
@@ -8671,32 +12524,32 @@
      * separator after the address, and eating it would join the
      * address to what follows (a srcset's next candidate, say). */
     function realUrlInText(text, keepComma) {
-      if (typeof text !== 'string' || text.indexOf('/sj/') === -1) {
+      if (typeof text !== 'string' || indexOfOf(text, '/sj/') === -1) {
         return text;
       }
-      return text.replace(keepComma
+      return stringReplace(text, keepComma
         ? /(?:https?:\/\/[^\s"'<>]+?)?\/sj\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/(~[^\s"'<>]*)/g
         : /(?:https?:\/\/[^\s"'<>,]+?)?\/sj\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/(~[^\s"'<>,]*)/g,
         function (whole, encoded) {
           try {
-            var hashAt = encoded.indexOf('#');
-            var hash = hashAt === -1 ? '' : encoded.slice(hashAt);
-            var beforeHash = hashAt === -1 ? encoded : encoded.slice(0, hashAt);
-            var queryAt = beforeHash.indexOf('?');
-            var segment = queryAt === -1 ? beforeHash : beforeHash.slice(0, queryAt);
+            var hashAt = indexOfOf(encoded, '#');
+            var hash = hashAt === -1 ? '' : sliceOf(encoded, hashAt);
+            var beforeHash = hashAt === -1 ? encoded : sliceOf(encoded, 0, hashAt);
+            var queryAt = indexOfOf(beforeHash, '?');
+            var segment = queryAt === -1 ? beforeHash : sliceOf(beforeHash, 0, queryAt);
             var kept = [];
             if (queryAt !== -1) {
-              beforeHash.slice(queryAt + 1).split('&').forEach(function (pair) {
-                var key = pair.split('=')[0];
-                try { key = decodeURIComponent(key); } catch (err) { /* keep */ }
-                if (key.charAt(0) !== '$') kept.push(pair);
+              listForEach(stringSplit(sliceOf(beforeHash, queryAt + 1), '&'), function (pair) {
+                var key = stringSplit(pair, '=')[0];
+                try { key = nativeDecodeURIComponent(key); } catch (err) { /* keep */ }
+                if (stringCharAt(key, 0) !== '$') pushItem(kept, pair);
               });
             }
             var real = codecDecode(segment);
             if (kept.length) {
-              real += (real.indexOf('?') === -1 ? '?' : '&') + kept.join('&');
+              real += (indexOfOf(real, '?') === -1 ? '?' : '&') + listJoin(kept, '&');
             }
-            return real + (hash ? '#' + decodeFragment(hash.slice(1)) : '');
+            return real + (hash ? '#' + decodeFragment(sliceOf(hash, 1)) : '');
           } catch (err) {
             return whole;
           }
@@ -8712,33 +12565,32 @@
       var out = [];
       var i = 0;
       while (i < value.length) {
-        while (i < value.length && /[\s,]/.test(value[i])) i++;
+        while (i < value.length && regexpTest(/[\s,]/, value[i])) i++;
         if (i >= value.length) break;
         var start = i;
-        while (i < value.length && !/\s/.test(value[i])) i++;
-        var url = value.slice(start, i);
+        while (i < value.length && !regexpTest(/\s/, value[i])) i++;
+        var url = sliceOf(value, start, i);
         var descriptor = '';
-        if (url.charAt(url.length - 1) === ',') {
-          url = url.replace(/,+$/, '');
+        if (stringCharAt(url, url.length - 1) === ',') {
+          url = stringReplace(url, /,+$/, '');
         } else {
           var dStart = i;
           while (i < value.length && value[i] !== ',') i++;
-          descriptor = value.slice(dStart, i).trim();
+          descriptor = stringTrim(sliceOf(value, dStart, i));
           if (i < value.length) i++;
         }
-        if (url) out.push({ url: url, descriptor: descriptor });
+        if (url) pushItem(out, { url: url, descriptor: descriptor });
       }
       return out;
     }
     function srcsetJoined(candidates) {
-      return candidates.map(function (candidate) {
+      return listJoin(listMap(candidates, function (candidate) {
         return candidate.url +
           (candidate.descriptor ? ' ' + candidate.descriptor : '');
-      }).join(', ');
+      }), ', ');
     }
     function realUrlInSrcset(value) {
-      return srcsetJoined(srcsetCandidates(value).map(
-        function (candidate) {
+      return srcsetJoined(listMap(srcsetCandidates(value), function (candidate) {
           candidate.url = realUrlInText(candidate.url);
           return candidate;
         }));
@@ -8760,8 +12612,8 @@
       var changed = false;
       var els = [root];
       var found = root.querySelectorAll ? root.querySelectorAll('*') : [];
-      for (var i = 0; i < found.length; i++) els.push(found[i]);
-      els.forEach(function (el) {
+      for (var i = 0; i < found.length; i++) pushItem(els, found[i]);
+      listForEach(els, function (el) {
         /* The raw attributes, through the natives: the page-visible
          * attribute list hides the scramjet-attr-* originals and
          * getAttribute answers the original value for a rewritten
@@ -8773,19 +12625,19 @@
           if (!el.attributes) return;
           names = [];
           for (var j = 0; j < el.attributes.length; j++) {
-            names.push(el.attributes[j].name);
+            pushItem(names, el.attributes[j].name);
           }
         }
-        names.forEach(function (name) {
-          if (name.indexOf('scramjet-attr-') === 0) {
+        listForEach(names, function (name) {
+          if (indexOfOf(name, 'scramjet-attr-') === 0) {
             if (nativeRemoveAttr) nativeRemoveAttr(el, name);
-            else el.removeAttribute(name);
+            else callFn(removeAttr, el, name);
             changed = true;
             return;
           }
           var value = nativeGetAttr
-            ? nativeGetAttr(el, name) : el.getAttribute(name);
-          if (typeof value === 'string' && value.indexOf('/sj/') !== -1) {
+            ? nativeGetAttr(el, name) : callFn(getAttr, el, name);
+          if (typeof value === 'string' && indexOfOf(value, '/sj/') !== -1) {
             var real = name === 'srcset' || name === 'imagesrcset'
               ? realUrlInSrcset(value)
               : realUrlInText(value, true);
@@ -8795,14 +12647,14 @@
                  el.localName !== 'area');
               if (loadable && held) {
                 var token = 'yoroxy-held-' + held.length + '-' +
-                  Date.now().toString(36);
+                  numberToString(dateNow(), 36);
                 var placeholder = name === 'style'
                   ? '--yoroxy-held:' + token : 'data:,' + token;
-                held.push({ placeholder: placeholder, real: real });
+                pushItem(held, { placeholder: placeholder, real: real });
                 if (nativeSetAttr) nativeSetAttr(el, name, placeholder);
-                else el.setAttribute(name, placeholder);
+                else callFn(setAttr, el, name, placeholder);
               } else if (nativeSetAttr) nativeSetAttr(el, name, real);
-              else el.setAttribute(name, real);
+              else callFn(setAttr, el, name, real);
               changed = true;
             }
           }
@@ -8821,10 +12673,10 @@
      * document with the real href. execCommand('insertHTML') and
      * insertImage cross no hook either, and createLink writes the
      * address it is given raw. innerHTML, insertAdjacentHTML,
-     * outerHTML, setHTMLUnsafe, createContextualFragment,
-     * DOMParser and document.write all stand rewritten already
-     * (measured), and a textarea, an input and a plain-text
-     * paste insert text only.
+     * outerHTML, setHTML, setHTMLUnsafe, Document.parseHTML,
+     * createContextualFragment, DOMParser and document.write
+     * all stand rewritten already, and a textarea, an input
+     * and a plain-text paste insert text only.
      *
      * The insertion is therefore taken over only where it would
      * place an absolute or protocol-relative address in the
@@ -8855,22 +12707,100 @@
      * base, object, embed, applet, frame and use elements, event
      * handler attributes, javascript: / vbscript: addresses and
      * an iframe's srcdoc come off, and a noscript is unwrapped
-     * to the children the native paste extracts. A page's own
+     * to the children the native paste extracts. A fencedframe
+     * comes off with the object and embed: its src stands taken
+     * off by the attribute table, as theirs does, so the element
+     * could only stand inert. A page's own
      * insertHTML is not sanitised: it is the page's markup, as
      * with innerHTML, and only its addresses are rewritten.
+     * A permission element comes off on either route, as the
+     * rewriting takes it off markup (PERMISSION_ELEMENTS
+     * above), and its presence alone brings the insertion
+     * here even where no address in it would.
      */
-    var INSERT_URL_ATTRS = {
-      href: true, src: true, srcset: true, imagesrcset: true,
-      action: true, formaction: true, data: true, poster: true,
-      cite: true, background: true, longdesc: true, usemap: true,
-      manifest: true, ping: true, 'xlink:href': true,
-      codebase: true, archive: true, classid: true, icon: true,
-      dynsrc: true, lowsrc: true, profile: true
+    /* The attribute names judged here are the vendor table's
+     * own (boot.htmlRuleAttrs, from $scramjet.htmlRules), so a
+     * name the rewriter rewrites - attributionsrc, the SMIL
+     * values/to/from/by, the presentation attributes,
+     * pluginspage/pluginurl and their kin - is judged here
+     * without a second table to keep in step. What stands
+     * here is only the value grammar of each name, the names
+     * in the table that carry no load or navigation address,
+     * and the load attributes the table does not reach
+     * (usemap, a menuitem icon, a head profile, an applet
+     * code / object, a math altimg), which the scrub below
+     * puts in proxied form itself. A name is
+     * judged on any element, as before: the table's tag list
+     * says where the rewriter rewrites it, and a plain
+     * address standing on another element is still a plain
+     * address in a load position's name. Without the table
+     * every name is judged, so the gate fails closed. */
+    var INSERT_VENDOR_ATTRS = null;
+    if (arrayIsArray(boot.htmlRuleAttrs)) {
+      INSERT_VENDOR_ATTRS = {};
+      listForEach(boot.htmlRuleAttrs, function (name) {
+        INSERT_VENDOR_ATTRS[stringToLowerCase(NativeString(name))] = true;
+      });
+    }
+    var INSERT_EXTRA_ATTRS = {
+      usemap: true, icon: true, profile: true, code: true,
+      object: true, altimg: true
     };
+    var INSERT_NON_URL_ATTRS = {
+      sandbox: true, integrity: true, nonce: true, csp: true,
+      credentialless: true, target: true
+    };
+    var INSERT_CSS_ATTRS = {
+      style: true, fill: true, stroke: true, 'clip-path': true,
+      filter: true, mask: true, marker: true,
+      'marker-start': true, 'marker-mid': true,
+      'marker-end': true, cursor: true,
+      'color-profile': true, 'enable-background': true
+    };
+    var INSERT_LIST_ATTRS = {
+      attributionsrc: true, archive: true, ping: true
+    };
+    var INSERT_SMIL_ATTRS = {
+      values: true, to: true, from: true, by: true
+    };
+    function insertAttrIsUrl(name) {
+      if (INSERT_NON_URL_ATTRS[name]) return false;
+      if (INSERT_EXTRA_ATTRS[name]) return true;
+      return !INSERT_VENDOR_ATTRS || !!INSERT_VENDOR_ATTRS[name];
+    }
+    /* Every key a meta URL address is named by - a media
+     * address (og:image and kin) and the canonical og:url /
+     * twitter:url alike: property, name and itemprop are all
+     * read, as a meta can carry more than one of them and any
+     * one can be the URL key. The document scrub below reads
+     * the same list. */
+    var META_URL_KEYS = [
+      'og:url', 'twitter:url',
+      'og:image', 'og:image:url', 'og:image:secure_url',
+      'og:video', 'og:video:url', 'og:video:secure_url',
+      'og:audio', 'og:audio:url', 'og:audio:secure_url',
+      'twitter:image', 'twitter:image:src', 'twitter:player',
+      'twitter:player:stream', 'msapplication-tileimage',
+      'msapplication-config', 'msapplication-starturl',
+      'msapplication-square70x70logo',
+      'msapplication-square150x150logo',
+      'msapplication-wide310x150logo',
+      'msapplication-square310x310logo',
+      'thumbnail', 'image'
+    ];
+    function metaUrlKey(el) {
+      return listSome(['property', 'name', 'itemprop'], function (attr) {
+        var key = callFn(getAttr, el, attr);
+        return !!key &&
+          indexOfOf(META_URL_KEYS, stringToLowerCase(key)) !== -1;
+      });
+    }
     var INSERT_REMOVE = {
       script: true, style: true, link: true, meta: true,
       title: true, base: true, object: true, embed: true,
-      applet: true, frame: true, frameset: true, use: true
+      applet: true, frame: true, frameset: true, use: true,
+      fencedframe: true, camera: true, microphone: true,
+      geolocation: true, usermedia: true
     };
     var INSERT_VOID = {
       area: true, base: true, br: true, col: true, embed: true,
@@ -8886,17 +12816,46 @@
      * by that wrapper. */
     var nativeExecCommandFn = null;
 
-    /* 'absolute' for an http(s) or protocol-relative address,
-     * 'relative' for a path the document base would resolve,
-     * null for a fragment or another scheme (data:, blob:,
-     * mailto:, javascript: and their kin stand as written). */
+    /* 'absolute' for an address naming its own http(s) host,
+     * 'relative' for a reference the document base would
+     * resolve, null for a fragment, an empty value or another
+     * scheme (data:, blob:, mailto:, javascript: and their
+     * kin stand as written). Judged by the URL parser, never
+     * matched against the raw text, as schemeOf judges: the
+     * parser strips tabs and newlines anywhere and leading
+     * C0 controls and spaces, and reads a backslash as a
+     * slash in a special scheme, so https:\\host, \\host,
+     * https:/\host, a C0-led https:// and ht\ttps:// all
+     * resolve to the real host in the browser and must judge
+     * absolute here. Dummy bases tell the kinds apart: an
+     * address naming its own host resolves to the same href
+     * against either dummy host, a relative reference to
+     * each dummy's own. Both schemes are tried, as a
+     * scheme-only form (http:host) names its host only
+     * against a base of the other scheme. */
     function insertUrlKind(value) {
       if (typeof value !== 'string') return null;
-      var text = value.replace(/[\t\n\r]/g, '').trim();
-      if (!text || text.charAt(0) === '#') return null;
-      if (/^(?:https?:)?\/\//i.test(text)) return 'absolute';
-      if (/^[a-z][a-z0-9+.-]*:/i.test(text)) return null;
-      return 'relative';
+      var text = stringReplace(value, /[\t\n\r]/g, '');
+      var start = 0;
+      var end = text.length;
+      while (start < end && stringCharCodeAt(text, start) <= 0x20) start++;
+      while (end > start && stringCharCodeAt(text, end - 1) <= 0x20) end--;
+      text = sliceOf(text, start, end);
+      if (!text || stringCharAt(text, 0) === '#') return null;
+      try {
+        var a = new NativeURL(value, 'http://a.invalid/');
+        if (a.protocol !== 'http:' && a.protocol !== 'https:') {
+          return null;
+        }
+        if (a.href === new NativeURL(value, 'http://b.invalid/').href) {
+          return 'absolute';
+        }
+        return new NativeURL(value, 'https://a.invalid/').href ===
+          new NativeURL(value, 'https://b.invalid/').href
+          ? 'absolute' : 'relative';
+      } catch (err) {
+        return null;
+      }
     }
     /* A data: document in a frame loads its own markup as it
      * stands, real addresses inside it included, and a blob:
@@ -8904,24 +12863,33 @@
      * position: the rewriting encodes both whole, as innerHTML
      * leaves them. */
     function insertEncodedWhole(name, value) {
+      var scheme = schemeOf(value);
       if ((name === 'src' || name === 'data') &&
-          /^\s*data:(?:text\/html|application\/xhtml)/i
-            .test(value)) return true;
-      if (!/^\s*blob:/i.test(value)) return false;
-      var origin = blobEmbeddedOrigin(value.trim());
+          scheme === 'data:') {
+        try {
+          return regexpTest(/^data:(?:text\/html|application\/xhtml)/i, new NativeURL(value).href);
+        } catch (err) {
+          return false;
+        }
+      }
+      if (scheme !== 'blob:') return false;
+      var origin = null;
+      try {
+        origin = blobEmbeddedOrigin(new NativeURL(value).href);
+      } catch (err) { /* no origin named */ }
       return !!origin && origin !== 'null' && origin !== appOrigin;
     }
     /* A meta refresh value split at its first url=, the target
      * unquoted, or null where it names no target. */
     function insertRefresh(value) {
-      var match = /^(.*?url\s*=\s*)(.+)$/i.exec(value);
+      var match = regexpExec(/^(.*?url\s*=\s*)(.+)$/i, value);
       return match
-        ? [match[1], match[2].replace(/^['"]|['"]$/g, '')] : null;
+        ? [match[1], stringReplace(match[2], /^['"]|['"]$/g, '')] : null;
     }
     function insertAttrNames(el) {
       var names = nativeAttrNames ? nativeAttrNames(el) : null;
       if (names) return names;
-      return el.getAttributeNames ? el.getAttributeNames() : [];
+      return getAttrNames ? callFn(getAttrNames, el) : [];
     }
     /* Every element under root, template contents included: a
      * nested template's markup is inert until a page clones it,
@@ -8929,43 +12897,226 @@
     function insertElements(root, comments) {
       var out = [];
       var stack = [];
-      var children = root.childNodes || [];
-      for (var i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+      var children = childNodesOf(root) || [];
+      for (var i = children.length - 1; i >= 0; i--) pushItem(stack, children[i]);
       while (stack.length) {
-        var node = stack.pop();
-        if (!node || node.nodeType !== 1) {
-          if (comments && node && node.nodeType === 8) {
-            comments.push(node);
+        var node = listPop(stack);
+        if (!node || nodeTypeOf(node) !== 1) {
+          if (comments && node && nodeTypeOf(node) === 8) {
+            pushItem(comments, node);
           }
           continue;
         }
-        out.push(node);
+        pushItem(out, node);
         var kids = node.localName === 'template' && node.content
           ? node.content.childNodes : node.childNodes;
-        for (var j = kids.length - 1; j >= 0; j--) stack.push(kids[j]);
+        for (var j = kids.length - 1; j >= 0; j--) pushItem(stack, kids[j]);
       }
       return out;
     }
     function insertSrcsetHas(value, includeRelative) {
-      return srcsetCandidates(value).some(function (candidate) {
+      return listSome(srcsetCandidates(value), function (candidate) {
         return insertKindMatters(
           insertUrlKind(candidate.url), includeRelative);
       });
     }
-    function insertCssHas(text, includeRelative) {
-      var re = /url\(\s*(['"]?)([^'")]+)\1\s*\)|@import\s+(['"])([^'"]+)\3/gi;
-      var m;
-      while ((m = re.exec(text))) {
-        if (insertKindMatters(
-            insertUrlKind(m[2] || m[4] || ''), includeRelative)) {
-          return true;
-        }
-      }
-      return false;
-    }
     function insertKindMatters(kind, includeRelative) {
       return kind === 'absolute' ||
         (includeRelative && kind === 'relative');
+    }
+    /* Whether one CSS address, as scanCss reads it out of a
+     * url(), an @import or an image-set() string, is of the
+     * judged kind. The address is unescaped first, as the
+     * rewriting unescapes it, and judged by the URL parser,
+     * so an escaped url identifier, an image-set() string
+     * and a backslash address judge as the browser loads
+     * them. A blob: naming this site's own origin stands
+     * plain in a load position and is encoded whole by the
+     * rewriting, so it judges as an absolute address does. */
+    function insertCssUrlMatters(raw, includeRelative) {
+      var text = stringTrim(cssUnescape(raw));
+      if (!text || stringCharAt(text, 0) === '#' ||
+          isProxiedCssUrl(text)) return false;
+      if (schemeOf(text) === 'blob:') {
+        var here = currentRealUrl();
+        return !!here && blobEmbeddedOrigin(text) === here.origin;
+      }
+      return insertKindMatters(insertUrlKind(text), includeRelative);
+    }
+    /* The CSS scanner the rewriting itself uses, in its
+     * judging mode: every address it would rewrite is handed
+     * to the judge above, so the gate reads CSS exactly as
+     * the rewriting does instead of by a second pattern. */
+    function insertCssHas(text, includeRelative) {
+      if (typeof text !== 'string' ||
+          (indexOfOf(text, '(') === -1 && indexOfOf(text, '@') === -1 &&
+           indexOfOf(text, '--') === -1 &&
+           !regexpTest(/initial-value/i, text))) {
+        return false;
+      }
+      var found = false;
+      scanCss(text, null, 'judge', false, function (raw) {
+        if (!found && insertCssUrlMatters(raw, includeRelative)) {
+          found = true;
+        }
+      });
+      return found;
+    }
+    /* A space-separated address list (attributionsrc,
+     * archive, ping): any token of the judged kind. */
+    function insertListHas(value, includeRelative) {
+      return listSome(stringSplit(value, /\s+/), function (token) {
+        return !!token && insertKindMatters(
+          insertUrlKind(token), includeRelative);
+      });
+    }
+    function insertProxiedList(value) {
+      return listJoin(listMap(listFilter(stringSplit(value, /\s+/), NativeBoolean), function (token) {
+          var abs = insertUrlKind(token) === 'absolute'
+            ? toAbsolute(token) : null;
+          return abs ? proxiedTarget(abs) : token;
+        }), ' ');
+    }
+    /* A SMIL animate/set value: what it animates is named by
+     * attributeName, and the value is read in that
+     * attribute's grammar - a list, a srcset, a CSS value or
+     * a single address, semicolon-separated in values - as
+     * the vendor table's SMIL rule reads it. Animating a
+     * name that carries no address judges nothing. */
+    function insertSmilTarget(el) {
+      var name = callFn(getAttr, el, 'attributeName');
+      return name ? stringToLowerCase(name) : null;
+    }
+    function insertSmilParts(name, value) {
+      return name === 'values' ? stringSplit(value, ';') : [value];
+    }
+    function insertSmilHas(el, name, value, includeRelative) {
+      var target = insertSmilTarget(el);
+      if (!target) return false;
+      return listSome(insertSmilParts(name, value), function (part) {
+        if (INSERT_LIST_ATTRS[target]) {
+          return insertListHas(part, includeRelative);
+        }
+        if (target === 'srcset' || target === 'imagesrcset') {
+          return insertSrcsetHas(part, includeRelative);
+        }
+        if (INSERT_CSS_ATTRS[target]) {
+          return insertCssHas(part, includeRelative);
+        }
+        if (!insertAttrIsUrl(target) ||
+            INSERT_SMIL_ATTRS[target]) return false;
+        return insertKindMatters(
+          insertUrlKind(stringTrim(part)), includeRelative) ||
+          insertEncodedWhole(target, stringTrim(part));
+      });
+    }
+    function insertSmilRewrite(el, name, value) {
+      var target = insertSmilTarget(el);
+      return listJoin(listMap(insertSmilParts(name, value), function (part) {
+        if (INSERT_LIST_ATTRS[target]) {
+          return insertProxiedList(part);
+        }
+        if (target === 'srcset' || target === 'imagesrcset') {
+          return insertProxiedSrcset(part);
+        }
+        if (INSERT_CSS_ATTRS[target]) return rewriteCssText(part);
+        var trimmed = stringTrim(part);
+        var abs = insertUrlKind(trimmed) === 'absolute'
+          ? toAbsolute(trimmed) : null;
+        if (!abs) return part;
+        var lead = sliceOf(part, 0, indexOfOf(part, trimmed));
+        return lead + proxiedTarget(abs) +
+          sliceOf(part, lead.length + trimmed.length);
+      }), ';');
+    }
+    /* An import map's or speculation rules' JSON: every
+     * string in it, keys included (a scope and an integrity
+     * key name an address), except a speculation where
+     * pattern, which is matching text against the page's
+     * own addresses and stays readable as the rewriting
+     * leaves it. Unparseable JSON loads nothing. */
+    function insertJsonScriptType(el) {
+      if (el.localName !== 'script') return null;
+      var type = stringToLowerCase(stringReplace((callFn(getAttr, el, 'type') || ''), /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ''));
+      return type === 'importmap' || type === 'speculationrules'
+        ? type : null;
+    }
+    function insertJsonWalk(node, visit) {
+      if (typeof node === 'string') {
+        visit(node);
+        return;
+      }
+      if (arrayIsArray(node)) {
+        listForEach(node, function (item) {
+          insertJsonWalk(item, visit);
+        });
+        return;
+      }
+      if (node && typeof node === 'object') {
+        listForEach(objectKeys(node), function (key) {
+          if (key === 'where') return;
+          visit(key);
+          insertJsonWalk(node[key], visit);
+        });
+      }
+    }
+    function insertJsonHas(text, includeRelative) {
+      var parsed;
+      try {
+        parsed = jsonParse(text);
+      } catch (err) {
+        return false;
+      }
+      var found = false;
+      insertJsonWalk(parsed, function (value) {
+        if (!found && insertKindMatters(
+            insertUrlKind(value), includeRelative)) {
+          found = true;
+        }
+      });
+      return found;
+    }
+    /* The JSON with its absolute addresses in proxied form,
+     * or null where none stands plain: the template parse's
+     * rewriting reaches this text as it reaches innerHTML,
+     * and only a form it does not read (a type value padded
+     * with spaces, which the browser still reads as the
+     * JSON type) is put in proxied form here. A where
+     * pattern stands as written, as above. */
+    function insertJsonRewrite(text) {
+      var parsed;
+      try {
+        parsed = jsonParse(text);
+      } catch (err) {
+        return null;
+      }
+      var changed = false;
+      var rewrite = function (value) {
+        if (insertUrlKind(value) !== 'absolute' ||
+            insertIsProxied(value)) return value;
+        var abs = toAbsolute(value);
+        if (!abs) return value;
+        changed = true;
+        return proxiedTarget(abs);
+      };
+      var walk = function (node) {
+        if (typeof node === 'string') return rewrite(node);
+        if (arrayIsArray(node)) return listMap(node, walk);
+        if (node && typeof node === 'object') {
+          var out = {};
+          listForEach(objectKeys(node), function (key) {
+            if (key === 'where') {
+              out[key] = node[key];
+              return;
+            }
+            out[rewrite(key)] = walk(node[key]);
+          });
+          return out;
+        }
+        return node;
+      };
+      var result = walk(parsed);
+      return changed ? jsonStringify(result) : null;
     }
     /* Whether inserting this fragment as it stands would place
      * an address of the judged kind in the document. Judged on
@@ -8975,32 +13126,79 @@
       var els = insertElements(root);
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
+        if (isPermissionElement(el)) return true;
         if (el.localName === 'style' &&
             insertCssHas(el.textContent || '', includeRelative)) {
           return true;
         }
+        if (insertJsonScriptType(el) &&
+            insertJsonHas(el.textContent || '', includeRelative)) {
+          return true;
+        }
         var names = insertAttrNames(el);
         for (var j = 0; j < names.length; j++) {
-          var name = names[j].toLowerCase();
+          var name = stringToLowerCase(names[j]);
+          if (indexOfOf(name, 'scramjet-attr-') === 0) {
+            /* A stash whose attribute itself stands taken off
+             * (an embed, object or fencedframe address, a ping,
+             * a meta refresh content): the template parse left
+             * only the stash, so no attribute name remains for
+             * the judging below to reach, and inserting the
+             * markup as written would place the address plain
+             * in the document. The scrubbed form must stand
+             * instead, as it does where another address in the
+             * markup brought the gate here. */
+            var takenOff = sliceOf(name, 'scramjet-attr-'.length);
+            if (!nativeGetAttr ||
+                nativeGetAttr(el, takenOff) === null) {
+              return true;
+            }
+            continue;
+          }
           if (name === 'srcdoc') return true;
-          var value = getAttr.call(el, names[j]);
+          var value = callFn(getAttr, el, names[j]);
+          /* The vendor getAttribute decodes the stash through
+           * intrinsics the page can replace; where it answers
+           * nothing for an attribute standing plain, the raw
+           * value is the address to judge. */
+          if (!value && nativeGetAttr) {
+            var rawValue = nativeGetAttr(el, names[j]);
+            if (rawValue && !insertIsProxied(rawValue)) {
+              value = rawValue;
+            }
+          }
           if (typeof value !== 'string') continue;
-          if (name === 'style') {
+          if (name === 'content' && el.localName === 'meta') {
+            if (metaUrlKey(el) && insertKindMatters(
+                insertUrlKind(value), includeRelative)) {
+              return true;
+            }
+            var equiv = stringToLowerCase(stringReplace((callFn(getAttr, el, 'http-equiv') || ''), /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ''));
+            if (equiv === 'refresh') {
+              var refresh = insertRefresh(value);
+              var target = refresh ? refresh[1]
+                : stringReplace(stringTrim(listPop(stringSplit(value, /[;,]/))), /^['"]|['"]$/g, '');
+              if (insertKindMatters(
+                  insertUrlKind(target), includeRelative)) {
+                return true;
+              }
+            }
+          } else if (INSERT_SMIL_ATTRS[name]) {
+            if ((el.localName === 'animate' ||
+                 el.localName === 'set') &&
+                insertSmilHas(el, name, value, includeRelative)) {
+              return true;
+            }
+          } else if (INSERT_CSS_ATTRS[name]) {
             if (insertCssHas(value, includeRelative)) return true;
           } else if (name === 'srcset' || name === 'imagesrcset') {
             if (insertSrcsetHas(value, includeRelative)) return true;
-          } else if (INSERT_URL_ATTRS[name]) {
+          } else if (INSERT_LIST_ATTRS[name]) {
+            if (insertListHas(value, includeRelative)) return true;
+          } else if (insertAttrIsUrl(name)) {
             if (insertKindMatters(insertUrlKind(value),
                 includeRelative) ||
                 insertEncodedWhole(name, value)) return true;
-          } else if (name === 'content' &&
-              el.localName === 'meta' &&
-              /^refresh$/i.test(getAttr.call(el, 'http-equiv') || '')) {
-            var refresh = insertRefresh(value);
-            if (refresh && insertKindMatters(
-                insertUrlKind(refresh[1]), includeRelative)) {
-              return true;
-            }
           }
         }
       }
@@ -9008,11 +13206,10 @@
     }
     function insertIsProxied(raw) {
       return typeof raw === 'string' &&
-        raw.indexOf(framePrefix || '/sj/') !== -1;
+        indexOfOf(raw, framePrefix || '/sj/') !== -1;
     }
     function insertProxiedSrcset(value) {
-      return srcsetJoined(srcsetCandidates(value).map(
-        function (candidate) {
+      return srcsetJoined(listMap(srcsetCandidates(value), function (candidate) {
           var abs = insertUrlKind(candidate.url)
             ? toAbsolute(candidate.url) : null;
           if (abs) candidate.url = proxiedTarget(abs);
@@ -9028,49 +13225,63 @@
       var comments = sanitize ? [] : null;
       var els = insertElements(root, comments);
       if (comments) {
-        comments.forEach(function (node) { node.remove(); });
+        listForEach(comments, function (node) { removeNode(node); });
       }
-      els.forEach(function (el) {
+      listForEach(els, function (el) {
         var local = el.localName;
         if (sanitize && local === 'plaintext') {
-          el.replaceWith(o.document.createTextNode(el.textContent || ''));
+          el.replaceWith(callFn(nativeCreateTextNode, patchDocument,
+            el.textContent || ''));
           return;
         }
         if (sanitize && local === 'noscript') {
           var parent = el.parentNode;
           if (parent) {
             while (el.firstChild) parent.insertBefore(el.firstChild, el);
-            el.remove();
+            removeNode(el);
           }
           return;
         }
-        if (sanitize && INSERT_REMOVE[local]) {
-          el.remove();
+        if ((sanitize && INSERT_REMOVE[local]) ||
+            isPermissionElement(el)) {
+          removeNode(el);
           return;
         }
-        if (local === 'style' && !insertIsProxied(el.textContent) &&
+        if (local === 'style' &&
             insertCssHas(el.textContent || '', false)) {
           el.textContent = rewriteCssText(el.textContent);
         }
-        insertAttrNames(el).slice().forEach(function (name) {
-          var lower = name.toLowerCase();
+        if (!sanitize && insertJsonScriptType(el)) {
+          var json = insertJsonRewrite(el.textContent || '');
+          if (json !== null) {
+            if (nativeSetAttr) {
+              nativeSetAttr(el, 'scramjet-attr-script-source-src',
+                stashEncode(el.textContent || ''));
+            }
+            el.textContent = json;
+          }
+        }
+        listForEach(sliceOf(insertAttrNames(el)), function (name) {
+          var lower = stringToLowerCase(name);
           var raw = nativeGetAttr ? nativeGetAttr(el, name) : null;
-          var value = getAttr.call(el, name);
+          var value = callFn(getAttr, el, name);
+          if (!value && raw && !insertIsProxied(raw)) value = raw;
           var drop = function () {
             if (nativeRemoveAttr) nativeRemoveAttr(el, name);
-            else removeAttr.call(el, name);
+            else callFn(removeAttr, el, name);
             if (nativeRemoveAttr) {
               nativeRemoveAttr(el, 'scramjet-attr-' + name);
             }
           };
-          if (sanitize && (/^on/.test(lower) || lower === 'srcdoc')) {
+          if (sanitize && (regexpTest(/^on/, lower) || lower === 'srcdoc')) {
             drop();
             return;
           }
           if (typeof value !== 'string') return;
-          var bare = sanitize ? value.replace(/[\t\n\r]/g, '') : '';
-          if (sanitize && INSERT_URL_ATTRS[lower] &&
-              /^\s*(?:javascript|vbscript)\s*:/i.test(bare)) {
+          var bare = sanitize ? stringReplace(value, /[\t\n\r]/g, '') : '';
+          if (sanitize && insertAttrIsUrl(lower) &&
+              !INSERT_CSS_ATTRS[lower] &&
+              regexpTest(/^\s*(?:javascript|vbscript)\s*:/i, bare)) {
             drop();
             return;
           }
@@ -9080,7 +13291,7 @@
                local === 'animatemotion') &&
               (lower === 'values' || lower === 'to' ||
                lower === 'from' || lower === 'by') &&
-              /(?:javascript|vbscript)\s*:/i.test(bare)) {
+              regexpTest(/(?:javascript|vbscript)\s*:/i, bare)) {
             drop();
             return;
           }
@@ -9092,34 +13303,70 @@
               nativeSetAttr(el, 'scramjet-attr-ping', stashEncode(value));
             }
             if (nativeRemoveAttr) nativeRemoveAttr(el, 'ping');
-            else removeAttr.call(el, 'ping');
+            else callFn(removeAttr, el, 'ping');
             return;
           }
-          if (lower === 'style') {
-            if (raw && nativeSetAttr && !insertIsProxied(raw) &&
-                insertCssHas(raw, false)) {
-              nativeSetAttr(el, 'scramjet-attr-style',
+          if (INSERT_CSS_ATTRS[lower]) {
+            /* A presentation attribute's url(...) and a style
+             * value alike: what the template rewriting reached
+             * stands proxied and judges nothing here, and what
+             * it did not reach (an escaped url identifier, say)
+             * is rewritten from the original. */
+            if (raw && nativeSetAttr && insertCssHas(raw, false)) {
+              nativeSetAttr(el, 'scramjet-attr-' + name,
                 stashEncode(value));
-              nativeSetAttr(el, 'style', rewriteCssText(value));
+              nativeSetAttr(el, name, rewriteCssText(value));
             }
             return;
           }
-          if (lower === 'content' && local === 'meta' &&
-              /^refresh$/i.test(getAttr.call(el, 'http-equiv') || '')) {
-            var refresh = insertRefresh(value);
-            if (refresh) {
-              var absRefresh = insertUrlKind(refresh[1])
-                ? toAbsolute(refresh[1]) : null;
-              if (absRefresh && nativeSetAttr) {
+          if (lower === 'content' && local === 'meta') {
+            var equiv = stringToLowerCase(stringReplace((callFn(getAttr, el, 'http-equiv') || ''), /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ''));
+            if (equiv === 'refresh') {
+              var refresh = insertRefresh(value);
+              if (refresh) {
+                var absRefresh = insertUrlKind(refresh[1])
+                  ? toAbsolute(refresh[1]) : null;
+                if (absRefresh && nativeSetAttr) {
+                  nativeSetAttr(el, 'scramjet-attr-content',
+                    stashEncode(value));
+                  nativeSetAttr(el, 'content',
+                    refresh[0] + proxiedTarget(absRefresh));
+                }
+              }
+            } else if (metaUrlKey(el) && raw && nativeSetAttr &&
+                insertUrlKind(raw) === 'absolute' &&
+                !insertIsProxied(raw)) {
+              var absMetaUrl = toAbsolute(value) || toAbsolute(raw);
+              if (absMetaUrl) {
                 nativeSetAttr(el, 'scramjet-attr-content',
                   stashEncode(value));
                 nativeSetAttr(el, 'content',
-                  refresh[0] + proxiedTarget(absRefresh));
+                  proxiedTarget(absMetaUrl));
               }
             }
             return;
           }
-          if (!INSERT_URL_ATTRS[lower] || !nativeSetAttr) return;
+          if (INSERT_SMIL_ATTRS[lower]) {
+            if ((local === 'animate' || local === 'set') &&
+                raw && nativeSetAttr && !insertIsProxied(raw) &&
+                insertSmilHas(el, lower, raw, false)) {
+              nativeSetAttr(el, 'scramjet-attr-' + name,
+                stashEncode(value));
+              nativeSetAttr(el, name,
+                insertSmilRewrite(el, lower, value));
+            }
+            return;
+          }
+          if (!insertAttrIsUrl(lower) || !nativeSetAttr) return;
+          if (INSERT_LIST_ATTRS[lower]) {
+            if (raw && !insertIsProxied(raw) &&
+                insertListHas(raw, false)) {
+              nativeSetAttr(el, 'scramjet-attr-' + name,
+                stashEncode(value));
+              nativeSetAttr(el, name, insertProxiedList(value));
+            }
+            return;
+          }
           if (lower === 'srcset' || lower === 'imagesrcset') {
             if (raw && !insertIsProxied(raw) &&
                 insertSrcsetHas(raw, false)) {
@@ -9141,7 +13388,7 @@
             nativeSetAttr(el, 'scramjet-attr-' + name,
               stashEncode(value));
             nativeSetAttr(el, name,
-              origin + framePrefix + codecEncode(value.trim()));
+              origin + framePrefix + codecEncode(stringTrim(value)));
             return;
           }
           if (raw && insertUrlKind(raw) === 'absolute' &&
@@ -9157,14 +13404,13 @@
       });
     }
     function insertEscape(text) {
-      return text.replace(/&/g, '&amp;').replace(/\u00a0/g, '&nbsp;');
+      return stringReplace(stringReplace(text, /&/g, '&amp;'), /\u00a0/g, '&nbsp;');
     }
     function insertEscapeText(text) {
-      return insertEscape(text)
-        .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return stringReplace(stringReplace(insertEscape(text), /</g, '&lt;'), />/g, '&gt;');
     }
     function insertEscapeAttr(text) {
-      return insertEscape(text).replace(/"/g, '&quot;');
+      return stringReplace(insertEscape(text), /"/g, '&quot;');
     }
     /* The fragment serialised from the raw attributes the
      * browser holds, stash originals included: the page-visible
@@ -9178,11 +13424,11 @@
       var tag = el.namespaceURI === 'http://www.w3.org/1999/xhtml'
         ? el.localName : el.tagName;
       var out = '<' + tag;
-      insertAttrNames(el).forEach(function (name) {
+      listForEach(insertAttrNames(el), function (name) {
         var value = nativeGetAttr
-          ? nativeGetAttr(el, name) : getAttr.call(el, name);
+          ? nativeGetAttr(el, name) : callFn(getAttr, el, name);
         out += ' ' + name + '="' +
-          insertEscapeAttr(value == null ? '' : String(value)) + '"';
+          insertEscapeAttr(value == null ? '' : NativeString(value)) + '"';
       });
       out += '>';
       if (INSERT_VOID[el.localName] &&
@@ -9190,7 +13436,18 @@
         return out;
       }
       if (INSERT_RAW_TEXT[el.localName]) {
-        return out + (el.textContent || '') + '</' + tag + '>';
+        /* The text as the page reads it can hand the original
+         * back (a JSON script's stash, a style's unrewritten
+         * form), so a judged text is put in proxied form at
+         * serialisation, where the raw form is what stands. */
+        var rawText = el.textContent || '';
+        if (insertJsonScriptType(el)) {
+          rawText = insertJsonRewrite(rawText) || rawText;
+        } else if (el.localName === 'style' &&
+            insertCssHas(rawText, false)) {
+          rawText = rewriteCssText(rawText);
+        }
+        return out + rawText + '</' + tag + '>';
       }
       var kids = el.localName === 'template' && el.content
         ? el.content.childNodes : el.childNodes;
@@ -9199,7 +13456,7 @@
         for (var i = 0; i < kids.length; i++) {
           text += kids[i].nodeType === 3 ? kids[i].data : '';
         }
-        return out + insertEscape(text).replace(/</g, '&lt;') +
+        return out + stringReplace(insertEscape(text), /</g, '&lt;') +
           '</' + tag + '>';
       }
       for (var j = 0; j < kids.length; j++) {
@@ -9213,6 +13470,18 @@
       for (var i = 0; i < kids.length; i++) out += insertSerialize(kids[i]);
       return out;
     }
+    /* A permission element named in markup, as the rewriting's
+     * own innerHTML gate names one: the template parse below
+     * already stands with the element replaced by a comment,
+     * so the parsed fragment cannot say it was there, and an
+     * insertion carrying only one would stand native and
+     * place it as written. The name in text or an attribute
+     * value takes the insertion over too; the serialised
+     * form stands in its place either way. */
+    function insertNamesPermissionElement(html) {
+      return typeof html === 'string' &&
+        regexpTest(/<(?:camera|microphone|geolocation|usermedia)[\s/>]/i, html);
+    }
     /* Markup with its addresses in proxied form, or null where
      * the insertion stands native: no address of the judged
      * kind in it, or no native attribute access to serialise
@@ -9220,45 +13489,103 @@
     function rewrittenInsertHtml(html, sanitize, includeRelative) {
       if (typeof html !== 'string' || !html ||
           !nativeGetAttr || !nativeAttrNames) return null;
-      var tpl = o.document.createElement('template');
+      var tpl = createElement('template');
       tpl.innerHTML = html;
-      if (!insertNeedsRewrite(tpl.content, includeRelative)) return null;
+      if (!insertNeedsRewrite(tpl.content, includeRelative) &&
+          !insertNamesPermissionElement(html)) return null;
       insertScrub(tpl.content, sanitize);
       return insertSerializeChildren(tpl.content);
+    }
+    /* The named accessors for frame elements markup is about
+     * to insert through the browser's own editing insertion,
+     * seeded before it runs (syncFrameAccessors): the input
+     * event fires inside the insertion, so a sync after it
+     * returns would leave a handler - and the inserting
+     * script itself, in the same task - holding the real
+     * child window, its document readable once it loads. A
+     * name whose insertion does not stand keeps its accessor,
+     * answering as a removed child's name answers. */
+    function seedInsertedFrameNames(html) {
+      if (typeof html !== 'string' ||
+          !regexpTest(/<(?:iframe|frame|object|embed)[\s/>]/i, html)) {
+        return;
+      }
+      try {
+        var tpl = createElement('template');
+        tpl.innerHTML = html;
+        var names = [];
+        listForEach(queryAll(tpl.content, 'iframe,frame,object,embed'), function (el) {
+          var name = callFn(getAttr, el, 'name');
+          if (name) pushItem(names, name);
+        });
+        if (names.length) syncFrameAccessors(names);
+      } catch (err) { /* the observer sync stands */ }
     }
     /* The native editing command, bypassing the wrapper below
      * so an insertion taken over here is not judged again. */
     function nativeExec() {
-      var fn = nativeExecCommandFn || o.document.execCommand;
-      return fn.apply(o.document, arguments);
+      var fn = nativeExecCommandFn || patchDocument.execCommand;
+      return applyFn(fn, patchDocument, arguments);
     }
     install(function () {
-      o.addEventListener('dragstart', function (ev) {
+      callFn(nativeAddEventListener, o, 'dragstart', function (ev) {
         if (ev.defaultPrevented || !ev.dataTransfer) return;
+        /* A DownloadURL entry names the address the browser
+         * itself downloads on a drop to the desktop, outside
+         * the service worker: the real address a page writes
+         * there would be fetched directly, and the proxied
+         * form would only 404, so the entry comes off whole
+         * and a drag to the desktop saves nothing. The native
+         * clearData stands captured: a page handler running
+         * before this one could replace the method on the
+         * event's dataTransfer with a throwing stand-in, and
+         * the entry stood. A clear that still fails - a
+         * dataTransfer that is not the browser's own - refuses
+         * the drag whole rather than leave the entry standing:
+         * the price is that drag. */
         try {
-          ['text/uri-list', 'text/plain', 'text/html'].forEach(function (type) {
+          if (nativeDataTransferClearData) {
+            callFn(nativeDataTransferClearData, ev.dataTransfer,
+              'DownloadURL');
+          } else if (typeof ev.dataTransfer.clearData === 'function') {
+            ev.dataTransfer.clearData('DownloadURL');
+          }
+        } catch (err) {
+          try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
+          return;
+        }
+        try {
+          listForEach(['text/uri-list', 'text/plain', 'text/html'], function (type) {
             var data = '';
-            try { data = ev.dataTransfer.getData(type) || ''; } catch (err) { /* unreadable */ }
-            if (!data || data.indexOf('/sj/') === -1 &&
-                data.indexOf('scramjet-attr-') === -1) return;
+            try {
+              data = (nativeDataTransferGetData
+                ? callFn(nativeDataTransferGetData, ev.dataTransfer, type)
+                : ev.dataTransfer.getData(type)) || '';
+            } catch (err) { /* unreadable */ }
+            if (!data || indexOfOf(data, '/sj/') === -1 &&
+                indexOfOf(data, 'scramjet-attr-') === -1) return;
             var real = data;
             if (type === 'text/html') {
               /* A srcset in the dragged markup keeps its
                * descriptors and commas (realUrlInSrcset); the
                * stash attributes come off whole. */
-              real = real.replace(
-                /\b(srcset|imagesrcset)(\s*=\s*")([^"]*)"/gi,
+              real = stringReplace(stringReplace(stringReplace(stringReplace(real, /\b(srcset|imagesrcset)(\s*=\s*")([^"]*)"/gi,
                 function (whole, name, eq, value) {
                   return name + eq + realUrlInSrcset(value) + '"';
-                }).replace(
-                /\b(srcset|imagesrcset)(\s*=\s*')([^']*)'/gi,
+                }), /\b(srcset|imagesrcset)(\s*=\s*')([^']*)'/gi,
                 function (whole, name, eq, value) {
                   return name + eq + realUrlInSrcset(value) + "'";
-                }).replace(/\s+scramjet-attr-[a-z0-9-]+="[^"]*"/gi, '')
-                .replace(/\s+scramjet-attr-[a-z0-9-]+='[^']*'/gi, '');
+                }), /\s+scramjet-attr-[a-z0-9-]+="[^"]*"/gi, ''), /\s+scramjet-attr-[a-z0-9-]+='[^']*'/gi, '');
             }
             real = realUrlInText(real);
-            if (real !== data) ev.dataTransfer.setData(type, real);
+            if (real !== data) {
+              if (nativeDataTransferSetData) {
+                callFn(nativeDataTransferSetData, ev.dataTransfer,
+                  type, real);
+              } else {
+                ev.dataTransfer.setData(type, real);
+              }
+            }
           });
         } catch (err) { /* the browser's data stands */ }
       });
@@ -9270,11 +13597,16 @@
            * came from a page handler that ran before this one. */
           if (ev.clipboardData.getData('text/plain') ||
               ev.clipboardData.getData('text/html')) return;
-          var selection = o.getSelection && o.getSelection();
-          if (!selection || selection.isCollapsed || !selection.rangeCount) return;
-          var holder = o.document.createElement('div');
-          for (var i = 0; i < selection.rangeCount; i++) {
-            var range = selection.getRangeAt(i);
+          var selection = nativeGetSelection
+            ? callFn(nativeGetSelection, o) : null;
+          var rangeCount = selection && nativeRangeCount
+            ? callFn(nativeRangeCount, selection) : 0;
+          if (!selection || !rangeCount ||
+              (nativeIsCollapsed &&
+               callFn(nativeIsCollapsed, selection))) return;
+          var holder = createElement('div');
+          for (var i = 0; i < rangeCount; i++) {
+            var range = callFn(nativeGetRangeAt, selection, i);
             var fragment = range.cloneContents();
             /* A selection of only a link's text clones no link
              * element, but the browser's own text/html still wraps
@@ -9285,27 +13617,29 @@
              * includes the link itself. A range reaching outside
              * the link clones the partial link element already. */
             var link = null;
-            var node = range.commonAncestorContainer;
-            while (node && node.nodeType !== 1) node = node.parentNode;
+            var node = callFn(nativeCommonAncestor, range);
+            while (node && nodeTypeOf(node) !== 1) {
+              node = callFn(nativeParentNode, node);
+            }
             while (node) {
-              if (node.localName === 'a' &&
+              if (localNameOf(node) === 'a' &&
                   ((nativeGetAttr && nativeGetAttr(node, 'href')) ||
-                   getAttr.call(node, 'href'))) {
+                   callFn(getAttr, node, 'href'))) {
                 link = node;
                 break;
               }
-              node = node.parentElement;
+              node = callFn(nativeParentElement, node);
             }
             if (link) {
               var rawHref = nativeGetAttr
                 ? nativeGetAttr(link, 'href') : null;
               var names = nativeAttrNames ? nativeAttrNames(link) : null;
-              var hasStash = (names || []).some(function (name) {
-                return name.indexOf('scramjet-attr-') === 0;
+              var hasStash = listSome((names || []), function (name) {
+                return indexOfOf(name, 'scramjet-attr-') === 0;
               });
-              if ((rawHref && rawHref.indexOf('/sj/') !== -1) || hasStash) {
-                var wrap = o.document.createElement('a');
-                (names || []).forEach(function (name) {
+              if ((rawHref && indexOfOf(rawHref, '/sj/') !== -1) || hasStash) {
+                var wrap = createElement('a');
+                listForEach((names || []), function (name) {
                   var value = nativeGetAttr(link, name);
                   if (value != null && nativeSetAttr) {
                     nativeSetAttr(wrap, name, value);
@@ -9326,10 +13660,8 @@
           var scrubbed = scrubClone(holder, held);
           if (!scrubbed && realPlain === plain) return;
           var html = holder.innerHTML;
-          held.forEach(function (entry) {
-            html = html.split(entry.placeholder).join(
-              entry.real.replace(/&/g, '&amp;')
-                .replace(/"/g, '&quot;').replace(/</g, '&lt;'));
+          listForEach(held, function (entry) {
+            html = listJoin(stringSplit(html, entry.placeholder), stringReplace(stringReplace(stringReplace(entry.real, /&/g, '&amp;'), /"/g, '&quot;'), /</g, '&lt;'));
           });
           ev.clipboardData.setData('text/plain', realPlain);
           ev.clipboardData.setData('text/html', html);
@@ -9352,8 +13684,8 @@
           }
         } catch (err) { /* the browser's copy or cut stands */ }
       };
-      o.addEventListener('copy', onCopyCut);
-      o.addEventListener('cut', onCopyCut);
+      callFn(nativeAddEventListener, o, 'copy', onCopyCut);
+      callFn(nativeAddEventListener, o, 'cut', onCopyCut);
       /* Paste and drop insertion, judged at beforeinput after
        * the page's own handlers: markup carrying an absolute or
        * protocol-relative address is inserted in proxied form
@@ -9361,24 +13693,26 @@
        * file, plain text, markup with no such address, a
        * textarea or input (text only), an insertion the page
        * already claimed - stands native. */
-      o.addEventListener('beforeinput', function (ev) {
+      callFn(nativeAddEventListener, o, 'beforeinput', function (ev) {
         if (ev.defaultPrevented) return;
         if (ev.inputType !== 'insertFromPaste' &&
             ev.inputType !== 'insertFromDrop') return;
         var dt = ev.dataTransfer;
-        if (!dt || (dt.types && dt.types.indexOf('Files') !== -1)) return;
+        if (!dt || (dt.types && indexOfOf(dt.types, 'Files') !== -1)) return;
         var path = ev.composedPath ? ev.composedPath() : null;
         var target = path && path[0] ? path[0] : ev.target;
-        if (target && (target.localName === 'textarea' ||
-            target.localName === 'input')) return;
-        if (target && target.nodeType === 1 &&
-            !target.isContentEditable &&
-            o.document.designMode !== 'on') return;
+        if (target && (localNameOf(target) === 'textarea' ||
+            localNameOf(target) === 'input')) return;
+        if (target && nodeTypeOf(target) === 1 &&
+            !(nativeIsContentEditable &&
+              callFn(nativeIsContentEditable, target)) &&
+            patchDocument.designMode !== 'on') return;
         var html;
         try { html = dt.getData('text/html') || ''; } catch (err) {
           return;
         }
         if (!html) return;
+        seedInsertedFrameNames(html);
         try {
           var rewritten = rewrittenInsertHtml(html, true, false);
           if (rewritten === null) {
@@ -9398,7 +13732,12 @@
           }
           ev.preventDefault();
           nativeExec('insertHTML', false, rewritten);
-        } catch (err) { /* the native insertion stands */ }
+        } catch (err) {
+          /* Rewriting failed: the native insertion would place
+           * the markup's addresses as written, so nothing is
+           * inserted. The price is the paste or drop itself. */
+          try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
+        }
       });
       /* A file dropped on the page where no page handler took it
        * would navigate the frame to the file, which Yoroxy
@@ -9407,14 +13746,14 @@
        * keeps its drop, and only a real drag is announced. */
       var fileDrag = function (ev) {
         var types = ev.dataTransfer ? ev.dataTransfer.types : null;
-        return !!types && types.indexOf('Files') !== -1;
+        return !!types && indexOfOf(types, 'Files') !== -1;
       };
-      o.addEventListener('dragover', function (ev) {
+      callFn(nativeAddEventListener, o, 'dragover', function (ev) {
         if (ev.defaultPrevented || !fileDrag(ev)) return;
         ev.preventDefault();
         ev.dataTransfer.dropEffect = 'copy';
       });
-      o.addEventListener('drop', function (ev) {
+      callFn(nativeAddEventListener, o, 'drop', function (ev) {
         if (ev.defaultPrevented || !fileDrag(ev)) return;
         ev.preventDefault();
         if (ev.isTrusted) notifyShell('file-drop-blocked');
@@ -9437,18 +13776,25 @@
       var nativeExecCommand = proto.execCommand;
       nativeExecCommandFn = nativeExecCommand;
       installWrapper(proto, 'execCommand', function (command, showUI, value) {
-        var name = String(command).toLowerCase();
+        var name;
+        var executed = false;
+        var executedResult = false;
         try {
+          name = stringToLowerCase(NativeString(command));
           if (name === 'inserthtml' && typeof value === 'string') {
+            seedInsertedFrameNames(value);
             var rewritten = rewrittenInsertHtml(value, false, true);
             if (rewritten !== null) {
-              return nativeExecCommand.call(
-                this, command, showUI, rewritten);
+              executed = true;
+              executedResult = callFn(nativeExecCommand, this, command, showUI, rewritten);
+              syncFrameAccessors();
+              return executedResult;
             }
             if ((!nativeGetAttr || !nativeAttrNames) && value) {
-              var judged = o.document.createElement('template');
+              var judged = createElement('template');
               judged.innerHTML = value;
-              if (insertNeedsRewrite(judged.content, true)) {
+              if (insertNamesPermissionElement(value) ||
+                  insertNeedsRewrite(judged.content, true)) {
                 return false;
               }
             }
@@ -9462,45 +13808,80 @@
                * innerHTML image stands, stash original included,
                * rather than with a proxied src the page reads back
                * as its own. */
-              var tpl = o.document.createElement('template');
+              var tpl = createElement('template');
               tpl.innerHTML = '<img src="' +
                 insertEscapeAttr(value) + '">';
               insertScrub(tpl.content, false);
-              return nativeExecCommand.call(this, 'insertHTML', showUI,
+              executed = true;
+              executedResult = callFn(nativeExecCommand, this, 'insertHTML', showUI,
                 insertSerializeChildren(tpl.content));
+              return executedResult;
             }
           } else if (name === 'createlink' &&
               typeof value === 'string' &&
               insertUrlKind(value) === 'absolute') {
             if (!nativeGetAttr || !nativeSetAttr) return false;
-            var linked = nativeExecCommand.apply(this, arguments);
+            /* The link is created naming the proxied form, as
+             * an inserted link stands, and the original is
+             * stashed on it after: created naming the real
+             * address and scrubbed after, a failure in the
+             * scrubbing left the plain address standing in the
+             * document. An address with no proxied form is
+             * refused, as a command without the native
+             * attribute access is. */
+            var abs = toAbsolute(value);
+            if (!abs) return false;
+            var proxied = proxiedTarget(abs);
+            executed = true;
+            var linked = callFn(nativeExecCommand, this,
+              command, showUI, proxied);
+            executedResult = linked;
             if (linked && nativeSetAttr) {
-              var abs = toAbsolute(value);
-              var selection = o.getSelection && o.getSelection();
-              var scope = selection && selection.rangeCount
-                ? selection.getRangeAt(0).commonAncestorContainer
+              var selection = nativeGetSelection
+                ? callFn(nativeGetSelection, o) : null;
+              var scope = selection && nativeRangeCount &&
+                  callFn(nativeRangeCount, selection)
+                ? callFn(nativeCommonAncestor, callFn(nativeGetRangeAt, selection, 0))
                 : null;
-              while (scope && scope.nodeType !== 1) {
-                scope = scope.parentNode;
+              while (scope && nodeTypeOf(scope) !== 1) {
+                scope = callFn(nativeParentNode, scope);
               }
-              var links = scope && scope.querySelectorAll
-                ? Array.prototype.slice.call(
-                    scope.querySelectorAll('a')) : [];
-              if (scope && scope.localName === 'a') links.push(scope);
+              var links = scope && nodeTypeOf(scope) === 1
+                ? callFn(arraySlice, queryAll(scope, 'a'))
+                : [];
+              if (scope && localNameOf(scope) === 'a') {
+                pushItem(links, scope);
+              }
               for (var i = 0; i < links.length; i++) {
                 var raw = nativeGetAttr
                   ? nativeGetAttr(links[i], 'href') : null;
-                if (abs && raw === value) {
+                if (raw === proxied) {
                   nativeSetAttr(links[i], 'scramjet-attr-href',
                     stashEncode(value));
-                  nativeSetAttr(links[i], 'href', proxiedTarget(abs));
                 }
               }
             }
             return linked;
           }
-        } catch (err) { /* the native command stands */ }
-        var result = nativeExecCommand.apply(this, arguments);
+        } catch (err) {
+          /* A command that places an address - insertHTML,
+           * insertImage, createLink - never falls through to
+           * the native command on a rewriting failure: the
+           * native run would place the address as given and
+           * load it directly. It answers false instead, the
+           * price being that command. A native run already
+           * made is not made again. Every other command keeps
+           * its native fallthrough below. */
+          if (executed) return executedResult;
+          if (name === 'inserthtml' || name === 'insertimage' ||
+              name === 'createlink') {
+            return false;
+          }
+        }
+        var result = applyFn(nativeExecCommand, this, arguments);
+        if (name === 'inserthtml' || name === 'paste') {
+          syncFrameAccessors();
+        }
         if (result && (name === 'copy' || name === 'cut')) {
           notifyShell('clipboard-write');
         }
@@ -9526,14 +13907,14 @@
      * attribute, and the value moves here for sendPings. A ping
      * standing only as its stash is left alone.
      */
-    var pingValues = new o.WeakMap();
+    var pingValues = new NativeWeakMap();
     function takePing(el) {
       try {
         var ping = nativeGetAttr
-          ? nativeGetAttr(el, 'ping') : getAttr.call(el, 'ping');
+          ? nativeGetAttr(el, 'ping') : callFn(getAttr, el, 'ping');
         if (ping) {
-          pingValues.set(el, ping);
-          removeAttr.call(el, 'ping');
+          stateSet(pingValues, el, ping);
+          callFn(removeAttr, el, 'ping');
         }
       } catch (err) { /* ignore */ }
     }
@@ -9543,23 +13924,33 @@
      * background, cite, longdesc and the html manifest attribute
      * are rewritten with the document (the vendor attribute table),
      * so a background is never fetched as written while parsing.
-     * usemap and a meta media address (og:image and kin) are not:
-     * an absolute address in one sits plain in the document. Each
+     * usemap, a meta URL address (og:image, og:url and kin, the
+     * msapplication whole-address forms included), an applet
+     * code / object, a menuitem icon, a math altimg, a head /
+     * link profile, an img vrml, a datasrc, the src of an
+     * inert portal / webview /
+     * browser / layer / ilayer element, a webview preload and
+     * the value of an applet or object param naming a load
+     * address are not: an absolute address in one sits plain
+     * in the document, in a load position's name whether or not
+     * the browser still loads from it. Each
      * is put in proxied form here (the table's own already stand
      * in proxied form under this frame's prefix, and are skipped),
      * with the original kept encoded in its scramjet-attr-*
      * counterpart, so the page reading the attribute back gets its
      * own value (the vendor patch in scramjet.js decodes it) while
      * the document and any fetch carry only the proxied form. A
-     * protocol-relative value names an origin and is scrubbed like
-     * an absolute one; a relative value names no origin and is left
-     * alone. Open shadow trees are scrubbed and watched with the
+     * value naming its own host, protocol-relative and
+     * backslash forms included, is scrubbed; a relative value
+     * names no origin and is left alone. Open shadow trees are scrubbed and watched with the
      * document; a closed shadow tree cannot be reached. base href
      * is not touched: it is what relative addresses resolve
      * against.
      */
     install(function () {
-      var ATTRS = ['background', 'cite', 'longdesc', 'usemap', 'manifest'];
+      var ATTRS = ['background', 'cite', 'longdesc', 'usemap', 'manifest',
+        'code', 'object', 'icon', 'altimg', 'profile', 'vrml',
+        'datasrc'];
       function scrubAttr(el, name) {
         try {
           /* The raw value, through the native: getAttribute answers
@@ -9570,14 +13961,18 @@
            * proxied form under this frame's prefix is the table's
            * or this scrub's own work and is left alone. */
           var value = nativeGetAttr
-            ? nativeGetAttr(el, name) : getAttr.call(el, name);
-          if (!value || !/^\s*(?:https?:)?\/\//i.test(value)) return;
+            ? nativeGetAttr(el, name) : callFn(getAttr, el, name);
+          /* Judged by the URL parser, as the insertion gate
+           * judges (insertUrlKind): a backslash, C0-led or
+           * tab-split address resolves to the real host in
+           * the browser and is scrubbed like the plain form. */
+          if (!value || insertUrlKind(value) !== 'absolute') return;
           var real = toAbsolute(value);
           if (!real) return;
           if (framePrefix) {
             try {
-              var parsed = new URL(real);
-              if (parsed.pathname.indexOf(framePrefix) === 0 &&
+              var parsed = new NativeURL(real);
+              if (indexOfOf(parsed.pathname, framePrefix) === 0 &&
                   parsed.origin === getLocation(o).origin) {
                 return;
               }
@@ -9587,58 +13982,93 @@
            * stand either: the element's own setAttribute writes
            * the same pair. */
           var write = nativeSetAttr || function (target, attr, v) {
-            setAttr.call(target, attr, v);
+            callFn(setAttr, target, attr, v);
           };
-          write(el, 'scramjet-attr-' + name, stashEncode(value));
-          write(el, name, proxiedTarget(real));
+          /* The proxied form stands first, the stash after: a
+           * failure between the writes leaves the proxied form
+           * standing - its readback the price - never the plain
+           * address in a load position. Both values are computed
+           * before either write. */
+          var proxied = proxiedTarget(real);
+          var stash = stashEncode(value);
+          write(el, name, proxied);
+          write(el, 'scramjet-attr-' + name, stash);
         } catch (err) { /* ignore */ }
       }
-      /* Every key a meta media address is named by: property,
-       * name and itemprop are all read, as a meta can carry more
-       * than one of them and any one can be the media key. */
-      var META_KEYS = [
-        'og:image', 'og:image:url', 'og:image:secure_url',
-        'og:video', 'og:video:url', 'og:video:secure_url',
-        'og:audio', 'og:audio:url', 'og:audio:secure_url',
-        'twitter:image', 'twitter:image:src', 'twitter:player',
-        'twitter:player:stream', 'msapplication-tileimage',
-        'thumbnail', 'image'
-      ];
       function scrubMeta(el) {
         try {
-          var named = ['property', 'name', 'itemprop'].some(
-            function (attr) {
-              var key = getAttr.call(el, attr);
-              return !!key &&
-                META_KEYS.indexOf(key.toLowerCase()) !== -1;
-            });
-          if (!named) return;
+          if (!metaUrlKey(el)) return;
           scrubAttr(el, 'content');
         } catch (err) { /* ignore */ }
       }
+      /* The element-specific forms: src is a load position
+       * only on these inert elements here (a live element's
+       * src stands rewritten by the table), preload only on
+       * a webview, and a param value only where the param
+       * stands in an applet or an object under a load
+       * address's name, or under valuetype=ref, where the
+       * value is an address whatever its name. A param value
+       * under any other name is the applet's or object's own
+       * data and stands as written. */
+      var INERT_SRC_ELEMENTS = {
+        portal: true, webview: true, browser: true,
+        layer: true, ilayer: true
+      };
+      var PARAM_LOAD_NAMES = {
+        code: true, codebase: true, archive: true,
+        object: true, movie: true, src: true, url: true,
+        href: true, data: true
+      };
+      function scrubInert(el) {
+        try {
+          if (INERT_SRC_ELEMENTS[el.localName] &&
+              callFn(hasAttr, el, 'src')) {
+            scrubAttr(el, 'src');
+          }
+          if (el.localName === 'webview' &&
+              callFn(hasAttr, el, 'preload')) {
+            scrubAttr(el, 'preload');
+          }
+          if (el.localName === 'param' && el.parentElement &&
+              (el.parentElement.localName === 'applet' ||
+               el.parentElement.localName === 'object')) {
+            var paramName = callFn(getAttr, el, 'name');
+            var valueType = callFn(getAttr, el, 'valuetype');
+            if (((paramName &&
+                  PARAM_LOAD_NAMES[stringToLowerCase(paramName)]) ||
+                 (valueType &&
+                  stringToLowerCase(valueType) === 'ref')) &&
+                callFn(hasAttr, el, 'value')) {
+              scrubAttr(el, 'value');
+            }
+          }
+        } catch (err) { /* ignore */ }
+      }
       var observer = null;
-      var watchedRoots = new o.WeakSet();
+      var watchedRoots = new NativeWeakSet();
       function watch(root) {
-        if (!observer || !root || watchedRoots.has(root)) return;
-        watchedRoots.add(root);
+        if (!observer || !root || stateHas(watchedRoots, root)) return;
+        stateAdd(watchedRoots, root);
         try {
           observer.observe(root, {
             childList: true, subtree: true,
             attributes: true,
-            attributeFilter: ATTRS.concat(
-              ['content', 'property', 'name', 'itemprop'])
+            attributeFilter: listConcat(ATTRS, ['content', 'property', 'name', 'itemprop',
+               'src', 'preload', 'value', 'valuetype'])
           });
         } catch (err) { /* the scan stands */ }
       }
       function scrubTree(root) {
         if (!root || root.nodeType !== 1) return;
-        ATTRS.forEach(function (name) {
-          if (hasAttr.call(root, name)) scrubAttr(root, name);
+        listForEach(ATTRS, function (name) {
+          if (callFn(hasAttr, root, name)) scrubAttr(root, name);
         });
         if (root.localName === 'meta') scrubMeta(root);
-        if (root.shadowRoot) {
-          watch(root.shadowRoot);
-          scrubChildren(root.shadowRoot);
+        scrubInert(root);
+        var rootShadow = getShadowRoot(root);
+        if (rootShadow) {
+          watch(rootShadow);
+          scrubChildren(rootShadow);
         }
         if (!root.firstElementChild || !root.querySelectorAll) return;
         /* One scan for every element: a bulk insertion is reported
@@ -9650,13 +14080,15 @@
         var els = root.querySelectorAll('*');
         for (var i = 0; i < els.length; i++) {
           var el = els[i];
-          ATTRS.forEach(function (name) {
-            if (hasAttr.call(el, name)) scrubAttr(el, name);
+          listForEach(ATTRS, function (name) {
+            if (callFn(hasAttr, el, name)) scrubAttr(el, name);
           });
           if (el.localName === 'meta') scrubMeta(el);
-          if (el.shadowRoot) {
-            watch(el.shadowRoot);
-            scrubChildren(el.shadowRoot);
+          scrubInert(el);
+          var elShadow = getShadowRoot(el);
+          if (elShadow) {
+            watch(elShadow);
+            scrubChildren(elShadow);
           }
         }
       }
@@ -9666,37 +14098,454 @@
         }
       }
       try {
-        observer = new o.MutationObserver(function (records) {
-          records.forEach(function (record) {
-            if (record.type === 'attributes') {
-              /* content / name / property / itemprop are scrubbed
-               * only on a meta element, where they name the media
-               * address; the same attributes on any other element
-               * are the page's own data and stand. */
-              if (record.target.localName === 'meta' &&
-                  ['content', 'property', 'name', 'itemprop']
-                    .indexOf(record.attributeName) !== -1) {
-                scrubMeta(record.target);
-              } else if (ATTRS.indexOf(record.attributeName) !== -1) {
-                scrubAttr(record.target, record.attributeName);
+        observer = new NativeMutationObserver(function (records) {
+          /* As the meta refresh observer: one record's failure
+           * does not skip the rest of the batch, and the first
+           * failure is rethrown once it stands processed. */
+          var failure = null;
+          listForEach(records, function (record) {
+            try {
+              if (record.type === 'attributes') {
+                /* content / name / property / itemprop are scrubbed
+                 * only on a meta element, where they name the media
+                 * address; the same attributes on any other element
+                 * are the page's own data and stand. */
+                if (record.target.localName === 'meta' &&
+                    indexOfOf(['content', 'property', 'name', 'itemprop'], record.attributeName) !== -1) {
+                  scrubMeta(record.target);
+                } else if (indexOfOf(ATTRS, record.attributeName) !== -1) {
+                  scrubAttr(record.target, record.attributeName);
+                }
+                if (indexOfOf(['src', 'preload', 'value', 'name', 'valuetype'], record.attributeName) !== -1) {
+                  scrubInert(record.target);
+                }
+                return;
               }
-              return;
+              listForEach(record.addedNodes, scrubTree);
+            } catch (err) {
+              if (!failure) failure = err;
             }
-            record.addedNodes.forEach(scrubTree);
           });
+          if (failure) throw failure;
         });
-        watch(o.document);
+        watch(patchDocument);
       } catch (err) { /* no observer: the scan stands */ }
       var scan = function () {
         try {
-          if (o.document.documentElement) {
-            scrubTree(o.document.documentElement);
-          }
+          var scrubRoot = documentElementOf();
+          if (scrubRoot) scrubTree(scrubRoot);
         } catch (err) { /* ignore */ }
       };
       scan();
-      if (o.document && o.document.readyState === 'loading') {
-        o.document.addEventListener('DOMContentLoaded', scan);
+      if (documentReadyState() === 'loading') {
+        callFn(nativeAddEventListener, patchDocument, 'DOMContentLoaded', scan);
+      }
+    });
+
+    /* ---- xml-stylesheet processing instruction --------------------------- */
+    /*
+     * A stylesheet instruction in markup or a DOMParser tree
+     * stands rewritten by the vendor rewriting, an XSLT type
+     * taken off instead. A script-made one is not markup:
+     * createProcessingInstruction, and a later data /
+     * nodeValue / textContent assignment or appendData and
+     * its kin on a standing instruction, put the href as
+     * written in the document, and the browser fetches it
+     * directly on insertion or mutation, a relative href
+     * resolving against the app origin. Each route that
+     * makes or mutates the data therefore judges it first,
+     * in the vendor form: an XSLT type's href comes off (the
+     * browser fetches a sheet's xsl:include and document()
+     * itself, outside the service worker), and any other
+     * href naming an http(s) address stands in proxied form,
+     * an address already in that form standing as it is.
+     * The price is the readback: pi.data names the proxied
+     * form, as a DOMParser instruction's already does, and
+     * an XSLT instruction stands without its href instead of
+     * coming off the tree as a parsed one does - the page
+     * holds the node it made, and reinserting it loads
+     * nothing. The pseudo-attribute form judged is the
+     * vendor's quoted href: an unquoted or upper-case HREF
+     * loads nothing. A target other than xml-stylesheet,
+     * and every other CharacterData node, stands as written,
+     * so an ordinary text mutation pays only the node-type
+     * check. A stylesheet instruction a script holds always
+     * stands judged, whichever document it is inserted into;
+     * a parsed one stands judged by the rewriting.
+     */
+    install(function () {
+      var XSLT_TYPE = /(?:^|\s)type\s*=\s*(["'])\s*(?:text\/xsl|application\/xslt\+xml)\s*(?:;[^"']*)?\1/i;
+      var HREF = /(\bhref\s*=\s*)(["'])([^"']*)\2/;
+      function judgeData(data) {
+        if (regexpTest(XSLT_TYPE, data)) return stringReplace(data, HREF, '');
+        return stringReplace(data, HREF, function (whole, head, quote, href) {
+          var real = toAbsolute(href);
+          if (!real) return whole;
+          if (framePrefix) {
+            try {
+              var parsed = new NativeURL(real);
+              if (indexOfOf(parsed.pathname, framePrefix) === 0 &&
+                  parsed.origin === getLocation(o).origin) {
+                return whole;
+              }
+            } catch (err) { /* toAbsolute already parsed it */ }
+          }
+          return head + quote + proxiedTarget(real) + quote;
+        });
+      }
+      /* The string a native call would read, converted once
+       * here and handed on in that form, or null where the
+       * native conversion itself refuses (a Symbol), so the
+       * native call still refuses it. */
+      function stringForm(value) {
+        if (typeof value === 'string') return value;
+        if (typeof value === 'symbol') return null;
+        return NativeString(value);
+      }
+      var nodeProto = o.Node && o.Node.prototype;
+      var charProto = o.CharacterData && o.CharacterData.prototype;
+      var piProto = o.ProcessingInstruction &&
+        o.ProcessingInstruction.prototype;
+      function descriptorGet(proto, key) {
+        if (!proto) return null;
+        try {
+          var desc = objectGetOwnPropertyDescriptor(proto, key);
+          return desc && typeof desc.get === 'function'
+            ? desc.get : null;
+        } catch (err) { return null; }
+      }
+      /* Judged through the native getters, so an own
+       * nodeType / target a script stands on the node does
+       * not take the instruction out of the judging. */
+      var nodeTypeGet = descriptorGet(nodeProto, 'nodeType');
+      var targetGet = descriptorGet(piProto, 'target');
+      function isStylesheetPi(node) {
+        try {
+          return !!node && !!nodeTypeGet && !!targetGet &&
+            callFn(nodeTypeGet, node) === 7 &&
+            callFn(targetGet, node) === 'xml-stylesheet';
+        } catch (err) { return false; }
+      }
+      var dataDesc = charProto &&
+        objectGetOwnPropertyDescriptor(charProto, 'data');
+      var dataGet = dataDesc && typeof dataDesc.get === 'function'
+        ? dataDesc.get : null;
+      var dataSet = dataDesc && typeof dataDesc.set === 'function'
+        ? dataDesc.set : null;
+      function currentData(node) {
+        return dataGet ? callFn(dataGet, node) : node.data;
+      }
+      function setJudged(node, data) {
+        if (dataSet) callFn(dataSet, node, data);
+        else node.data = data;
+      }
+      var docProto = o.Document && o.Document.prototype;
+      var nativeCreate = docProto &&
+        docProto.createProcessingInstruction;
+      if (typeof nativeCreate === 'function') {
+        installWrapper(docProto, 'createProcessingInstruction',
+          function (target, data) {
+            if (arguments.length < 2) {
+              return applyFn(nativeCreate, this, arguments);
+            }
+            if (stringForm(target) !== 'xml-stylesheet') {
+              return applyFn(nativeCreate, this, arguments);
+            }
+            var text = stringForm(data);
+            if (text === null) {
+              return applyFn(nativeCreate, this, arguments);
+            }
+            return callFn(nativeCreate, this, 'xml-stylesheet', judgeData(text));
+          }, nativeCreate);
+      }
+      function wrapSetter(proto, key) {
+        if (!proto) return;
+        var desc;
+        try {
+          desc = objectGetOwnPropertyDescriptor(proto, key);
+        } catch (err) { return; }
+        if (!desc || typeof desc.set !== 'function' ||
+            !desc.configurable) return;
+        var nativeSet = desc.set;
+        try {
+          objectDefineProperty(proto, key, {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: desc.get,
+            set: facadeFunction(function (value) {
+              if (!isStylesheetPi(this) || value === null) {
+                callFn(nativeSet, this, value);
+                return;
+              }
+              var text = stringForm(value);
+              if (text === null) {
+                callFn(nativeSet, this, value);
+                return;
+              }
+              callFn(nativeSet, this, judgeData(text));
+            }, 'set ' + key)
+          });
+        } catch (err) { /* the native setter stands */ }
+      }
+      wrapSetter(charProto, 'data');
+      wrapSetter(nodeProto, 'nodeValue');
+      wrapSetter(nodeProto, 'textContent');
+      /* The CharacterData mutation methods build the data a
+       * piece at a time, and the browser fetches the href
+       * the completed data names, so the completed data is
+       * judged here and only a judged form is set. A result
+       * the judging leaves alone goes through the native
+       * method in its converted form; an offset past the
+       * data goes to the native call, which refuses it. */
+      function mutate(node, result, nativeCall) {
+        var judged = judgeData(result);
+        if (judged === result) nativeCall();
+        else setJudged(node, judged);
+      }
+      function wrapDataMethod(key, argCount, build) {
+        var nativeFn = charProto && charProto[key];
+        if (typeof nativeFn !== 'function') return;
+        installWrapper(charProto, key, function () {
+          if (!isStylesheetPi(this) ||
+              arguments.length < argCount) {
+            return applyFn(nativeFn, this, arguments);
+          }
+          var built = build(this, arguments);
+          if (!built) return applyFn(nativeFn, this, arguments);
+          var node = this;
+          mutate(node, built.result, function () {
+            applyFn(nativeFn, node, built.args);
+          });
+          return undefined;
+        }, nativeFn);
+      }
+      wrapDataMethod('appendData', 1, function (node, args) {
+        var text = stringForm(args[0]);
+        if (text === null) return null;
+        return { result: currentData(node) + text, args: [text] };
+      });
+      wrapDataMethod('insertData', 2, function (node, args) {
+        if (typeof args[1] === 'symbol') return null;
+        var at = args[0] >>> 0;
+        var text = stringForm(args[1]);
+        var current = currentData(node);
+        if (at > current.length) return null;
+        return {
+          result: sliceOf(current, 0, at) + text +
+            sliceOf(current, at),
+          args: [at, text]
+        };
+      });
+      wrapDataMethod('deleteData', 2, function (node, args) {
+        var at = args[0] >>> 0;
+        var span = args[1] >>> 0;
+        var current = currentData(node);
+        if (at > current.length) return null;
+        return {
+          result: sliceOf(current, 0, at) +
+            sliceOf(current, at + span),
+          args: [at, span]
+        };
+      });
+      wrapDataMethod('replaceData', 3, function (node, args) {
+        if (typeof args[2] === 'symbol') return null;
+        var at = args[0] >>> 0;
+        var span = args[1] >>> 0;
+        var text = stringForm(args[2]);
+        var current = currentData(node);
+        if (at > current.length) return null;
+        return {
+          result: sliceOf(current, 0, at) + text +
+            sliceOf(current, at + span),
+          args: [at, span, text]
+        };
+      });
+    });
+
+    /* ---- meta Content-Security-Policy ------------------------------------ */
+    /*
+     * A site's own CSP does not bind its proxied document: the
+     * header policy is dropped and a meta policy in markup is
+     * taken off by the rewriting, the innerHTML, template and
+     * DOMParser forms included. A meta built by script is not
+     * markup. Placing one in the head with http-equiv naming
+     * content-security-policy - the value a browser reads,
+     * ASCII case-insensitively and unpadded - and a content
+     * policy makes the browser enforce that policy on this
+     * document from that moment, judged against the app origin,
+     * as does setting http-equiv or content on a meta already
+     * in the head; taking the element out afterwards does not
+     * lift it, so an observer removing it is too late. The
+     * attribute therefore never stands on an XHTML meta: each
+     * route that sets it takes it off instead, synchronously,
+     * before a policy can be read from it, and a meta standing
+     * in a DOMParser XML tree - the one parsed form the
+     * rewriting leaves it on - has it taken off before the
+     * parsed document is handed back. The element and its
+     * content stand as written. A padded value, a meta in
+     * another namespace, an http-equiv in a namespace or in
+     * the upper-case form an XML document keeps, and the same
+     * attribute on another element name no policy a browser
+     * enforces and stand as written.
+     */
+    install(function () {
+      var element = o.Element && o.Element.prototype;
+      if (!element) return;
+      function isMeta(el) {
+        try {
+          return !!el && el.nodeType === 1 &&
+            el.localName === 'meta' &&
+            el.namespaceURI === 'http://www.w3.org/1999/xhtml';
+        } catch (err) { return false; }
+      }
+      /* The name as the element's document stores it: an HTML
+       * document lower-cases an attribute name, an XML one
+       * keeps it, and only the stored http-equiv is read. */
+      function isEquivName(el, name) {
+        var doc = el.ownerDocument;
+        if (doc && doc.contentType === 'text/html') {
+          return stringToLowerCase(name) === 'http-equiv';
+        }
+        return name === 'http-equiv';
+      }
+      function isCspValue(value) {
+        return stringToLowerCase(value) === 'content-security-policy';
+      }
+      /* The string a native call would read, converted once
+       * here and handed on in that form, or null where the
+       * native conversion itself refuses (a Symbol), so the
+       * native call still refuses it. */
+      function asString(value) {
+        if (typeof value === 'string') return value;
+        if (typeof value === 'symbol') return null;
+        return NativeString(value);
+      }
+      function takeOff(el) {
+        if (nativeRemoveAttr) nativeRemoveAttr(el, 'http-equiv');
+        else callFn(removeAttr, el, 'http-equiv');
+      }
+      var nativeSetAttribute = element.setAttribute;
+      if (typeof nativeSetAttribute === 'function') {
+        installWrapper(element, 'setAttribute',
+          function (name, value) {
+            if (!isMeta(this)) {
+              return applyFn(nativeSetAttribute, this, arguments);
+            }
+            var attrName = asString(name);
+            if (attrName === null || !isEquivName(this, attrName)) {
+              return applyFn(nativeSetAttribute, this, arguments);
+            }
+            var attrValue = asString(value);
+            if (attrValue === null) {
+              return applyFn(nativeSetAttribute, this, arguments);
+            }
+            if (!isCspValue(attrValue)) {
+              return callFn(nativeSetAttribute, this, attrName, attrValue);
+            }
+            takeOff(this);
+            return undefined;
+          }, nativeSetAttribute);
+      }
+      var nativeSetAttributeNS = element.setAttributeNS;
+      if (typeof nativeSetAttributeNS === 'function') {
+        installWrapper(element, 'setAttributeNS',
+          function (namespace, name, value) {
+            if (!isMeta(this)) {
+              return applyFn(nativeSetAttributeNS, this, arguments);
+            }
+            var ns = namespace === null || namespace === undefined
+              ? '' : asString(namespace);
+            if (ns === null || ns !== '') {
+              return applyFn(nativeSetAttributeNS, this, arguments);
+            }
+            var attrName = asString(name);
+            if (attrName === null || !isEquivName(this, attrName)) {
+              return applyFn(nativeSetAttributeNS, this, arguments);
+            }
+            var attrValue = asString(value);
+            if (attrValue === null) {
+              return applyFn(nativeSetAttributeNS, this, arguments);
+            }
+            if (!isCspValue(attrValue)) {
+              return callFn(nativeSetAttributeNS, this, namespace, attrName, attrValue);
+            }
+            takeOff(this);
+            return undefined;
+          }, nativeSetAttributeNS);
+      }
+      listForEach(['setAttributeNode', 'setAttributeNodeNS'], function (key) {
+        var nativeFn = element[key];
+        if (typeof nativeFn !== 'function') return;
+        installWrapper(element, key, function (attr) {
+          if (!isMeta(this) || !attr || nodeTypeOf(attr) !== 2 ||
+              !nativeAttrName ||
+              callFn(nativeAttrName, attr) !== 'http-equiv' ||
+              !nativeAttrNamespace ||
+              (callFn(nativeAttrNamespace, attr) !== null &&
+               callFn(nativeAttrNamespace, attr) !== '') ||
+              !nativeAttrValue ||
+              !isCspValue(callFn(nativeAttrValue, attr)) ||
+              (nativeOwnerElement &&
+               callFn(nativeOwnerElement, attr) &&
+               callFn(nativeOwnerElement, attr) !== this)) {
+            return applyFn(nativeFn, this, arguments);
+          }
+          var previous = callFn(getAttrNode, this, 'http-equiv');
+          takeOff(this);
+          return previous;
+        }, nativeFn);
+      });
+      var metaProto = o.HTMLMetaElement && o.HTMLMetaElement.prototype;
+      var desc = metaProto &&
+        objectGetOwnPropertyDescriptor(metaProto, 'httpEquiv');
+      if (desc && typeof desc.set === 'function' && desc.configurable) {
+        var nativeSet = desc.set;
+        try {
+          objectDefineProperty(metaProto, 'httpEquiv', {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: desc.get,
+            set: facadeFunction(function (value) {
+              if (!isMeta(this)) {
+                callFn(nativeSet, this, value);
+                return;
+              }
+              var text = asString(value);
+              if (text === null) {
+                callFn(nativeSet, this, value);
+                return;
+              }
+              if (!isCspValue(text)) {
+                callFn(nativeSet, this, text);
+                return;
+              }
+              takeOff(this);
+            }, 'set httpEquiv')
+          });
+        } catch (err) { /* the native setter stands */ }
+      }
+      var parserProto = o.DOMParser && o.DOMParser.prototype;
+      var nativeParse = parserProto && parserProto.parseFromString;
+      if (typeof nativeParse === 'function') {
+        installWrapper(parserProto, 'parseFromString', function () {
+          var doc = applyFn(nativeParse, this, arguments);
+          try {
+            listForEach(insertElements(doc), function (el) {
+              /* One element's failure does not leave a later
+               * meta's policy standing on the parsed tree. */
+              try {
+                if (!isMeta(el)) return;
+                var equiv = nativeGetAttr
+                  ? nativeGetAttr(el, 'http-equiv')
+                  : callFn(getAttr, el, 'http-equiv');
+                if (typeof equiv === 'string' && isCspValue(equiv)) {
+                  takeOff(el);
+                }
+              } catch (err) { /* the next element stands judged */ }
+            });
+          } catch (err) { /* the parsed document stands */ }
+          return doc;
+        }, nativeParse);
       }
     });
 
@@ -9711,99 +14560,199 @@
      * set again, in the page's order, once the fetches land; a list
      * the page replaces in the meantime is not overwritten by the
      * older list's late arrivals. The page reads its own artwork
-     * list back unchanged.
+     * list back unchanged. A chapter's artwork
+     * (chapterInfo[].artwork) stands the same way where the
+     * browser carries chapterInfo at all; where it does not, the
+     * member is the native constructor's to ignore, as before.
+     * chapterInfo itself has no native setter in Chromium, so
+     * there a chapter image that would need a fetch cannot land
+     * in the constructed metadata once the fetch returns: it is
+     * dropped at construction, and only an address that needs
+     * no fetch (data: / this site's blob:) stands. Where a
+     * setter stands, the fetched data: form is set as artwork's
+     * is.
      */
     install(function () {
       var NativeMediaMetadata = o.MediaMetadata;
       if (typeof NativeMediaMetadata !== 'function') return;
       function MediaMetadata(init) {
-        if (!(this instanceof MediaMetadata)) {
-          throw new o.TypeError(
+        if (!(isInstanceOf(this, NativeMediaMetadata))) {
+          throw new NativeTypeError(
             "Failed to construct 'MediaMetadata': Please use the 'new' operator.");
         }
         var given = init && typeof init === 'object' ? init : {};
+        var chapterDesc = objectGetOwnPropertyDescriptor(
+          NativeMediaMetadata.prototype, 'chapterInfo');
+        var chapterSupported = !!chapterDesc;
+        var chapterSetter = !!(chapterDesc && chapterDesc.set);
         var nativeInit = {};
-        Object.keys(given).forEach(function (key) {
-          if (key !== 'artwork') nativeInit[key] = given[key];
+        listForEach(objectKeys(given), function (key) {
+          if (key !== 'artwork' &&
+              !(chapterSupported && key === 'chapterInfo')) {
+            nativeInit[key] = given[key];
+          }
         });
-        var originalArtwork = Array.isArray(given.artwork)
+        var originalArtwork = arrayIsArray(given.artwork)
           ? given.artwork : null;
+        var originalChapterInfo = chapterSupported &&
+          arrayIsArray(given.chapterInfo) ? given.chapterInfo : null;
+        if (chapterSupported && !chapterSetter &&
+            originalChapterInfo) {
+          var parts = chapterParts(originalChapterInfo);
+          nativeInit.chapterInfo = parts.build(
+            listMap(parts.perChapter, immediateSrcs));
+        }
         var real = new NativeMediaMetadata(nativeInit);
         var nativeSet = function (key, value) {
           try {
-            var desc = Object.getOwnPropertyDescriptor(
+            var desc = objectGetOwnPropertyDescriptor(
               NativeMediaMetadata.prototype, key);
-            if (desc && desc.set) desc.set.call(real, value);
+            if (desc && desc.set) callFn(desc.set, real, value);
           } catch (err) { /* the shadow value stands */ }
         };
+        function artworkEntries(list) {
+          return listFilter((arrayIsArray(list) ? list : []), function (entry) {
+              return entry && typeof entry === 'object' &&
+                entry.src != null && entry.src !== '';
+            });
+        }
+        function nativeArtwork(entries, srcs) {
+          var list = [];
+          listForEach(entries, function (entry, index) {
+            if (!srcs[index]) return;
+            var copy = {};
+            listForEach(objectKeys(entry), function (key) {
+              copy[key] = entry[key];
+            });
+            copy.src = srcs[index];
+            pushItem(list, copy);
+          });
+          return list;
+        }
+        function immediateSrcs(entries) {
+          return listMap(entries, function (entry) {
+            var immediate = immediateBrowserImage(NativeString(entry.src));
+            return immediate === undefined ? null : immediate;
+          });
+        }
+        function fetchedSrcs(entries) {
+          return promiseAll(listMap(entries, function (entry) {
+            return browserImageUrl(entry.src);
+          }));
+        }
+        function chapterParts(list) {
+          var chapters = listFilter((list || []), function (chapter) {
+            return chapter && typeof chapter === 'object';
+          });
+          var perChapter = listMap(chapters, function (chapter) {
+            return artworkEntries(chapter.artwork);
+          });
+          return {
+            perChapter: perChapter,
+            build: function (srcsByChapter) {
+              return listMap(chapters, function (chapter, index) {
+                var copy = {};
+                listForEach(objectKeys(chapter), function (key) {
+                  if (key !== 'artwork') copy[key] = chapter[key];
+                });
+                copy.artwork = nativeArtwork(
+                  perChapter[index], srcsByChapter[index]);
+                return copy;
+              });
+            }
+          };
+        }
         var artworkGeneration = 0;
         var applyArtwork = function () {
           var generation = ++artworkGeneration;
-          var entries = (originalArtwork || []).filter(function (entry) {
-            return entry && typeof entry === 'object' &&
-              entry.src != null && entry.src !== '';
-          });
-          var nativeList = function (srcs) {
-            var list = [];
-            entries.forEach(function (entry, index) {
-              if (!srcs[index]) return;
-              var copy = {};
-              Object.keys(entry).forEach(function (key) {
-                copy[key] = entry[key];
-              });
-              copy.src = srcs[index];
-              list.push(copy);
-            });
-            return list;
-          };
-          nativeSet('artwork', nativeList(entries.map(function (entry) {
-            var immediate = immediateBrowserImage(String(entry.src));
-            return immediate === undefined ? null : immediate;
-          })));
-          o.Promise.all(entries.map(function (entry) {
-            return browserImageUrl(entry.src);
-          })).then(function (srcs) {
+          var entries = artworkEntries(originalArtwork);
+          nativeSet('artwork',
+            nativeArtwork(entries, immediateSrcs(entries)));
+          promiseThen(fetchedSrcs(entries), function (srcs) {
             if (generation === artworkGeneration) {
-              nativeSet('artwork', nativeList(srcs));
+              nativeSet('artwork', nativeArtwork(entries, srcs));
             }
           });
         };
-        ['title', 'artist', 'album'].forEach(function (key) {
-          Object.defineProperty(real, key, {
+        var chapterGeneration = 0;
+        var applyChapterInfo = function () {
+          if (!chapterSetter) return;
+          var generation = ++chapterGeneration;
+          var parts = chapterParts(originalChapterInfo);
+          nativeSet('chapterInfo', parts.build(
+            listMap(parts.perChapter, immediateSrcs)));
+          promiseThen(promiseAll(listMap(parts.perChapter, fetchedSrcs)),
+            function (srcsByChapter) {
+              if (generation === chapterGeneration) {
+                nativeSet('chapterInfo', parts.build(srcsByChapter));
+              }
+            });
+        };
+        listForEach(['title', 'artist', 'album'], function (key) {
+          objectDefineProperty(real, key, {
             configurable: true, enumerable: true,
             get: function () { return nativeInit[key] || ''; },
             set: function (value) {
-              nativeInit[key] = String(value);
+              nativeInit[key] = NativeString(value);
               nativeSet(key, nativeInit[key]);
             }
           });
         });
-        Object.defineProperty(real, 'artwork', {
-          configurable: true, enumerable: true,
-          get: function () {
-            return (originalArtwork || []).map(function (entry) {
+        var readArtwork = function (list) {
+          return listMap((arrayIsArray(list) ? list : []), function (entry) {
               var copy = {};
-              Object.keys(entry || {}).forEach(function (key) {
+              listForEach(objectKeys(entry || {}), function (key) {
                 copy[key] = entry[key];
               });
               /* A browser answers artwork addresses resolved
                * against the document: a relative src reads back
                * absolute, a data: / blob: address as written. */
               copy.src = entry && entry.src != null
-                ? (toAbsolute(entry.src) || String(entry.src)) : '';
+                ? (toAbsolute(entry.src) || NativeString(entry.src)) : '';
               copy.sizes = entry && entry.sizes != null
-                ? String(entry.sizes) : '';
+                ? NativeString(entry.sizes) : '';
               copy.type = entry && entry.type != null
-                ? String(entry.type) : '';
+                ? NativeString(entry.type) : '';
               return copy;
             });
-          },
+        };
+        objectDefineProperty(real, 'artwork', {
+          configurable: true, enumerable: true,
+          get: function () { return readArtwork(originalArtwork); },
           set: function (value) {
-            originalArtwork = Array.isArray(value) ? value : null;
+            originalArtwork = arrayIsArray(value) ? value : null;
             applyArtwork();
           }
         });
+        if (chapterSupported) {
+          var chapterProperty = {
+            configurable: true, enumerable: true,
+            get: function () {
+              return listMap((originalChapterInfo || []), function (chapter) {
+                  var copy = {};
+                  listForEach(objectKeys(chapter || {}), function (key) {
+                    if (key !== 'artwork') copy[key] = chapter[key];
+                  });
+                  if (copy.title === undefined) copy.title = '';
+                  if (copy.startTime === undefined) copy.startTime = 0;
+                  copy.artwork = readArtwork(
+                    chapter && chapter.artwork);
+                  return copy;
+                });
+            }
+          };
+          /* The shadow setter stands only where the native
+           * attribute has one. */
+          if (chapterSetter) {
+            chapterProperty.set = function (value) {
+              originalChapterInfo = arrayIsArray(value) ? value : null;
+              applyChapterInfo();
+            };
+          }
+          objectDefineProperty(real, 'chapterInfo', chapterProperty);
+        }
         applyArtwork();
+        if (chapterSupported) applyChapterInfo();
         return real;
       }
       MediaMetadata.prototype = NativeMediaMetadata.prototype;
@@ -9831,7 +14780,19 @@
      * autoplay video ordinarily do. A play() the gate refuses
      * rejects as the browser's own autoplay refusal does; playback
      * started by the autoplay attribute, or made audible by a
-     * script unmuting it, is paused as it starts.
+     * script unmuting it, is paused as it starts. Whether a
+     * medium is audible is read through the native muted and
+     * volume getters captured below, never the element's own
+     * properties: a descriptor the page defines on the element
+     * (or on the prototype) reading muted or volume 0 would
+     * otherwise pass the gate while the medium sounds. The hold
+     * stands on the window and on each shadow root the page
+     * creates through attachShadow, recorded above, and on an
+     * open root the embed scan finds, declarative trees
+     * included; a declarative closed tree cannot be recorded or
+     * entered, so audible autoplay inside one is not held, and
+     * the tab's audible state does not reach it either
+     * (container/tab-audio.js).
      *
      * Fullscreen stands on the same delegation collection: a
      * cross-origin embed its page did not delegate fullscreen to
@@ -9846,9 +14807,20 @@
     function audibleAutoplayAllowed() {
       return !!boot.autoplayAllowed || gesture.count > 0;
     }
+    var mediaProto = o.HTMLMediaElement && o.HTMLMediaElement.prototype;
+    function mediaGetter(prop) {
+      var desc = mediaProto &&
+        objectGetOwnPropertyDescriptor(mediaProto, prop);
+      return desc && typeof desc.get === 'function' ? desc.get : null;
+    }
+    var nativeMediaMuted = mediaGetter('muted');
+    var nativeMediaVolume = mediaGetter('volume');
+    var nativeMediaPaused = mediaGetter('paused');
     function mediaAudible(el) {
       try {
-        return !!el && !el.muted && el.volume > 0;
+        return !!el && !!nativeMediaMuted && !!nativeMediaVolume &&
+          !callFn(nativeMediaMuted, el) &&
+          callFn(nativeMediaVolume, el) > 0;
       } catch (err) {
         return false;
       }
@@ -9858,39 +14830,125 @@
       if (!proto || typeof proto.play !== 'function') return;
       var nativePlay = proto.play;
       installWrapper(proto, 'play', function () {
-        if (!isInstance(this, o.HTMLMediaElement)) {
-          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+        if (!isInstance(this, NativeHTMLMediaElement)) {
+          return promiseReject(new NativeTypeError('Illegal invocation'));
         }
         if (mediaAudible(this) && !audibleAutoplayAllowed()) {
-          return o.Promise.reject(deniedError('NotAllowedError',
+          return promiseReject(deniedError('NotAllowedError',
             "play() failed because the user didn't interact with " +
             'the document first.'));
         }
-        return nativePlay.apply(this, arguments);
+        return applyFn(nativePlay, this, arguments);
       }, function () {
-        return o.Promise.reject(notAllowed('autoplay'));
+        return promiseReject(notAllowed('autoplay'));
       });
       /* Playback no play() call started - the autoplay attribute -
        * and playback a script makes audible by unmuting: paused
        * as it starts, where the gate above would have refused it.
-       * Capture on the window; media in a shadow tree, whose
-       * events do not cross to the document, is judged only by
-       * the play() gate above. */
-      var holdAudible = function (ev) {
-        var el = ev && ev.target;
-        if (!el || (el.localName !== 'audio' &&
-            el.localName !== 'video')) return;
+       * Capture on the window, and on each shadow root recorded
+       * or found (the section header): a shadow tree's media
+       * events do not cross to the document. The element is
+       * judged and paused through the native getters and pause
+       * captured at install, so a descriptor or a pause the page
+       * defines on it cannot stand in for the medium's state. */
+      var nativePause = proto.pause;
+      var holdElement = function (el) {
         if (!mediaAudible(el) || audibleAutoplayAllowed()) return;
         try {
-          if (!el.paused) el.pause();
+          if (nativeMediaPaused && !callFn(nativeMediaPaused, el)) {
+            callFn(nativePause, el);
+          }
         } catch (err) { /* the element stands as it was */ }
       };
-      o.addEventListener('play', holdAudible, true);
-      o.addEventListener('volumechange', holdAudible, true);
+      /* The page's own muted intent, by element, from the
+       * setter below. The shell's site mute silences an
+       * element by setting muted itself and restores the
+       * state it recorded on unmute (container/tab-audio.js);
+       * a page muting its own media while the site mute
+       * already holds it muted changes nothing observable -
+       * no volumechange stands for a same-value set - so the
+       * shell's record cannot learn of it, and its restore
+       * would unmute media the page muted. The intent stands
+       * here instead: an unmute that did not pass through
+       * this setter, while the page's last set was muted,
+       * is put back as its volumechange passes. A page
+       * unmuting through the setter updates the intent
+       * first and stands. The price is an unmute through
+       * another realm's setter, or an own descriptor the
+       * page defined over the prototype's, standing refused
+       * the same way while an earlier muted set stands. */
+      var pageMutedIntent = new NativeWeakMap();
+      var mutedDesc = objectGetOwnPropertyDescriptor(proto, 'muted');
+      var nativeMutedSet = mutedDesc && mutedDesc.set;
+      if (nativeMutedSet && mutedDesc.configurable) {
+        try {
+          objectDefineProperty(proto, 'muted', {
+            configurable: true,
+            enumerable: mutedDesc.enumerable,
+            get: mutedDesc.get,
+            set: facadeFunction(function (value) {
+              if (this && (typeof this === 'object' ||
+                  typeof this === 'function')) {
+                stateSet(pageMutedIntent, this, !!value);
+              }
+              callFn(nativeMutedSet, this, value);
+            }, 'set muted')
+          });
+        } catch (err) { /* the native setter stands */ }
+      }
+      var restorePageMute = function (el) {
+        try {
+          if (el && nativeMutedSet && nativeMediaMuted &&
+              stateGet(pageMutedIntent, el) === true &&
+              !callFn(nativeMediaMuted, el)) {
+            callFn(nativeMutedSet, el, true);
+          }
+        } catch (err) { /* the element stands as it was */ }
+      };
+      var holdAudible = function (ev) {
+        if (ev && ev.type === 'volumechange') {
+          restorePageMute(ev.target);
+        }
+        holdElement(ev && ev.target);
+      };
+      callFn(nativeAddEventListener, o, 'play', holdAudible, true);
+      callFn(nativeAddEventListener, o, 'volumechange', holdAudible, true);
+      var heldRoots = new NativeWeakSet();
+      var rootQuery = o.DocumentFragment &&
+        o.DocumentFragment.prototype.querySelectorAll;
+      var watchMediaRoot = function (root) {
+        if (!root || stateHas(heldRoots, root)) return;
+        stateAdd(heldRoots, root);
+        try {
+          callFn(nativeAddEventListener, root, 'play', holdAudible, true);
+          callFn(nativeAddEventListener, root, 'volumechange', holdAudible, true);
+        } catch (err) { /* the play() gate above stands */ }
+        /* A root found after its media already started - a
+         * declarative tree the scan reaches at
+         * DOMContentLoaded, or inserted markup the observer
+         * reports - is judged as it stands, not only on its
+         * next event. */
+        try {
+          var media = callFn(rootQuery, root, 'audio, video');
+          for (var i = 0; i < media.length; i++) holdElement(media[i]);
+        } catch (err) { /* no media to judge */ }
+      };
+      pushItem(shadowWatchers, watchMediaRoot);
+      /* An open root already standing in a parsed document when
+       * this installs; one parsed later is found by the embed
+       * scan and handed over the same way. */
+      try {
+        var hosts = queryAll(patchDocument, '*');
+        for (var i = 0; i < hosts.length; i++) {
+          var hostShadow = getShadowRoot(hosts[i]);
+          if (hostShadow) watchMediaRoot(hostShadow);
+        }
+      } catch (err) { /* no document to scan yet */ }
     });
     /* URL-valued reads the vendor traps leave in proxied form: a
      * medium's currentSrc, a submitter's formAction, a link's
-     * imageSrcset, a base element's href and a stylesheet's (and
+     * imageSrcset, an image's or object's useMap, a base
+     * element's href and a stylesheet's (and
      * an @import rule's) href name the /sj/ address, or the app
      * origin for base, where the same reads on a link, an image
      * or a form name the site's address - a page building a
@@ -9900,12 +14958,20 @@
      * in no proxied form (empty, blob:, data:, a sheet with no
      * href) stands as the native getter answers it, and the
      * element attributes the browser loads from are untouched.
-     * imageSrcset reflects its content attribute as written, as
-     * img.srcset does, so the attribute is the answer. A base
+     * imageSrcset and useMap reflect their content attribute
+     * as written, as img.srcset does, so the attribute is
+     * the answer. A base
      * href resolves its attribute against this document's real
      * address, as a browser resolves it against the document
      * base; no attribute answers that address, an empty one
-     * answers empty, as natively. */
+     * answers empty, as natively. A pageswap activation is
+     * the same read one step removed: its entries name the
+     * proxied addresses, and the browser hands it over on a
+     * cross-site navigation too, the app origin standing
+     * same throughout, where a browser answers null there
+     * and the old page learns no destination. The entry
+     * addresses answer real, and an activation whose ends
+     * name different real origins stands null. */
     install(function () {
       function decoded(value) {
         if (typeof value !== 'string' || !value) return value;
@@ -9920,19 +14986,19 @@
         var ctor = o[ctorName];
         var proto = ctor && ctor.prototype;
         if (!proto) return;
-        var desc = Object.getOwnPropertyDescriptor(proto, prop);
+        var desc = objectGetOwnPropertyDescriptor(proto, prop);
         if (!desc || typeof desc.get !== 'function' ||
             !desc.configurable) return;
         var nativeGet = desc.get;
         try {
-          Object.defineProperty(proto, prop, {
+          objectDefineProperty(proto, prop, {
             configurable: true,
             enumerable: desc.enumerable,
             get: facadeFunction(function () {
               if (!isInstance(this, ctor)) {
-                throw new o.TypeError('Illegal invocation');
+                throw new NativeTypeError('Illegal invocation');
               }
-              return transform.call(this, nativeGet.call(this));
+              return callFn(transform, this, callFn(nativeGet, this));
             }, 'get ' + prop),
             set: desc.set
           });
@@ -9944,21 +15010,62 @@
       wrapUrlGetter('StyleSheet', 'href', decoded);
       wrapUrlGetter('CSSImportRule', 'href', decoded);
       wrapUrlGetter('HTMLLinkElement', 'imageSrcset', function () {
-        return getAttr.call(this, 'imagesrcset') || '';
+        return callFn(getAttr, this, 'imagesrcset') || '';
+      });
+      wrapUrlGetter('HTMLImageElement', 'useMap', function () {
+        return callFn(getAttr, this, 'usemap') || '';
+      });
+      wrapUrlGetter('HTMLObjectElement', 'useMap', function () {
+        return callFn(getAttr, this, 'usemap') || '';
       });
       wrapUrlGetter('HTMLBaseElement', 'href', function (value) {
         var real = decoded(value);
         if (real !== value) return real;
-        var attr = getAttr.call(this, 'href');
+        var attr = callFn(getAttr, this, 'href');
         if (attr === '') return '';
         var here = currentRealUrl();
         if (!here) return value;
         if (attr === null) return here.href;
         try {
-          return decoded(new URL(attr, here).href);
+          return decoded(new NativeURL(attr, here).href);
         } catch (err) {
           return value;
         }
+      });
+      /* The entry type's global stands deleted with the
+       * Navigation API, so its prototype is reached through
+       * an activation's entries the first time one is read
+       * and wrapped there, once. */
+      var wrappedEntryProtos = new NativeWeakSet();
+      function wrapEntryUrl(entry) {
+        if (!entry) return;
+        var proto = objectGetPrototypeOf(entry);
+        if (!proto || stateHas(wrappedEntryProtos, proto)) return;
+        stateAdd(wrappedEntryProtos, proto);
+        var desc = objectGetOwnPropertyDescriptor(proto, 'url');
+        if (!desc || typeof desc.get !== 'function' ||
+            !desc.configurable) return;
+        var nativeGet = desc.get;
+        try {
+          objectDefineProperty(proto, 'url', {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: facadeFunction(function () {
+              return decoded(callFn(nativeGet, this));
+            }, 'get url')
+          });
+        } catch (err) { /* this read stays in proxied form */ }
+      }
+      wrapUrlGetter('PageSwapEvent', 'activation', function (value) {
+        if (!value) return value;
+        wrapEntryUrl(value.from);
+        wrapEntryUrl(value.entry);
+        var from = value.from && value.from.url;
+        var entry = value.entry && value.entry.url;
+        if (from && entry && originOf(from) !== originOf(entry)) {
+          return null;
+        }
+        return value;
       });
     });
     /* A linked stylesheet whose load answers an error status
@@ -9981,7 +15088,7 @@
     install(function () {
       var proto = o.CSSStyleSheet && o.CSSStyleSheet.prototype;
       if (!proto) return;
-      var shadows = new o.WeakMap();
+      var shadows = new NativeWeakMap();
       function effectiveOrigin() {
         if (sandboxOpaqueDocument()) return null;
         if (boot.aboutDocument && boot.documentBaseUrl) {
@@ -9995,31 +15102,31 @@
         try { href = sheet.href; } catch (err) { return null; }
         var origin = effectiveOrigin();
         if (!href || !origin || originOf(href) !== origin) return null;
-        var shadow = shadows.get(sheet);
+        var shadow = stateGet(shadows, sheet);
         if (!shadow) {
-          shadow = new o.CSSStyleSheet();
-          shadows.set(sheet, shadow);
+          shadow = new NativeCSSStyleSheet();
+          stateSet(shadows, sheet, shadow);
         }
         return shadow;
       }
       function isSecurityError(err) {
         return !!err && err.name === 'SecurityError';
       }
-      ['cssRules', 'rules'].forEach(function (prop) {
-        var desc = Object.getOwnPropertyDescriptor(proto, prop);
+      listForEach(['cssRules', 'rules'], function (prop) {
+        var desc = objectGetOwnPropertyDescriptor(proto, prop);
         if (!desc || typeof desc.get !== 'function' ||
             !desc.configurable) return;
         var nativeGet = desc.get;
         try {
-          Object.defineProperty(proto, prop, {
+          objectDefineProperty(proto, prop, {
             configurable: true,
             enumerable: desc.enumerable,
             get: facadeFunction(function () {
-              if (!isInstance(this, o.CSSStyleSheet)) {
-                throw new o.TypeError('Illegal invocation');
+              if (!isInstance(this, NativeCSSStyleSheet)) {
+                throw new NativeTypeError('Illegal invocation');
               }
               try {
-                return nativeGet.call(this);
+                return callFn(nativeGet, this);
               } catch (err) {
                 var shadow = isSecurityError(err) &&
                   shadowFor(this);
@@ -10030,20 +15137,19 @@
           });
         } catch (err) { /* this read stays as it was */ }
       });
-      ['insertRule', 'deleteRule', 'addRule', 'removeRule']
-        .forEach(function (method) {
+      listForEach(['insertRule', 'deleteRule', 'addRule', 'removeRule'], function (method) {
           var nativeMethod = proto[method];
           if (typeof nativeMethod !== 'function') return;
           installWrapper(proto, method, function () {
-            if (!isInstance(this, o.CSSStyleSheet)) {
-              throw new o.TypeError('Illegal invocation');
+            if (!isInstance(this, NativeCSSStyleSheet)) {
+              throw new NativeTypeError('Illegal invocation');
             }
             try {
-              return nativeMethod.apply(this, arguments);
+              return applyFn(nativeMethod, this, arguments);
             } catch (err) {
               var shadow = isSecurityError(err) && shadowFor(this);
               if (!shadow) throw err;
-              return shadow[method].apply(shadow, arguments);
+              return applyFn(shadow[method], shadow, arguments);
             }
           });
         });
@@ -10061,35 +15167,97 @@
       var proto = NativeAudioContext.prototype;
       if (!proto || typeof proto.resume !== 'function') return;
       var nativeResume = proto.resume;
+      /* Resume calls waiting on a gesture, however many
+       * contexts and calls stand behind them, share one pair
+       * of listeners: a page calling resume() in a loop
+       * before interacting otherwise accumulates a listener
+       * pair per call for the document's life. */
+      var resumeWaiters = [];
+      var resumeListening = false;
+      function onResumeGesture(ev) {
+        if (!ev.isTrusted) return;
+        callFn(nativeRemoveEventListener, o, 'pointerdown',
+          onResumeGesture, true);
+        callFn(nativeRemoveEventListener, o, 'keydown',
+          onResumeGesture, true);
+        resumeListening = false;
+        var waiters = resumeWaiters;
+        resumeWaiters = [];
+        listForEach(waiters, function (waiter) {
+          try {
+            waiter.resolve(callFn(nativeResume, waiter.context));
+          } catch (err) {
+            waiter.reject(err);
+          }
+        });
+      }
       installWrapper(proto, 'resume', function () {
         if (!isInstance(this, NativeAudioContext)) {
-          return o.Promise.reject(new o.TypeError('Illegal invocation'));
+          return promiseReject(new NativeTypeError('Illegal invocation'));
         }
-        if (audibleAutoplayAllowed()) {
-          return nativeResume.apply(this, arguments);
+        if (audibleAutoplayAllowed() || this.state === 'closed') {
+          return applyFn(nativeResume, this, arguments);
         }
         var that = this;
-        return new o.Promise(function (resolve, reject) {
-          var onGesture = function (ev) {
-            if (!ev.isTrusted) return;
-            o.removeEventListener('pointerdown', onGesture, true);
-            o.removeEventListener('keydown', onGesture, true);
-            try {
-              resolve(nativeResume.call(that));
-            } catch (err) {
-              reject(err);
-            }
-          };
-          o.addEventListener('pointerdown', onGesture, true);
-          o.addEventListener('keydown', onGesture, true);
+        return new NativePromise(function (resolve, reject) {
+          pushItem(resumeWaiters, {
+            context: that, resolve: resolve, reject: reject
+          });
+          if (!resumeListening) {
+            resumeListening = true;
+            callFn(nativeAddEventListener, o, 'pointerdown',
+              onResumeGesture, true);
+            callFn(nativeAddEventListener, o, 'keydown',
+              onResumeGesture, true);
+          }
         });
       }, function () {
-        return o.Promise.reject(notAllowed('autoplay'));
+        return promiseReject(notAllowed('autoplay'));
       });
       function AudioContext(options) {
-        if (!(this instanceof AudioContext)) {
-          throw new o.TypeError(
+        if (!(isInstanceOf(this, NativeAudioContext))) {
+          throw new NativeTypeError(
             "Failed to construct 'AudioContext': Please use the 'new' operator.");
+        }
+        /* A sink named by the id this site was handed reaches
+         * the native constructor as the browser's own, as
+         * setSinkId's does, under the same speaker-selection
+         * judgement: a delegation denying the feature refuses
+         * it, and an id this document never handed out - a
+         * stored one, or the browser's own learned elsewhere -
+         * is refused here, where setSinkId's native call
+         * refuses it and the constructor's would silently
+         * stand the context on that device. An empty id and
+         * the { type: 'none' } form name no device and stand
+         * as written; a value the native conversion refuses
+         * (null, a symbol, a dictionary naming no type) stands
+         * for the native constructor to refuse in its words. */
+        if (options && (typeof options === 'object' ||
+            typeof options === 'function')) {
+          var sinkId = options.sinkId;
+          if (sinkId !== undefined && sinkId !== null &&
+              typeof sinkId !== 'object' &&
+              typeof sinkId !== 'function' &&
+              typeof sinkId !== 'symbol') {
+            var sinkText = NativeString(sinkId);
+            if (sinkText !== '') {
+              if (delegationDenies('speaker-selection')) {
+                throw notAllowed('speaker-selection');
+              }
+              var rawSink = rawDeviceId(sinkText);
+              if (rawSink === sinkText) {
+                throw deniedError('NotFoundError',
+                  "Failed to construct 'AudioContext': " +
+                  "The device '" + sinkText + "' is not found.");
+              }
+              var copy = {};
+              listForEach(['latencyHint', 'sampleRate', 'renderSizeHint'], function (key) {
+                  if (key in options) copy[key] = options[key];
+                });
+              copy.sinkId = rawSink;
+              options = copy;
+            }
+          }
         }
         var context = options === undefined
           ? new NativeAudioContext() : new NativeAudioContext(options);
@@ -10098,7 +15266,8 @@
           try {
             var suspended = context.suspend();
             if (suspended && typeof suspended.then === 'function') {
-              suspended.then(null, function () { /* stands running */ });
+              promiseThen(suspended, null,
+                function () { /* stands running */ });
             }
           } catch (err) { /* stands running */ }
         }
@@ -10114,40 +15283,88 @@
         } catch (err) { /* the native constructor stands */ }
       }
     });
+    /* Fullscreen itself is delegated without the dialog, but
+     * a keyboardLock named in its options captures keys the
+     * way navigator.keyboard.lock does, which the shell
+     * confirms as window management; left standing, the
+     * option took the lock around that confirmation. The
+     * lock is dropped instead of confirmed: asking first
+     * would spend the transient activation the fullscreen
+     * request itself needs, so the page enters fullscreen
+     * without the lock, as a request naming no lock does,
+     * and a value naming no lock the browser knows stands
+     * dropped the same way rather than refused. Only an
+     * explicit 'none' stands, as written. The options are
+     * snapshotted where they name a lock - each known member
+     * read once into the copy the native call receives - so
+     * a member answering one way for the judgement and
+     * another for the native call cannot smuggle the lock
+     * past it; options naming no lock stand untouched. The
+     * prefixed forms read the same options and stand under
+     * the same judgement. */
     install(function () {
       var proto = o.Element && o.Element.prototype;
       if (!proto) return;
-      ['requestFullscreen', 'webkitRequestFullscreen'].forEach(
-        function (key) {
+      listForEach(['requestFullscreen', 'webkitRequestFullscreen',
+       'mozRequestFullScreen'], function (key) {
           if (typeof proto[key] !== 'function') return;
           var nativeRequest = proto[key];
           installWrapper(proto, key, function () {
             if (delegationDenies('fullscreen')) {
-              return o.Promise.reject(new o.TypeError(
+              return promiseReject(new NativeTypeError(
                 'Disallowed by permissions policy'));
             }
-            return nativeRequest.apply(this, arguments);
+            var args = arguments;
+            var options = args[0];
+            if (options && (typeof options === 'object' ||
+                  typeof options === 'function')) {
+              var copy;
+              try {
+                if ('keyboardLock' in options) {
+                  copy = {};
+                  if ('navigationUI' in options) {
+                    copy.navigationUI = options.navigationUI;
+                  }
+                  if (options.keyboardLock === 'none') {
+                    copy.keyboardLock = 'none';
+                  }
+                }
+              } catch (err) {
+                /* The conversion error the native call answers
+                 * with: a rejection, or the prefixed form's
+                 * synchronous throw. */
+                if (key === 'webkitRequestFullscreen') throw err;
+                return promiseReject(err);
+              }
+              if (copy) {
+                args = callFn(arraySlice, args);
+                args[0] = copy;
+              }
+            }
+            return applyFn(nativeRequest, this, args);
           }, function () {
-            return o.Promise.reject(new o.TypeError(
+            return promiseReject(new NativeTypeError(
               'Disallowed by permissions policy'));
           });
         });
       var docProto = o.Document && o.Document.prototype;
-      var desc = docProto && Object.getOwnPropertyDescriptor(
-        docProto, 'fullscreenEnabled');
-      if (desc && desc.get && desc.configurable) {
+      listForEach(['fullscreenEnabled', 'webkitFullscreenEnabled',
+       'mozFullScreenEnabled'], function (key) {
+        var desc = docProto && objectGetOwnPropertyDescriptor(
+          docProto, key);
+        if (!desc || !desc.get || !desc.configurable) return;
         var nativeGet = desc.get;
         try {
-          Object.defineProperty(docProto, 'fullscreenEnabled', {
+          objectDefineProperty(docProto, key, {
             configurable: true,
             enumerable: desc.enumerable,
             get: function () {
               if (delegationDenies('fullscreen')) return false;
-              return nativeGet.call(this);
+              return callFn(nativeGet, this);
             }
           });
         } catch (err) { /* the native getter stands */ }
-      }
+      });
     });
 
     /* ---- CSS values the vendor rewriter does not reach ------------------- */
@@ -10160,17 +15377,24 @@
      * CSSStyleValue.parse. It does not reach Web Animations keyframes,
      * addRule, a grouping rule's insertRule, a keyframes rule's
      * appendRule, direct assignment on a rule's declaration, an SVG or
-     * MathML element's style, the Typed OM entry points beside parse
+     * MathML element's style, a non-string assignment or a descriptor
+     * value on an HTMLElement's style (its vendor proxy rewrites
+     * string assignments only and forwards defineProperty), the
+     * Typed OM entry points beside parse
      * (StylePropertyMap set / append, parseAll, CSSUnparsedValue), or
      * CSS.registerProperty's initialValue. A real address in any of
      * those was fetched as written, and commitStyles wrote it into the
      * style attribute in plain form.
      *
      * One scanner below rewrites those values, mirroring the vendor
-     * rewriteCss forms: url(), an @import string, and a string at the
+     * rewriteCss forms: url(), an @import string, a string at the
      * top level of image-set() / -webkit-image-set() (a type("...")
-     * string and a url("...") inside it are not image addresses).
-     * Strings elsewhere are text, not load targets, and stand; a
+     * string and a url("...") inside it are not image addresses),
+     * a var() fallback string standing as an image-set() option,
+     * and a custom property or @property initial-value whose whole
+     * value is one absolute-address string, which image-set(var())
+     * would otherwise load as written. Strings elsewhere are text,
+     * not load targets, and stand; a
      * fragment-only url(#id) is a same-document reference and stands.
      * An address already in proxied form under this frame's prefix
      * stands on both sides - the vendor rewriteCss leaves it too - so
@@ -10191,19 +15415,34 @@
             [decl, name]);
         }
       : null;
+    /* A Typed OM value read back in real form is rebuilt through
+     * the native parse / constructor: the vendor-hooked parse and
+     * the patch's own CSSUnparsedValue constructor rewrite the
+     * address back into proxied form. */
+    var nativeCssStyleValueParse = boot.nativeCssStyleValueParse
+      ? function (name, text) {
+          return callHost(boot.nativeCssStyleValueParse, null,
+            [name, text]);
+        }
+      : null;
+    var nativeCssUnparsedValue = boot.nativeCssUnparsedValue
+      ? function (members) {
+          return callHost(boot.nativeCssUnparsedValue, null,
+            [members]);
+        }
+      : null;
 
     /* A CSS escape sequence read as the character it names, so an
      * escaped function name or address is judged as the browser
      * parses it. */
     function cssUnescape(text) {
-      return String(text).replace(
-        /\\(?:\r\n|[\n\r\f])|\\([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\\([\s\S])/g,
+      return stringReplace(NativeString(text), /\\(?:\r\n|[\n\r\f])|\\([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\\([\s\S])/g,
         function (match, hex, ch) {
           if (hex) {
-            var cp = parseInt(hex, 16);
+            var cp = nativeParseInt(hex, 16);
             return cp === 0 || cp > 0x10ffff ||
               (cp >= 0xd800 && cp <= 0xdfff)
-              ? '\uFFFD' : String.fromCodePoint(cp);
+              ? '\uFFFD' : stringFromCodePoint(cp);
           }
           return ch || '';
         });
@@ -10228,7 +15467,7 @@
       for (var i = open; i < text.length;) {
         var ch = text[i];
         if (ch === '/' && text[i + 1] === '*') {
-          var commentEnd = text.indexOf('*/', i + 2);
+          var commentEnd = indexOfOf(text, '*/', i + 2);
           i = commentEnd === -1 ? text.length : commentEnd + 2;
           continue;
         }
@@ -10250,26 +15489,67 @@
       return -1;
     }
 
+    /* Whitespace and comments from start, skipped: the index
+     * of the next token. */
+    function cssSkipWs(text, start) {
+      var i = start;
+      while (i < text.length) {
+        if (regexpTest(/\s/, text[i])) {
+          i++;
+          continue;
+        }
+        if (text[i] === '/' && text[i + 1] === '*') {
+          var commentEnd = indexOfOf(text, '*/', i + 2);
+          i = commentEnd === -1 ? text.length : commentEnd + 2;
+          continue;
+        }
+        break;
+      }
+      return i;
+    }
+
+    /* The index of the first comma at the top level of a
+     * function body, or -1: a var() fallback starts there. */
+    function cssTopLevelComma(text) {
+      var depth = 0;
+      for (var i = 0; i < text.length;) {
+        var ch = text[i];
+        if (ch === '/' && text[i + 1] === '*') {
+          var commentEnd = indexOfOf(text, '*/', i + 2);
+          i = commentEnd === -1 ? text.length : commentEnd + 2;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          i = cssStringEnd(text, i);
+          continue;
+        }
+        if (ch === '(') depth++;
+        else if (ch === ')') depth--;
+        else if (ch === ',' && depth === 0) return i;
+        i++;
+      }
+      return -1;
+    }
+
     /* The identifier at start, escapes included, or null. */
     function readCssIdent(text, start) {
       var i = start;
       while (i < text.length) {
         var ch = text[i];
         if (ch === '\\') {
-          var esc = /^\\(?:[0-9a-fA-F]{1,6}[ \t\n\r\f]?|[\s\S])/
-            .exec(text.slice(i));
+          var esc = regexpExec(/^\\(?:[0-9a-fA-F]{1,6}[ \t\n\r\f]?|[\s\S])/, sliceOf(text, i));
           if (!esc) break;
           i += esc[0].length;
           continue;
         }
-        var code = text.charCodeAt(i);
-        if (/[-_a-zA-Z0-9]/.test(ch) || code >= 0x80) {
+        var code = stringCharCodeAt(text, i);
+        if (regexpTest(/[-_a-zA-Z0-9]/, ch) || code >= 0x80) {
           i++;
           continue;
         }
         break;
       }
-      return i > start ? { text: text.slice(start, i), end: i } : null;
+      return i > start ? { text: sliceOf(text, start, i), end: i } : null;
     }
 
     /* An address already in proxied form under this frame's prefix,
@@ -10278,11 +15558,11 @@
      * the other's work a second time. */
     function isProxiedCssUrl(text) {
       if (!framePrefix) return false;
-      if (text.indexOf(framePrefix) === 0) return true;
+      if (indexOfOf(text, framePrefix) === 0) return true;
       try {
-        var u = new URL(text);
+        var u = new NativeURL(text);
         return u.origin === getLocation(o).origin &&
-          u.pathname.indexOf(framePrefix) === 0;
+          indexOfOf(u.pathname, framePrefix) === 0;
       } catch (err) {
         return false;
       }
@@ -10298,7 +15578,7 @@
      * vendor unrewriteCss reads it back instead of logging it as
      * an unexpected address. */
     function rewriteCssUrl(raw, base) {
-      var text = cssUnescape(raw).trim();
+      var text = stringTrim(cssUnescape(raw));
       if (!text || text[0] === '#' || !framePrefix) return null;
       if (isProxiedCssUrl(text)) return null;
       var origin = '';
@@ -10306,10 +15586,10 @@
         var appOrigin = getLocation(o).origin;
         if (appOrigin && appOrigin !== 'null') origin = appOrigin;
       } catch (err) { /* the path form stands */ }
-      if (/^data:/i.test(text)) {
+      if (regexpTest(/^data:/i, text)) {
         return origin + framePrefix + codecEncode(text);
       }
-      if (/^blob:/i.test(text)) {
+      if (regexpTest(/^blob:/i, text)) {
         /* Another site's blob stands as written and the browser
          * refuses it; encoding it whole would load it through
          * the proxy, every blob being held on the proxy origin. */
@@ -10319,32 +15599,44 @@
         }
         return origin + framePrefix + codecEncode(text);
       }
-      var abs;
-      try {
-        abs = new URL(text, base || o.document.baseURI);
-      } catch (err) {
-        return null;
+      /* Resolved as toAbsolute resolves: against the sheet's
+       * base where one stands, else the document base (an
+       * about: document standing on its embedder's), and -
+       * where the base read itself throws - on the address's
+       * own form, so an absolute or protocol-relative address
+       * is proxied instead of standing plain for the browser
+       * to fetch directly. A relative address whose base
+       * could not be read stands as written and resolves
+       * against the proxied document address the browser
+       * holds, naming no real host. */
+      var absHref = null;
+      if (base) {
+        try {
+          var abs = new NativeURL(text, base);
+          if (abs.protocol === 'http:' || abs.protocol === 'https:') {
+            absHref = abs.href;
+          }
+        } catch (err) { /* the address's own form stands below */ }
       }
-      if (abs.protocol !== 'http:' && abs.protocol !== 'https:') {
-        return null;
-      }
-      return proxiedTarget(abs.href);
+      if (!absHref) absHref = toAbsolute(text);
+      if (!absHref) return null;
+      return proxiedTarget(absHref);
     }
 
     /* The real address inside a proxied CSS address, or null when
      * it is not one under this frame's prefix. */
     function unrewriteCssUrl(raw) {
-      var text = cssUnescape(raw).trim();
+      var text = stringTrim(cssUnescape(raw));
       if (!framePrefix) return null;
       var u;
       try {
-        u = new URL(text, getLocation(o).href);
+        u = new NativeURL(text, getLocation(o).href);
       } catch (err) {
         return null;
       }
       if (u.origin !== getLocation(o).origin ||
-          u.pathname.indexOf(framePrefix) !== 0) return null;
-      var encoded = u.pathname.slice(framePrefix.length);
+          indexOfOf(u.pathname, framePrefix) !== 0) return null;
+      var encoded = sliceOf(u.pathname, framePrefix.length);
       if (!encoded) return null;
       var real;
       try {
@@ -10352,57 +15644,99 @@
       } catch (err) {
         return null;
       }
-      if (!/^(?:https?:\/\/|blob:|data:)/i.test(real)) return null;
+      if (!regexpTest(/^(?:https?:\/\/|blob:|data:)/i, real)) return null;
       return real + (u.hash
-        ? '#' + decodeFragment(u.hash.slice(1)) : '');
+        ? '#' + decodeFragment(sliceOf(u.hash, 1)) : '');
     }
 
-    function scanCss(text, base, mode, inImageSet) {
+    /* mode 'rewrite' puts each address in proxied form,
+     * 'unrewrite' reads it back, and 'judge' hands each
+     * address to the judge and leaves the text as it stands:
+     * the insertion gate reads CSS through this same scanner
+     * (insertCssHas), so an address form the rewriting
+     * reaches is a form the gate judges. */
+    function scanCss(text, base, mode, inImageSet, judge) {
+      var convert = function (raw) {
+        if (mode === 'judge') {
+          judge(raw);
+          return null;
+        }
+        return mode === 'rewrite'
+          ? rewriteCssUrl(raw, base) : unrewriteCssUrl(raw);
+      };
+      /* A custom property (or an @property initial-value)
+       * whose whole value is one absolute-address string
+       * stands in proxied form, so image-set(var(--x) 1x)
+       * loads through the proxy instead of naming the real
+       * address at the use site, where no rewriting can see
+       * the value the variable carries. The price is the
+       * definition's other uses: content: var(--x) shows the
+       * proxied form, as a url() value already stands
+       * proxied. A relative string and a value of more than
+       * the one string stand as written: neither is
+       * distinguishable from text. The vendor rewriteCss
+       * reads the same form the same way, so a value crossing
+       * both is converted once. */
+      var convertCustom = function (raw) {
+        var text2 = stringTrim(cssUnescape(raw));
+        if (mode === 'judge') {
+          if (insertUrlKind(text2) === 'absolute') judge(raw);
+          return null;
+        }
+        if (mode === 'unrewrite') return unrewriteCssUrl(raw);
+        if (insertUrlKind(text2) !== 'absolute' ||
+            isProxiedCssUrl(text2)) return null;
+        return rewriteCssUrl(raw, base);
+      };
       var out = '';
       var i = 0;
+      /* Whether the next token stands at the start of an
+       * image-set() option, where a var() is the image
+       * itself and its fallback string is the address. */
+      var optionStart = true;
       while (i < text.length) {
         var ch = text[i];
         if (ch === '/' && text[i + 1] === '*') {
-          var commentEnd = text.indexOf('*/', i + 2);
+          var commentEnd = indexOfOf(text, '*/', i + 2);
           var stop = commentEnd === -1 ? text.length : commentEnd + 2;
-          out += text.slice(i, stop);
+          out += sliceOf(text, i, stop);
           i = stop;
           continue;
         }
         if (ch === '"' || ch === "'") {
           var strEnd = cssStringEnd(text, i);
-          var token = text.slice(i, strEnd);
+          var token = sliceOf(text, i, strEnd);
           if (inImageSet && token.length >= 2 &&
               token[token.length - 1] === ch) {
-            var inner = token.slice(1, -1);
-            var next = mode === 'rewrite'
-              ? rewriteCssUrl(inner, base) : unrewriteCssUrl(inner);
+            var inner = sliceOf(token, 1, -1);
+            var next = convert(inner);
             out += next == null ? token : ch + next + ch;
           } else {
             out += token;
           }
+          optionStart = false;
           i = strEnd;
           continue;
         }
         if (ch === '@') {
           var atIdent = readCssIdent(text, i + 1);
           if (atIdent &&
-              cssUnescape(atIdent.text).toLowerCase() === 'import') {
+              stringToLowerCase(cssUnescape(atIdent.text)) === 'import') {
             out += '@' + atIdent.text;
             i = atIdent.end;
             /* Whitespace and comments up to the address stand; a
              * string there is the imported sheet, a url() is
              * handled by the function path below. */
             while (i < text.length) {
-              if (/\s/.test(text[i])) {
+              if (regexpTest(/\s/, text[i])) {
                 out += text[i];
                 i++;
                 continue;
               }
               if (text[i] === '/' && text[i + 1] === '*') {
-                var cEnd = text.indexOf('*/', i + 2);
+                var cEnd = indexOfOf(text, '*/', i + 2);
                 var cStop = cEnd === -1 ? text.length : cEnd + 2;
-                out += text.slice(i, cStop);
+                out += sliceOf(text, i, cStop);
                 i = cStop;
                 continue;
               }
@@ -10411,13 +15745,11 @@
             if (text[i] === '"' || text[i] === "'") {
               var q = text[i];
               var qEnd = cssStringEnd(text, i);
-              var qToken = text.slice(i, qEnd);
+              var qToken = sliceOf(text, i, qEnd);
               if (qToken.length >= 2 &&
                   qToken[qToken.length - 1] === q) {
-                var qInner = qToken.slice(1, -1);
-                var qNext = mode === 'rewrite'
-                  ? rewriteCssUrl(qInner, base)
-                  : unrewriteCssUrl(qInner);
+                var qInner = sliceOf(qToken, 1, -1);
+                var qNext = convert(qInner);
                 out += qNext == null ? qToken : q + qNext + q;
               } else {
                 out += qToken;
@@ -10430,8 +15762,8 @@
           i++;
           continue;
         }
-        if (/[-_a-zA-Z]/.test(ch) || ch === '\\' ||
-            text.charCodeAt(i) >= 0x80) {
+        if (regexpTest(/[-_a-zA-Z]/, ch) || ch === '\\' ||
+            stringCharCodeAt(text, i) >= 0x80) {
           var ident = readCssIdent(text, i);
           if (!ident) {
             out += ch;
@@ -10440,21 +15772,33 @@
           }
           if (text[ident.end] === '(') {
             var close = cssParenEnd(text, ident.end);
-            if (close === -1) {
-              out += text.slice(i);
-              break;
-            }
-            var name = cssUnescape(ident.text).toLowerCase();
-            var body = text.slice(ident.end + 1, close);
+            /* End of input closes an open function in CSS
+             * parsing, so a truncated url() still loads as
+             * written; its body runs to the end of the text. */
+            var truncated = close === -1;
+            if (truncated) close = text.length;
+            var name = stringToLowerCase(cssUnescape(ident.text));
+            var body = sliceOf(text, ident.end + 1, close);
             if (name === 'url') {
-              var trimmed = body.trim();
+              var trimmed = stringTrim(body);
               var quote = trimmed[0] === '"' || trimmed[0] === "'"
                 ? trimmed[0] : null;
-              var raw = quote && trimmed.length >= 2 &&
-                  trimmed[trimmed.length - 1] === quote
-                ? trimmed.slice(1, -1) : trimmed;
-              var rewritten = mode === 'rewrite'
-                ? rewriteCssUrl(raw, base) : unrewriteCssUrl(raw);
+              var raw = trimmed;
+              if (quote) {
+                /* A comment after the quoted address is not
+                 * part of it: a quoted address followed by a
+                 * comment loads the address. An unquoted
+                 * address keeps its comment-shaped characters,
+                 * which the browser reads as part of the
+                 * address itself. */
+                var urlStrEnd = cssStringEnd(trimmed, 0);
+                if (urlStrEnd >= 2 &&
+                    trimmed[urlStrEnd - 1] === quote &&
+                    cssSkipWs(trimmed, urlStrEnd) >= trimmed.length) {
+                  raw = sliceOf(trimmed, 1, urlStrEnd - 1);
+                }
+              }
+              var rewritten = convert(raw);
               out += rewritten == null
                 ? ident.text + '(' + body + ')'
                 : ident.text + '(' +
@@ -10462,21 +15806,73 @@
             } else if (name === 'image-set' ||
                 name === '-webkit-image-set') {
               out += ident.text + '(' +
-                scanCss(body, base, mode, true) + ')';
+                scanCss(body, base, mode, true, judge) + ')';
+            } else if (name === 'var' && inImageSet &&
+                optionStart) {
+              /* A var() standing as the image option: its
+               * fallback is the image address when the
+               * variable is unset, so a fallback string
+               * converts like an option string, nested var()
+               * fallbacks included. A var() elsewhere in the
+               * option (a gradient's colour, say) is not an
+               * image address and takes the path below. */
+              var comma = cssTopLevelComma(body);
+              out += ident.text + '(' + (comma === -1
+                ? scanCss(body, base, mode, false, judge)
+                : sliceOf(body, 0, comma + 1) +
+                  scanCss(sliceOf(body, comma + 1), base, mode,
+                    true, judge)) + ')';
             } else {
               /* Any other function: a url() or image-set() nested
                * in it (a var() fallback, a cross-fade()) is still
                * a load target; its strings are not. */
               out += ident.text + '(' +
-                scanCss(body, base, mode, false) + ')';
+                scanCss(body, base, mode, false, judge) + ')';
             }
-            i = close + 1;
+            optionStart = false;
+            i = truncated ? text.length : close + 1;
             continue;
           }
+          var identName = cssUnescape(ident.text);
+          if ((stringStartsWith(identName, '--') &&
+                identName.length > 2) ||
+              stringToLowerCase(identName) === 'initial-value') {
+            var colon = cssSkipWs(text, ident.end);
+            if (text[colon] === ':') {
+              var valueAt = cssSkipWs(text, colon + 1);
+              var quote2 = text[valueAt];
+              if (quote2 === '"' || quote2 === "'") {
+                var valueEnd = cssStringEnd(text, valueAt);
+                var valueToken = sliceOf(text, valueAt, valueEnd);
+                if (valueToken.length >= 2 &&
+                    valueToken[valueToken.length - 1] ===
+                      quote2) {
+                  var after = cssSkipWs(text, valueEnd);
+                  var nextCh = text[after];
+                  if (after >= text.length || nextCh === ';' ||
+                      nextCh === '}' || nextCh === ')' ||
+                      nextCh === '!') {
+                    var converted = convertCustom(
+                      sliceOf(valueToken, 1, -1));
+                    if (converted != null) {
+                      out += sliceOf(text, i, valueAt) + quote2 +
+                        converted + quote2;
+                      optionStart = false;
+                      i = valueEnd;
+                      continue;
+                    }
+                  }
+                }
+              }
+            }
+          }
           out += ident.text;
+          optionStart = false;
           i = ident.end;
           continue;
         }
+        if (ch === ',') optionStart = true;
+        else if (!regexpTest(/\s/, ch)) optionStart = false;
         out += ch;
         i++;
       }
@@ -10485,16 +15881,387 @@
 
     function rewriteCssText(text, base) {
       if (typeof text !== 'string') return text;
-      if (text.indexOf('(') === -1 && text.indexOf('@') === -1) {
+      if (indexOfOf(text, '(') === -1 && indexOfOf(text, '@') === -1 &&
+          indexOfOf(text, '--') === -1 &&
+          !regexpTest(/initial-value/i, text)) {
         return text;
       }
       return scanCss(text, base, 'rewrite', false);
     }
 
+    function isCustomPropName(name) {
+      return typeof name === 'string' &&
+        stringStartsWith(name, '--') && name.length > 2;
+    }
+
+    /* The lone-string form as a whole value, where the entry
+     * point names the custom property beside the value
+     * (setProperty's kin in the vendor hooks, a StylePropertyMap
+     * write, parseAll, registerProperty's initialValue, a
+     * keyframe's custom property): the same conversion the
+     * declaration form takes in scanCss, and its readback. */
+    function rewriteCustomPropValue(text, base) {
+      if (typeof text !== 'string') return text;
+      var trimmed = stringTrim(text);
+      if (trimmed.length < 2 ||
+          (trimmed[0] !== '"' && trimmed[0] !== "'") ||
+          cssStringEnd(trimmed, 0) !== trimmed.length) {
+        return text;
+      }
+      var inner = sliceOf(trimmed, 1, -1);
+      var plain = stringTrim(cssUnescape(inner));
+      if (insertUrlKind(plain) !== 'absolute' ||
+          isProxiedCssUrl(plain)) return text;
+      var next = rewriteCssUrl(inner, base);
+      return next == null ? text : trimmed[0] + next + trimmed[0];
+    }
+
+    function unrewriteCustomPropValue(text) {
+      if (typeof text !== 'string') return text;
+      var trimmed = stringTrim(text);
+      if (trimmed.length < 2 ||
+          (trimmed[0] !== '"' && trimmed[0] !== "'") ||
+          cssStringEnd(trimmed, 0) !== trimmed.length) {
+        return text;
+      }
+      var next = unrewriteCssUrl(sliceOf(trimmed, 1, -1));
+      return next == null ? text : trimmed[0] + next + trimmed[0];
+    }
+
     function unrewriteCssText(text) {
+      /* A proxied address can stand CSS-escaped, as a Typed OM
+       * custom property value serialises it (url(http\:\/\/...)),
+       * where the plain prefix does not appear; the scanner reads
+       * the escapes, so such a text is scanned too. */
       if (typeof text !== 'string' || !framePrefix ||
-          text.indexOf(framePrefix) === -1) return text;
+          (indexOfOf(text, framePrefix) === -1 &&
+            indexOfOf(text, '\\/') === -1)) return text;
       return scanCss(text, null, 'unrewrite', false);
+    }
+
+    /* A camelCase property name as the hyphen name Typed OM and
+     * setProperty take; a hyphen name and a custom property stand
+     * as written. */
+    function cssPropHyphen(name) {
+      if (typeof name !== 'string' || isCustomPropName(name)) {
+        return name;
+      }
+      if (name === 'cssFloat') return 'float';
+      var hyphen = stringReplace(name, /[A-Z]/g, function (ch) {
+        return '-' + stringToLowerCase(ch);
+      });
+      return regexpTest(/^(?:webkit|moz|ms)-/, hyphen)
+        ? '-' + hyphen : hyphen;
+    }
+
+    /* The members a CSSUnparsedValue holds as stored, through the
+     * native iterator captured before the readback wrap below
+     * replaces it. */
+    var nativeUnparsedIterator = o.CSSUnparsedValue &&
+      o.CSSUnparsedValue.prototype &&
+      o.CSSUnparsedValue.prototype[symbolIterator];
+    /* The native iterator reads the value's length as it goes,
+     * and the readback length below is the transformed members'
+     * count, so collecting the stored members stands under a
+     * guard the length getter answers natively inside; the
+     * transformed members are cached, a value's members being
+     * fixed at construction. */
+    var unparsedCollecting = new NativeWeakSet();
+    var unparsedReadback = new NativeWeakMap();
+    function unparsedMembers(value) {
+      if (typeof nativeUnparsedIterator !== 'function') {
+        return arrayFrom(value);
+      }
+      var guarded = !stateHas(unparsedCollecting, value);
+      if (guarded) stateAdd(unparsedCollecting, value);
+      try {
+        var iterator = callFn(nativeUnparsedIterator, value);
+        var members = [];
+        var step;
+        while (!(step = iterator.next()).done) {
+          pushItem(members, step.value);
+        }
+        return members;
+      } finally {
+        if (guarded) stateDelete(unparsedCollecting, value);
+      }
+    }
+    function unparsedReadMembers(value) {
+      var cached = stateGet(unparsedReadback, value);
+      if (cached) return cached;
+      var members = unrewriteUnparsedMembers(
+        unparsedMembers(value));
+      stateSet(unparsedReadback, value, members);
+      return members;
+    }
+
+    /* How many parentheses a string member leaves open, or -1
+     * where a string or comment opened in it is left for a
+     * later member to close, or a parenthesis closes one an
+     * earlier member opened. Such a member is a fragment of a
+     * construct the variable references among the members
+     * complete, and the scanner must not be handed it alone:
+     * it reads a fragment of an address (the opening quote of
+     * a url("...")) as a whole relative address. A member
+     * leaving only parentheses open (image-set( standing
+     * before a variable reference, a complete url() before
+     * it) the scanner rewrites soundly apart from closing
+     * each truncated function itself, so the closing
+     * parentheses it adds - one per open parenthesis, at the
+     * end - come back off below. */
+    function cssFragmentDepth(text) {
+      var depth = 0;
+      var quote = null;
+      for (var i = 0; i < text.length; i++) {
+        var ch = text[i];
+        if (quote) {
+          if (ch === '\\') i++;
+          else if (ch === quote || ch === '\n' || ch === '\r' ||
+              ch === '\f') quote = null;
+          continue;
+        }
+        if (ch === '/' && text[i + 1] === '*') {
+          var commentEnd = indexOfOf(text, '*/', i + 2);
+          if (commentEnd === -1) return -1;
+          i = commentEnd + 1;
+          continue;
+        }
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth < 0) return -1;
+        }
+      }
+      return quote ? -1 : depth;
+    }
+
+    /* A string member converted by convert (the scanner in
+     * one direction or the other), its fragment shape kept. */
+    function convertCssFragment(text, convert) {
+      var depth = cssFragmentDepth(text);
+      if (depth < 0) return text;
+      var converted = convert(text);
+      if (converted === text || depth === 0) return converted;
+      var closing = stringRepeat(')', depth);
+      return stringEndsWith(converted, closing)
+        ? sliceOf(converted, 0, -depth) : text;
+    }
+
+    function isVarReference(member) {
+      return !!(NativeCSSVariableReferenceValue &&
+        isInstanceOf(member, NativeCSSVariableReferenceValue));
+    }
+
+    /* The members as one CSS text, a variable reference in
+     * the var() form it serialises as, its fallback included:
+     * the text the browser loads from once the references
+     * stand in it, judged as a whole below. */
+    function unparsedJoinedText(members) {
+      return listJoin(listMap(members, function (m) {
+        if (typeof m === 'string') return m;
+        var text = 'var(' + m.variable;
+        if (m.fallback) {
+          text += ',' +
+            unparsedJoinedText(unparsedMembers(m.fallback));
+        }
+        return text + ')';
+      }), '');
+    }
+
+    /* Unparsed members as a write takes them. Every member a
+     * string: judged on the joined text, so an address split
+     * across members is rewritten too. A variable reference
+     * among them: a string member is rewritten in its
+     * fragment shape and one a string or comment leaves open
+     * stands as written, a fallback's
+     * members are rewritten the same way, and the joined
+     * text is then judged whole through the scanner. A load
+     * address the judging still finds in a form the rewriting
+     * would convert - an address split by a variable
+     * reference inside a string (image-set("https://...
+     * naming the real address, the reference, then the
+     * closing quote), a fallback string standing as an
+     * image-set() option, an address complete in a fragment
+     * no member rewrote - cannot be put in proxied form
+     * without losing the reference, so the value is refused
+     * with a TypeError instead of loading the real address
+     * as written. The price is that such a value cannot be
+     * constructed or written at all, a url() whose whole
+     * address is a variable reference included, which a
+     * StylePropertyMap write refuses natively in any case; a
+     * variable reference standing as the image itself
+     * (image-set(var(--x) 1x), the definition rewritten where
+     * it is set) and a string split by a reference outside a
+     * load position stand as written. A lone absolute-address
+     * string split by a reference, written to a custom
+     * property, is refused the same way: image-set(var())
+     * would load it as written, and the all-string form is
+     * the one the definition rewriting converts. */
+    function rewriteUnparsedMembers(members, name) {
+      if (listEvery(members, function (m) {
+        return typeof m === 'string';
+      })) {
+        var joined = listJoin(members, '');
+        var converted = rewriteCssText(joined);
+        if (isCustomPropName(name)) {
+          converted = rewriteCustomPropValue(converted);
+        }
+        return converted === joined ? members : [converted];
+      }
+      if (!listEvery(members, function (m) {
+        return typeof m === 'string' || isVarReference(m);
+      })) return members;
+      var changed = false;
+      var out = listMap(members, function (m) {
+        if (typeof m === 'string') {
+          var rewritten = convertCssFragment(m, rewriteCssText);
+          if (rewritten !== m) changed = true;
+          return rewritten;
+        }
+        if (!m.fallback) return m;
+        var fallbackMembers = unparsedMembers(m.fallback);
+        var fallbackOut = rewriteUnparsedMembers(
+          fallbackMembers, null);
+        if (fallbackOut === fallbackMembers) return m;
+        changed = true;
+        return new NativeCSSVariableReferenceValue(m.variable,
+          new NativeCSSUnparsedValue(fallbackOut));
+      });
+      var text = unparsedJoinedText(out);
+      var loadAddress = false;
+      scanCss(text, null, 'judge', false, function (raw) {
+        if (rewriteCssUrl(raw) !== null) loadAddress = true;
+      });
+      if (loadAddress ||
+          (isCustomPropName(name) &&
+            rewriteCustomPropValue(text) !== text)) {
+        throw new NativeTypeError(
+          'CSSUnparsedValue: a load address split by a ' +
+          'variable reference cannot be rewritten');
+      }
+      return changed ? out : members;
+    }
+
+    /* Unparsed members read back: judged on the joined text where
+     * every member is a string, so an address split across
+     * members reads back whole, and member by member where a
+     * variable reference stands among them, a fragment keeping
+     * its shape for the reason cssFragmentDepth gives. */
+    function unrewriteUnparsedMembers(members) {
+      if (listEvery(members, function (m) {
+        return typeof m === 'string';
+      })) {
+        var joined = listJoin(members, '');
+        var converted = unrewriteCustomPropValue(
+          unrewriteCssText(joined));
+        return converted === joined ? members : [converted];
+      }
+      var changed = false;
+      var out = listMap(members, function (m) {
+        if (typeof m === 'string') {
+          var real = convertCssFragment(m, unrewriteCssText);
+          if (real !== m) changed = true;
+          return real;
+        }
+        if (!isVarReference(m) || !m.fallback) return m;
+        var fallbackMembers = unparsedMembers(m.fallback);
+        var fallbackOut = unrewriteUnparsedMembers(fallbackMembers);
+        if (fallbackOut === fallbackMembers) return m;
+        changed = true;
+        return new NativeCSSVariableReferenceValue(m.variable,
+          nativeCssUnparsedValue
+            ? nativeCssUnparsedValue(fallbackOut)
+            : new NativeCSSUnparsedValue(fallbackOut));
+      });
+      return changed ? out : members;
+    }
+
+    /* A Typed OM value as a write takes it: a string, a
+     * CSSUnparsedValue or any other CSSStyleValue naming the real
+     * address - one read back from a computed map, say - stands
+     * in proxied form in the declaration the browser holds, so
+     * handing a read-back value into a map, a keyframe or a
+     * declaration loads through the proxy as the original write
+     * did. A value already in proxied form stands as it is. */
+    function rewriteStyleValue(name, value) {
+      if (typeof value === 'string') {
+        var text = rewriteCssText(value);
+        return isCustomPropName(name)
+          ? rewriteCustomPropValue(text) : text;
+      }
+      if (!value || typeof value !== 'object') return value;
+      if (NativeCSSUnparsedValue &&
+          isInstanceOf(value, NativeCSSUnparsedValue)) {
+        var members = unparsedMembers(value);
+        var rewrittenMembers =
+          rewriteUnparsedMembers(members, name);
+        return rewrittenMembers === members
+          ? value : new NativeCSSUnparsedValue(rewrittenMembers);
+      }
+      if (NativeCSSStyleValue && isInstanceOf(value, NativeCSSStyleValue)) {
+        var serialized = NativeString(value);
+        var rewritten = rewriteCssText(serialized);
+        if (isCustomPropName(name)) {
+          rewritten = rewriteCustomPropValue(rewritten);
+        }
+        if (rewritten === serialized) return value;
+        if (nativeCssStyleValueParse) {
+          try {
+            var parsed = nativeCssStyleValueParse(name, rewritten);
+            if (parsed) return parsed;
+          } catch (err) { /* the string form stands below */ }
+        }
+        return rewritten;
+      }
+      return value;
+    }
+
+    /* A Typed OM value read back: the real address again, as
+     * getPropertyValue answers it, whatever property it stands
+     * under - a computed or attribute map's get, getAll and
+     * iteration, and a parse result alike. The value is rebuilt
+     * in real form through the native parse, keeping its type; a
+     * value whose serialisation the native parse refuses stands
+     * as it was. An array of values (an iteration entry's) reads
+     * back member by member. */
+    function unrewriteStyleValue(name, value) {
+      if (arrayIsArray(value)) {
+        return listMap(value, function (entry) {
+          return unrewriteStyleValue(name, entry);
+        });
+      }
+      if (!value || typeof value !== 'object') return value;
+      if (NativeCSSUnparsedValue &&
+          isInstanceOf(value, NativeCSSUnparsedValue)) {
+        var members = unparsedMembers(value);
+        var converted = unrewriteUnparsedMembers(members);
+        if (converted === members) return value;
+        if (nativeCssUnparsedValue) {
+          try {
+            var made = nativeCssUnparsedValue(converted);
+            if (made) return made;
+          } catch (err) { /* the stored value stands below */ }
+        }
+        return value;
+      }
+      if (NativeCSSStyleValue && isInstanceOf(value, NativeCSSStyleValue)) {
+        var serialized = NativeString(value);
+        var real = unrewriteCssText(serialized);
+        if (real === serialized) return value;
+        if (nativeCssStyleValueParse) {
+          try {
+            var parsed = nativeCssStyleValueParse(name, real);
+            if (parsed) return parsed;
+          } catch (err) { /* the stored value stands below */ }
+        }
+        return value;
+      }
+      return value;
     }
 
     /* The base a sheet's relative addresses resolve against: its
@@ -10534,9 +16301,9 @@
       if (!obj || typeof obj[key] !== 'function') return;
       var nativeFn = obj[key];
       installWrapper(obj, key, function () {
-        var args = Array.prototype.slice.call(arguments);
-        rewriteArgs.call(this, args);
-        return nativeFn.apply(this, args);
+        var args = callFn(arraySlice, arguments);
+        callFn(rewriteArgs, this, args);
+        return applyFn(nativeFn, this, args);
       });
     }
 
@@ -10548,26 +16315,26 @@
       if (typeof Native !== 'function') return;
       function Wrapper() {
         if (!new.target) {
-          throw new o.TypeError("Failed to construct '" + name +
+          throw new NativeTypeError("Failed to construct '" + name +
             "': Please use the 'new' operator.");
         }
-        var args = Array.prototype.slice.call(arguments);
-        rewriteArgs.call(this, args);
-        return Reflect.construct(Native, args, new.target);
+        var args = callFn(arraySlice, arguments);
+        callFn(rewriteArgs, this, args);
+        return reflectConstruct(Native, args, new.target);
       }
       Wrapper.prototype = Native.prototype;
-      try { Object.setPrototypeOf(Wrapper, Native); } catch (err) { /* statics stay native-only */ }
+      try { objectSetPrototypeOf(Wrapper, Native); } catch (err) { /* statics stay native-only */ }
       try {
-        Object.defineProperty(Wrapper, 'name',
+        objectDefineProperty(Wrapper, 'name',
           { value: name, configurable: true });
-        Object.defineProperty(Wrapper, 'length',
+        objectDefineProperty(Wrapper, 'length',
           { value: Native.length, configurable: true });
       } catch (err) { /* the shape is cosmetic */ }
       try {
         o[name] = Wrapper;
       } catch (err) {
         try {
-          Object.defineProperty(o, name,
+          objectDefineProperty(o, name,
             { value: Wrapper, writable: true, configurable: true });
         } catch (err2) { /* the native constructor stands */ }
       }
@@ -10578,12 +16345,22 @@
      * as written; commitStyles then writes them into the style
      * attribute. The caller's keyframes are copied, not mutated, so
      * the page reads its own values back from its own object. */
-    function rewriteKeyframeValue(value) {
-      if (typeof value === 'string') return rewriteCssText(value);
-      if (Array.isArray(value)) {
-        return value.map(function (entry) {
-          return typeof entry === 'string'
-            ? rewriteCssText(entry) : entry;
+    function rewriteKeyframeValue(value, key) {
+      var name = cssPropHyphen(key);
+      var convert = function (entry) {
+        return rewriteStyleValue(name, entry);
+      };
+      if (typeof value === 'string' ||
+          (value && typeof value === 'object' &&
+            NativeCSSStyleValue && isInstanceOf(value, NativeCSSStyleValue))) {
+        return convert(value);
+      }
+      if (arrayIsArray(value)) {
+        return listMap(value, function (entry) {
+          return typeof entry === 'string' ||
+            (entry && typeof entry === 'object' &&
+              NativeCSSStyleValue && isInstanceOf(entry, NativeCSSStyleValue))
+            ? convert(entry) : entry;
         });
       }
       return value;
@@ -10593,13 +16370,13 @@
       function copyFrame(frame) {
         if (!frame || typeof frame !== 'object') return frame;
         var copy = {};
-        Object.keys(frame).forEach(function (key) {
+        listForEach(objectKeys(frame), function (key) {
           copy[key] = key === 'easing' || key === 'composite'
-            ? frame[key] : rewriteKeyframeValue(frame[key]);
+            ? frame[key] : rewriteKeyframeValue(frame[key], key);
         });
         return copy;
       }
-      if (Array.isArray(keyframes)) return keyframes.map(copyFrame);
+      if (arrayIsArray(keyframes)) return listMap(keyframes, copyFrame);
       if (keyframes && typeof keyframes === 'object') {
         return copyFrame(keyframes);
       }
@@ -10622,6 +16399,517 @@
       wrapCssMethod(o.AnimationEffect && o.AnimationEffect.prototype,
         'setKeyframes',
         function (args) { args[0] = rewriteKeyframes(args[0]); });
+      /* Reading the keyframes back answers the values the
+       * browser holds, which stand in proxied form; a computed
+       * style reads back in real form, and so does this. */
+      var keyframeProto = o.KeyframeEffect &&
+        o.KeyframeEffect.prototype;
+      if (keyframeProto &&
+          typeof keyframeProto.getKeyframes === 'function') {
+        var nativeGetKeyframes = keyframeProto.getKeyframes;
+        installWrapper(keyframeProto, 'getKeyframes', function () {
+          return listMap(callFn(nativeGetKeyframes, this), function (frame) {
+            var copy = {};
+            listForEach(objectKeys(frame), function (key) {
+              var value = frame[key];
+              copy[key] = typeof value === 'string'
+                ? unrewriteCssText(value) : value;
+            });
+            return copy;
+          });
+        });
+      }
+    });
+
+    /* ---- proxied addresses in presented text ---------------------------- */
+    /* A worklet load failure and a ReportingObserver report name
+     * the address the browser holds, in proxied form. The page
+     * is handed the real address it named, as a worker error's
+     * filename and a performance entry already are. */
+    function scrubProxiedUrls(text) {
+      if (typeof text !== 'string' || !framePrefix ||
+          indexOfOf(text, framePrefix) === -1) return text;
+      return stringReplace(text, /https?:\/\/[^\s)]+/g, function (match) {
+        try {
+          var real = decodeProxied(match);
+          return real ? real.href : match;
+        } catch (err) {
+          return match;
+        }
+      });
+    }
+
+    /* XMLSerializer serialises the document as the browser
+     * holds it: every destination in proxied form, the
+     * scramjet-attr-* originals beside them, a script's text
+     * rewritten. The page is handed the markup it wrote, as
+     * innerHTML readback hands it: an original the stash
+     * names stands restored (a relative address as written,
+     * a taken-off sandbox / nonce / ping beside the emptied
+     * integrity), a destination with no stash stands in real
+     * form, and no stash rides along. The scrub stands on a
+     * clone the browser loads nothing from - an element or
+     * fragment imported into an inert document, a document
+     * cloned whole (its XML declaration, which the clone
+     * drops, put back) - so putting the real address back
+     * fetches nothing, and the serialisation itself is the
+     * native one, namespaces, attribute order, void
+     * elements, raw text, comments and CDATA as they stand. */
+    function xmlScrubAttrValue(name, value) {
+      if (name === 'srcset' || name === 'imagesrcset') {
+        return realUrlInSrcset(value);
+      }
+      if (INSERT_CSS_ATTRS[name]) return unrewriteCssText(value);
+      if (name === 'values' || name === 'to' ||
+          name === 'from' || name === 'by') {
+        return listJoin(listMap(stringSplit(value, ';'), function (part) {
+          return realUrlInText(part, true);
+        }), ';');
+      }
+      return realUrlInText(value, true);
+    }
+    function xmlRawText(el) {
+      var text = '';
+      var kids = el.childNodes;
+      for (var i = 0; i < kids.length; i++) {
+        if (kids[i].nodeType === 3 || kids[i].nodeType === 4) {
+          text += nativeGetNodeData
+            ? nativeGetNodeData(kids[i]) || '' : kids[i].data || '';
+        }
+      }
+      return text;
+    }
+    function xmlSetText(el, text) {
+      var kids = el.childNodes;
+      var first = null;
+      for (var i = 0; i < kids.length; i++) {
+        if (kids[i].nodeType === 3 || kids[i].nodeType === 4) {
+          if (!first) first = kids[i];
+          else if (nativeSetNodeData) {
+            nativeSetNodeData(kids[i], '');
+          }
+        }
+      }
+      if (first && nativeSetNodeData) {
+        nativeSetNodeData(first, text);
+      } else if (!first && text && nativeAppendChild &&
+          el.ownerDocument) {
+        nativeAppendChild(el,
+          el.ownerDocument.createTextNode(text));
+      }
+    }
+    function xmlScrubElement(el) {
+      var names = nativeAttrNames ? nativeAttrNames(el) : null;
+      if (!names) {
+        if (!el.attributes) return;
+        names = [];
+        for (var i = 0; i < el.attributes.length; i++) {
+          pushItem(names, el.attributes[i].name);
+        }
+      }
+      var get = function (name) {
+        return nativeGetAttr
+          ? nativeGetAttr(el, name) : callFn(getAttr, el, name);
+      };
+      var set = function (name, value) {
+        if (nativeSetAttr) nativeSetAttr(el, name, value);
+        else callFn(setAttr, el, name, value);
+      };
+      var remove = function (name) {
+        if (nativeRemoveAttr) nativeRemoveAttr(el, name);
+        else callFn(removeAttr, el, name);
+      };
+      var stash = {};
+      var scriptSource = null;
+      var usedPrefixes = {};
+      listForEach(names, function (name) {
+        if (indexOfOf(name, 'scramjet-attr-') !== 0 &&
+            indexOfOf(name, 'xmlns:') !== 0 &&
+            indexOfOf(name, ':') !== -1) {
+          usedPrefixes[sliceOf(name, 0, indexOfOf(name, ':'))] = true;
+        }
+      });
+      listForEach(names, function (name) {
+        if (indexOfOf(name, 'scramjet-attr-') === 0) {
+          var original = stashDecode(get(name));
+          var target = sliceOf(name, 'scramjet-attr-'.length);
+          if (target === 'script-source-src') {
+            scriptSource = original;
+          } else {
+            stash[target] = original;
+          }
+          remove(name);
+        } else if (indexOfOf(name, 'xmlns:scramjet-attr-') === 0 &&
+            !usedPrefixes[sliceOf(name, 'xmlns:'.length)]) {
+          remove(name);
+        }
+      });
+      listForEach(names, function (name) {
+        if (indexOfOf(name, 'scramjet-attr-') === 0 ||
+            indexOfOf(name, 'xmlns:scramjet-attr-') === 0) return;
+        var value = get(name);
+        if (typeof value !== 'string') return;
+        var real = null;
+        if (callFn(hasOwnPropertyFn, stash, name)) {
+          real = stash[name];
+          delete stash[name];
+        } else if (indexOfOf(value, '/sj/') !== -1) {
+          real = xmlScrubAttrValue(stringToLowerCase(name), value);
+        }
+        if (real !== null && real !== value) set(name, real);
+      });
+      listForEach(objectKeys(stash), function (name) {
+        set(name, stash[name]);
+      });
+      if (el.localName === 'script') {
+        if (scriptSource !== null) {
+          xmlSetText(el, scriptSource);
+        } else if (indexOfOf(xmlRawText(el), '/sj/') !== -1) {
+          xmlSetText(el, realUrlInText(xmlRawText(el), true));
+        }
+      } else if (el.localName === 'style' &&
+          indexOfOf(xmlRawText(el), '/sj/') !== -1) {
+        xmlSetText(el, unrewriteCssText(xmlRawText(el)));
+      }
+    }
+    function xmlScrubTree(root) {
+      var stack = [root];
+      while (stack.length) {
+        var node = listPop(stack);
+        if (!node) continue;
+        if (node.nodeType === 1) xmlScrubElement(node);
+        else if (node.nodeType === 7 && nativeSetNodeData &&
+            typeof node.data === 'string' &&
+            indexOfOf(node.data, '/sj/') !== -1) {
+          nativeSetNodeData(node, realUrlInText(node.data, true));
+        }
+        var kids = node.childNodes || [];
+        for (var i = kids.length - 1; i >= 0; i--) {
+          pushItem(stack, kids[i]);
+        }
+        if (node.localName === 'template' && node.content) {
+          var tplKids = node.content.childNodes || [];
+          for (var j = tplKids.length - 1; j >= 0; j--) {
+            pushItem(stack, tplKids[j]);
+          }
+        }
+      }
+    }
+    var xmlInertDocument = null;
+    install(function () {
+      var proto = o.XMLSerializer && o.XMLSerializer.prototype;
+      if (!proto ||
+          typeof proto.serializeToString !== 'function') return;
+      var nativeSerialize = proto.serializeToString;
+      installWrapper(proto, 'serializeToString', function (node) {
+        if (!node || typeof node !== 'object' ||
+            typeof node.nodeType !== 'number') {
+          return callFn(nativeSerialize, this, node);
+        }
+        if (node.nodeType === 2) {
+          var attrValue = callFn(nativeSerialize, this, node);
+          if (typeof node.name === 'string' &&
+              indexOfOf(node.name, 'scramjet-attr-') === 0) {
+            return stashDecode(attrValue);
+          }
+          if (node.ownerElement && nativeGetAttr &&
+              typeof node.name === 'string') {
+            var stashValue = nativeGetAttr(node.ownerElement,
+              'scramjet-attr-' + node.name);
+            if (stashValue !== null) return stashDecode(stashValue);
+          }
+          return typeof attrValue === 'string' &&
+              indexOfOf(attrValue, '/sj/') !== -1
+            ? xmlScrubAttrValue(
+                stringToLowerCase(NativeString(node.localName || '')),
+                attrValue)
+            : attrValue;
+        }
+        if (node.nodeType === 7) {
+          return realUrlInText(
+            callFn(nativeSerialize, this, node), true);
+        }
+        if ((node.nodeType === 3 || node.nodeType === 4) &&
+            node.parentElement &&
+            (node.parentElement.localName === 'script' ||
+             node.parentElement.localName === 'style')) {
+          /* A script or style text node serialised alone
+           * stands as its element's scrubbed text stands. */
+          if (!xmlInertDocument) {
+            xmlInertDocument = callFn(nativeCreateHTMLDocument,
+              nativeImplementation, '');
+          }
+          var parentClone = callFn(nativeImportNode, xmlInertDocument,
+            node.parentElement, true);
+          xmlScrubTree(parentClone);
+          var index = callFn(arrayIndexOf, node.parentElement.childNodes, node);
+          var childClone = parentClone.childNodes[index];
+          if (childClone &&
+              (childClone.nodeType === 3 ||
+               childClone.nodeType === 4)) {
+            return callFn(nativeSerialize, this, childClone);
+          }
+          return callFn(nativeSerialize, this, node);
+        }
+        if (node.nodeType !== 1 && node.nodeType !== 9 &&
+            node.nodeType !== 11) {
+          return callFn(nativeSerialize, this, node);
+        }
+        var clone;
+        var declaration = '';
+        if (node.nodeType === 9) {
+          clone = callFn(nativeCloneNode, node, true);
+          if (node.xmlVersion) {
+            declaration = '<?xml version="' + node.xmlVersion + '"' +
+              (node.xmlEncoding
+                ? ' encoding="' + node.xmlEncoding + '"' : '') +
+              (node.xmlStandalone ? ' standalone="yes"' : '') +
+              '?>';
+          }
+        } else {
+          if (!xmlInertDocument) {
+            xmlInertDocument = callFn(nativeCreateHTMLDocument,
+              nativeImplementation, '');
+          }
+          if (node.nodeType === 11) {
+            clone = callFn(nativeCreateDocumentFragment, xmlInertDocument);
+            for (var i = 0; i < node.childNodes.length; i++) {
+              var imported = callFn(nativeImportNode,
+                xmlInertDocument, node.childNodes[i], true);
+              if (nativeAppendChild) {
+                nativeAppendChild(clone, imported);
+              } else {
+                clone.appendChild(imported);
+              }
+            }
+          } else {
+            clone = xmlInertDocument.importNode(node, true);
+          }
+        }
+        xmlScrubTree(clone);
+        var text = callFn(nativeSerialize, this, clone);
+        return declaration && indexOfOf(text, '<?xml ') !== 0
+          ? declaration + text : text;
+      });
+    });
+
+    install(function () {
+      var workletProto = o.Worklet && o.Worklet.prototype;
+      if (!workletProto ||
+          typeof workletProto.addModule !== 'function') return;
+      var nativeAddModule = workletProto.addModule;
+      installWrapper(workletProto, 'addModule', function () {
+        var result;
+        try {
+          result = applyFn(nativeAddModule, this, arguments);
+        } catch (err) {
+          result = promiseReject(err);
+        }
+        return promiseThen(promiseResolve(result), null, function (err) {
+          var message = scrubProxiedUrls(
+            NativeString((err && err.message) || err));
+          if (err && message === err.message) throw err;
+          var name = (err && err.name) || 'AbortError';
+          if (typeof NativeDOMException === 'function') {
+            throw new NativeDOMException(message, name);
+          }
+          var scrubbed = new NativeError(message);
+          scrubbed.name = name;
+          throw scrubbed;
+        });
+      });
+    });
+
+    install(function () {
+      var Native = o.ReportingObserver;
+      if (typeof Native !== 'function') return;
+      function scrubReport(report) {
+        var body = null;
+        if (report.body && typeof report.body === 'object') {
+          body = {};
+          listForEach(objectKeys(report.body), function (key) {
+            var value = report.body[key];
+            body[key] = typeof value === 'string'
+              ? scrubProxiedUrls(value) : value;
+          });
+        }
+        return {
+          type: report.type,
+          url: scrubProxiedUrls(report.url),
+          body: body
+        };
+      }
+      function ReportingObserver(callback, options) {
+        if (!new.target) {
+          throw new NativeTypeError(
+            "Failed to construct 'ReportingObserver': " +
+            "Please use the 'new' operator.");
+        }
+        var wrapped = typeof callback === 'function'
+          ? function (reports, observer) {
+              return callFn(callback, this,
+                listMap(reports, scrubReport), observer);
+            }
+          : callback;
+        return reflectConstruct(Native, [wrapped, options],
+          new.target);
+      }
+      ReportingObserver.prototype = Native.prototype;
+      try {
+        objectSetPrototypeOf(ReportingObserver, Native);
+      } catch (err) { /* statics stay native-only */ }
+      try {
+        objectDefineProperty(ReportingObserver, 'name',
+          { value: 'ReportingObserver', configurable: true });
+        objectDefineProperty(ReportingObserver, 'length',
+          { value: Native.length, configurable: true });
+      } catch (err) { /* the shape is cosmetic */ }
+      var nativeTakeRecords = Native.prototype.takeRecords;
+      if (typeof nativeTakeRecords === 'function') {
+        installWrapper(Native.prototype, 'takeRecords',
+          function () {
+            return listMap(callFn(nativeTakeRecords, this), scrubReport);
+          });
+      }
+      try {
+        o.ReportingObserver = ReportingObserver;
+      } catch (err) {
+        try {
+          objectDefineProperty(o, 'ReportingObserver', {
+            value: ReportingObserver,
+            writable: true, configurable: true
+          });
+        } catch (err2) { /* the native constructor stands */ }
+      }
+    });
+
+    /* Performance entries name the addresses the browser holds:
+     * the vendor patch unrewrites PerformanceEntry.prototype.name
+     * alone, so an element timing or largest-contentful-paint
+     * entry's url, a long task attribution's containerSrc and a
+     * long animation frame script's sourceURL / invoker stand in
+     * proxied form, app origin and all, and the attribution's
+     * containerName is the tab frame's internal name where the
+     * container is this document. The getters are wrapped where
+     * they stand, so every route to an entry - getEntries and
+     * its kin, a PerformanceObserver callback, buffered entries,
+     * takeRecords - answers the real address from the native
+     * entry itself, identity and shape kept; each subclass's
+     * toJSON, which reads the held values past the getters, is
+     * scrubbed on the object it returns, the name the vendor
+     * getter already unrewrites included. A container name the
+     * page gave its frame stands; the internal names - a
+     * minted name, this frame's or a child frame's, and the
+     * tab frame's yoroxy-<id>-<hex> form - read as the judged
+     * name, empty where the page named none. A soft-navigation entry carries no url of its
+     * own (its name is the address, unrewritten by the vendor),
+     * and a layout-shift source names a node, not an address. */
+    install(function () {
+      function unrewriteEntryUrl(value) {
+        if (typeof value !== 'string') return value;
+        var real = realUrlInText(value, true);
+        if (real !== value) return real;
+        /* An address on the app origin in no proxied form is
+         * the machinery's own - a controller host frame's task
+         * attributed here names its internal document - and
+         * reads empty, as a top-level document's own container
+         * does. A site standing on the app origin itself keeps
+         * its addresses. */
+        try {
+          var parsed = new NativeURL(value);
+          var app = getLocation(o).origin;
+          var here = currentRealUrl();
+          if (app && parsed.origin === app &&
+              (!here || here.origin !== app)) return '';
+        } catch (err) { /* no address to judge */ }
+        return value;
+      }
+      function judgedContainerName(value) {
+        if (typeof value !== 'string') return value;
+        if (boot.mintedFrameName && value === boot.mintedFrameName) {
+          return boot.initialWindowName || '';
+        }
+        if (regexpTest(/^yoroxy-.+-[0-9a-f]{8,12}$/, value)) return '';
+        if (boot.isMintedFrameName &&
+            callHost(boot.isMintedFrameName, null, [value])) {
+          return '';
+        }
+        return value;
+      }
+      function scrubEntryJson(json) {
+        if (!json || typeof json !== 'object') return json;
+        var proto = objectGetPrototypeOf(json);
+        if (proto !== nativeObjectPrototype && proto !== null) return json;
+        listForEach(['name', 'url', 'containerSrc', 'sourceURL', 'invoker'], function (key) {
+            if (typeof json[key] === 'string') {
+              json[key] = unrewriteEntryUrl(json[key]);
+            }
+          });
+        if (typeof json.containerName === 'string') {
+          json.containerName = judgedContainerName(json.containerName);
+        }
+        listForEach(['attribution', 'scripts'], function (key) {
+          if (arrayIsArray(json[key])) {
+            /* The nested values stand as the native entries
+             * themselves, not plain objects: their own toJSON,
+             * wrapped above, answers the scrubbed plain form. */
+            json[key] = listMap(json[key], function (item) {
+              if (!item || typeof item !== 'object') return item;
+              var itemProto = objectGetPrototypeOf(item);
+              if (itemProto === nativeObjectPrototype ||
+                  itemProto === null) {
+                return scrubEntryJson(item);
+              }
+              return typeof item.toJSON === 'function'
+                ? scrubEntryJson(item.toJSON()) : item;
+            });
+          }
+        });
+        return json;
+      }
+      function wrapEntryGetter(ctorName, prop, scrub) {
+        var ctor = o[ctorName];
+        if (typeof ctor !== 'function' || !ctor.prototype) return;
+        var desc = objectGetOwnPropertyDescriptor(ctor.prototype, prop);
+        if (!desc || typeof desc.get !== 'function') return;
+        var nativeGet = desc.get;
+        try {
+          objectDefineProperty(ctor.prototype, prop, {
+            get: function () { return scrub(callFn(nativeGet, this)); },
+            enumerable: desc.enumerable,
+            configurable: true
+          });
+        } catch (err) { /* the held form stands */ }
+      }
+      wrapEntryGetter('PerformanceElementTiming', 'url',
+        unrewriteEntryUrl);
+      wrapEntryGetter('LargestContentfulPaint', 'url',
+        unrewriteEntryUrl);
+      wrapEntryGetter('TaskAttributionTiming', 'containerSrc',
+        unrewriteEntryUrl);
+      wrapEntryGetter('TaskAttributionTiming', 'containerName',
+        judgedContainerName);
+      wrapEntryGetter('PerformanceScriptTiming', 'sourceURL',
+        unrewriteEntryUrl);
+      wrapEntryGetter('PerformanceScriptTiming', 'invoker',
+        unrewriteEntryUrl);
+      listForEach(['PerformanceEntry', 'PerformanceResourceTiming',
+        'PerformanceNavigationTiming', 'PerformancePaintTiming',
+        'PerformanceEventTiming', 'PerformanceMark',
+        'PerformanceMeasure', 'PerformanceElementTiming',
+        'LargestContentfulPaint', 'PerformanceLongTaskTiming',
+        'TaskAttributionTiming',
+        'PerformanceLongAnimationFrameTiming',
+        'PerformanceScriptTiming', 'LayoutShift',
+        'PerformanceSoftNavigation', 'VisibilityStateEntry'], function (ctorName) {
+          var ctor = o[ctorName];
+          if (typeof ctor !== 'function' || !ctor.prototype ||
+              typeof ctor.prototype.toJSON !== 'function') return;
+          var nativeToJson = ctor.prototype.toJSON;
+          installWrapper(ctor.prototype, 'toJSON', function () {
+            return scrubEntryJson(callFn(nativeToJson, this));
+          });
+        });
     });
 
     /* ---- CSSOM rule entry points ------------------------------------------ */
@@ -10649,16 +16937,17 @@
         });
     });
 
-    /* ---- rule declarations and SVG / MathML style ------------------------- */
-    /* The properties whose values carry a load target. The
-     * generated properties have no descriptor on
-     * CSSStyleDeclaration.prototype, so an accessor defined there
-     * is what a direct assignment on a rule's declaration (a
-     * @font-face src included) reaches; the value is stored through
-     * the native setProperty, not the vendor-hooked one, so a
-     * fragment-only reference and a string that merely mentions
-     * url() stand as written instead of being rewritten a second
-     * time by the vendor regex. */
+    /* ---- declarations: element and rule style ----------------------------- */
+    /* The properties whose values carry a load target, as
+     * accessors on CSSStyleDeclaration.prototype: a backstop for
+     * a declaration reached without the proxy below (a computed
+     * declaration, whose native setProperty then throws as a
+     * browser's does, or the prototype setter called directly).
+     * The value is
+     * stored through the native setProperty, not the
+     * vendor-hooked one, so a fragment-only reference and a
+     * string that merely mentions url() stand as written instead
+     * of being rewritten a second time by the vendor regex. */
     var CSS_URL_PROPERTIES = {
       background: 'background',
       backgroundImage: 'background-image',
@@ -10684,17 +16973,24 @@
       markerStart: 'marker-start',
       markerMid: 'marker-mid',
       markerEnd: 'marker-end',
-      offsetPath: 'offset-path'
+      offsetPath: 'offset-path',
+      offset: 'offset',
+      backdropFilter: 'backdrop-filter',
+      webkitBackdropFilter: '-webkit-backdrop-filter',
+      webkitBoxReflect: '-webkit-box-reflect',
+      webkitMaskBoxImage: '-webkit-mask-box-image',
+      webkitMaskBoxImageSource: '-webkit-mask-box-image-source',
+      webkitBorderImage: '-webkit-border-image'
     };
 
     install(function () {
       var proto = o.CSSStyleDeclaration &&
         o.CSSStyleDeclaration.prototype;
       if (!proto) return;
-      Object.keys(CSS_URL_PROPERTIES).forEach(function (prop) {
+      listForEach(objectKeys(CSS_URL_PROPERTIES), function (prop) {
         var hyphen = CSS_URL_PROPERTIES[prop];
         try {
-          Object.defineProperty(proto, prop, {
+          objectDefineProperty(proto, prop, {
             configurable: true,
             enumerable: true,
             get: function () {
@@ -10705,11 +17001,11 @@
             },
             set: function (value) {
               if (typeof value === 'symbol') {
-                throw new o.TypeError(
+                throw new NativeTypeError(
                   'Failed to convert value to a string.');
               }
               var text = rewriteCssText(
-                value == null ? '' : String(value),
+                value == null ? '' : NativeString(value),
                 declarationBase(this));
               if (nativeCssSetProperty) {
                 nativeCssSetProperty(this, hyphen, text);
@@ -10722,66 +17018,304 @@
       });
     });
 
-    /* An SVG or MathML element's style declaration, proxied the
-     * way the vendor rewriter proxies an HTMLElement's: a string
-     * assignment is rewritten (a custom property included, which
-     * no prototype accessor can name), a string read is read back
-     * in real form, and methods run on the declaration itself.
-     * cssText is the vendor trap's and stands as assigned, so it
-     * is rewritten once, there. */
-    var styleProxies = new o.WeakMap();
+    /* A declaration value as it may be assigned: a string is
+     * rewritten. A value of another type is judged on its
+     * string form, the form the browser would store and load:
+     * under a name the declaration itself carries (a property,
+     * its hyphen form or an alias, where the browser stores
+     * the string form) and as a whole declaration text (no
+     * name given, where the native setter stores the string
+     * form), the judged string stands, so a toString that
+     * answers differently when the browser asks cannot put a
+     * real address past the judging. Under any other name the
+     * value is the page's own expando and stands as assigned,
+     * identity included; the price is that reassigning an
+     * expando object under the same name stores its string
+     * form, the name standing on the declaration by then. */
+    function rewriteDeclarationValue(value, base, prop, target) {
+      if (typeof value === 'string') {
+        return value === '' ? value : rewriteCssText(value, base);
+      }
+      if (!value || (typeof value !== 'object' &&
+          typeof value !== 'function')) return value;
+      var text = NativeString(value);
+      var rewritten = rewriteCssText(text, base);
+      if (rewritten !== text) return rewritten;
+      return prop === undefined || (target && prop in target)
+        ? text : value;
+    }
+
+    /* A style declaration proxied the way the vendor rewriter
+     * proxies an HTMLElement's, for the assignments it does
+     * not reach: an HTMLElement's own declaration (the vendor
+     * proxy this wraps rewrites string assignments only and
+     * forwards defineProperty to the declaration, so a
+     * non-string value or a descriptor value naming the real
+     * address was stored and loaded as written), a rule's (a
+     * style rule, a keyframe, a @font-face, a @page and its
+     * margin rules, a @position-try) and an SVG or MathML
+     * element's. Every assignment is rewritten whatever name
+     * it stands under - the hyphen form, a vendor alias, a
+     * property the table above does not name - because the
+     * browser stores a load target under all of them; a name
+     * table is what missed those forms. Object.defineProperty
+     * with a value stores the same way in Chromium, so a
+     * descriptor's value is rewritten too, a cssText
+     * descriptor included: defineProperty does not pass the
+     * vendor cssText trap an assignment passes. A string read
+     * is read back in real form, and methods run on the
+     * declaration itself. A cssText assignment crosses this
+     * rewriter first, as a defineProperty value does: through
+     * the vendor trap alone, a deeply nested value (a var()
+     * fallback chain thousands deep around a url()) is stored
+     * and the recursion overflows later, off the assignment's
+     * stack, where no page code can catch it and the tab
+     * stands wedged; through this scanner the same value
+     * overflows here, synchronously, as a background
+     * assignment of it does, and nothing is stored.
+     * A string assignment on an HTMLElement crosses both
+     * rewriters either way, and a proxied address stands in
+     * the second, so it is rewritten once in effect. */
+    var styleProxies = new NativeWeakMap();
+    var styleDeclByProxy = new NativeWeakMap();
+    /* The method a declaration answers, held so identity
+     * stands as a native declaration's does: the same
+     * function on every read of one declaration, and for a
+     * prototype method the same across declarations (a
+     * computed declaration is a fresh object per call, its
+     * methods the prototype's). A method standing on the
+     * prototype chain is wrapped once per function, the
+     * wrapper resolving its receiver through
+     * styleDeclByProxy, so an extracted method still meets
+     * the native brand check. The vendor proxy under an
+     * HTMLElement's declaration answers a fresh function
+     * per read, standing on no prototype; those wrappers
+     * are held per declaration and property and call the
+     * function first read, so a page replacing a prototype
+     * method after that stands bypassed for this
+     * declaration, as a captured native stands elsewhere in
+     * the patch. A function the page stored on the
+     * declaration itself stands as stored. */
+    var styleMethods = new NativeWeakMap();
+    var styleSharedMethods = new NativeWeakMap();
+    function styleMethodWrapper(value, prop) {
+      return facadeFunction(function () {
+        var decl = stateGet(styleDeclByProxy, this) || this;
+        return applyFn(value, decl, arguments);
+      }, typeof prop === 'string' ? prop : undefined);
+    }
     function styleProxy(decl) {
       if (!decl || typeof decl !== 'object') return decl;
-      var existing = styleProxies.get(decl);
+      var existing = stateGet(styleProxies, decl);
       if (existing) return existing;
-      var proxy = new o.Proxy(decl, {
+      var proxy = new NativeProxy(decl, {
         get: function (target, prop) {
-          var value = Reflect.get(target, prop, target);
-          if (typeof value === 'function') {
-            return function () {
-              return Reflect.apply(value, target, arguments);
-            };
+          /* An expando the page stored as a non-string stands
+           * as stored: the vendor proxy's get reads a name the
+           * declaration does not carry through its CSS
+           * unrewriter, which answers the string form. A
+           * stored CSS value is a string, so a non-string own
+           * value is the page's own. */
+          if (typeof prop === 'string' &&
+              !(o.CSSStyleDeclaration &&
+                prop in o.CSSStyleDeclaration.prototype)) {
+            var own = objectGetOwnPropertyDescriptor(target, prop);
+            if (own && 'value' in own &&
+                typeof own.value !== 'string') return own.value;
           }
-          if (typeof prop !== 'string' || typeof value !== 'string' ||
-              prop in o.CSSStyleDeclaration.prototype) return value;
+          var value = reflectGet(target, prop, target);
+          if (typeof value === 'function') {
+            var ownDesc =
+              objectGetOwnPropertyDescriptor(target, prop);
+            if (ownDesc && ownDesc.value === value) return value;
+            var onPrototype = false;
+            var proto = objectGetPrototypeOf(target);
+            for (var depth = 0; proto && depth < 10; depth++) {
+              var protoDesc =
+                objectGetOwnPropertyDescriptor(proto, prop);
+              if (protoDesc) {
+                onPrototype = protoDesc.value === value;
+                break;
+              }
+              proto = objectGetPrototypeOf(proto);
+            }
+            if (onPrototype) {
+              var shared = stateGet(styleSharedMethods, value);
+              if (!shared) {
+                shared = styleMethodWrapper(value, prop);
+                stateSet(styleSharedMethods, value, shared);
+              }
+              return shared;
+            }
+            var methods = stateGet(styleMethods, target);
+            if (!methods) {
+              methods = new NativeMap();
+              stateSet(styleMethods, target, methods);
+            }
+            var entry = stateGet(methods, prop);
+            if (!entry) {
+              entry = styleMethodWrapper(value, prop);
+              stateSet(methods, prop, entry);
+            }
+            return entry;
+          }
+          if (typeof prop !== 'string' ||
+              typeof value !== 'string') return value;
           return unrewriteCssText(value);
         },
         set: function (target, prop, value) {
-          if (typeof prop === 'string' && prop !== 'cssText' &&
-              typeof value === 'string' && value !== '') {
-            value = rewriteCssText(value, declarationBase(target));
+          if (typeof prop === 'string') {
+            if (prop === 'cssText' && typeof value === 'symbol') {
+              throw new NativeTypeError(
+                'Failed to convert value to a string.');
+            }
+            value = prop === 'cssText'
+              ? rewriteDeclarationValue(value,
+                  declarationBase(target))
+              : rewriteDeclarationValue(value,
+                  declarationBase(target), prop, target);
           }
-          return Reflect.set(target, prop, value, target);
+          return reflectSet(target, prop, value, target);
+        },
+        /* A declaration's own properties stand as data
+         * properties holding the proxied form (backdropFilter
+         * and its kin, which no prototype accessor covers), so a
+         * descriptor read answers the real address as a plain
+         * read does. */
+        getOwnPropertyDescriptor: function (target, prop) {
+          var descriptor =
+            reflectGetOwnPropertyDescriptor(target, prop);
+          if (!descriptor || !descriptor.configurable ||
+              !('value' in descriptor) ||
+              typeof descriptor.value !== 'string') {
+            return descriptor;
+          }
+          var real = unrewriteCssText(descriptor.value);
+          if (real === descriptor.value) return descriptor;
+          var copy = {};
+          listForEach(objectKeys(descriptor), function (key) {
+            copy[key] = descriptor[key];
+          });
+          copy.value = real;
+          return copy;
+        },
+        defineProperty: function (target, prop, descriptor) {
+          if (typeof prop === 'string' &&
+              descriptor && 'value' in descriptor) {
+            var value = prop === 'cssText'
+              ? rewriteDeclarationValue(descriptor.value,
+                  declarationBase(target))
+              : rewriteDeclarationValue(descriptor.value,
+                  declarationBase(target), prop, target);
+            if (value !== descriptor.value) {
+              var copy = {};
+              listForEach(objectKeys(descriptor), function (key) {
+                copy[key] = descriptor[key];
+              });
+              copy.value = value;
+              descriptor = copy;
+            }
+          }
+          return reflectDefineProperty(target, prop, descriptor);
         }
       });
-      styleProxies.set(decl, proxy);
+      stateSet(styleProxies, decl, proxy);
+      stateSet(styleDeclByProxy, proxy, decl);
       return proxy;
     }
 
+    /* An element's declaration, proxied on the way out. For
+     * an HTMLElement the native getter is the vendor trap's
+     * and hands back the vendor proxy, so this proxy stands
+     * outside it and the assignments the vendor proxy passes
+     * through - a non-string value, a descriptor value - are
+     * rewritten before they reach it. The setter takes the
+     * whole declaration text and is rewritten as one. */
     install(function () {
-      ['SVGElement', 'MathMLElement'].forEach(function (name) {
+      listForEach(['HTMLElement', 'SVGElement', 'MathMLElement'], function (name) {
+          var ctor = o[name];
+          var proto = ctor && ctor.prototype;
+          if (!proto) return;
+          var desc = objectGetOwnPropertyDescriptor(proto, 'style');
+          if (!desc || typeof desc.get !== 'function' ||
+              !desc.configurable) return;
+          var nativeGet = desc.get;
+          var nativeSet = desc.set;
+          try {
+            objectDefineProperty(proto, 'style', {
+              configurable: true,
+              enumerable: desc.enumerable,
+              get: function () {
+                return styleProxy(callFn(nativeGet, this));
+              },
+              set: function (value) {
+                if (!nativeSet) return;
+                callFn(nativeSet, this, rewriteDeclarationValue(value));
+              }
+            });
+          } catch (err) { /* this element's style stays native */ }
+        });
+    });
+
+    /* A rule's declaration, proxied on the way out. The rule
+     * constructors are read off the global object rather than
+     * named: which of them carry a style declaration differs
+     * by engine (CSSMarginRule stands in Chromium and not in
+     * Firefox; a @font-face style setter stands in Firefox and
+     * not in Chromium), and a rule type added later stands
+     * covered by the same shape. Only an own style descriptor
+     * is wrapped; an inherited one stands wrapped on the class
+     * that defines it. The setter, where the browser has one,
+     * takes the whole declaration text and is rewritten
+     * against the sheet's base. */
+    install(function () {
+      var wrapped = new NativeSet();
+      listForEach(objectGetOwnPropertyNames(o), function (name) {
+        if (!regexpTest(/^CSS.*Rule$/, name)) return;
         var ctor = o[name];
         var proto = ctor && ctor.prototype;
-        if (!proto) return;
-        var desc = Object.getOwnPropertyDescriptor(proto, 'style');
+        if (!proto || stateHas(wrapped, proto)) return;
+        var desc = objectGetOwnPropertyDescriptor(proto, 'style');
         if (!desc || typeof desc.get !== 'function' ||
             !desc.configurable) return;
+        stateAdd(wrapped, proto);
         var nativeGet = desc.get;
         var nativeSet = desc.set;
+        var wrappedDesc = {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: facadeFunction(function () {
+            return styleProxy(callFn(nativeGet, this));
+          }, 'get style')
+        };
+        if (typeof nativeSet === 'function') {
+          wrappedDesc.set = facadeFunction(function (value) {
+            callFn(nativeSet, this,
+              rewriteDeclarationValue(value, ruleBase(this)));
+          }, 'set style');
+        }
         try {
-          Object.defineProperty(proto, 'style', {
-            configurable: true,
-            enumerable: desc.enumerable,
-            get: function () {
-              return styleProxy(nativeGet.call(this));
-            },
-            set: function (value) {
-              if (!nativeSet) return;
-              nativeSet.call(this, typeof value === 'string'
-                ? rewriteCssText(value) : value);
-            }
-          });
-        } catch (err) { /* this element's style stays native */ }
+          objectDefineProperty(proto, 'style', wrappedDesc);
+        } catch (err) { /* this rule's declaration stays native */ }
+      });
+    });
+
+    /* A computed declaration, proxied the same way: it is the
+     * one declaration a page reaches without the proxy above,
+     * and its camelCase reads (backdropFilter,
+     * webkitBoxReflect, webkitMaskBoxImageSource and every
+     * other property the prototype table does not name) stood
+     * in proxied form while getPropertyValue and the inline
+     * reads answered the real address. Through the proxy every
+     * declaration read answers alike; an assignment still
+     * reaches the computed declaration itself and is refused
+     * there, as a browser refuses it. */
+    install(function () {
+      if (typeof o.getComputedStyle !== 'function') return;
+      var nativeComputed = o.getComputedStyle;
+      installWrapper(o, 'getComputedStyle', function () {
+        return styleProxy(
+          applyFn(nativeComputed, this, arguments));
       });
     });
 
@@ -10791,44 +17325,190 @@
      * CSSUnparsedValue whose members are all strings is judged on
      * the joined text, so an address split across members is
      * rewritten too; one carrying a variable reference is judged
-     * member by member, and the variable's own value is rewritten
-     * where it is set. */
+     * as rewriteUnparsedMembers gives, and the variable's own
+     * value is rewritten where it is set. Every read back - a
+     * map's get, getAll,
+     * entries, values, forEach and iteration, a parse result, an
+     * unparsed value's members - answers the real address through
+     * unrewriteStyleValue, and every write of such a value
+     * rewrites it again through rewriteStyleValue, so a value
+     * read back and handed in elsewhere loads through the proxy. */
     install(function () {
-      wrapCssMethod(o.StylePropertyMap && o.StylePropertyMap.prototype,
-        'set', function (args) {
-          for (var i = 1; i < args.length; i++) {
-            if (typeof args[i] === 'string') {
-              args[i] = rewriteCssText(args[i]);
+      listForEach(['set', 'append'], function (key) {
+        wrapCssMethod(
+          o.StylePropertyMap && o.StylePropertyMap.prototype,
+          key, function (args) {
+            for (var i = 1; i < args.length; i++) {
+              args[i] = rewriteStyleValue(args[0], args[i]);
             }
-          }
-        });
-      wrapCssMethod(o.StylePropertyMap && o.StylePropertyMap.prototype,
-        'append', function (args) {
-          for (var i = 1; i < args.length; i++) {
-            if (typeof args[i] === 'string') {
-              args[i] = rewriteCssText(args[i]);
-            }
-          }
-        });
-      wrapCssMethod(o.CSSStyleValue, 'parseAll', function (args) {
-        if (typeof args[1] === 'string') {
-          args[1] = rewriteCssText(args[1]);
-        }
+          });
       });
+      var readOnly = o.StylePropertyMapReadOnly &&
+        o.StylePropertyMapReadOnly.prototype;
+      if (readOnly && typeof readOnly.get === 'function') {
+        var nativeGet = readOnly.get;
+        installWrapper(readOnly, 'get', function (name) {
+          return unrewriteStyleValue(
+            name, applyFn(nativeGet, this, arguments));
+        });
+      }
+      if (readOnly && typeof readOnly.getAll === 'function') {
+        var nativeGetAll = readOnly.getAll;
+        installWrapper(readOnly, 'getAll', function (name) {
+          return unrewriteStyleValue(
+            name, applyFn(nativeGetAll, this, arguments));
+        });
+      }
+      /* Iteration stands on the native entries, the one route
+       * that names each property beside its values, so values
+       * and forEach read back under their own names too. */
+      if (readOnly && typeof readOnly.entries === 'function') {
+        var nativeEntries = readOnly.entries;
+        var readEntries = function (map) {
+          var iterator = callFn(nativeEntries, map);
+          var wrapped = {
+            next: function () {
+              var step = iterator.next();
+              if (step.done) return step;
+              return {
+                done: false,
+                value: [step.value[0], unrewriteStyleValue(
+                  step.value[0], step.value[1])]
+              };
+            }
+          };
+          wrapped[symbolIterator] = function () { return wrapped; };
+          if (typeof iterator.return === 'function') {
+            wrapped.return = function (value) {
+              return iterator.return(value);
+            };
+          }
+          return wrapped;
+        };
+        installWrapper(readOnly, 'entries', function () {
+          return readEntries(this);
+        });
+        if (typeof readOnly[symbolIterator] === 'function') {
+          installWrapper(readOnly, symbolIterator, function () {
+            return readEntries(this);
+          });
+        }
+        if (typeof readOnly.values === 'function') {
+          installWrapper(readOnly, 'values', function () {
+            var entries = readEntries(this);
+            var wrapped = {
+              next: function () {
+                var step = entries.next();
+                return step.done ? step
+                  : { done: false, value: step.value[1] };
+              }
+            };
+            wrapped[symbolIterator] = function () {
+              return wrapped;
+            };
+            if (typeof entries.return === 'function') {
+              wrapped.return = function (value) {
+                return entries.return(value);
+              };
+            }
+            return wrapped;
+          });
+        }
+        if (typeof readOnly.forEach === 'function') {
+          installWrapper(readOnly, 'forEach',
+            function (callback, thisArg) {
+              var entries = readEntries(this);
+              var step;
+              while (!(step = entries.next()).done) {
+                callFn(callback, thisArg, step.value[1],
+                  step.value[0], this);
+              }
+            });
+        }
+      }
+      if (NativeCSSStyleValue &&
+          typeof o.CSSStyleValue.parse === 'function') {
+        var nativeParse = o.CSSStyleValue.parse;
+        installWrapper(o.CSSStyleValue, 'parse', function (name) {
+          return unrewriteStyleValue(
+            name, applyFn(nativeParse, this, arguments));
+        });
+      }
+      if (NativeCSSStyleValue &&
+          typeof o.CSSStyleValue.parseAll === 'function') {
+        var nativeParseAll = o.CSSStyleValue.parseAll;
+        installWrapper(o.CSSStyleValue, 'parseAll',
+          function (name) {
+            var args = callFn(arraySlice, arguments);
+            if (typeof args[1] === 'string') {
+              args[1] = rewriteStyleValue(args[0], args[1]);
+            }
+            return unrewriteStyleValue(
+              name, applyFn(nativeParseAll, this, args));
+          });
+      }
       wrapCssConstructor('CSSUnparsedValue', function (args) {
         var members = args[0];
         if (!members || typeof members === 'string') return;
-        var list = Array.from(members);
-        if (list.every(function (m) { return typeof m === 'string'; })) {
-          var joined = list.join('');
-          var rewritten = rewriteCssText(joined);
-          if (rewritten !== joined) args[0] = [rewritten];
-          return;
-        }
-        args[0] = list.map(function (m) {
-          return typeof m === 'string' ? rewriteCssText(m) : m;
-        });
+        var list = arrayFrom(members);
+        var rewritten = rewriteUnparsedMembers(list, null);
+        if (rewritten !== list) args[0] = rewritten;
       });
+      /* An unparsed value's members read back in real form, its
+       * length standing with the members iteration yields. */
+      var unparsedProto = o.CSSUnparsedValue &&
+        o.CSSUnparsedValue.prototype;
+      if (unparsedProto &&
+          typeof nativeUnparsedIterator === 'function') {
+        try {
+          objectDefineProperty(unparsedProto, symbolIterator, {
+            configurable: true,
+            writable: true,
+            value: function () {
+              return unparsedReadMembers(this)[symbolIterator]();
+            }
+          });
+        } catch (err) { /* members stand as stored */ }
+        /* Its serialisation likewise: rebuilt from the read-back
+         * members through the native constructor, so the escaped
+         * form names the real address as a browser's does. */
+        var nativeUnparsedToString = unparsedProto.toString;
+        if (typeof nativeUnparsedToString === 'function') {
+          try {
+            objectDefineProperty(unparsedProto, 'toString', {
+              configurable: true,
+              writable: true,
+              value: function () {
+                var members = unparsedReadMembers(this);
+                if (nativeCssUnparsedValue) {
+                  try {
+                    return callFn(nativeUnparsedToString, nativeCssUnparsedValue(members));
+                  } catch (err) { /* fall through */ }
+                }
+                return unrewriteCssText(
+                  callFn(nativeUnparsedToString, this));
+              }
+            });
+          } catch (err) { /* serialisation stands as stored */ }
+        }
+        var lengthDesc = objectGetOwnPropertyDescriptor(
+          unparsedProto, 'length');
+        if (lengthDesc && typeof lengthDesc.get === 'function' &&
+            lengthDesc.configurable) {
+          var nativeLength = lengthDesc.get;
+          try {
+            objectDefineProperty(unparsedProto, 'length', {
+              configurable: true,
+              enumerable: lengthDesc.enumerable,
+              get: function () {
+                return stateHas(unparsedCollecting, this)
+                  ? callFn(nativeLength, this)
+                  : unparsedReadMembers(this).length;
+              }
+            });
+          } catch (err) { /* length stands as stored */ }
+        }
+      }
       /* An @property rule's initial-value is rewritten with the
        * rule text; the same registration through
        * CSS.registerProperty was not. The caller's descriptor is
@@ -10838,10 +17518,11 @@
         if (!descriptor || typeof descriptor !== 'object' ||
             typeof descriptor.initialValue !== 'string') return;
         var copy = {};
-        Object.keys(descriptor).forEach(function (key) {
+        listForEach(objectKeys(descriptor), function (key) {
           copy[key] = descriptor[key];
         });
-        copy.initialValue = rewriteCssText(descriptor.initialValue);
+        copy.initialValue = rewriteCustomPropValue(
+          rewriteCssText(descriptor.initialValue));
         args[0] = copy;
       });
     });
@@ -10863,14 +17544,16 @@
      * hidden stands as the browser reports it, through the
      * native getters and its own visibilitychange. A dialog in
      * a background tab is suppressed by the dialog section
-     * below, which reads document.hidden.
+     * below, which captures the hidden getter this section
+     * installs - the tabVisible closure itself - so a
+     * document.hidden the page defines cannot answer for it.
      */
     install(function () {
       if (!registerTabVisibility) return;
       var proto = o.Document && o.Document.prototype;
       if (!proto) return;
-      var hiddenDesc = Object.getOwnPropertyDescriptor(proto, 'hidden');
-      var stateDesc = Object.getOwnPropertyDescriptor(
+      var hiddenDesc = objectGetOwnPropertyDescriptor(proto, 'hidden');
+      var stateDesc = objectGetOwnPropertyDescriptor(
         proto, 'visibilityState');
       if (!hiddenDesc || typeof hiddenDesc.get !== 'function' ||
           !stateDesc || typeof stateDesc.get !== 'function') return;
@@ -10879,13 +17562,13 @@
        * installed per document, so a listener left from a
        * document the tab has left must not announce on the
        * document that replaced it. */
-      var installDoc = o.document;
+      var installDoc = patchDocument;
       var tabVisible = true;
       var lastHidden = null;
       var dispatching = false;
       function isHidden() {
         if (!tabVisible) return true;
-        try { return !!nativeHidden.call(o.document); }
+        try { return !!callFn(nativeHidden, patchDocument); }
         catch (err) { return false; }
       }
       function note(nativeEvent) {
@@ -10896,7 +17579,8 @@
         if (first || nativeEvent || dispatching) return;
         dispatching = true;
         try {
-          o.document.dispatchEvent(new o.Event('visibilitychange'));
+          callFn(nativeDispatchEvent, patchDocument,
+            new NativeEvent('visibilitychange'));
         } catch (err) { /* ignore */ }
         dispatching = false;
       }
@@ -10915,20 +17599,20 @@
       } catch (err) {
         return; /* the document reads as the browser reports it */
       }
-      Object.defineProperty(proto, 'hidden', {
+      objectDefineProperty(proto, 'hidden', {
         get: facadeFunction(function () {
           if (this !== o.document) {
-            return nativeHidden.call(this);
+            return callFn(nativeHidden, this);
           }
           return isHidden();
         }, 'get'),
         enumerable: true,
         configurable: true
       });
-      Object.defineProperty(proto, 'visibilityState', {
+      objectDefineProperty(proto, 'visibilityState', {
         get: facadeFunction(function () {
           if (this !== o.document) {
-            return stateDesc.get.call(this);
+            return callFn(stateDesc.get, this);
           }
           return isHidden() ? 'hidden' : 'visible';
         }, 'get'),
@@ -10939,14 +17623,14 @@
         var nativeHasFocus = proto.hasFocus;
         installWrapper(proto, 'hasFocus', function () {
           if (this === o.document && !tabVisible) return false;
-          return nativeHasFocus.apply(this, arguments);
+          return applyFn(nativeHasFocus, this, arguments);
         }, function () { return false; });
       }
       /* The shell window going hidden is the browser's own
        * visibilitychange, already delivered to the page; it is
        * noted here so the next tab switch is judged against the
        * state the page last saw, not dispatched a second time. */
-      o.document.addEventListener('visibilitychange', function (ev) {
+      callFn(nativeAddEventListener, patchDocument, 'visibilitychange', function (ev) {
         if (ev.isTrusted) note(true);
       }, true);
       note(false);
@@ -10961,35 +17645,53 @@
      * dialog is suppressed instead of blocking the shell from
      * behind it: alert returns, confirm answers false and prompt
      * answers null, and the shell is told, so it can name the site
-     * whose dialog was suppressed. Suppression is rate-limited: a
-     * page looping on a suppressed dialog would otherwise spin
-     * without ever yielding, so past a burst of them the call
-     * throws, which ends the loop. A dialog in a visible document
-     * is the native one, heading aside.
+     * whose dialog was suppressed. print stands under the same
+     * suppression: a background tab's print would raise the
+     * browser's print dialog over the tab in front. Suppression
+     * is rate-limited: a page looping on a suppressed dialog
+     * would otherwise spin without ever yielding, so past a burst
+     * of them the call throws, which ends the loop. A dialog in a
+     * visible document is the native one, heading aside.
      */
     install(function () {
       var suppressedAt = [];
+      /* The hidden getter as it stands at install: the tab
+       * visibility section's, closing over the tab's standing,
+       * or the native one where that section did not install.
+       * Called directly, it answers for the document whatever
+       * descriptor the page later defines on the document or
+       * the prototype, which a live document.hidden read would
+       * take as the answer. */
+      var docProto = o.Document && o.Document.prototype;
+      var hiddenDesc = docProto &&
+        objectGetOwnPropertyDescriptor(docProto, 'hidden');
+      var capturedHidden = hiddenDesc &&
+        typeof hiddenDesc.get === 'function' ? hiddenDesc.get : null;
+      function documentHidden() {
+        if (!capturedHidden) return false;
+        try { return !!callFn(capturedHidden, patchDocument); }
+        catch (err) { return false; }
+      }
       function dialogSuppressed(type) {
         /* A sandboxed frame without allow-modals shows no dialog,
          * visible or not, and the shell is not told: the embedding
          * site chose the restriction. */
         if (!sandboxAllows('allow-modals')) return true;
-        if (!o.document.hidden &&
-            o.document.visibilityState !== 'hidden') return false;
-        var now = Date.now();
-        suppressedAt = suppressedAt.filter(function (at) {
+        if (!documentHidden()) return false;
+        var now = dateNow();
+        suppressedAt = listFilter(suppressedAt, function (at) {
           return now - at < 10000;
         });
-        suppressedAt.push(now);
+        pushItem(suppressedAt, now);
         notifyShell('dialog-suppressed', { detail: type });
         if (suppressedAt.length > 20) {
-          throw new o.Error(
+          throw new NativeError(
             'Dialogs from a hidden document are suppressed.');
         }
         return true;
       }
       function headed(message) {
-        var text = message === undefined ? '' : String(message);
+        var text = message === undefined ? '' : NativeString(message);
         var cur = null;
         try { cur = currentRealUrl(); } catch (err) { /* ignore */ }
         if (!cur || isOpaque()) return text;
@@ -10999,7 +17701,7 @@
         var nativeAlert = o.alert;
         installWrapper(o, 'alert', function (message) {
           if (dialogSuppressed('alert')) return undefined;
-          return nativeAlert.call(o,
+          return callFn(nativeAlert, o,
             arguments.length ? headed(message) : headed(undefined));
         }, function () { return undefined; });
       }
@@ -11007,15 +17709,15 @@
         var nativeConfirm = o.confirm;
         installWrapper(o, 'confirm', function (message) {
           if (dialogSuppressed('confirm')) return false;
-          return nativeConfirm.call(o,
+          return callFn(nativeConfirm, o,
             arguments.length ? headed(message) : headed(undefined));
         }, function () { return false; });
       }
       if (typeof o.print === 'function') {
         var nativePrint = o.print;
         installWrapper(o, 'print', function () {
-          if (!sandboxAllows('allow-modals')) return undefined;
-          return nativePrint.call(o);
+          if (dialogSuppressed('print')) return undefined;
+          return callFn(nativePrint, o);
         }, function () { return undefined; });
       }
       /* A printed page's link destinations are read from the
@@ -11028,33 +17730,87 @@
        * those would make this browser fetch them directly. The
        * browser's own print header and footer still name the
        * proxied document address, which no page script can
-       * change. */
+       * change. Links in open shadow trees and in closed trees
+       * the page created through attachShadow (recorded above)
+       * are swapped too; a link in a declarative closed tree
+       * cannot be reached, so its printed destination still
+       * names the proxied address. */
       var printHeld = null;
-      o.addEventListener('beforeprint', function () {
-        if (printHeld) return;
+      function printLinks() {
+        var links = [];
+        var seenRoots = [];
+        function walk(root) {
+          if (!root || indexOfOf(seenRoots, root) !== -1) return;
+          pushItem(seenRoots, root);
+          var found = queryAll(root, 'a[*|href], area[href]');
+          for (var i = 0; i < found.length; i++) pushItem(links, found[i]);
+          var all = queryAll(root, '*');
+          for (var j = 0; j < all.length; j++) {
+            var shadow = getShadowRoot(all[j]);
+            if (!shadow) {
+              try {
+                shadow = stateGet(closedShadowRoots, all[j]);
+              } catch (err) { /* none */ }
+            }
+            if (shadow) walk(shadow);
+          }
+        }
+        walk(patchDocument);
+        return links;
+      }
+      /* Only the browser's own print swaps the hrefs: a synthetic
+       * beforeprint a page dispatches itself would leave every
+       * link standing with its real href in the document the
+       * browser holds, a navigation destination outside the
+       * proxy until a matching afterprint the page may never
+       * send. The same for the restore: a synthetic afterprint
+       * must not end a real print's swap early. */
+      callFn(nativeAddEventListener, o, 'beforeprint', function (ev) {
+        if (!ev.isTrusted || printHeld) return;
         printHeld = [];
         try {
-          var links = o.document.querySelectorAll('a[href], area[href]');
+          var links = printLinks();
           for (var i = 0; i < links.length; i++) {
-            var raw = nativeGetAttr
-              ? nativeGetAttr(links[i], 'href') : null;
-            if (typeof raw !== 'string' || raw.indexOf('/sj/') === -1) {
-              continue;
-            }
-            var real = realUrlInText(raw, true);
-            if (real === raw) continue;
-            printHeld.push({ el: links[i], raw: raw });
-            if (nativeSetAttr) nativeSetAttr(links[i], 'href', real);
+            try {
+              var raw = nativeGetAttr
+                ? nativeGetAttr(links[i], 'href') : null;
+              var heldRaw = raw;
+              if (typeof raw !== 'string' ||
+                  indexOfOf(raw, '/sj/') === -1) {
+                /* An SVG / MathML link naming its destination
+                 * only in xlink:href: the real address stands
+                 * in href for the print, which the print reads
+                 * ahead of xlink:href, and href is taken off
+                 * again after. Writing xlink:href itself would
+                 * pass the vendor rewriter and land proxied. */
+                if (raw !== null) continue;
+                raw = nativeGetAttr
+                  ? nativeGetAttr(links[i], 'xlink:href') : null;
+                if (typeof raw !== 'string' ||
+                    indexOfOf(raw, '/sj/') === -1) {
+                  continue;
+                }
+                heldRaw = null;
+              }
+              var real = realUrlInText(raw, true);
+              if (real === raw || !nativeSetAttr) continue;
+              nativeSetAttr(links[i], 'href', real);
+              pushItem(printHeld, { el: links[i], raw: heldRaw });
+            } catch (err) { /* this link stands as it is */ }
           }
         } catch (err) { /* the printed links stand as they are */ }
       });
-      o.addEventListener('afterprint', function () {
-        if (!printHeld) return;
+      callFn(nativeAddEventListener, o, 'afterprint', function (ev) {
+        if (!ev.isTrusted || !printHeld) return;
         var held = printHeld;
         printHeld = null;
-        held.forEach(function (entry) {
+        listForEach(held, function (entry) {
           try {
-            if (nativeSetAttr) {
+            if (entry.raw === null) {
+              if (nativeRemoveAttr) {
+                nativeRemoveAttr(entry.el, 'href');
+              }
+            } else if (nativeSetAttr) {
               nativeSetAttr(entry.el, 'href', entry.raw);
             }
           } catch (err) { /* the element is gone */ }
@@ -11064,7 +17820,7 @@
         var nativePrompt = o.prompt;
         installWrapper(o, 'prompt', function (message, value) {
           if (dialogSuppressed('prompt')) return null;
-          return nativePrompt.call(o,
+          return callFn(nativePrompt, o,
             arguments.length ? headed(message) : headed(undefined),
             value);
         }, function () { return null; });
@@ -11085,11 +17841,11 @@
       if (!isTabTop()) return;
       var noteFragment = function () {
         try {
-          var hash = new URL(getLocation(o).href).hash;
+          var hash = new NativeURL(getLocation(o).href).hash;
           if (hash && hash !== '#') notifyShell('plaintext-fragment');
         } catch (err) { /* ignore */ }
       };
-      o.addEventListener('hashchange', noteFragment);
+      callFn(nativeAddEventListener, o, 'hashchange', noteFragment);
       noteFragment();
     });
 
@@ -11121,11 +17877,10 @@
       if (!shell) return;
       function hasAccesskey(key) {
         try {
-          var els = o.document.querySelectorAll('[accesskey]');
+          var els = queryAll(patchDocument, '[accesskey]');
           for (var i = 0; i < els.length; i++) {
-            var tokens = String(getAttr.call(els[i], 'accesskey') || '')
-              .toLowerCase().split(/\s+/);
-            if (tokens.indexOf(key) !== -1) return true;
+            var tokens = stringSplit(stringToLowerCase(NativeString(callFn(getAttr, els[i], 'accesskey') || '')), /\s+/);
+            if (indexOfOf(tokens, key) !== -1) return true;
           }
         } catch (err) { /* no readable accesskeys */ }
         return false;
@@ -11163,7 +17918,7 @@
           return false;
         }
       }
-      o.addEventListener('keydown', function (ev) {
+      callFn(nativeAddEventListener, o, 'keydown', function (ev) {
         if (!ev.isTrusted || ev.isComposing || ev.keyCode === 229) return;
         var action = null;
         var index = null;
@@ -11193,15 +17948,15 @@
             : ev.key === '0' || ev.code === 'Numpad0'
               ? 'interfaceZoomReset'
             : 'interfaceZoomOut';
-          key = typeof ev.key === 'string' ? ev.key.toLowerCase() : null;
+          key = typeof ev.key === 'string' ? stringToLowerCase(ev.key) : null;
         } else if (ev.code === 'F3' && !ev.ctrlKey && !ev.altKey &&
             !ev.metaKey) {
           action = ev.shiftKey ? 'findPrev' : 'findNext';
         } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
             typeof ev.key === 'string' &&
-            (ev.key.toLowerCase() === 'f' && !ev.shiftKey ||
-             ev.key.toLowerCase() === 'g')) {
-          if (ev.key.toLowerCase() === 'f') {
+            (stringToLowerCase(ev.key) === 'f' && !ev.shiftKey ||
+             stringToLowerCase(ev.key) === 'g')) {
+          if (stringToLowerCase(ev.key) === 'f') {
             if (ev.repeat) return;
             action = 'find';
           } else {
@@ -11233,10 +17988,10 @@
           else if (ev.code === 'Home') action = 'home';
           else if (ev.code === 'PageDown') action = 'nextTab';
           else if (ev.code === 'PageUp') action = 'prevTab';
-          else if (/^Digit[1-9]$/.test(ev.code || '')) {
+          else if (regexpTest(/^Digit[1-9]$/, ev.code || '')) {
             action = 'activateAt';
-            index = Number(ev.code.slice(5));
-            key = String(index);
+            index = NativeNumber(sliceOf(ev.code, 5));
+            key = NativeString(index);
           }
         }
         if (!action || (key && hasAccesskey(key))) return;
@@ -11253,7 +18008,7 @@
        * the find bar, a panel, or stops loading - as Escape
        * with focus in the interface does, so the find bar
        * closes from the page as it does in a browser. */
-      o.addEventListener('keydown', function (ev) {
+      callFn(nativeAddEventListener, o, 'keydown', function (ev) {
         if (!ev.isTrusted || ev.isComposing || ev.keyCode === 229 ||
             ev.repeat || ev.defaultPrevented) return;
         if (ev.key !== 'Escape' || ev.altKey || ev.ctrlKey ||
@@ -11264,17 +18019,17 @@
        * traverse this frame's own history, so it is always stopped,
        * and the traversal is the shell's. Acting on auxclick matches
        * the interface's own handling of the same buttons. */
-      o.addEventListener('mousedown', function (ev) {
+      callFn(nativeAddEventListener, o, 'mousedown', function (ev) {
         if (ev.isTrusted && (ev.button === 3 || ev.button === 4)) {
           ev.preventDefault();
         }
       }, true);
-      o.addEventListener('mouseup', function (ev) {
+      callFn(nativeAddEventListener, o, 'mouseup', function (ev) {
         if (ev.isTrusted && (ev.button === 3 || ev.button === 4)) {
           ev.preventDefault();
         }
       }, true);
-      o.addEventListener('auxclick', function (ev) {
+      callFn(nativeAddEventListener, o, 'auxclick', function (ev) {
         if (!ev.isTrusted || (ev.button !== 3 && ev.button !== 4)) return;
         ev.preventDefault();
         if (forward(ev.button === 3 ? 'back' : 'forward', null)) {
@@ -11313,17 +18068,17 @@
       if (!shell) return;
       var top = isTabTop();
       if (top && typeof shell.windowName !== 'function') return;
-      var desc = Object.getOwnPropertyDescriptor(o, 'name');
+      var desc = objectGetOwnPropertyDescriptor(o, 'name');
       if (!desc || typeof desc.get !== 'function' ||
           typeof desc.set !== 'function') return;
       var claimed = '';
       if (top) {
         try {
           var initial = callShell('windowName', [o]);
-          if (typeof initial === 'string') claimed = initial.slice(0, 200);
+          if (typeof initial === 'string') claimed = sliceOf(initial, 0, 200);
         } catch (err) { /* no claimed name */ }
       } else if (typeof boot.initialWindowName === 'string') {
-        claimed = boot.initialWindowName.slice(0, 200);
+        claimed = sliceOf(boot.initialWindowName, 0, 200);
       }
       var minted = !top && typeof boot.mintedFrameName === 'string' &&
         boot.mintedFrameName ? boot.mintedFrameName : null;
@@ -11331,11 +18086,11 @@
       function nativeName() {
         return current === '' && minted ? minted : current;
       }
-      Object.defineProperty(o, 'name', {
+      objectDefineProperty(o, 'name', {
         get: facadeFunction(function () { return current; }, 'get'),
         set: facadeFunction(function (value) {
-          current = String(value).slice(0, 200);
-          try { desc.set.call(o, nativeName()); } catch (err) { /* ignore */ }
+          current = sliceOf(NativeString(value), 0, 200);
+          try { callFn(desc.set, o, nativeName()); } catch (err) { /* ignore */ }
           if (top && typeof shell.renameWindow === 'function') {
             try { callShell('renameWindow', [o, current]); }
             catch (err) { /* the poller still sees the change */ }
@@ -11349,8 +18104,8 @@
             try {
               var parent = getParent(o);
               if (parent && parent !== o) {
-                parent.dispatchEvent(
-                  new o.CustomEvent('yoroxy-frame-name'));
+                callFn(nativeDispatchEvent, parent,
+                  new NativeCustomEvent('yoroxy-frame-name'));
               }
             } catch (err) { /* the embedder syncs on its observer */ }
           }
@@ -11362,70 +18117,41 @@
        * start, replacing the frame's internal name at the top
        * and standing as the minted name in an unnamed nested
        * frame. */
-      try { desc.set.call(o, nativeName()); } catch (err) { /* ignore */ }
+      try { callFn(desc.set, o, nativeName()); } catch (err) { /* ignore */ }
     });
 
     /* ---- window.opener --------------------------------------------------- */
     /*
      * When the bridge supplies an opener handle for this tab
-     * (openerHandle(win) -> { postMessage, closed } | null), window.opener is a facade
-     * over it exposing postMessage and closed and nothing else: the
-     * opener tab's location, document and name stay unreachable, and
-     * delivery - including the targetOrigin check against the
-     * opener document actually present - is the bridge's, as it is
-     * for a window.open handle. That is the part of the opener
-     * relationship an OAuth-style popup needs to report back: an
-     * exact targetOrigin naming the opener delivers, and a
-     * message from the opener names this facade as its source.
-     * Without a handle, window.opener stays null.
+     * (openerHandle(win) -> handle | null), window.opener is
+     * the handle facade over it (wrapHandle), in the whole
+     * shape a browser's cross-origin WindowProxy stands in:
+     * postMessage and closed, the name readable and writable,
+     * the location setter navigating the opener, focus and
+     * close as a script-closable tab allows, and document,
+     * storage and history throwing, location reads throwing
+     * cross-origin. A thinner opener-only shape broke that
+     * surface and, worse, a named window.open reusing the
+     * opener tab answered the thin facade as its result. The
+     * price of the full shape is the browser's own: the popup
+     * can read and set the opener's name and navigate the
+     * opener, as it can in a browser. Delivery - including
+     * the targetOrigin check against the opener document
+     * actually present - is the bridge's, as it is for a
+     * window.open handle, and a message from the opener
+     * names this facade as its source. Without a handle,
+     * window.opener stays null.
      */
     install(function () {
       if (!shell || !isTabTop() || typeof shell.openerHandle !== 'function') return;
-      var handle = null;
+      var handle;
       try {
         handle = callShell('openerHandle', [o]);
       } catch (err) {
         return;
       }
       if (!handle || typeof handle.postMessage !== 'function') return;
-      var facade = {};
-      var selfGetter = facadeFunction(function () { return facade; }, 'get');
-      Object.defineProperties(facade, {
-        postMessage: {
-          value: facadeFunction(function (message, targetOrigin, transfer) {
-            postToHandle(handle, facade, message, targetOrigin,
-              transfer);
-          }, 'postMessage')
-        },
-        closed: {
-          get: facadeFunction(function () {
-            try {
-              return !!callHost(function () { return handle.closed; }, null, []);
-            } catch (err) {
-              return true;
-            }
-          }, 'get'),
-          enumerable: true
-        },
-        opener: { get: facadeFunction(function () { return null; }, 'get') },
-        $scramjet__opener: {
-          get: facadeFunction(function () { return null; }, 'get')
-        },
-        self: { get: selfGetter },
-        window: { get: selfGetter },
-        /* The vendor judge answers a facade as it stands, and
-         * reads the recipient's real origin off it for the
-         * postMessage targetOrigin judgement, as on a
-         * window.open handle facade. */
-        __yoroxyFacade: { value: true },
-        __yoroxyRealOrigin: {
-          get: facadeFunction(function () {
-            return handleRealOrigin(handle, null);
-          }, 'get')
-        }
-      });
-      registerHandleFacade(handleWindowOf(handle), facade);
-      try { Object.preventExtensions(facade); } catch (err) { /* ignore */ }
+      var facade = wrapHandle(handle, true);
       /* The native opener is replaceable: a page assigning
        * window.opener (an OAuth page clearing it, say) reads its own
        * value back. The Scramjet property name answers the same. */
@@ -11438,9 +18164,9 @@
         replaced = true;
         replacement = value;
       }, 'set');
-      ['opener', '$scramjet__opener'].forEach(function (key) {
+      listForEach(['opener', '$scramjet__opener'], function (key) {
         try {
-          Object.defineProperty(o, key, {
+          objectDefineProperty(o, key, {
             get: openerGetter,
             set: openerSetter,
             enumerable: true,
@@ -11464,22 +18190,22 @@
      * (below), so one click is one download or navigation. A
      * javascript: link naming this frame keeps its native click,
      * script and all; a connected link is untouched. */
-    (function detachedLinkClick() {
+    install(function detachedLinkClick() {
       var nativeClick = o.HTMLElement && o.HTMLElement.prototype.click;
-      var nativeSvgClick = o.SVGElement && o.SVGElement.prototype.click;
+      var nativeSvgClick = NativeSVGElement && o.SVGElement.prototype.click;
       if (typeof nativeClick !== 'function') return;
       function nativeClickFor(el) {
-        return o.SVGElement && el instanceof o.SVGElement &&
+        return NativeSVGElement && isInstanceOf(el, NativeSVGElement) &&
           typeof nativeSvgClick === 'function' ? nativeSvgClick : nativeClick;
       }
       function click() {
         var el = this;
-        if (!el || el.isConnected || linkHref(el) === null) {
-          return nativeClickFor(el).apply(el, arguments);
+        if (!el || isConnectedOf(el) || linkHref(el) === null) {
+          return applyFn(nativeClickFor(el), el, arguments);
         }
         if (schemeOf(linkHref(el) || '') === 'javascript:' &&
             parseTarget(elementTarget(el, 'target')).kind === 'self') {
-          return nativeClickFor(el).apply(el, arguments);
+          return applyFn(nativeClickFor(el), el, arguments);
         }
         var event;
         /* A dispatched click on a link runs its activation in
@@ -11494,10 +18220,10 @@
         var restoreTarget = neutralize(el, 'target');
         var restoreHref = neutralize(el, 'href', NEUTRAL_HREF);
         try {
-          event = new o.MouseEvent('click', {
+          event = new NativeMouseEvent('click', {
             bubbles: true, cancelable: true, view: o
           });
-          el.dispatchEvent(event);
+          callFn(nativeDispatchEvent, el, event);
         } catch (err) {
           restoreHref();
           restoreTarget();
@@ -11513,8 +18239,13 @@
           defaultPrevented: false,
           preventDefault: function () { this.defaultPrevented = true; }
         };
-        var fresh = null;
-        try { fresh = planLink(ev, false, [el]); } catch (err) { /* ignore */ }
+        var fresh;
+        try {
+          fresh = planLink(ev, false, [el]);
+        } catch (err) {
+          /* Planning failed: no navigation stands in for it. */
+          return undefined;
+        }
         if (!fresh) {
           /* A plain self link: navigate this frame to the proxied
            * form ourselves, since the native activation would use
@@ -11529,24 +18260,23 @@
         executeLinkPlan(fresh, ev);
         return undefined;
       }
-      [o.HTMLAnchorElement, o.HTMLAreaElement, o.SVGAElement]
-        .forEach(function (ctor) {
+      listForEach([o.HTMLAnchorElement, o.HTMLAreaElement, o.SVGAElement], function (ctor) {
           if (!ctor || !ctor.prototype) return;
           try {
-            Object.defineProperty(ctor.prototype, 'click', {
+            objectDefineProperty(ctor.prototype, 'click', {
               value: click, writable: true, configurable: true
             });
           } catch (err) { /* this element keeps its native click */ }
         });
-    })();
+    });
 
     /* ---- listeners ------------------------------------------------------ */
-    o.addEventListener('click', onLinkCapture, true);
-    o.addEventListener('auxclick', onLinkCapture, true);
-    o.addEventListener('click', onLinkBubble, false);
-    o.addEventListener('auxclick', onLinkBubble, false);
-    o.addEventListener('submit', onSubmitCapture, true);
-    o.addEventListener('submit', onSubmitBubble, false);
+    callFn(nativeAddEventListener, o, 'click', onLinkCapture, true);
+    callFn(nativeAddEventListener, o, 'auxclick', onLinkCapture, true);
+    callFn(nativeAddEventListener, o, 'click', onLinkBubble, false);
+    callFn(nativeAddEventListener, o, 'auxclick', onLinkBubble, false);
+    callFn(nativeAddEventListener, o, 'submit', onSubmitCapture, true);
+    callFn(nativeAddEventListener, o, 'submit', onSubmitBubble, false);
   }
 
   var PATCH_SOURCE = '(' + yoroxyPagePatch.toString() + ')(window.__yoroxyPatchBoot);';
@@ -11643,6 +18373,8 @@
       global.HTMLIFrameElement && global.HTMLIFrameElement.prototype,
       'contentWindow');
     var nativeFramesGetter = nativeGetter(global, 'frames');
+    var nativeReferrerGetter = nativeGetter(
+      global.Document && global.Document.prototype, 'referrer');
     function frameElementOf(win) {
       try { return nativeFrameElementGetter ? nativeFrameElementGetter.call(win) : win.frameElement; }
       catch (err) { return null; }
@@ -11655,17 +18387,85 @@
       try { return nativeContentWindowGetter ? nativeContentWindowGetter.call(el) : el.contentWindow; }
       catch (err) { return null; }
     }
+    /* A frame element's attributes as the browser holds them,
+     * read through this realm's native methods: the element
+     * stands in the parent proxied document, whose page can
+     * replace getAttribute / hasAttribute on the prototype or
+     * the element, or make them throw, and the sandbox / allow
+     * collection below must not answer through them - a
+     * replaced reader answering null, or throwing into the
+     * collection's catch, stood the child document under no
+     * restriction at all. An attribute the vendor table takes
+     * off the element (sandbox) stands only as its encoded
+     * scramjet-attr-* stash, decoded here in the form the
+     * page patch's stashDecode reads; the two stay in step,
+     * as both mirror the vendor stash form. */
+    var nativeElementGetAttribute = global.Element &&
+      global.Element.prototype.getAttribute;
+    var nativeElementHasAttribute = global.Element &&
+      global.Element.prototype.hasAttribute;
+    var HOST_STASH_ALPHABET =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    function hostStashDecode(value) {
+      if (typeof value !== 'string' ||
+          value.indexOf('~x:') !== 0) return value;
+      try {
+        var text = value.slice(3);
+        if (text.length % 4 === 1) return value;
+        var bytes = new Uint8Array((text.length * 6) >> 3);
+        var used = 0;
+        var acc = 0;
+        var bits = 0;
+        for (var i = 0; i < text.length; i++) {
+          var v = HOST_STASH_ALPHABET.indexOf(text[i]);
+          if (v < 0) return value;
+          acc = (acc << 6) | v;
+          bits += 6;
+          if (bits >= 8) {
+            bits -= 8;
+            bytes[used++] = (acc >> bits) & 0xff;
+          }
+        }
+        if (used < 5 ||
+            (bits && (acc & ((1 << bits) - 1)) !== 0)) {
+          return value;
+        }
+        var payload = bytes.slice(5, used);
+        var nonce = bytes.slice(0, 5);
+        var state = (0x9e3779b9 ^
+          Math.imul(payload.length, 0x85ebca6b)) >>> 0;
+        for (var n = 0; n < 5; n++) {
+          state = Math.imul(state ^ nonce[n], 0x01000193) >>> 0;
+        }
+        if (!state) state = 0x9e3779b9;
+        for (var j = 0; j < payload.length; j++) {
+          state ^= state << 13;
+          state ^= state >>> 17;
+          state ^= state << 5;
+          state >>>= 0;
+          payload[j] ^= (state >>> 16) & 0xff;
+        }
+        return new TextDecoder('utf-8',
+          { fatal: true, ignoreBOM: true }).decode(payload);
+      } catch (err) {
+        return value;
+      }
+    }
+    function hostAttr(el, name) {
+      if (!el || !nativeElementGetAttribute) return null;
+      var raw = nativeElementGetAttribute.call(el, name);
+      if (raw !== null) return raw;
+      var stash = nativeElementGetAttribute.call(
+        el, 'scramjet-attr-' + name);
+      return stash === null ? null : hostStashDecode(stash);
+    }
+    function hostHasAttr(el, name) {
+      if (!el || !nativeElementHasAttribute) return false;
+      return nativeElementHasAttribute.call(el, name) ||
+        nativeElementHasAttribute.call(el, 'scramjet-attr-' + name);
+    }
     var plugin = new ManagedPlugin('yoroxy-patch', []);
     var installed = new WeakSet();
-    /* Real origins the user has interacted with inside a proxied
-     * document of this shell (a trusted pointerdown / keydown the
-     * plugin sees in that document), for the patch's autoplay gate:
-     * the browser's own autoplay allowance is held by the proxy
-     * origin as a whole, so operating the shell would otherwise let
-     * a first-visit site autoplay with sound. Held in memory for
-     * the shell's life, like the site mute; it names origins the
-     * user visited, so it is never stored. */
-    var interactedOrigins = new Set();
     /* The internal name the controller minted onto an unnamed
      * nested frame's element, by element: the mint is reported
      * on the init context of the document that caused it
@@ -11676,14 +18476,21 @@
      * a discarded frame element takes its record with it. */
     var mintedFrameNames = new WeakMap();
     /* The storage namespace of a frame sandboxed without
-     * allow-same-origin, by frame element: such a document is an
-     * opaque origin in a browser, so its storage and cookies are
-     * neither its address site's nor its embedder's. The vendor
-     * storage patches read the namespace off the client
-     * (__yoroxySandboxOpaque, vendor/scramjet/UPSTREAM.md); it is
-     * minted once per frame element and held weakly, so the
-     * frame's documents share one namespace for the frame's life
-     * and two sandboxed frames never share one. */
+     * allow-same-origin, by browsing context: such a document
+     * is an opaque origin in a browser, so its storage and
+     * cookies are neither its address site's nor its
+     * embedder's. The vendor storage patches read the
+     * namespace off the client (__yoroxySandboxOpaque,
+     * vendor/scramjet/UPSTREAM.md); it is minted once per
+     * browsing context and held weakly, so the context's
+     * documents share one namespace across navigations and
+     * two sandboxed frames never share one. The key is the
+     * window proxy, which survives a navigation and is a new
+     * object when the element is removed and reinserted (a
+     * new browsing context, with a fresh opaque origin in a
+     * browser): keying by the element let the reinserted
+     * frame read the previous context's storage. A tab's top
+     * document keys by its tab instead (below). */
     var sandboxOpaqueNamespaces = new WeakMap();
     /* The client of each proxied window, for the patch's
      * isSandboxOpaque judgement on a facade's target window. */
@@ -11697,6 +18504,21 @@
      * passes that one address through. Held weakly by window
      * and handed over in boot, so the page cannot reach it. */
     var workerWrapStates = new WeakMap();
+    /* The worker relay registry every document of the tab
+     * shares (boot.workerRelayState): the relay closers of
+     * each worker / shared-worker port the patch relayed
+     * for, by that object, and the prototypes already
+     * carrying the relay-closing terminate / close. Shared
+     * across installs because a worker constructed through
+     * two installs of one window (initial blank, then
+     * committed) stands on the first realm's prototype while
+     * the second install registers its relay, and either
+     * install's wrapper must find the other's relays. Held
+     * weakly by the worker / port and handed over in boot,
+     * so the page cannot reach it. */
+    var workerRelayState = {
+      relays: new WeakMap(), patched: new WeakSet()
+    };
     /* Tab visibility for the patch: the tab frame's is-active
      * class is the shell's mark of the front tab (tab-manager.js
      * moves it on a switch), so the plugin watches it and tells
@@ -11733,6 +18555,17 @@
           attributes: true, attributeFilter: ['class']
         });
       }
+      /* Dead documents' WeakRefs are dropped here as well as
+       * on a switch: a pooled element that never switches
+       * would otherwise accumulate one ref per document it
+       * ever carried, for the shell's life. */
+      entry.docs.forEach(function (ref) {
+        var standing = ref.deref();
+        if (!standing || !standing.defaultView ||
+            standing.defaultView.document !== standing) {
+          entry.docs.delete(ref);
+        }
+      });
       var held = entry.listeners.get(doc);
       if (!held) {
         held = [];
@@ -11910,9 +18743,11 @@
            * list per sandboxed ancestor frame up to the tab's top
            * document. The vendor table takes the sandbox attribute
            * off the frame element (the original kept as its encoded
-           * stash, which the parent document's getAttribute reads
-           * back), so the tokens are collected here, in the shell
-           * realm, and enforced by the patch in the page. A frame
+           * stash), so the tokens are collected here, in the shell
+           * realm - through this realm's native attribute reads
+           * and the stash decode beside them, never through the
+           * parent document's replaceable getAttribute - and
+           * enforced by the patch in the page. A frame
            * element that cannot be reached (an opaque srcdoc frame)
            * ends the walk: its sandbox stands natively there. */
           var sandboxRestrictions = [];
@@ -11996,15 +18831,24 @@
                  depth++) {
               var frameEl = frameElementOf(cursor);
               if (!frameEl) break;
-              var sandboxValue = frameEl.getAttribute('sandbox');
+              var sandboxValue = hostAttr(frameEl, 'sandbox');
               if (sandboxValue !== null) {
                 sandboxRestrictions.push(String(sandboxValue).toLowerCase()
                   .split(/\s+/).filter(Boolean));
               }
-              var delegated = parseAllow(frameEl.getAttribute('allow'));
-              if (frameEl.hasAttribute &&
-                  frameEl.hasAttribute('allowfullscreen')) {
+              var delegated = parseAllow(hostAttr(frameEl, 'allow'));
+              if (hostHasAttr(frameEl, 'allowfullscreen')) {
                 delegated.fullscreen = delegated.fullscreen || [];
+              }
+              /* The legacy delegation attributes beside
+               * allowfullscreen: allowpaymentrequest delegates
+               * payment, allowusermedia camera and microphone. */
+              if (hostHasAttr(frameEl, 'allowpaymentrequest')) {
+                delegated.payment = delegated.payment || [];
+              }
+              if (hostHasAttr(frameEl, 'allowusermedia')) {
+                delegated.camera = delegated.camera || [];
+                delegated.microphone = delegated.microphone || [];
               }
               var childOrigin = realOriginOf(cursor);
               var cursorParent = parentOf(cursor);
@@ -12017,6 +18861,7 @@
                   var held = !!tokens && (tokens.length === 0 ||
                     tokens.indexOf('*') !== -1 ||
                     tokens.indexOf('src') !== -1 ||
+                    tokens.indexOf("'src'") !== -1 ||
                     tokens.indexOf(childOrigin) !== -1);
                   if (!held) denyFeature(feature);
                   else if (feature === 'autoplay') {
@@ -12030,7 +18875,7 @@
           } catch (err) { /* the restrictions collected so far stand */ }
           try {
             if (frame.element) {
-              parseAllow(frame.element.getAttribute('allow'));
+              parseAllow(hostAttr(frame.element, 'allow'));
             }
           } catch (err) { /* the tab frame's list stands unread */ }
           /* The restrictions this tab itself was opened under,
@@ -12079,7 +18924,7 @@
                * an earlier restricted tab's entries. */
               var opaqueKey = opaqueFrameEl &&
                 opaqueFrameEl.__yoroxyTab
-                ? opaqueFrameEl.__yoroxyTab : opaqueFrameEl;
+                ? opaqueFrameEl.__yoroxyTab : win;
               var opaqueNamespace = opaqueKey
                 ? sandboxOpaqueNamespaces.get(opaqueKey) : null;
               if (!opaqueNamespace) {
@@ -12147,7 +18992,7 @@
             for (var ci = chain.length - 1; ci >= 0; ci--) {
               var ancEl = frameElementOf(chain[ci]);
               var ancSandbox = ancEl && ancEl !== frame.element
-                ? ancEl.getAttribute('sandbox') : null;
+                ? hostAttr(ancEl, 'sandbox') : null;
               if (ancSandbox !== null &&
                   String(ancSandbox).toLowerCase().split(/\s+/)
                     .indexOf('allow-same-origin') === -1) {
@@ -12246,6 +19091,7 @@
           if (context.mintedFrameName && frameElement) {
             try {
               mintedFrameNames.set(frameElement, frameElement.name);
+              recordMintedName(frameElement.name, frameElement);
             } catch (err) { /* the name stands unrecorded */ }
           }
           var mintedFrameName = frameElement
@@ -12256,6 +19102,96 @@
           var nativeWindowName = '';
           try { nativeWindowName = String(win.name || ''); }
           catch (err) { /* unreadable: no name */ }
+          /* This document's referrer, judged once as it starts
+           * for document.referrer in the patch: the vendor trap
+           * answers from a per-client history a same-frame
+           * navigation does not carry across, so it stands
+           * empty there. The source is the one the navigation
+           * itself named - the $rfs a planned navigation or a
+           * redirect stands under (an empty one names none, a
+           * plain one is not read, as in the service worker),
+           * else the browser's own referrer for this document
+           * read through the native getter and decoded from
+           * its proxied form (a shell or address-bar navigation
+           * names no proxied source and answers empty) - and
+           * the policy is the $rfp the address carries, judged
+           * by the same rules the service worker judges the
+           * Referer header by, so the two never disagree: the
+           * default strict-origin-when-cross-origin, a
+           * same-origin source in full without its fragment, a
+           * cross-origin one truncated to its origin where the
+           * policy asks, a downgrade naming none, and an
+           * unrecognised policy dropped to the default, the
+           * same token set the service worker parse judges. */
+          var documentReferrer = '';
+          try {
+            var here = new URL(win.location.href);
+            var source = null;
+            var rfs = here.searchParams.get('$rfs');
+            if (rfs === '') source = '';
+            else if (rfs && rfs.indexOf('~') === 0) {
+              source = Y.urlCodec.decode(rfs);
+            } else if (nativeReferrerGetter) {
+              var nativeReferrer = nativeReferrerGetter.call(doc);
+              if (nativeReferrer) {
+                var refUrl = new URL(nativeReferrer);
+                if (frame.prefix &&
+                    refUrl.pathname.indexOf(frame.prefix) === 0) {
+                  source = Y.urlCodec.decode(
+                    refUrl.pathname.slice(frame.prefix.length));
+                }
+              }
+            }
+            if (source) {
+              var src = new URL(source);
+              var targetOrigin = documentOrigin;
+              var targetProtocol = targetOrigin
+                ? new URL(targetOrigin).protocol : null;
+              if (/^https?:$/.test(src.protocol) && targetOrigin) {
+                var policy = here.searchParams.get('$rfp');
+                if ([
+                  'no-referrer', 'no-referrer-when-downgrade',
+                  'same-origin', 'origin', 'strict-origin',
+                  'origin-when-cross-origin',
+                  'strict-origin-when-cross-origin', 'unsafe-url',
+                ].indexOf(policy) === -1) {
+                  policy = 'strict-origin-when-cross-origin';
+                }
+                var downgrade = src.protocol === 'https:' &&
+                  targetProtocol === 'http:';
+                var sameOrigin = src.origin === targetOrigin;
+                src.hash = '';
+                var full = src.href;
+                var originForm = src.origin + '/';
+                switch (policy) {
+                  case 'no-referrer-when-downgrade':
+                    documentReferrer = downgrade ? '' : full;
+                    break;
+                  case 'same-origin':
+                    documentReferrer = sameOrigin ? full : '';
+                    break;
+                  case 'origin':
+                    documentReferrer = originForm;
+                    break;
+                  case 'strict-origin':
+                    documentReferrer = downgrade ? '' : originForm;
+                    break;
+                  case 'origin-when-cross-origin':
+                    documentReferrer = sameOrigin ? full : originForm;
+                    break;
+                  case 'strict-origin-when-cross-origin':
+                    documentReferrer = sameOrigin ? full
+                      : downgrade ? '' : originForm;
+                    break;
+                  case 'unsafe-url':
+                    documentReferrer = full;
+                    break;
+                  default:
+                    documentReferrer = '';
+                }
+              }
+            }
+          } catch (err) { documentReferrer = ''; }
           win.__yoroxyPatchBoot = {
             shell: getShell(),
             workerTransportToken: frame.controller
@@ -12272,6 +19208,7 @@
               }
               return state;
             })(),
+            workerRelayState: workerRelayState,
             registerTabVisibility: function (listener) {
               return registerTabVisibility(frame.element, doc, listener);
             },
@@ -12279,6 +19216,9 @@
               nativeWindowName === mintedFrameName
               ? '' : nativeWindowName,
             mintedFrameName: mintedFrameName,
+            isMintedFrameName: function (name) {
+              return isMintedName(name);
+            },
             framePrefix: frame.prefix,
             /* This plugin runs in the controller-host document,
              * which stands on the app origin itself. */
@@ -12287,13 +19227,43 @@
              * realm, and the shell's list must not be reachable or
              * mutable through it. */
             permissionFeatures: Y.config.PERMISSION_FEATURES.slice(),
+            /* The vendor attribute table's names, read from
+             * the table itself ($scramjet.htmlRules) as plain
+             * data, so the patch's insertion gate judges the
+             * names the rewriter rewrites. Null where the
+             * table cannot be read; the gate then judges
+             * every name. */
+            htmlRuleAttrs: (function () {
+              try {
+                var rules = global.$scramjet &&
+                  global.$scramjet.htmlRules;
+                if (!Array.isArray(rules)) return null;
+                var names = [];
+                rules.forEach(function (rule) {
+                  Object.keys(rule).forEach(function (key) {
+                    if (key !== 'fn') names.push(key);
+                  });
+                });
+                return names;
+              } catch (err) {
+                return null;
+              }
+            })(),
             codecEncode: Y.urlCodec.encode,
             codecDecode: Y.urlCodec.decode,
             markInstalled: function () { installed.add(doc); },
+            reportInstallFailure: function (count) {
+              if (global.console) {
+                global.console.warn('[Yoroxy] patch install: ' +
+                  count + ' gated API(s) failed to install in ' +
+                  'a proxied document');
+              }
+            },
             sandboxRestrictions: sandboxRestrictions,
             delegationDeniedFeatures: delegationDeniedFeatures,
             aboutDocument: aboutDocument,
             documentBaseUrl: documentBaseUrl,
+            documentReferrer: documentReferrer,
             autoplayAllowed: autoplayAllowed,
             initiatorOrigin: documentOrigin,
             topOrigin: cookieTopOrigin,
@@ -12314,9 +19284,20 @@
                 client.__yoroxyHandleFacade = handleFacadeFor;
               }
             },
+            /* A facade's recipient-origin reader for the vendor
+             * postMessage judge, in the shared box's WeakMap:
+             * the facade itself carries no readable origin. */
+            registerFacadeOrigin: function (facade, readOrigin) {
+              if (!client || !client.box) return;
+              var origins = client.box.__yoroxyFacadeOrigins ||
+                (client.box.__yoroxyFacadeOrigins = new WeakMap());
+              origins.set(facade, readOrigin);
+            },
             tabIdOfWindow: function (w) {
               var el = frameElementOf(w);
-              return el ? el.getAttribute('data-tab-id') : null;
+              return el && nativeElementGetAttribute
+                ? nativeElementGetAttribute.call(el, 'data-tab-id')
+                : null;
             },
             isSandboxOpaque: function (w) {
               var target = clientsByWindow.get(w);
@@ -12356,6 +19337,145 @@
                   return client.natives.call('Element.prototype.getAttributeNames', el);
                 }
               : null,
+            /* The raw text-node data setter and appendChild the
+             * XMLSerializer scrub writes a clone with: the
+             * vendor-hooked forms rewrite a script or style
+             * text and an inserted destination a second time,
+             * where the clone must stand as the page wrote it.
+             * The descriptor stands in the client's cache as
+             * the vendor's own raw writes read it. */
+            nativeSetNodeData: client && client.descriptors &&
+                client.descriptors.store
+              ? function (node, text) {
+                  var desc = client.descriptors
+                    .store['CharacterData.prototype.data'];
+                  if (desc && desc.set) {
+                    return desc.set.call(node, text);
+                  }
+                  return null;
+                }
+              : null,
+            nativeGetNodeData: client && client.descriptors &&
+                client.descriptors.store
+              ? function (node) {
+                  var desc = client.descriptors
+                    .store['CharacterData.prototype.data'];
+                  if (desc && desc.get) {
+                    return desc.get.call(node);
+                  }
+                  return null;
+                }
+              : null,
+            nativeAppendChild: client && client.natives
+              ? function (parent, child) {
+                  return client.natives.call(
+                    'Node.prototype.appendChild', parent, child);
+                }
+              : null,
+            /* The worker relay's port and socket calls in
+             * native form: the hooked MessagePort methods
+             * answer only for the vendor's wrapped port, and
+             * the relay holds the real one. Each native is
+             * taken from the store as the boot stands, before
+             * the patch wraps MessagePort.prototype.close for
+             * the relay registry: a store lookup after that
+             * would answer the wrapper itself. */
+            nativePortPostMessage: (function () {
+              var fn = client && client.natives &&
+                client.natives.store
+                ? client.natives.store[
+                    'MessagePort.prototype.postMessage'] : null;
+              return typeof fn === 'function'
+                ? function (port, message, transfer) {
+                    return fn.call(port, message, transfer);
+                  }
+                : null;
+            })(),
+            nativePortClose: (function () {
+              var fn = client && client.natives &&
+                client.natives.store
+                ? client.natives.store[
+                    'MessagePort.prototype.close'] : null;
+              return typeof fn === 'function'
+                ? function (port) { return fn.call(port); }
+                : null;
+            })(),
+            nativePortStart: (function () {
+              var fn = client && client.natives &&
+                client.natives.store
+                ? client.natives.store[
+                    'MessagePort.prototype.start'] : null;
+              return typeof fn === 'function'
+                ? function (port) { return fn.call(port); }
+                : null;
+            })(),
+            /* Shape getters and query methods in native form,
+             * for the patch's judgements over wrapped and real
+             * nodes alike. The method natives are taken from
+             * the store as the boot stands. */
+            nativeDescriptorGet: client && client.descriptors &&
+                client.descriptors.store
+              ? function (path, obj) {
+                  var desc = client.descriptors.store[path];
+                  if (!desc || typeof desc.get !== 'function') {
+                    throw new TypeError('Illegal invocation');
+                  }
+                  return desc.get.call(obj);
+                }
+              : null,
+            nativeMethodCall: (function () {
+              if (!client || !client.natives ||
+                  !client.natives.store) return null;
+              var cache = {};
+              [
+                'Element.prototype.querySelectorAll',
+                'Document.prototype.querySelectorAll',
+                'DocumentFragment.prototype.querySelectorAll',
+                'Element.prototype.getElementsByTagName',
+                'Document.prototype.getElementsByTagName'
+              ].forEach(function (path) {
+                var fn = client.natives.store[path];
+                if (typeof fn === 'function') cache[path] = fn;
+              });
+              return function (path, obj, args) {
+                var fn = cache[path];
+                if (!fn) throw new TypeError('Illegal invocation');
+                return fn.apply(obj, args);
+              };
+            })(),
+            nativeNodeRemove: (function () {
+              if (!client || !client.natives ||
+                  !client.natives.store) return null;
+              var cache = {};
+              [
+                'Element.prototype.remove',
+                'CharacterData.prototype.remove',
+                'DocumentType.prototype.remove'
+              ].forEach(function (path) {
+                var fn = client.natives.store[path];
+                if (typeof fn === 'function') cache[path] = fn;
+              });
+              return function (type, node) {
+                var path = type === 1
+                  ? 'Element.prototype.remove'
+                  : type === 10 ? 'DocumentType.prototype.remove'
+                  : 'CharacterData.prototype.remove';
+                var fn = cache[path];
+                if (!fn) throw new TypeError('Illegal invocation');
+                return fn.call(node);
+              };
+            })(),
+            nativeWorkerPostMessage: (function () {
+              var fn = client && client.natives &&
+                client.natives.store
+                ? client.natives.store[
+                    'Worker.prototype.postMessage'] : null;
+              return typeof fn === 'function'
+                ? function (worker, message, transfer) {
+                    return fn.call(worker, message, transfer);
+                  }
+                : null;
+            })(),
             nativeGetOwnPropertyDescriptor: function (obj, key) {
               return Object.getOwnPropertyDescriptor(obj, key);
             },
@@ -12373,7 +19493,26 @@
               ? function (decl, name) {
                   return client.natives.call('CSSStyleDeclaration.prototype.getPropertyValue', decl, name);
                 }
-              : null
+              : null,
+            /* A Typed OM value read back in real form is rebuilt
+             * through the native parse / constructor, for the
+             * same reason: the hooked forms rewrite the address
+             * back into proxied form. */
+            nativeCssStyleValueParse: client && client.natives
+              ? function (name, text) {
+                  return client.natives.call('CSSStyleValue.parse', win.CSSStyleValue, name, text);
+                }
+              : null,
+            /* The constructor as it stands before the patch
+             * replaces it: a natives lookup after the patch
+             * installs would answer the patch's own rewriting
+             * constructor. */
+            nativeCssUnparsedValue: (function () {
+              var Ctor = win.CSSUnparsedValue;
+              return typeof Ctor === 'function'
+                ? function (members) { return new Ctor(members); }
+                : null;
+            })()
           };
           /* The patch runs in the page realm, rewritten like a
            * page script; evalPatch reuses the last rewritten form

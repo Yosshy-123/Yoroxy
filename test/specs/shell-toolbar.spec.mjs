@@ -16,7 +16,7 @@ import {
   loadFixturePath,
   withShellTest,
 } from '../support/shell.mjs';
-import { pollUntil } from '../support/stable.mjs';
+import { assertStable, pollUntil } from '../support/stable.mjs';
 
 describe('shell toolbar', () => {
   it('T-01: boots with exactly one New Tab, address bar empty', async () => {
@@ -186,6 +186,37 @@ describe('shell toolbar', () => {
     });
   });
 
+  it('T-63b: Reload during a started pending load reloads the destination', async () => {
+    await withShellTest({}, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('T-63b', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        await typeAddress(page, fixtureBase + '/slow?ms=3000');
+        // The load has been handed to the frame but has not
+        // committed: the old page still stands.
+        await page.waitForFunction(() => {
+          const t = window.Yoroxy.shell.tabs.getActive();
+          return t.pending && t.pendingKind === 'web' &&
+            t.navStartedToken === t.navToken &&
+            t.loadState === 'loading';
+        }, null, { timeout: 15000, polling: 50 });
+        await page.evaluate(() => {
+          const tabs = window.Yoroxy.shell.tabs;
+          tabs.reload(tabs.getActive());
+        });
+        // The destination lands, not a reload of the page that
+        // was being left, and it is one entry past it.
+        await waitForActiveTab(page,
+          (t) => t.title === 'Slow Page' && t.loadState !== 'loading');
+        const urls = await page.evaluate(() =>
+          window.Yoroxy.shell.tabs.getActive().history.snapshot().urls);
+        assert.deepEqual(
+          urls.filter((u) => u.startsWith('http')),
+          [fixtureBase + '/', fixtureBase + '/slow?ms=3000'],
+          'one entry for the destination, none for a reloaded old page');
+      });
+    });
+  });
+
   it('LP-T2: a Back long press opens the history list only while the pressing pointer stays', async () => {
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('LP-T2', page, async () => {
@@ -195,14 +226,19 @@ describe('shell toolbar', () => {
         await waitForActiveTab(page,
           (t) => t.title === 'Page 2' && t.loadState !== 'loading');
         // A pen that leaves Back while pressed does not open the
-        // list when the long-press time runs out.
+        // list when the long-press time runs out. The window
+        // runs past the 500ms long-press timer (toolbar.js);
+        // the margin past it is the sleep this check waited
+        // before, an unproven constant in stable.mjs's sense.
         await dispatchPointer(page, '#back-btn', 'pointerdown',
           { pointerId: 1, pointerType: 'pen' });
         await dispatchPointer(page, '#back-btn', 'pointerleave',
           { pointerId: 1, pointerType: 'pen' });
-        await new Promise((resolve) => setTimeout(resolve, 700));
-        assert.equal(await contextMenuOpen(page), false,
-          'a pen that left Back opens no history list');
+        await assertStable(() => contextMenuOpen(page), {
+          windowMs: 700,
+          expected: false,
+          message: 'a pen that left Back opens no history list',
+        });
         // A second pointer neither restarts the press nor cancels
         // it by releasing or leaving: the list opens on the first
         // pointer's hold, and not at once.
@@ -214,9 +250,15 @@ describe('shell toolbar', () => {
           { pointerId: 3 });
         await dispatchPointer(page, '#back-btn', 'pointerleave',
           { pointerId: 3 });
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        assert.equal(await contextMenuOpen(page), false,
-          'the history list does not open on a short hold');
+        // 150ms is well inside the 500ms long-press timer: the
+        // list must stay shut for the whole of it, then the
+        // poll below is the positive control that the same
+        // hold does open it.
+        await assertStable(() => contextMenuOpen(page), {
+          windowMs: 150,
+          expected: false,
+          message: 'the history list does not open on a short hold',
+        });
         await pollUntil(() => contextMenuOpen(page), (open) => open,
           { timeoutMs: 5000,
             message: 'the long press opens the history list' });

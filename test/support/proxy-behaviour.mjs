@@ -59,10 +59,30 @@ export const watchDirect = (page, fixtureBase) => {
   return direct;
 };
 
-/* Every element's raw attributes as the browser itself holds
- * them, read over CDP as in NEW-T13 (the page realm hands back
- * the real address either way), each with the ids of its
- * ancestors. Chromium only; null elsewhere. */
+/*
+ * The direct-request list stays empty for the whole window,
+ * polled rather than slept past and read once (assertStable).
+ * The window each caller passes is the fixed sleep that site
+ * waited before: an unproven constant in stable.mjs's sense -
+ * nothing measures how long a direct request would take to
+ * appear if one were coming, so one slower than the window
+ * false-passes. The positive checks around each call (the
+ * paste landed, the image inserted, the raw attributes stand
+ * proxied) prove the path was alive in that session; they do
+ * not prove the window was long enough.
+ */
+export const assertNoDirect = (direct, windowMs, message) =>
+  assertStable(() => [...direct], {
+    windowMs,
+    expected: [],
+    message,
+  });
+
+/* Every element's raw attributes and direct text as the
+ * browser itself holds them, read over CDP as in NEW-T13
+ * (the page realm hands back the real address either way),
+ * each with the ids of its ancestors. Chromium only; null
+ * elsewhere. */
 export const rawAttrEntries = async (page, context) => {
   if (browserEngineName() !== 'chromium') return null;
   const cdp = await context.newCDPSession(page);
@@ -76,7 +96,10 @@ export const rawAttrEntries = async (page, context) => {
       for (let i = 0; i < list.length; i += 2) {
         attrs[list[i]] = list[i + 1];
       }
-      entries.push({ attrs, ancestors });
+      const text = (node.children || [])
+        .filter((child) => child.nodeType === 3)
+        .map((child) => child.nodeValue).join('');
+      entries.push({ attrs, ancestors, text });
       const next = attrs.id ? [...ancestors, attrs.id] : ancestors;
       for (const child of node.children || []) walk(child, next);
       if (node.contentDocument) walk(node.contentDocument, next);

@@ -4,8 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Weekly, so a new dependency advisory or a browser/Node change is
-  # noticed even in a week with no commits. The scheduled run executes
+  # Weekly, so a new dependency advisory, a Node patch release, or a
+  # runner-image change is noticed even in a week with no commits.
+  # The browsers do not move here: Playwright is exact-pinned, so a
+  # new browser revision arrives only with its Dependabot bump.
+  # The scheduled run executes
   # every job below, the audit included. GitHub disables scheduled
   # workflows in a public repository after 60 days without repository
   # activity, so the weekly notice lasts only while the repository
@@ -134,11 +137,11 @@ jobs:
       # Visual baselines are rendered with the bundled test fonts
       # (test/fonts/), so no host font packages are needed for them to
       # match.
-      # YOROXY_TEST_JOBS: the local default (min(2, available
-      # parallelism), see test/run-all.mjs) is
-      # conservative because a development machine is shared with
-      # everything else on it. A CI runner is dedicated to this job, so
-      # 4 browser workers use it without contending with other work.
+      # YOROXY_TEST_JOBS: the local default (see test/run-all.mjs)
+      # is conservative because a development machine is shared
+      # with everything else on it. A CI runner is dedicated to
+      # this job, so parallel browser workers use it without
+      # contending with other work.
       # npm test runs verify:vendor first (the pretest script), so the
       # vendored checksums are checked in this job as well as in the
       # lint job, where the step is explicit.
@@ -231,15 +234,15 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-firefox-${{ env.ImageOS }}-${{ steps.playwright-version.outputs.version }}
-      # The areas whose behaviour differs by engine, as 24 spec files:
+      # The areas whose behaviour differs by engine, as 25 spec files:
       # the launcher and its standalone fallback, window.open handle
       # modes, tab history (three files), browser-chrome behaviour,
       # page zoom, find in page, the Discord call to action,
       # settings (appearance, search engines, storage fallback),
       # the settings pages, and the internal pages, the English UI,
-      # address-bar resolution, and the seven security spec files
+      # address-bar resolution, and the eight security spec files
       # (CSP, site permissions in two files, reach paths, exposure,
-      # UI isolation, top isolation). The full suite runs on
+      # UI isolation, top isolation, script integrity). The full suite runs on
       # Chromium above. The spec list is test/firefox-subset.txt,
       # the same list README.md gives for a local run, so the two
       # cannot drift apart.

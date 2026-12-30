@@ -551,7 +551,16 @@ function wsCloseFrame(code, reason) {
  * listener that does not speak that protocol refuses it.
  */
 export function handleCompatUpgrade(req, socket, head) {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // As on the plain path (server.mjs): an upgrade the fixture
+  // cannot parse is a 400 for that socket, never the end of
+  // the fixture.
+  let url;
+  try {
+    url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    return;
+  }
   const upgrade = String(req.headers.upgrade || '').toLowerCase();
   if (url.pathname !== '/compat-ws' || upgrade !== 'websocket') {
     compatState.upgrades.push({ url: url.pathname, upgrade: req.headers.upgrade ?? null });
@@ -642,9 +651,17 @@ export function handleCompatUpgrade(req, socket, head) {
         for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
       }
       buffer = buffer.subarray(offset + length);
-      const plain = rsv1
-        ? zlib.inflateRawSync(Buffer.concat([payload, Buffer.from([0, 0, 0xff, 0xff])]))
-        : payload;
+      let plain;
+      try {
+        plain = rsv1
+          ? zlib.inflateRawSync(Buffer.concat([payload, Buffer.from([0, 0, 0xff, 0xff])]))
+          : payload;
+      } catch {
+        // A frame that does not inflate closes this socket
+        // as a protocol error, never the fixture.
+        sendClose(1002, '');
+        return;
+      }
       if (opcode === 0x8) {
         const code = plain.length >= 2 ? plain.readUInt16BE(0) : null;
         const reason = plain.length > 2 ? plain.subarray(2).toString('utf8') : '';

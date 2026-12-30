@@ -67,7 +67,111 @@
  * redirects, which a browser tab would have followed to its end
  * at twenty; it lands on the loop page instead. A non-redirect
  * navigation answer, or a minute without a hop, ends the count.
+ *
+ * The controller's cookie sync is a broadcast in the vendored
+ * worker script: every client matchAll answers is posted the
+ * cookies as the site set them, HttpOnly values and the real
+ * address each was set for included, and the revive notice on
+ * activation goes the same way. The recipients that hold a
+ * cookie jar are the controller host and the proxied documents
+ * (the /sj/ documents and the srcdoc, blob: and data: children
+ * whose inject script registered the sync listener on their
+ * real container before the page patch replaced what the page
+ * can read). An about:blank child's jar stands as the copy
+ * taken when its frame was hooked and the sync never updates
+ * it, and in Firefox the child stands as a controlled client,
+ * so the unfiltered broadcast would hand
+ * the sync to any listener site script puts on that child's
+ * real container; a shell or internal page opened on its own
+ * would hear it the same way. matchAll therefore answers only
+ * the jar-holding clients, which also keeps the sync's
+ * acknowledgement wait on exactly the clients posted to. The
+ * price is the srcdoc, blob: and data: forms standing in the
+ * recipient list by their address form: a document of one of
+ * those forms that no proxied page made - a srcdoc child of an
+ * internal page, say - is posted the sync as a proxied child
+ * is, where the page patch stands in the proxied child and no
+ * site script runs in the other.
+ *
+ * The controller's message handlers likewise take their
+ * senders as they come: a controller init replaces the
+ * controller standing for its prefix and id, a transport init
+ * hands a port to a controller, and a cookie-sync
+ * acknowledgement ends the sync's wait. The init's sender is
+ * the controller host alone, so an init from any other
+ * client, an about:blank child or a standalone internal page
+ * naming a live controller's prefix and id included, reaches
+ * no handler. A transport init or an acknowledgement also
+ * comes from the jar-holding documents and from a frame's
+ * initial document - its source address standing empty, or
+ * about:blank - which is where a srcdoc, blob: or data:
+ * child's transport is handed over before its document
+ * commits; those two forms stand for those senders
+ * and no other, and a message in no form the controller
+ * reads reaches no handler either.
  */
+/* Whether a client address names a jar-holding document, as
+ * the header comment states: the controller host, a proxied
+ * document under the proxy prefix, or a srcdoc, blob: or data:
+ * child. Everything else - the shell, an internal page, an
+ * about:blank child - hears no sync. */
+function isJarClient(url) {
+  if (url === 'about:srcdoc' || url.startsWith('blob:') ||
+      url.startsWith('data:')) {
+    return true;
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (err) {
+    return false;
+  }
+  return parsed.pathname === '/internal/controller-host.html' ||
+    parsed.pathname.startsWith('/sj/');
+}
+
+/* Whether a message's sender may send the form it carries,
+ * as the header comment states. An init naming any other
+ * form beside it stands judged as the init it is. */
+function messageSenderAllowed(event) {
+  const data = event.data;
+  if (!data || typeof data !== 'object' || !event.source) return false;
+  const url = event.source.url;
+  if (data.$controller$init) {
+    try {
+      return new URL(url).pathname ===
+        '/internal/controller-host.html';
+    } catch (err) {
+      return false;
+    }
+  }
+  if (data.$sw$initRemoteTransport || data.$sw$setCookieDone) {
+    return url === '' || url === 'about:blank' || isJarClient(url);
+  }
+  return false;
+}
+
+/* The recipient and sender narrowing the header comment
+ * states, standing before the controller script registers its
+ * handlers and reads its clients: matchAll answers only the
+ * jar-holding clients, and a message handler the controller
+ * registers is called only for a message whose sender may
+ * send its form. This worker's own fetch listener registers
+ * through the same addEventListener and stands untouched. */
+const nativeMatchAll = self.clients.matchAll.bind(self.clients);
+self.clients.matchAll = async (options) =>
+  (await nativeMatchAll(options))
+    .filter((client) => isJarClient(client.url));
+const nativeAddEventListener = self.addEventListener.bind(self);
+self.addEventListener = (type, listener, options) => {
+  if (type !== 'message' || typeof listener !== 'function') {
+    return nativeAddEventListener(type, listener, options);
+  }
+  return nativeAddEventListener(type, (event) => {
+    if (messageSenderAllowed(event)) listener(event);
+  }, options);
+};
+
 /* The controller worker script, by content hash: this entry script is
  * revalidated on every update check, and the hashed import is immutable
  * until the hash in it changes with the file (scripts/build-assets.mjs

@@ -355,6 +355,15 @@ export function handleMediaProbe(res) {
     '    MediaMetadata.prototype, "artwork").get;' +
     '  return get.call(md).map(function (a) { return a.src; });' +
     '};' +
+    'window.__nativeChapterArtwork = function () {' +
+    '  var md = navigator.mediaSession.metadata;' +
+    '  var desc = Object.getOwnPropertyDescriptor(' +
+    '    MediaMetadata.prototype, "chapterInfo");' +
+    '  if (!md || !desc || !desc.get) return null;' +
+    '  return desc.get.call(md).map(function (c) {' +
+    '    return c.artwork.map(function (a) { return a.src; });' +
+    '  });' +
+    '};' +
     '</script>'));
 }
 

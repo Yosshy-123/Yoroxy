@@ -74,7 +74,10 @@
     MAX_WINDOW_NAME: 200,
 
     /* site permissions: every powerful feature the Scramjet patch
-     * intercepts and asks the shell about. The names are the
+     * intercepts and asks the shell about, plus idle-detection,
+     * whose request API is not exposed in a proxied document and
+     * which stands here for its permissions.query answer alone.
+     * The names are the
      * Permissions-Policy feature names where one exists. This list is
      * the one definition: the bridge, the settings schema and the
      * protocol validator read it from here, the patch

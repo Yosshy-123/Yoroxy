@@ -31,18 +31,28 @@
  * baseline, a size change, or a larger difference
  * fails the check and writes the actual screenshot (plus a diff image,
  * when one can be computed) under test/reports/visual-diffs/ for
- * inspection. A baseline no spec names fails too, so a screenshot and
- * its baseline are removed together; that orphan check runs on
- * every screenshot, not only the first in the process, so a
- * baseline orphaned after an earlier screenshot in the same run
- * (or a first screenshot that never reached the check) is still
- * reported.
+ * inspection. A baseline whose screenshot no longer runs fails
+ * too, so a screenshot and its baseline are removed together:
+ * every screenshot taken is recorded, and the visual spec's
+ * after hook (assertScreenshotCoverage) compares the recorded
+ * names with the baselines on disk, so deleting every screenshot
+ * call fails there instead of passing with the check gone. Like
+ * the a11y scan's allowance check, that speaks for a whole-file
+ * run: a --test-name-pattern subset taking only some screenshots
+ * fails it, as an incomplete set should.
  *
  * Baselines are only written when YOROXY_UPDATE_BASELINES=1 is set in the
  * environment: that run saves each screenshot as its baseline and passes.
  * Updating a baseline is therefore a deliberate, reviewed step — run with
  * the variable set, review the new image, and commit it; the threshold is
  * not loosened to absorb a change.
+ *
+ * The diff directory's components must each be a real directory
+ * where one stands: mkdir recursive accepts a symlink to a
+ * directory as the directory it names, so without the check a
+ * planted link at reports/ or visual-diffs/ would land the
+ * actual and diff images outside the tree. A component that is
+ * not there yet is the mkdir's to create.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -173,113 +183,77 @@ const updateHint =
   'If this is intentional, re-run with YOROXY_UPDATE_BASELINES=1 to recapture the baseline, then review and commit the new image.';
 
 /*
- * Orphan baselines: a .png whose name no spec mentions. The names a
- * spec uses are read from the spec sources that import this module -
- * string literals (including the name column of a cases table) and
- * template literals, whose interpolations match any suffix/prefix the
- * loop produces (`newtab-horizontal-${scheme}`). A baseline whose name
- * appears in none of them is reported as an orphan.
- *
- * The limit of that reading: a name built at runtime (concatenation,
- * a variable, a helper in a support module) is invisible here, so a
- * baseline used only that way reads as an orphan; and a name that
- * appears as an unrelated literal, or matches a template pattern by
- * coincidence, counts as used even if no screenshot takes it. The
- * check catches the ordinary case - a screenshot and its baseline
- * removed together, or not - not every way a name can be produced.
+ * Every screenshot name actually taken in this process, judged
+ * against the baselines on disk by assertScreenshotCoverage
+ * (header comment). Recorded by compareScreenshot once the name
+ * is known to be in slug form, whether the comparison then
+ * passes, fails, or recaptures the baseline.
  */
-function specFilesUsingVisual(dir) {
-  const out = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name !== 'reports' && entry.name !== 'baselines') out.push(...specFilesUsingVisual(full));
-    } else if (entry.name.endsWith('.spec.mjs')) {
-      const source = fs.readFileSync(full, 'utf8');
-      if (source.includes('support/visual')) out.push(source);
-    }
-  }
-  return out;
-}
+const takenScreenshots = new Set();
 
-/*
- * The string and template literals in a source, with comments skipped:
- * an apostrophe in a comment must not start a "literal" that swallows
- * the real ones after it. Template interpolations are kept verbatim
- * (`${scheme}`) for the caller to turn into a pattern.
+/**
+ * The baselines on disk are exactly the screenshots taken: a
+ * baseline no screenshot took is an orphan left behind by a
+ * deleted screenshot, and a screenshot with no baseline on disk
+ * is one the per-screenshot check already failed (or, in update
+ * mode, wrote). Called from the visual spec's after hook.
  */
-function literalsIn(source) {
-  const out = [];
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (ch === '/' && next === '/') {
-      const end = source.indexOf('\n', i);
-      i = end === -1 ? source.length : end + 1;
-    } else if (ch === '/' && next === '*') {
-      const end = source.indexOf('*/', i + 2);
-      i = end === -1 ? source.length : end + 2;
-    } else if (ch === "'" || ch === '"' || ch === '`') {
-      let value = '';
-      i++;
-      while (i < source.length && source[i] !== ch) {
-        if (source[i] === '\\' && i + 1 < source.length) {
-          value += source[i + 1];
-          i += 2;
-        } else {
-          value += source[i];
-          i++;
-        }
-      }
-      i++; // closing quote (or end of input)
-      out.push(value);
-    } else {
-      i++;
-    }
+export function assertScreenshotCoverage() {
+  let baselines = [];
+  try {
+    baselines = fs.readdirSync(baselineDir)
+      .filter((file) => file.endsWith('.png'))
+      .map((file) => file.slice(0, -'.png'.length));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
   }
-  return out;
-}
-
-function assertNoOrphanBaselines() {
-  if (!fs.existsSync(baselineDir)) return;
-  const sources = specFilesUsingVisual(testDir);
-  const literals = new Set();
-  const patterns = [];
-  for (const source of sources) {
-    for (const literal of literalsIn(source)) {
-      if (!literal.includes('${')) {
-        literals.add(literal);
-      } else {
-        const pattern = literal
-          .split(/\$\{[^}]*\}/)
-          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-          .join('.+');
-        patterns.push(new RegExp(`^${pattern}$`));
-      }
-    }
-  }
-  const orphans = fs
-    .readdirSync(baselineDir)
-    .filter((file) => file.endsWith('.png'))
-    .map((file) => file.slice(0, -'.png'.length))
-    .filter((name) => !literals.has(name) && !patterns.some((pattern) => pattern.test(name)));
-  if (orphans.length > 0) {
+  const orphans = baselines.filter((name) => !takenScreenshots.has(name));
+  const unbaselined = [...takenScreenshots]
+    .filter((name) => !baselines.includes(name));
+  if (orphans.length > 0 || unbaselined.length > 0) {
     throw new Error(
-      `Orphan visual baseline(s) no spec names: ${orphans.map((name) => `test/visual/baselines/${name}.png`).join(', ')}. ` +
-        'Delete the file(s), or restore the screenshot that used the name.'
-    );
+      'Visual baselines and screenshots taken differ: ' +
+      (orphans.length > 0
+        ? `orphan baseline(s) no screenshot took: ${orphans.map((name) => `test/visual/baselines/${name}.png`).join(', ')}. ` +
+          'Delete the file(s), or restore the screenshot that used the name. '
+        : '') +
+      (unbaselined.length > 0
+        ? `screenshot(s) with no baseline on disk: ${unbaselined.join(', ')}.`
+        : ''));
   }
 }
 
 function writeActual(safeName, buffer) {
+  // Judged before the mkdir (header comment), outermost first;
+  // the diff image written beside the actual one relies on
+  // this same judgement in the same call.
+  for (const [component, label] of [
+    [path.join(testDir, 'reports'), 'test/reports'],
+    [diffDir, 'test/reports/visual-diffs'],
+  ]) {
+    let stat;
+    try {
+      stat = fs.lstatSync(component);
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      throw err;
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`${label} is not a real directory; refusing ` +
+        'to write visual diffs through a symlink or special file');
+    }
+  }
   fs.mkdirSync(diffDir, { recursive: true });
   const actualPath = path.join(diffDir, `${safeName}.actual.png`);
   fs.writeFileSync(actualPath, buffer);
   return actualPath;
 }
 
-const MAX_DIFF_RATIO = 0.01;
+// Exported so TST-T5 pins the stated allowances: loosening
+// either one here fails there instead of quietly widening
+// every screenshot comparison.
+export const MAX_DIFF_RATIO = 0.01;
+export const PIXELMATCH_THRESHOLD = 0.15;
 
 /**
  * compareScreenshot(page, 'newtab-horizontal-light')
@@ -297,7 +271,7 @@ async function compareScreenshot(page, name) {
         'names that slugify alike would share one baseline file'
     );
   }
-  assertNoOrphanBaselines();
+  takenScreenshots.add(safeName);
   const baselinePath = path.join(baselineDir, `${safeName}.png`);
   await pinFonts(page);
   const buffer = await page.screenshot();
@@ -328,7 +302,7 @@ async function compareScreenshot(page, name) {
 
   const { width, height } = actual;
   const diff = new PNG({ width, height });
-  const diffPixels = pixelmatch(actual.data, expected.data, diff.data, width, height, { threshold: 0.15 });
+  const diffPixels = pixelmatch(actual.data, expected.data, diff.data, width, height, { threshold: PIXELMATCH_THRESHOLD });
   const diffRatio = diffPixels / (width * height);
 
   if (diffRatio > MAX_DIFF_RATIO) {

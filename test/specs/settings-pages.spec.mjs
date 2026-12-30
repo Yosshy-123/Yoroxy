@@ -284,9 +284,9 @@ describe('settings and internal pages', () => {
     });
   });
 
-  it('PAGES-T6: sandboxed site data can be deleted from Settings with no site open', async () => {
+  it('PAGES-T17: sandboxed site data can be deleted from Settings with no site open', async () => {
     await withShellTest({ injected: true }, async (page) => {
-      await withFailureArtifacts('PAGES-T6', page, async () => {
+      await withFailureArtifacts('PAGES-T17', page, async () => {
         // null@ accumulation, a site's own entries, and OPFS
         // root entries, planted in the shell origin.
         await page.evaluate(async () => {
@@ -690,9 +690,9 @@ describe('settings and internal pages', () => {
     });
   });
 
-  it('PAGES-T7: Escape during IME composition does not clear a search box', async () => {
+  it('PAGES-T18: Escape during IME composition does not clear a search box', async () => {
     await withShellTest({ injected: true }, async (page) => {
-      await withFailureArtifacts('PAGES-T7', page, async () => {
+      await withFailureArtifacts('PAGES-T18', page, async () => {
         const composingEscape = (frame, selector) =>
           frame.evaluate((sel) => {
             const input = document.querySelector(sel);

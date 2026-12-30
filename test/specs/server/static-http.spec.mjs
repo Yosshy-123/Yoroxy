@@ -17,6 +17,7 @@ import net from 'node:net';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { EventEmitter } from 'node:events';
 import { createServer } from '../../../src/server/create-server.js';
 import { createRequestHandler } from '../../../src/server/static-routes.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
@@ -140,8 +141,11 @@ describe('server: security headers by response kind', () => {
         'magnetometer',
         'navigation-override',
         'on-device-speech-recognition',
+        'private-aggregation',
         'private-state-token-issuance',
         'private-state-token-redemption',
+        'proofreader',
+        'rewriter',
         'run-ad-auction',
         'shared-autofill',
         'shared-storage',
@@ -152,6 +156,7 @@ describe('server: security headers by response kind', () => {
         'unload',
         'vertical-scroll',
         'web-app-installation',
+        'writer',
       ]) {
         assert.equal(directives.get(feature), '()', `${feature} is denied`);
       }
@@ -411,12 +416,16 @@ describe('server: ETag revalidation', () => {
         assert.equal(res.status, 200, `If-Match: ${header}`);
         assert.deepEqual(res.body, first.body);
       }
-      // If-None-Match is judged only when If-Match is absent
-      // (RFC 9110 13.2.2): both matching is a 200 with the body,
-      // not the 304 If-None-Match alone would answer.
+      // A passing If-Match does not suppress If-None-Match
+      // (RFC 9110 13.2.2): both matching is the 304
+      // If-None-Match alone would answer, not a 200. A passing
+      // If-Match with a stale If-None-Match still serves.
       const both = await get(app.port, ASSET, { 'If-Match': etag, 'If-None-Match': etag });
-      assert.equal(both.status, 200, 'a matching If-Match suppresses If-None-Match');
-      assert.deepEqual(both.body, first.body);
+      assert.equal(both.status, 304, 'a matching If-Match does not suppress If-None-Match');
+      const staleNone = await get(app.port, ASSET,
+        { 'If-Match': etag, 'If-None-Match': '"stale"' });
+      assert.equal(staleNone.status, 200, 'a stale If-None-Match passes after If-Match');
+      assert.deepEqual(staleNone.body, first.body);
       // Strong comparison: a weak tag never matches, and a stale
       // tag is a 412 - even when If-None-Match names the current
       // tag and would otherwise answer 304.
@@ -429,6 +438,41 @@ describe('server: ETag revalidation', () => {
         assert.equal(res.status, 412, JSON.stringify(headers));
         assert.deepEqual(JSON.parse(res.body.toString('utf8')), { error: 'precondition failed' });
       }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTTP-T5b2: an empty precondition list is no precondition, in either header', async () => {
+    const app = await start();
+    try {
+      const first = await get(app.port, ASSET);
+      const etag = first.headers.etag;
+      // Empty elements name no tag: dropped from either header
+      // alike, and a header of empty elements alone is no
+      // precondition at all - the asset serves, and an unknown
+      // path keeps its 404 instead of a 412 only If-Match gave.
+      for (const headers of [
+        { 'If-Match': '' },
+        { 'If-None-Match': '' },
+        { 'If-Match': ',' },
+        { 'If-None-Match': ' , , ' },
+      ]) {
+        const res = await get(app.port, ASSET, headers);
+        assert.equal(res.status, 200, JSON.stringify(headers));
+        assert.deepEqual(res.body, first.body, JSON.stringify(headers));
+        const unknown = await get(app.port, '/nope', headers);
+        assert.equal(unknown.status, 404, `unknown path ${JSON.stringify(headers)}`);
+      }
+      // Empty elements beside a named tag change nothing: a
+      // stale tag still fails If-Match, the current tag still
+      // answers 304 to If-None-Match, and "*" still passes.
+      const stale = await get(app.port, ASSET, { 'If-Match': ', "stale",' });
+      assert.equal(stale.status, 412, 'a named stale tag still fails');
+      const current = await get(app.port, ASSET, { 'If-None-Match': `, ${etag}` });
+      assert.equal(current.status, 304, 'the current tag still matches');
+      const star = await get(app.port, ASSET, { 'If-Match': ', *' });
+      assert.equal(star.status, 200, '"*" still passes');
     } finally {
       await app.close();
     }
@@ -457,9 +501,11 @@ describe('server: ETag revalidation', () => {
         ['POST', ASSET, { 'If-None-Match': etag }, 412],
         ['POST', ASSET, { 'If-None-Match': '*' }, 412],
         ['POST', ASSET, { 'If-None-Match': '"stale"' }, 405],
-        // If-Match present and passing suppresses If-None-Match
-        // here too: the method outcome, not a 412.
-        ['POST', ASSET, { 'If-Match': etag, 'If-None-Match': etag }, 405],
+        // If-Match present and passing does not suppress
+        // If-None-Match here either: its match is a 412 for a
+        // method that is not GET/HEAD, ahead of the 405.
+        ['POST', ASSET, { 'If-Match': etag, 'If-None-Match': etag }, 412],
+        ['POST', ASSET, { 'If-Match': '*', 'If-None-Match': '*' }, 412],
         ['GET', ASSET, { 'If-None-Match': etag, 'Accept-Encoding': 'identity;q=0' }, 304],
         ['GET', ASSET, { 'If-None-Match': '*', 'Accept-Encoding': 'identity;q=0' }, 304],
         ['GET', ASSET, { 'If-None-Match': '"stale"', 'Accept-Encoding': 'identity;q=0' }, 406],
@@ -756,6 +802,68 @@ describe('server: lazy compression', () => {
       });
       assert.equal(res.status, 304, 'the built variant tag revalidates');
       assert.equal(res.headers.etag, `"${brBase}-br"`);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTTP-T10e: a precondition with no encoding selected is judged on settled variants, not build order', async (t) => {
+    // An incompressible body has no br or gzip variant, but
+    // that is only known once a build has run. Counting the
+    // unbuilt variants as candidates made the same precondition
+    // answer 304 (or pass to a 405) while they were unbuilt and
+    // 406 (or 412) after a build found them not smaller. Each
+    // case gets a fresh server, so the variants are unbuilt
+    // when the precondition arrives, and the answer must be the
+    // settled one at once - and the same again afterwards.
+    const incompressible = crypto.randomBytes(8192);
+    const base = Buffer.from(
+      crypto.createHash('sha256').update(incompressible).digest('hex'), 'hex',
+    ).toString('base64url').slice(0, 27);
+    const cases = [
+      // Negotiation selects nothing (identity refused, no
+      // coding offered): the br tag names no servable variant.
+      ['GET', { 'Accept-Encoding': 'identity;q=0', 'If-None-Match': `"${base}-br"` }, 406],
+      // The offered coding does not shrink and identity is
+      // refused; the gzip tag, for a coding never offered,
+      // names no servable variant either.
+      ['GET', { 'Accept-Encoding': 'br, identity;q=0', 'If-None-Match': `"${base}-gzip"` }, 406],
+      // A method the resource does not serve: If-Match naming
+      // the br tag fails, ahead of the 405.
+      ['POST', { 'If-Match': `"${base}-br"` }, 412],
+    ];
+    for (const [method, headers, status] of cases) {
+      const app = await start(makeSite(t, { 'assets/dist/random.js': incompressible }).dir);
+      try {
+        const first = await rawRequest(app.port, method, '/assets/dist/random.js', headers);
+        assert.equal(first.status, status,
+          `${method} ${JSON.stringify(headers)} with variants unbuilt`);
+        const again = await rawRequest(app.port, method, '/assets/dist/random.js', headers);
+        assert.equal(again.status, status,
+          `${method} ${JSON.stringify(headers)} with variants settled`);
+      } finally {
+        await app.close();
+      }
+    }
+    // The compressible counterpart: the variant does exist
+    // once built, so the same shapes keep their 304 and their
+    // pass to the 405, unbuilt or not.
+    const compressible = Buffer.from('var x = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";\n'.repeat(4000));
+    const brBase = Buffer.from(
+      crypto.createHash('sha256').update(compressible).digest('hex'), 'hex',
+    ).toString('base64url').slice(0, 27);
+    const app = await start(makeSite(t, { 'assets/dist/big.js': compressible }).dir);
+    try {
+      const revalidated = await get(app.port, '/assets/dist/big.js', {
+        'Accept-Encoding': 'identity;q=0',
+        'If-None-Match': `"${brBase}-br"`,
+      });
+      assert.equal(revalidated.status, 304, 'the br tag revalidates once its build settles');
+      assert.equal(revalidated.headers.etag, `"${brBase}-br"`);
+      const posted = await rawRequest(app.port, 'POST', '/assets/dist/big.js', {
+        'If-Match': `"${brBase}-gzip"`,
+      });
+      assert.equal(posted.status, 405, 'a passing If-Match still falls through to the 405');
     } finally {
       await app.close();
     }
@@ -1208,6 +1316,21 @@ describe('server: response metadata and shutdown', () => {
       assert.match(res, /^HTTP\/1\.1 405 /);
       assert.match(res, /\r\nAllow: GET, HEAD\r\n/i);
       assert.doesNotMatch(res, /access-control-allow-origin/i);
+      // The asterisk-form names the server as a whole, a known
+      // resource with no representation ETag: If-Match: * passes
+      // to the 405, If-None-Match: * fails as a 412, and a named
+      // tag matches nothing either way.
+      for (const [headers, status] of [
+        ['If-Match: *\r\n', 405],
+        ['If-None-Match: *\r\n', 412],
+        ['If-Match: "stale"\r\n', 412],
+        ['If-None-Match: "stale"\r\n', 405],
+      ]) {
+        const judged = await raw(
+          `OPTIONS * HTTP/1.1\r\nHost: a.example\r\n${headers}Connection: close\r\n\r\n`,
+        );
+        assert.match(judged, new RegExp(`^HTTP/1\\.1 ${status} `), headers.trim());
+      }
     } finally {
       await app.close();
     }
@@ -1277,6 +1400,89 @@ describe('server: response metadata and shutdown', () => {
       }
     } finally {
       await app.close();
+    }
+  });
+
+  it('HTTP-T16c: HSTS rides on page, asset, error, redirect and refusal answers to a secure request, not only pages', async () => {
+    // Behind a trusted proxy reporting https, an asset, an error,
+    // the proxied-navigation redirect and a bare refusal all carry
+    // the same HSTS a page does; the asset names X-Forwarded-Proto
+    // in Vary because the header's presence depends on it, while
+    // the no-store answers need no Vary for it. A trusted segment
+    // reporting http, and an untrusted proto claim, earn none.
+    const app = await start(undefined, { trustedProxy: 1 });
+    const raw = (request) => new Promise((resolve, reject) => {
+      const socket = net.connect(app.port, '127.0.0.1', () => socket.end(request));
+      const chunks = [];
+      socket.on('data', (c) => chunks.push(c));
+      socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      socket.on('error', reject);
+    });
+    const secure = { 'X-Forwarded-Proto': 'https' };
+    try {
+      const asset = await get(app.port, ASSET, secure);
+      assert.equal(asset.status, 200);
+      assert.equal(asset.headers['strict-transport-security'], 'max-age=31536000', 'asset');
+      assert.equal(asset.headers.vary, 'Accept-Encoding, X-Forwarded-Proto', 'asset Vary');
+      const revalidated = await get(app.port, ASSET, { ...secure, 'If-None-Match': asset.headers.etag });
+      assert.equal(revalidated.status, 304);
+      assert.equal(revalidated.headers['strict-transport-security'], 'max-age=31536000', '304');
+      assert.equal(revalidated.headers.vary, 'Accept-Encoding, X-Forwarded-Proto', '304 Vary');
+      const plain = await get(app.port, ASSET, { 'X-Forwarded-Proto': 'http' });
+      assert.equal(plain.headers['strict-transport-security'], undefined, 'trusted segment said http');
+      assert.equal(plain.headers.vary, 'Accept-Encoding, X-Forwarded-Proto', 'Vary either way');
+      for (const [method, requestPath, headers, status] of [
+        ['GET', '/nope', secure, 404],
+        ['POST', ASSET, secure, 405],
+        ['POST', ASSET, { ...secure, 'If-Match': '"stale"' }, 412],
+        ['GET', ASSET, { ...secure, 'Accept-Encoding': 'identity;q=0, gzip;q=0, br;q=0' }, 406],
+      ]) {
+        const res = await rawRequest(app.port, method, requestPath, headers);
+        assert.equal(res.status, status, `${method} ${requestPath}`);
+        assert.equal(res.headers['strict-transport-security'], 'max-age=31536000',
+          `${method} ${requestPath} ${status}`);
+      }
+      const redirect = await get(app.port, '/sj/a/b/~.abc', {
+        ...secure, 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document',
+      });
+      assert.equal(redirect.status, 303);
+      assert.equal(redirect.headers['strict-transport-security'], 'max-age=31536000', 'redirect');
+      // Bare refusals: a CONNECT's 405 and an upgrade's refusal
+      // have no response object, so the header is a raw line.
+      const connect = await raw(
+        'CONNECT example.com:443 HTTP/1.1\r\nHost: a.example\r\n' +
+        'X-Forwarded-Proto: https\r\nConnection: close\r\n\r\n',
+      );
+      assert.match(connect, /^HTTP\/1\.1 405 /);
+      assert.match(connect, /\r\nStrict-Transport-Security: max-age=31536000\r\n/i, 'CONNECT refusal');
+      const upgrade = await raw(
+        'GET /wisp/ HTTP/1.1\r\nHost: a.example\r\nX-Forwarded-Proto: https\r\n' +
+        'Upgrade: websocket\r\nConnection: Upgrade\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n' +
+        'Origin: https://evil.example\r\n\r\n',
+      );
+      assert.match(upgrade, /^HTTP\/1\.1 403 /);
+      assert.match(upgrade, /\r\nStrict-Transport-Security: max-age=31536000\r\n/i, 'upgrade refusal');
+      // An admission refusal (duplicate Host) is an error like any
+      // other, judged before routing.
+      const admission = await raw(
+        'GET /container.html HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n' +
+        'X-Forwarded-Proto: https\r\nConnection: close\r\n\r\n',
+      );
+      assert.match(admission, /^HTTP\/1\.1 400 /);
+      assert.match(admission, /\r\nStrict-Transport-Security: max-age=31536000\r\n/i, 'admission refusal');
+    } finally {
+      await app.close();
+    }
+    const direct = await start();
+    try {
+      const asset = await get(direct.port, ASSET, secure);
+      assert.equal(asset.headers['strict-transport-security'], undefined,
+        'an untrusted proto claim earns no HSTS');
+      assert.equal(asset.headers.vary, 'Accept-Encoding',
+        'an ignored header is not named in Vary');
+    } finally {
+      await direct.close();
     }
   });
 
@@ -1411,9 +1617,10 @@ describe('server: response metadata and shutdown', () => {
       await new Promise((resolve) => socket.once('connect', resolve));
       // A partial request when close() begins, completed during
       // the drain with an unknown Expect pipelined behind it:
-      // the first request consumes the drain admission, so the
-      // expectation request meets the drain refusal (503), not
-      // its own 417 - the plain path's priority.
+      // the first admitted request consumes the drain
+      // admission, so the expectation request meets the drain
+      // refusal (503), not its own 417 - the plain path's
+      // priority.
       socket.write('GET /container.html HTTP/1.1\r\nHost: a.example\r\n');
       await serverSawPartial;
       const closing = app.close();
@@ -1433,6 +1640,61 @@ describe('server: response metadata and shutdown', () => {
         'no expectation refusal was answered');
       assert.ok(metricsSnapshot().http_drain_refused >= 1,
         'the drain refusal is counted as such');
+    } finally {
+      resetMetrics();
+      socket.destroy();
+      await app.close();
+    }
+  });
+
+  it('GW-T2d: a request admission refuses does not consume the drain admission', async () => {
+    // The drain mark admits one new request per socket, and
+    // it is consumed by the first request admission passes,
+    // not the first presented: a malformed completion (no
+    // Host) and a malformed request pipelined behind it are
+    // each answered their own 400 and spend a static token
+    // each - the bucket holds exactly the three tokens the
+    // two refusals and the admitted request spend - and the
+    // well-formed request behind them is still the one the
+    // mark admits. The next meets the drain 503, and close()
+    // completes: repeating malformed requests neither spends
+    // the mark nor holds shutdown, priced by the bucket and
+    // ended by the close sweep once idle.
+    const app = createServer({
+      testOnly: { staticRateLimit: { capacity: 3, refillPerSecond: 0.001 } },
+    });
+    const port = await listenLoopback(app.server);
+    const socket = net.connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    let received = '';
+    socket.on('data', (chunk) => { received += chunk.toString('latin1'); });
+    try {
+      resetMetrics();
+      const serverSawPartial = new Promise((resolve) => {
+        app.server.once('connection', (serverSocket) => serverSocket.once('data', resolve));
+      });
+      await new Promise((resolve) => socket.once('connect', resolve));
+      socket.write('GET /container.html HTTP/1.1\r\n');
+      await serverSawPartial;
+      const closing = app.close();
+      socket.write(
+        '\r\n' +
+        'GET /container.html HTTP/1.1\r\n\r\n' +
+        'GET /container.html HTTP/1.1\r\nHost: a.example\r\n\r\n' +
+        'GET /container.html HTTP/1.1\r\nHost: a.example\r\n\r\n',
+      );
+      const outcome = await Promise.race([
+        closing.then(() => 'closed'),
+        new Promise((resolve) => setTimeout(() => resolve('timed out'), 5000)),
+      ]);
+      assert.equal(outcome, 'closed');
+      const statuses = [...received.matchAll(/HTTP\/1\.1 (\d+) /g)].map((m) => m[1]);
+      assert.deepEqual(statuses, ['400', '400', '200', '503'],
+        'each malformed request is its own 400, the well-formed one is admitted, the next is the drain refusal');
+      assert.equal(metricsSnapshot().http_drain_refused, 1,
+        'only the request past the admitted one is a drain refusal');
+      assert.equal(metricsSnapshot().http_rate_refused, undefined,
+        'no request met the rate refusal: each malformed one spent a token, none was uncharged');
     } finally {
       resetMetrics();
       socket.destroy();
@@ -1628,6 +1890,401 @@ describe('server: response flush stall', () => {
       });
       assert.equal(crossed.status, 200, "another origin's validator does not revalidate");
     } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('server: rate refusal closing and pipelined body writes', () => {
+  // A response whose buffer never drains on its own: write
+  // reports full, and only an emitted 'drain' lets the next
+  // slice out, so a test can hold one response mid-body while
+  // pipelined responses wait behind it (HTTP-T21, HTTP-T22).
+  // A write's flush callback fires at once unless holdFlush
+  // holds it for flush() to release, so a test can also hold
+  // a body in the outgoing queue, written but unflushed
+  // (HTTP-T24).
+  class FakeRes extends EventEmitter {
+    constructor() {
+      super();
+      this.headers = {};
+      this.headersSent = false;
+      this.statusCode = 200;
+      this.destroyed = false;
+      this.writableEnded = false;
+      this.writes = [];
+      this.chunks = [];
+      this.ended = false;
+      this.holdFlush = false;
+      this.pendingFlush = [];
+    }
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; }
+    getHeaderNames() { return Object.keys(this.headers); }
+    removeHeader(name) { delete this.headers[name.toLowerCase()]; }
+    write(chunk, callback) {
+      this.writes.push(chunk.length);
+      this.chunks.push(chunk);
+      if (callback) {
+        if (this.holdFlush) this.pendingFlush.push(callback);
+        else callback();
+      }
+      return false;
+    }
+    end(chunk, callback) {
+      if (chunk) {
+        this.writes.push(chunk.length);
+        this.chunks.push(chunk);
+      }
+      this.ended = true;
+      this.writableEnded = true;
+      if (callback) callback();
+    }
+    flush() {
+      for (const callback of this.pendingFlush.splice(0)) callback();
+    }
+    destroy() { this.destroyed = true; this.emit('close'); }
+  }
+  const fakeReq = (socket, url = '/assets/dist/big.js', host = 'a.example',
+    { method = 'GET', headers = {} } = {}) => ({
+    method,
+    url,
+    headers: { host, ...headers },
+    rawHeaders: ['Host', host],
+    httpVersionMajor: 1,
+    httpVersionMinor: 1,
+    socket,
+  });
+  const tick = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  it('HTTP-T20: a plain rate refusal answers 429 with Connection: close and ends the socket', async () => {
+    // The 429 itself spends no static token, so on keep-alive a
+    // client past the bucket could pipeline or repeat requests
+    // and draw uncharged 429s at line rate (measured at roughly
+    // ten thousand a second), where the bare CONNECT shape
+    // already closed its socket. One token in the bucket: the
+    // first pipelined request is admitted, the second meets
+    // the 429, and the third - pipelined behind an answer that
+    // said close - is not answered at all; the socket closes
+    // after the 429 instead of staying open for more.
+    const app = createServer({
+      testOnly: { staticRateLimit: { capacity: 1, refillPerSecond: 0.001 } },
+    });
+    const port = await listenLoopback(app.server);
+    const exchange = (payload) => new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1', () => socket.write(payload));
+      let received = '';
+      socket.on('data', (chunk) => { received += chunk.toString('latin1'); });
+      socket.on('error', reject);
+      socket.on('close', () => resolve(received));
+      socket.setTimeout(10000, () => socket.destroy(new Error('exchange timed out')));
+    });
+    try {
+      const one = 'GET /nope HTTP/1.1\r\nHost: a.example\r\n\r\n';
+      const pipelined = await exchange(one.repeat(3));
+      const statuses = [...pipelined.matchAll(/HTTP\/1\.1 (\d+) /g)].map((m) => m[1]);
+      assert.deepEqual(statuses, ['404', '429'],
+        'the admitted request and the 429 are answered; the request behind the close is not');
+      assert.match(pipelined, /\r\nConnection: close\r\n/i,
+        'the 429 says the connection ends with it');
+      assert.match(pipelined, /\r\nRetry-After: \d+\r\n/i,
+        'Retry-After still rides along');
+      // A fresh connection past the bucket gets the same
+      // closing 429, not a keep-alive one it can repeat on.
+      const again = await exchange(one);
+      assert.match(again, /^HTTP\/1\.1 429 /);
+      assert.match(again, /\r\nConnection: close\r\n/i);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTTP-T21: pipelined entry bodies write one at a time per socket', async (t) => {
+    // Node emits pipelined requests however many responses are
+    // still unflushed, so each pipelined large body used to run
+    // its own slice loop and queue its slices behind the
+    // responses ahead of it - up to the per-socket request cap
+    // of queued bodies per socket. Driven through the handler
+    // with a response whose buffer never drains: the second
+    // response on the socket must not write a slice until the
+    // first has finished, while a response on another socket
+    // writes at once - the bound is per socket, not global.
+    const site = makeSite(t, { 'assets/dist/big.js': 'x'.repeat(200_000) });
+    const handler = createRequestHandler({
+      publicDir: site.dir,
+      pages: buildShellPages({ publicDir: site.dir }),
+    });
+    const socket = { remoteAddress: '127.0.0.1' };
+    const first = new FakeRes();
+    const second = new FakeRes();
+    const otherSocket = new FakeRes();
+    handler(fakeReq(socket), first);
+    handler(fakeReq(socket), second);
+    handler(fakeReq({ remoteAddress: '127.0.0.1' }), otherSocket);
+    await tick();
+    assert.equal(first.writes.length, 1, 'the first response writes its first slice');
+    assert.deepEqual(second.writes, [],
+      'the pipelined response queues no slices behind the first');
+    assert.equal(second.ended, false);
+    assert.equal(otherSocket.writes.length, 1,
+      'another socket is not held behind this one');
+    // Drain the first response slice by slice; only once it
+    // has ended may the second start writing.
+    for (let i = 0; i < 10 && !first.ended; i += 1) {
+      first.emit('drain');
+      await tick();
+      if (!first.ended) {
+        assert.deepEqual(second.writes, [],
+          'the second response still waits while the first is writing');
+      }
+    }
+    assert.equal(first.ended, true);
+    assert.equal(first.writes.reduce((a, b) => a + b, 0), 200_000,
+      'the first body is written whole');
+    await tick();
+    assert.equal(second.writes.length, 1,
+      'the second response starts once the first has finished');
+    for (let i = 0; i < 10 && !second.ended; i += 1) {
+      second.emit('drain');
+      await tick();
+    }
+    assert.equal(second.ended, true);
+    assert.equal(second.writes.reduce((a, b) => a + b, 0), 200_000,
+      'the second body is written whole, in its turn');
+    otherSocket.destroy();
+  });
+
+  it('HTTP-T22: a pipelined page response holds no per-origin entry while it waits its turn', async (t) => {
+    // A page entry is a per-origin copy of the page body, held
+    // in a bounded cache; materialised at routing, every
+    // pipelined page response kept its own origin's copy alive
+    // while it waited for its body-write turn, past that
+    // bound - varying the Host per pipelined request held a
+    // fresh copy per request. The entry is therefore built
+    // only at the response's turn. Observed through the page's
+    // render: behind a first response held mid-body, eight
+    // pipelined page requests for eight origins render
+    // nothing; once the first finishes, each renders once, in
+    // its turn, and answers with its own origin spelled.
+    const site = makeSite(t, { 'assets/dist/big.js': 'x'.repeat(200_000) });
+    const pages = buildShellPages({ publicDir: site.dir });
+    const page = pages.pages.get('index.html');
+    let renders = 0;
+    const render = page.render;
+    page.render = (origin) => {
+      renders += 1;
+      return render(origin);
+    };
+    const handler = createRequestHandler({ publicDir: site.dir, pages });
+    const socket = { remoteAddress: '127.0.0.1' };
+    const first = new FakeRes();
+    handler(fakeReq(socket), first);
+    const waiting = [];
+    for (let i = 0; i < 8; i += 1) {
+      const res = new FakeRes();
+      waiting.push(res);
+      handler(fakeReq(socket, '/', `h${i}.example`), res);
+    }
+    await tick();
+    assert.equal(first.writes.length, 1, 'the first response is held mid-body');
+    assert.equal(renders, 0,
+      'no waiting page response has materialised its per-origin entry');
+    assert.ok(waiting.every((res) => !res.ended && res.writes.length === 0),
+      'the waiting page responses have written nothing');
+    for (let i = 0; i < 10 && !first.ended; i += 1) {
+      first.emit('drain');
+      await tick();
+    }
+    assert.equal(first.ended, true);
+    for (let i = 0; i < 20 && !waiting.every((res) => res.ended); i += 1) {
+      await tick();
+    }
+    assert.ok(waiting.every((res) => res.ended),
+      'every waiting page response answers once its turn comes');
+    assert.equal(renders, 8, 'each origin rendered once, at its turn');
+    waiting.forEach((res, i) => {
+      assert.ok(
+        Buffer.concat(res.chunks).toString('utf8').includes(`http://h${i}.example`),
+        `response ${i} spells its own origin`,
+      );
+    });
+  });
+
+  it('HTTP-T24: a pipelined small page response materialises only after the body ahead flushes', async (t) => {
+    // A page body of one slice or less used to be handed to
+    // res.end without waiting for its flush, releasing the
+    // body-write slot while its per-origin copy still sat in
+    // Node's outgoing queue: every pipelined page response
+    // behind it materialised its own copy and queued it the
+    // same way, past the entry cache's bound (HTTP-T22 holds
+    // only while a large body ahead is still draining). The
+    // slot is therefore held until the last slice flushes,
+    // whatever the body's size. Driven through the handler
+    // with each response's flush held: eight pipelined page
+    // requests for eight origins render one entry and queue
+    // one body; flushing it lets exactly the next one
+    // materialise, and so on in turn.
+    const site = makeSite(t, {});
+    const pages = buildShellPages({ publicDir: site.dir });
+    const page = pages.pages.get('index.html');
+    let renders = 0;
+    const render = page.render;
+    page.render = (origin) => {
+      renders += 1;
+      return render(origin);
+    };
+    const handler = createRequestHandler({ publicDir: site.dir, pages });
+    const socket = { remoteAddress: '127.0.0.1' };
+    const waiting = [];
+    for (let i = 0; i < 8; i += 1) {
+      const res = new FakeRes();
+      res.holdFlush = true;
+      waiting.push(res);
+      handler(fakeReq(socket, '/', `h${i}.example`), res);
+    }
+    await tick();
+    assert.equal(renders, 1,
+      'only the first page response has materialised its per-origin entry');
+    assert.equal(waiting[0].writes.length, 1,
+      'the first body is written, in one slice');
+    assert.equal(waiting[0].ended, false,
+      'the first response ends only once its body has flushed');
+    assert.ok(waiting.slice(1).every((res) => !res.ended && res.writes.length === 0),
+      'no waiting page response has queued a body behind the unflushed one');
+    for (let i = 0; i < waiting.length; i += 1) {
+      waiting[i].flush();
+      await tick();
+      assert.equal(waiting[i].ended, true,
+        `response ${i} ends once its body has flushed`);
+      if (i + 1 < waiting.length) {
+        assert.equal(renders, i + 2,
+          'flushing one body lets exactly the next entry materialise');
+        assert.equal(waiting[i + 1].writes.length, 1,
+          'the next body is written in its turn');
+        assert.ok(waiting.slice(i + 2).every((res) => res.writes.length === 0),
+          'the responses behind it still hold no entry and queue nothing');
+      }
+    }
+    assert.equal(renders, 8, 'each origin rendered once, at its turn');
+    waiting.forEach((res, i) => {
+      assert.ok(
+        Buffer.concat(res.chunks).toString('utf8').includes(`http://h${i}.example`),
+        `response ${i} spells its own origin`,
+      );
+    });
+  });
+
+  it('HTTP-T25: a pipelined wrong-method page precondition builds no entry while it waits its turn', async (t) => {
+    // Judging a precondition on a known page under a method
+    // other than GET/HEAD builds the page's per-origin entry
+    // (and settles its variants) in routing, the one page path
+    // HTTP-T22's factory did not defer: behind a first response
+    // held mid-body, eight pipelined POSTs carrying a
+    // precondition for eight origins each materialised their
+    // own copy at once, past the entry cache's bound. The
+    // judgement therefore waits for the response's body-write
+    // turn, as a GET's does, and the slot is held through the
+    // answer it leads to - a failing precondition's 412 and a
+    // passing one's 405 alike. Observed through the page's
+    // render, as in HTTP-T22.
+    const site = makeSite(t, { 'assets/dist/big.js': 'x'.repeat(200_000) });
+    const pages = buildShellPages({ publicDir: site.dir });
+    const page = pages.pages.get('index.html');
+    let renders = 0;
+    const render = page.render;
+    page.render = (origin) => {
+      renders += 1;
+      return render(origin);
+    };
+    const handler = createRequestHandler({ publicDir: site.dir, pages });
+    const socket = { remoteAddress: '127.0.0.1' };
+    const first = new FakeRes();
+    handler(fakeReq(socket), first);
+    const waiting = [];
+    for (let i = 0; i < 8; i += 1) {
+      const res = new FakeRes();
+      waiting.push(res);
+      handler(fakeReq(socket, '/', `h${i}.example`, {
+        method: 'POST',
+        headers: { 'if-match': i % 2 === 0 ? '"stale"' : '*' },
+      }), res);
+    }
+    await tick();
+    assert.equal(first.writes.length, 1, 'the first response is held mid-body');
+    assert.equal(renders, 0,
+      'no waiting precondition judgement has materialised its per-origin entry');
+    assert.ok(waiting.every((res) => !res.ended && res.writes.length === 0),
+      'the waiting precondition responses have written nothing');
+    for (let i = 0; i < 10 && !first.ended; i += 1) {
+      first.emit('drain');
+      await tick();
+    }
+    assert.equal(first.ended, true);
+    for (let i = 0; i < 20 && !waiting.every((res) => res.ended); i += 1) {
+      await tick();
+    }
+    assert.ok(waiting.every((res) => res.ended),
+      'every waiting precondition response answers once its turn comes');
+    assert.equal(renders, 8, 'each origin rendered once, at its turn');
+    waiting.forEach((res, i) => {
+      assert.equal(res.statusCode, i % 2 === 0 ? 412 : 405,
+        `response ${i} answers the judgement it waited for`);
+    });
+  });
+
+  it('HTTP-T23: flushed page and static body bytes count in metrics, apart from proxied bytes', async (t) => {
+    // Page and static bodies are not charged to the proxied
+    // byte rate, so their volume is counted where it can be
+    // seen: http_static_bytes_sent, as each write flushes, in
+    // the encoding sent. A small body (one res.end), a large
+    // one (sliced writes) and a compressed variant each count
+    // the bytes the client received; a HEAD and a 404 error
+    // body count nothing.
+    const site = makeSite(t, {
+      'assets/dist/small.js': 'x'.repeat(100),
+      'assets/dist/big.js': 'y'.repeat(200_000),
+    });
+    const app = await start(site.dir);
+    const counted = () => metricsSnapshot().http_static_bytes_sent ?? 0;
+    const waitCounted = async (expected) => {
+      const deadline = Date.now() + 5000;
+      while (counted() !== expected) {
+        assert.ok(Date.now() < deadline,
+          `counted ${counted()} static bytes, expected ${expected}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    try {
+      resetMetrics();
+      const small = await get(app.port, '/assets/dist/small.js');
+      assert.equal(small.status, 200);
+      await waitCounted(small.body.length);
+      const big = await get(app.port, '/assets/dist/big.js');
+      assert.equal(big.status, 200);
+      assert.equal(big.body.length, 200_000);
+      await waitCounted(small.body.length + big.body.length);
+      const gzipped = await get(app.port, '/assets/dist/big.js',
+        { 'Accept-Encoding': 'gzip' });
+      assert.equal(gzipped.headers['content-encoding'], 'gzip');
+      assert.ok(gzipped.body.length < big.body.length,
+        'the compressed variant is the smaller body sent');
+      await waitCounted(small.body.length + big.body.length + gzipped.body.length);
+      const head = await rawRequest(app.port, 'HEAD', '/assets/dist/big.js');
+      assert.equal(head.status, 200);
+      assert.equal(head.body.length, 0);
+      const missing = await get(app.port, '/assets/dist/nope.js');
+      assert.equal(missing.status, 404);
+      const again = await get(app.port, '/assets/dist/small.js');
+      assert.equal(again.status, 200);
+      // The last small body landing on the total proves the
+      // HEAD and the 404 between the two counted nothing.
+      await waitCounted(
+        small.body.length * 2 + big.body.length + gzipped.body.length);
+      assert.equal(metricsSnapshot().bytes_to_client, undefined,
+        'static bytes are not proxied bytes');
+    } finally {
+      resetMetrics();
       await app.close();
     }
   });

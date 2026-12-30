@@ -343,6 +343,48 @@ describe('internal pages', () => {
     });
   });
 
+  it('PAGES-T11b: the History list re-reads when its tab is brought forward', async () => {
+    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('PAGES-T11b', page, async () => {
+        await loadFixturePath(page, fixtureBase, '/');
+        const ids = await page.evaluate(() => {
+          const tabs = window.Yoroxy.shell.tabs;
+          const web = tabs.getActive();
+          const history = tabs.createTab({
+            target: { kind: 'internal', name: 'history' },
+            active: true, origin: 'user',
+          });
+          return { web: web.id, history: history.id };
+        });
+        let frame = await activeFrame(page);
+        await frame.waitForFunction(() =>
+          document.querySelector('#history-list')?.textContent
+            .includes('Target Home'),
+          null, { timeout: 15000, polling: 100 });
+        assert.ok(!(await frame.textContent('#history-list'))
+          .includes('Page 2'), 'Page 2 is not in the list yet');
+
+        // The other tab moves while History is behind it; coming
+        // back to History re-reads the list instead of standing
+        // on the one from when the page loaded.
+        await page.evaluate((id) =>
+          window.Yoroxy.shell.tabs.activate(id), ids.web);
+        await loadFixturePath(page, fixtureBase, '/p2');
+        await page.evaluate((id) =>
+          window.Yoroxy.shell.tabs.activate(id), ids.history);
+        await pollUntil(
+          async () => {
+            frame = await activeFrame(page);
+            return frame.textContent('#history-list').catch(() => '');
+          },
+          (text) => text.includes('Page 2'),
+          { timeoutMs: 15000, pollMs: 250,
+            message: 'the History list names the page the other tab moved to' },
+        );
+      });
+    });
+  });
+
   it('PAGES-T12: an unreachable address lands on the error page, not the internal error', async () => {
     /* A port nothing listens on: the connection is refused, with
      * no external network involved. */

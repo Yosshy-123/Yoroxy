@@ -25,12 +25,12 @@
  * scroll/drawer waits poll the resulting layout state instead of sleeping
  * for a fixed duration.
  */
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { pollUntil } from '../support/stable.mjs';
 import { assertCentered, assertSymmetricPadding } from '../support/assert-layout.mjs';
-import { assertScreenshotMatches, pinFonts } from '../support/visual.mjs';
+import { assertScreenshotCoverage, assertScreenshotMatches, pinFonts } from '../support/visual.mjs';
 import { activeFrame, loadFixturePath, withShellTest } from '../support/shell.mjs';
 
 /** Context options that keep screenshots identical across hosts. */
@@ -45,6 +45,12 @@ const stableContext = (options = {}) => ({ ...options, reducedMotion: 'reduce', 
 const screenshot = (page, name) => assertScreenshotMatches(page, name);
 
 describe('visual regression', () => {
+  // The baselines on disk are exactly the screenshots this file
+  // took (support/visual.mjs): deleting a screenshot call, or
+  // every one of them, fails here instead of leaving an orphan
+  // baseline no check names.
+  after(() => assertScreenshotCoverage());
+
   it('V-01: New Tab, horizontal layout, light and dark', async () => {
     for (const scheme of ['light', 'dark']) {
       await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 }, colorScheme: scheme }) }, async (page) => {

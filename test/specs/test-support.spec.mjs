@@ -1,8 +1,5 @@
 /*
  * TST-T2: the two browser launch helpers differ exactly in CSP handling.
- * TST-T3: the run tally counts a spec file that exits without
- *         completing its tests as a failure, and the JUnit report
- *         carries no XML-forbidden characters.
  * TST-T4: harness child output is bounded to its tail, a server
  *         child dying after readiness is recorded and logged with
  *         its output while an exit stop() asked for is not,
@@ -12,15 +9,20 @@
  *         the readiness marker read is bounded to a prefix, and a
  *         browser close failure does not mask the body's error.
  * TST-T5: a screenshot name outside slug form is refused, so two
- *         names cannot share one baseline by slugifying alike.
+ *         names cannot share one baseline by slugifying alike,
+ *         and the visual allowances are the stated 1% of pixels
+ *         at pixelmatch threshold 0.15.
  * TST-T6: the stability guards reject what they exist to catch -
  *         a state that changes inside the window, a first read that
  *         is not the expected value, a change after a late first
  *         success (the proof runs a full window from that success,
  *         not from the call), a pollUntil predicate that
- *         throws (at once, not at the timeout), timing options
+ *         throws (at once, not at the timeout) or returns a
+ *         thenable (an async predicate, always truthy), timing options
  *         that are not finite and positive or past the timer
- *         limit, a read that hangs past the deadline, and a value
+ *         limit, a read that hangs past the deadline, a
+ *         condition that never holds failing at the deadline
+ *         itself rather than a multiple of it, and a value
  *         whose comparison or formatting throws; a read that
  *         throws an AssertionError is retried like any other.
  * TST-T7: the pageerror gate rejects an uncaught page error, and
@@ -45,11 +47,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanSource, withoutComments } from '../support/repo-files.mjs';
 import { browserEngineName, launchBrowser, launchBrowserStrictCsp, closeBrowser, withBrowser } from '../support/browser.mjs';
-import { createSummary, recordEvent, toJUnitXml } from '../support/run-report.mjs';
 import { spawnServer, killAndWait, readBodyPrefix, runSync, watchForUnexpectedExit } from '../support/harness.mjs';
-import { assertScreenshotMatches } from '../support/visual.mjs';
+import { assertScreenshotMatches, MAX_DIFF_RATIO, PIXELMATCH_THRESHOLD } from '../support/visual.mjs';
 import { assertStable, pollUntil } from '../support/stable.mjs';
-import { guardPageErrors, openShell, typeAddress, withShellTest } from '../support/shell.mjs';
+import { dispatchPointer, guardPageErrors, openInternal, openShell, typeAddress, withShellTest } from '../support/shell.mjs';
+import { withSettings } from '../support/settings.mjs';
 import { wispAttempt } from '../support/wisp-client.mjs';
 import { decide } from '../support/permission-dialog.mjs';
 import { EventEmitter } from 'node:events';
@@ -83,37 +85,6 @@ describe('test support', () => {
     };
     assert.equal(await viaScript(launchBrowser), true, 'default helper: CSP bypassed');
     assert.equal(await viaScript(launchBrowserStrictCsp), false, 'strict helper: CSP enforced');
-  });
-
-  it('TST-T3: a file that exits without completing its tests fails the tally; JUnit drops forbidden characters', () => {
-    const summary = createSummary();
-    const relative = (file) => file.replace('/repo/', '');
-    // The file-level pass node:test reports for a worker that
-    // process.exit(0)s (or runs no tests): not a passing test.
-    recordEvent(summary, 'pass', {
-      name: '/repo/test/specs/x.spec.mjs',
-      file: '/repo/test/specs/x.spec.mjs',
-      details: { type: 'test', duration_ms: 5 },
-    }, relative);
-    assert.equal(summary.pass, 0);
-    assert.equal(summary.fail, 1);
-    assert.match(summary.failures[0].error, /exited without completing its tests/);
-    // A real pass and a real failure tally as themselves.
-    recordEvent(summary, 'pass', {
-      name: 'ok', file: '/repo/test/specs/x.spec.mjs',
-      details: { type: 'test', duration_ms: 1 },
-    }, relative);
-    recordEvent(summary, 'fail', {
-      name: 'bad\u0001name', file: '/repo/test/specs/x.spec.mjs',
-      details: { type: 'test', duration_ms: 2, error: new Error('boom\u0000<&\uD800') },
-    }, relative);
-    assert.equal(summary.pass, 1);
-    assert.equal(summary.fail, 2);
-    const xml = toJUnitXml(summary);
-    // eslint-disable-next-line no-control-regex -- matching them is the point
-    assert.doesNotMatch(xml, /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/);
-    assert.ok(xml.includes('bad\uFFFDname'), 'control character replaced');
-    assert.ok(xml.includes('boom\uFFFD&lt;&amp;\uFFFD'), 'error escaped, forbidden characters replaced');
   });
 
   it('TST-T4: harness output keeps only the tail; killAndWait escalates; runSync names a timeout kill', async () => {
@@ -225,7 +196,13 @@ describe('test support', () => {
       (err) => err === null);
   });
 
-  it('TST-T5: a screenshot name outside slug form is refused before any page work', async () => {
+  it('TST-T5: a screenshot name outside slug form is refused before any page work; the visual allowances are the stated ones', async () => {
+    // The allowances visual.mjs's header and the visual spec
+    // state: 1% of pixels, at pixelmatch threshold 0.15.
+    // Loosening either constant widens every screenshot
+    // comparison, so the values are pinned, not just used.
+    assert.equal(MAX_DIFF_RATIO, 0.01, 'the diff allowance is 1% of pixels');
+    assert.equal(PIXELMATCH_THRESHOLD, 0.15, 'the pixelmatch threshold is 0.15');
     await assert.rejects(
       () => assertScreenshotMatches(null, 'New Tab'),
       /not in slug form/
@@ -297,6 +274,14 @@ describe('test support', () => {
       /the predicate threw for value 42: bad predicate/
     );
     assert.ok(Date.now() - started < 5000, 'a throwing predicate must not wait out the timeout');
+    // An async predicate returns a thenable, which is truthy
+    // whatever it resolves to: accepted, it would pass on the
+    // first read. It is refused at once, like a throwing one.
+    await assert.rejects(
+      () => pollUntil(() => 42, async () => false,
+        { timeoutMs: 30000, pollMs: 5 }),
+      /the predicate returned a thenable for value 42/
+    );
     // Timing options that cannot mean anything are refused up
     // front: a NaN timeout would make every deadline comparison
     // false and poll forever, a zero/NaN poll interval a busy
@@ -327,6 +312,23 @@ describe('test support', () => {
     );
     assert.ok(Date.now() - hangStarted < 1000, 'a hung read fails at the deadline, not when it settles');
     await new Promise((resolve) => setTimeout(resolve, 250));
+
+    // A condition that never holds fails at timeoutMs itself,
+    // not a multiple of it: the message names the timeout, and
+    // the elapsed time is that timeout within a wide margin
+    // (five times it above, so a loaded runner's timer delay
+    // does not flake, while a deadline scaled by ten - which
+    // the message alone would not show - fails).
+    const timeoutStarted = Date.now();
+    await assert.rejects(
+      () => pollUntil(() => 42, () => false, { timeoutMs: 200, pollMs: 5 }),
+      /still 42 after 200ms/
+    );
+    const timeoutElapsed = Date.now() - timeoutStarted;
+    assert.ok(timeoutElapsed >= 180,
+      `pollUntil does not fail before its deadline (${timeoutElapsed}ms)`);
+    assert.ok(timeoutElapsed < 1000,
+      `pollUntil fails at its deadline, not a multiple (${timeoutElapsed}ms)`);
 
     // A timing option past Node's timer limit is refused, not
     // clamped by setTimeout to a 1ms wait nobody named.
@@ -467,6 +469,34 @@ describe('test support', () => {
       () => launchBrowser({ bogusOption: true }),
       /unknown launch option\(s\): bogusOption/
     );
+    // A mistyped context option would be silently ignored by
+    // Playwright, running at the default shape instead of the
+    // one asked for (a viewprot typo at the default viewport):
+    // refused in withShellTest before any server starts, and
+    // in a direct newContext call the same way, as is a
+    // non-object options value, which spreads to nothing.
+    await assert.rejects(
+      () => withShellTest(
+        { contextOptions: { viewprot: { width: 500, height: 500 } } },
+        async () => {}),
+      /unknown browser\.newContext option\(s\): viewprot/
+    );
+    await withBrowser(launchBrowser(), async (browser) => {
+      await assert.rejects(
+        async () => browser.newContext({ viewprot: { width: 500, height: 500 } }),
+        /unknown browser\.newContext option\(s\): viewprot/
+      );
+      await assert.rejects(
+        async () => browser.newContext('viewport'),
+        /browser\.newContext options must be an object/
+      );
+      const context = await browser.newContext(
+        { viewport: { width: 500, height: 500 } });
+      const page = await context.newPage();
+      assert.deepEqual(page.viewportSize(), { width: 500, height: 500 },
+        'a known context option still applies');
+      await context.close();
+    });
     // The same refusal in the option bags whose defaults a typo
     // would silently restore: a mistyped wispAttempt host/path
     // would attempt the default upgrade, a mistyped pollUntil /
@@ -493,6 +523,70 @@ describe('test support', () => {
       () => typeAddress(null, 'x', { bogusOption: true }),
       /unknown typeAddress option\(s\): bogusOption/
     );
+    // The same refusal in openInternal (a mistyped expectedText
+    // would drop the body check silently) and dispatchPointer
+    // (a mistyped pointerId/pointerType the default press).
+    await assert.rejects(
+      () => openInternal(null, 'yoroxy://settings', { bogusOption: true }),
+      /unknown openInternal option\(s\): bogusOption/
+    );
+    await assert.rejects(
+      () => dispatchPointer(null, '#back-btn', 'pointerdown', { bogusOption: true }),
+      /unknown dispatchPointer option\(s\): bogusOption/
+    );
+    // A settings override naming a key the schema does not
+    // know - at the top, or inside features/search - would be
+    // seeded and dropped by the app's sanitize without a
+    // word, and a non-object overrides (a settingsOverrides
+    // function returning one) would seed defaults the same
+    // way; each is refused where it lands, in withSettings.
+    // The known keys are the schema's own, read from
+    // schema.js, so a setting added there without the helper
+    // learning it fails here instead of at its first use.
+    const fakeContext = { addInitScript: async () => {} };
+    const schema = fs.readFileSync(
+      path.join(here, '../../public/assets/js/common/settings/schema.js'),
+      'utf8');
+    const defaultsBlock = schema.slice(
+      schema.indexOf('function defaults()'),
+      schema.indexOf('var SETTINGS_KEYS'));
+    const schemaKeys = [...defaultsBlock.matchAll(/^ {6}(\w+):/gm)]
+      .map((m) => m[1]);
+    assert.ok(schemaKeys.length > 0, 'schema defaults keys read');
+    for (const key of schemaKeys) {
+      const value = key === 'features' || key === 'search' ? {} : undefined;
+      await assert.doesNotReject(
+        () => withSettings(fakeContext, { [key]: value }),
+        `withSettings accepts the schema key ${key}`);
+    }
+    const featureKeys = [...schema.matchAll(
+      /var FEATURES = \[([^\]]+)\]/g)][0][1]
+      .match(/'([^']+)'/g).map((s) => s.slice(1, -1));
+    for (const key of featureKeys) {
+      await assert.doesNotReject(
+        () => withSettings(fakeContext, { features: { [key]: true } }),
+        `withSettings accepts the feature key ${key}`);
+    }
+    await assert.doesNotReject(
+      () => withSettings(fakeContext, {
+        search: { defaultEngineId: 'ddg', customEngines: [] },
+      }),
+      'withSettings accepts the search keys');
+    for (const [overrides, pattern] of [
+      [{ bogusSetting: true }, /unknown withSettings overrides key\(s\): bogusSetting/],
+      [{ features: { bogusFeature: true } }, /unknown withSettings features key\(s\): bogusFeature/],
+      [{ search: { bogusSearch: true } }, /unknown withSettings search key\(s\): bogusSearch/],
+      [{ features: true }, /withSettings features must be an object/],
+      [{ search: 'ddg' }, /withSettings search must be an object/],
+      [undefined, /withSettings overrides must be an object/],
+      [null, /withSettings overrides must be an object/],
+      [[], /withSettings overrides must be an object/],
+      ['maxTabs', /withSettings overrides must be an object/],
+    ]) {
+      await assert.rejects(
+        () => withSettings(fakeContext, overrides), pattern,
+        `withSettings refuses ${JSON.stringify(overrides)}`);
+    }
     // Chromium launch args on Firefox would be silently dropped;
     // a non-empty list is refused before any browser starts.
     const savedEngine = process.env.YOROXY_TEST_BROWSER;
@@ -608,6 +702,13 @@ describe('test support', () => {
       ['/* "quoted" */ evil();', '               evil();'],
       ['const u = "https://example.com"; evil();',
         'const u = "https://example.com"; evil();'],
+      // An unquoted CSS url is not a line comment, in the
+      // protocol-relative form or with a scheme: the declaration
+      // after it on the line stands.
+      ['a{background:url(//evil.example/x.png);color:red}',
+        'a{background:url(//evil.example/x.png);color:red}'],
+      ['a{background:url(https://evil.example/x.png);color:red}',
+        'a{background:url(https://evil.example/x.png);color:red}'],
     ];
     for (const [source, expected] of cases) {
       assert.equal(withoutComments(source), expected, source);
@@ -620,6 +721,28 @@ describe('test support', () => {
       'a("foo(\'X\')"); foo(\'Y\', []);'.slice(from, to) ===
         '"foo(\'X\')"'),
       'the quoted call stands inside a literal span');
+    // A division is not a regex literal: after ++ / --, and after
+    // a keyword spelled as a property name, the slashes divide, so
+    // no literal span covers the code between them (a guard
+    // excluding literal spans would otherwise pass it unseen).
+    for (const source of [
+      'x++ / 2; evil(); a / b',
+      'x-- / 2; evil(); a / b',
+      'obj.throw / 2; evil(); a / b',
+    ]) {
+      assert.deepEqual(scanSource(source).literals, [], source);
+    }
+    // A regex after throw or of is a literal, quote inside it
+    // included, so the code after it is not read as a string.
+    for (const [source, span] of [
+      ['throw /a"b/; evil();', '/a"b/'],
+      ['for (const x of /a"b/.source) {}', '/a"b/'],
+    ]) {
+      assert.deepEqual(
+        scanSource(source).literals.map(([from, to]) =>
+          source.slice(from, to)),
+        [span], source);
+    }
   });
 
 });

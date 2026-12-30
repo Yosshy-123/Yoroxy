@@ -1,11 +1,17 @@
 /*
  * Automated accessibility scanning (A-01..A-11).
  *
- * A-01 uses axe-core against the shell chrome (both tab layouts, the
- * whole shell over a New Tab page, and each overlay state: main
- * menu, tab menu, site panel, find bar, address suggestions, and
- * the permission prompt) and the
- * standalone New Tab, Settings, and Error pages. Critical, serious, and
+ * A-01 uses axe-core against the shell chrome (both tab layouts,
+ * the whole shell over a New Tab page, the shell with the http
+ * warning standing, and each overlay state: the drawer, main
+ * menu, tab menu, site panel, find bar, address suggestions,
+ * and the permission prompt) and the standalone internal pages
+ * (New Tab, Settings, History, Bookmarks, Downloads, Version,
+ * and Error, with the confirm dialog overflowing on Settings).
+ * The one internal
+ * page not scanned is controller-host.html: a hidden host
+ * document carrying only scripts and a noscript line, with no
+ * user-facing content for axe to judge. Critical, serious, and
  * minor violations must be zero. Moderate violations are allowed only
  * as recorded per scan below - rule ID and node count both, so the
  * same rule spreading to more nodes fails instead of passing on the
@@ -23,7 +29,7 @@
  * extra coverage, since these pages' accessibility doesn't depend on
  * whether they happen to be embedded.
  */
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ensureServers } from '../support/ensure-servers.mjs';
 import { launchBrowser, withBrowser } from '../support/browser.mjs';
@@ -69,6 +75,10 @@ const ALLOWED_MODERATE_RULES = {
   'confirm dialog (overflowing)': {},
   'newtab page': {},
   'settings page': {},
+  'history page': {},
+  'bookmarks page': {},
+  'downloads page': {},
+  'version page': {},
   'error page': {},
 };
 
@@ -89,11 +99,19 @@ const ALLOWED_INCOMPLETE_RULES = {
   'confirm dialog (overflowing)': [],
   'newtab page': ['aria-valid-attr-value', 'color-contrast'],
   'settings page': ['color-contrast'],
+  'history page': ['color-contrast'],
+  'bookmarks page': ['color-contrast'],
+  'downloads page': ['color-contrast'],
+  'version page': ['color-contrast'],
   'error page': ['color-contrast'],
 };
 
 function seriousViolations(results) {
-  return results.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious');
+  // An impact outside axe's four values (its type allows null)
+  // is judged with the serious group rather than falling
+  // through every filter uncounted.
+  return results.violations.filter((v) =>
+    !['moderate', 'minor'].includes(v.impact));
 }
 
 function moderateViolations(results) {
@@ -109,12 +127,22 @@ function describeViolations(violations) {
 }
 
 /* Contrast of two computed colours ('rgb(r, g, b)' as
- * getComputedStyle reports them), for the indicator and
- * disabled-text checks axe cannot decide from the shell. */
+ * getComputedStyle reports an opaque colour), for the
+ * indicator and disabled-text checks axe cannot decide from
+ * the shell. A colour carrying alpha is refused rather than
+ * read as its opaque channels: the ratio of a translucent
+ * colour depends on what it is composited over, which this
+ * helper does not know, so an alpha under 1 fails here
+ * instead of passing on a ratio the drawn colour does not
+ * have. */
 function contrastRatio(fg, bg) {
   const parse = (value) => {
-    const m = value.match(/^rgba?\(\s*([\d.]+)[, ]\s*([\d.]+)[, ]\s*([\d.]+)/);
+    const m = value.match(
+      /^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\s*\)$/);
     assert.ok(m, `computed colour ${value} is readable`);
+    assert.ok(m[4] === undefined || Number(m[4]) === 1,
+      `computed colour ${value} carries alpha; its contrast ` +
+      'depends on what it is composited over');
     return [Number(m[1]) / 255, Number(m[2]) / 255, Number(m[3]) / 255];
   };
   const luminance = ([r, g, b]) => {
@@ -126,7 +154,18 @@ function contrastRatio(fg, bg) {
   return (hi + 0.05) / (lo + 0.05);
 }
 
+// Every label actually scanned, judged against both allowance
+// maps' keys once the file has run (below): a scan deleted
+// from a test, or an allowance recorded for a scan that no
+// longer stands, fails there instead of passing unseen - the
+// per-scan checks above only ever see the scans that ran.
+// Judged in an after hook, so it speaks for a whole-file run:
+// a --test-name-pattern subset that scans only some labels
+// fails it, as an incomplete set should.
+const scannedLabels = new Set();
+
 function assertAxeResults(results, label) {
+  scannedLabels.add(label);
   const bad = seriousViolations(results);
   assert.equal(bad.length, 0, `${label} has serious a11y violations:\n${describeViolations(bad)}`);
   const minor = minorViolations(results);
@@ -149,6 +188,15 @@ function assertAxeResults(results, label) {
 }
 
 describe('accessibility scan', () => {
+  after(() => {
+    const scanned = [...scannedLabels].sort();
+    assert.deepEqual(
+      [Object.keys(ALLOWED_MODERATE_RULES).sort(),
+        Object.keys(ALLOWED_INCOMPLETE_RULES).sort()],
+      [scanned, scanned],
+      'the allowance maps record exactly the scans that ran');
+  });
+
   it('A-01: shell chrome has no critical/serious/minor axe violations and only the allowed moderate ones, horizontal, vertical, and with the main menu open', async () => {
     for (const layout of ['horizontal', 'vertical']) {
       await withShellTest({ contextOptions: { viewport: { width: 1200, height: 800 } }, settingsOverrides: { tabLayout: layout } }, async (page) => {
@@ -252,18 +300,27 @@ describe('accessibility scan', () => {
     });
   });
 
-  it('A-01b: internal pages (New Tab, Settings, Error) have no critical/serious/minor axe violations and only the allowed moderate ones', async () => {
+  it('A-01b: internal pages (New Tab, Settings, History, Bookmarks, Downloads, Version, Error) have no critical/serious/minor axe violations and only the allowed moderate ones', async () => {
     const { appBase } = await ensureServers();
     await withBrowser(launchBrowser(), async (browser) => {
       const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
       const pageErrors = guardPageErrors(context);
       // Each page is scanned once its rendered content is present (the
-      // search box, the rendered engine list, the filled-in heading):
+      // search box, the rendered engine and saved lists, the
+      // filled-in version and heading):
       // the condition ties the scan to what axe must see, where waiting
       // for network quiescence would not.
       const pages = [
         ['/internal/newtab.html', 'newtab', (page) => page.waitForSelector('#search-input')],
         ['/internal/settings.html', 'settings', (page) => page.waitForSelector('#engine-list > *')],
+        ['/internal/history.html', 'history', (page) => page.waitForSelector('#closed-list > *')],
+        ['/internal/bookmarks.html', 'bookmarks', (page) => page.waitForSelector('#bookmark-list > *')],
+        ['/internal/downloads.html', 'downloads', (page) => page.waitForSelector('#download-list > *')],
+        [
+          '/internal/version.html',
+          'version',
+          (page) => page.waitForFunction(() => document.getElementById('about-version').textContent.length > 0, null, { polling: 100 }),
+        ],
         [
           '/internal/error.html?type=not-found&name=foo',
           'error',

@@ -228,6 +228,7 @@ describe('browser units', () => {
       loadState: 'loading', canGoBack: false, canGoForward: false, address: 'https://example.com/',
       bookmarked: false, permissionWaiting: 0,
       pinned: false, muted: false, audible: false, audibleUnknown: false, zoom: 100,
+      truncated: false,
     });
     assert.equal(view({ zoom: 150 }).zoom, 150, 'a zoom level passes');
     for (const bad of [149, 0, -100, '150', null, undefined, NaN]) {
@@ -241,9 +242,38 @@ describe('browser units', () => {
     );
     assert.equal(view({ title: 'x'.repeat(C.MAX_TAB_TITLE + 100) }).title.length, C.MAX_TAB_TITLE);
     assert.equal(view({ title: 'x'.repeat(C.MAX_TAB_TITLE) }).title.length, C.MAX_TAB_TITLE);
-    const long = view({ url: 'https://example.com/' + 'u'.repeat(C.MAX_BRIDGE_URL + 5) });
+    // The real path: a web address past the cap stands on the tab
+    // capped at exactly the cap, with the cut named beside it
+    // (tab-navigation.js / tab-sync-poller.js). The view marks
+    // that form, and only that form: a whole address of exactly
+    // the cap's length crosses unmarked.
+    const capped = 'https://example.com/' +
+      'u'.repeat(C.MAX_BRIDGE_URL - 'https://example.com/'.length);
+    assert.equal(capped.length, C.MAX_BRIDGE_URL);
+    const marked = view({ url: capped, urlTruncated: true });
+    assert.equal(marked.url.length, C.MAX_BRIDGE_URL);
+    assert.equal(marked.address.length, C.MAX_BRIDGE_URL);
+    assert.ok(marked.url.endsWith('\u2026'), 'the capped form is marked');
+    assert.equal(marked.truncated, true);
+    const whole = view({ url: capped });
+    assert.equal(whole.url, capped, 'exactly at the cap, whole, unmarked');
+    assert.equal(whole.truncated, false);
+    // A password stripped from a capped address leaves the shown
+    // form shorter than the cap; the mark still stands.
+    const withPassword = view({
+      url: 'https://user:secret@example.com/' +
+        'u'.repeat(C.MAX_BRIDGE_URL),
+      urlTruncated: true,
+    });
+    assert.ok(!withPassword.address.includes('secret'));
+    assert.ok(withPassword.address.endsWith('\u2026'));
+    assert.equal(withPassword.truncated, true);
+    // An address still over the cap (an internal page's) is cut
+    // and marked the same way.
+    const long = view({ url: 'yoroxy://settings?x=' + 'u'.repeat(C.MAX_BRIDGE_URL + 5) });
     assert.equal(long.url.length, C.MAX_BRIDGE_URL);
-    assert.equal(long.address.length, C.MAX_BRIDGE_URL);
+    assert.ok(long.url.endsWith('\u2026'));
+    assert.equal(long.truncated, true);
     assert.equal(view({ internalName: 'error', loadState: 'loaded' }).loadState,
       'failed', 'an error page reads as failed');
     assert.equal(view({ internalName: 'error', loadState: 'loading' }).loadState,
@@ -773,7 +803,7 @@ describe('browser units', () => {
       canGoBack: false, canGoForward: false,
       address: 'https://example.com/', bookmarked: false,
       permissionWaiting: 0, pinned: false, muted: false, audible: false,
-      audibleUnknown: false, zoom: 125,
+      audibleUnknown: false, zoom: 125, truncated: false,
     };
     assert.ok(ok(FROM_CONTAINER,
       { type: 'ui:update', tab: tabView, activeId: 'tab-1' }), 'a zoom level');
@@ -1232,7 +1262,6 @@ describe('browser units', () => {
     const levels = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175,
       200, 250, 300, 400, 500];
     assert.deepEqual(plain(Y.config.ZOOM_LEVELS), levels);
-    assert.deepEqual(plain(Y.config.ZOOM_LEVELS), levels);
     for (let i = 0; i < levels.length; i++) {
       assert.ok(Y.zoom.isLevel(levels[i]));
       assert.equal(Y.zoom.step(levels[i], 1),
@@ -1541,12 +1570,27 @@ describe('browser units', () => {
   });
 
   it('R-UNIT-18: tab audio: playing media past the paused cap is muted and audible', () => {
-    const Y = load('container/tab-audio.js');
+    /* The shell realm's native media accessors, as a browser
+     * stands: tab-audio captures and calls these, never the
+     * element's own properties. */
+    class FakeMedia {}
+    for (const prop of ['paused', 'ended', 'muted', 'volume']) {
+      Object.defineProperty(FakeMedia.prototype, prop, {
+        get() { return this['_' + prop]; },
+        set(v) { this['_' + prop] = v; },
+      });
+    }
+    const win = {
+      crypto: webcrypto, addEventListener: () => {},
+      HTMLMediaElement: FakeMedia,
+    };
+    runScripts(pageRealm(win), ['container/tab-audio.js']);
+    const Y = win.Yoroxy;
     const media = [];
     for (let i = 0; i < 250; i++) {
-      media.push({ paused: true, ended: false, muted: false, volume: 1 });
+      media.push({ _paused: true, _ended: false, _muted: false, _volume: 1 });
     }
-    const playing = { paused: false, ended: false, muted: false, volume: 1 };
+    const playing = { _paused: false, _ended: false, _muted: false, _volume: 1 };
     media.push(playing);
     const doc = {
       addEventListener: () => {},
@@ -1558,7 +1602,7 @@ describe('browser units', () => {
       iframe: { contentWindow: { document: doc } },
     };
     Y.tabAudio.create({ onChange: () => {} }).scan(tab);
-    assert.equal(playing.muted, true, 'the sounding element is reached past 250 paused ones');
+    assert.equal(playing._muted, true, 'the sounding element is reached past 250 paused ones');
     assert.equal(tab.audible, true);
   });
 
@@ -4198,7 +4242,10 @@ describe('browser units', () => {
       'cursor="url(https://example.com/c.cur), pointer"/>' +
       '<script href="https://example.com/s.js"></script>' +
       '<cursor xlink:href="https://example.com/c.cur"/>' +
-      '<color-profile xlink:href="https://example.com/p.icc"/>' +
+      '<color-profile xlink:href="https://example.com/p.icc" ' +
+      'src="https://example.com/p2.icc"/>' +
+      '<isindex action="https://example.com/search">' +
+      '<math><mglyph src="https://example.com/g.png"/></math>' +
       '<font-face><font-face-src>' +
       '<font-face-uri xlink:href="https://example.com/f.woff"/>' +
       '</font-face-src></font-face>' +
@@ -4211,6 +4258,14 @@ describe('browser units', () => {
       '<math><mi href="https://example.com/m">x</mi>' +
       '<annotation href="https://example.com/an">a</annotation>' +
       '<mrow href="/rel"><mn>1</mn></mrow></math>' +
+      '<table><caption background="https://example.com/cap.png">c' +
+      '</caption><colgroup background="https://example.com/cg.png">' +
+      '<col background="https://example.com/col.png"></colgroup>' +
+      '</table>' +
+      '<svg><image src="https://example.com/img.png"/>' +
+      '<rect color-profile="url(https://example.com/cp.icc)" ' +
+      'enable-background="new url(https://example.com/eb.svg)"/>' +
+      '</svg>' +
       '<area attributionsrc="https://example.com/a">' +
       '<script attributionsrc="https://example.com/b"></script>' +
       '<object codebase="https://example.com/base/" ' +
@@ -4245,6 +4300,9 @@ describe('browser units', () => {
       'href="https://example.com/s.js"',
       'xlink:href="https://example.com/c.cur"',
       'xlink:href="https://example.com/p.icc"',
+      'src="https://example.com/p2.icc"',
+      'action="https://example.com/search"',
+      'src="https://example.com/g.png"',
       'xlink:href="https://example.com/f.woff"',
       'xlink:href="https://example.com/g"',
       'xlink:href="https://example.com/t"',
@@ -4255,6 +4313,12 @@ describe('browser units', () => {
       'href="https://example.com/m"',
       'href="https://example.com/an"',
       'href="/rel"',
+      'background="https://example.com/cap.png"',
+      'background="https://example.com/cg.png"',
+      'background="https://example.com/col.png"',
+      'src="https://example.com/img.png"',
+      'color-profile="url(https://example.com/cp.icc)"',
+      'enable-background="new url(https://example.com/eb.svg)"',
       'attributionsrc="https://example.com/a"',
       'attributionsrc="https://example.com/b"',
       'codebase="https://example.com/base/"',
@@ -4292,7 +4356,8 @@ describe('browser units', () => {
       'the where pattern stays readable matching text: ' + spec);
     /* The dynamic paths are in place: NamedNodeMap writes route
      * through the element's setAttributeNode path, DOMParser
-     * rewrites image/svg+xml, and the patch scrubs every meta
+     * rewrites the XML types, the Sanitizer API entry points
+     * rewrite like setHTMLUnsafe, and the patch scrubs every meta
      * media key under property, name and itemprop alike. The
      * static tables are judged by the rewriting above and in
      * R-UNIT-51/55 (attributionsrc, archive, codebase,
@@ -4312,6 +4377,16 @@ describe('browser units', () => {
       '"removeNamedItem"===n?name=>',
       '"removeNamedItemNS"===n?(ns,local)=>',
       '"image/svg+xml"===i',
+      '"application/xhtml+xml"===i',
+      '"text/xml"===i',
+      '"application/xml"===i',
+      'yoroxyScrubParsedXml(yoroxyDoc)',
+      '"XMLHttpRequest.prototype.responseXML"',
+      'e.Proxy("Element.prototype.setHTML"',
+      'e.Proxy("ShadowRoot.prototype.setHTML"',
+      'e.Proxy("Document.parseHTML"',
+      'e.Proxy("Document.parseHTMLUnsafe"',
+      'yoroxyRestoreStash(',
       '"usemap","codebase","pluginspage","dynsrc","lowsrc"',
       'attributionSrc:[t.HTMLAnchorElement,t.HTMLImageElement,' +
         't.HTMLAreaElement,t.HTMLScriptElement]',
@@ -4368,6 +4443,40 @@ describe('browser units', () => {
     const mention = '.a{content:"image-set(\\"https://example.com/x.png\\" 1x)"}';
     assert.equal(SJ.rewriteCss(mention, context, meta), mention,
       'a string mentioning image-set is text and stands');
+    /* The string-variable forms: a var() fallback string in an
+     * image-set option and a lone absolute-URL string standing
+     * as a custom property value (an @property initial-value
+     * included) are rewritten and read back; a content string,
+     * a relative or multi-token definition, and a fallback
+     * outside an image-set option are text and stand. */
+    for (const css of [
+      '.a{background:image-set(var(--x,"https://example.com/a.png") 1x)}',
+      '.a{background:image-set(var(--x,var(--y,' +
+        '"https://example.com/a.png")) 1x)}',
+      ':root{--x:"https://example.com/a.png"}' +
+        '.a{background:image-set(var(--x) 1x)}',
+      "@property --x{syntax:'<string>';inherits:false;" +
+        'initial-value:"https://example.com/a.png"}',
+    ]) {
+      const out = SJ.rewriteCss(css, context, meta);
+      assert.ok(!out.includes('example.com'),
+        'no plain real address in ' + out);
+      assert.equal(SJ.rewriteCss(out, context, meta), out,
+        'rewriting a rewritten sheet changes nothing: ' + out);
+      assert.equal(SJ.unrewriteCss(out, context), css,
+        'unrewrite reads the string variable back: ' + out);
+    }
+    for (const css of [
+      '.a{content:"https://example.com/a.png"}',
+      ':root{--x:"rel.png"}',
+      ':root{--x:"https://example.com/a.png" 1x}',
+      ':root{--x:var(--y,"https://example.com/a.png")}',
+      '.a{background:linear-gradient(var(--c,' +
+        '"https://example.com/a.png"))}',
+    ]) {
+      assert.equal(SJ.rewriteCss(css, context, meta), css,
+        'text stands: ' + css);
+    }
     /* An address already in proxied form, path or absolute, stands
      * under the vendor rewriter, so a value the patch rewrote first
      * is not encoded a second time when it crosses a vendor hook. */
@@ -4492,8 +4601,8 @@ describe('browser units', () => {
       "'appendRule'",
       'CSS_URL_PROPERTIES',
       "src: 'src'",
-      "['SVGElement', 'MathMLElement']",
-      'styleProxy(nativeGet.call(this))',
+      "['HTMLElement', 'SVGElement', 'MathMLElement']",
+      'styleProxy(callFn(nativeGet, this))',
       "o.StylePropertyMap && o.StylePropertyMap.prototype",
       "'parseAll'",
       "wrapCssConstructor('CSSUnparsedValue'",
@@ -4717,9 +4826,9 @@ describe('browser units', () => {
       'takeFormModifier',
       "mode: 'external', scheme: actionScheme",
       "reason: 'javascript-target'",
-      'split(/[\\s,]+/)',
+      'stringSplit(NativeString(features), /[\\s,]+/)',
       "value !== 'false' && value !== 'no'",
-      'observer.observe(o.document,',
+      'observer.observe(patchDocument,',
       'navigateWindowReplace(o, target)',
     ]) {
       assert.ok(patch.includes(marker), 'patch present: ' + marker);
@@ -4780,7 +4889,7 @@ describe('browser units', () => {
   });
 
 
-  it('R-UNIT-60: download names, credential entries, srcset and embed/object destinations', () => {
+  it('R-UNIT-60: download names, credential entries, srcset and embed/object/fencedframe destinations', () => {
     /* The recorded name is the saved name: one disposition in
      * the store, judged here through recordDownload, with the
      * bridge and patch copies pinned by their anchors below. */
@@ -4921,8 +5030,8 @@ describe('browser units', () => {
 
     /* The vendor rewriting: srcset candidates keep their
      * descriptors and commas and every candidate is rewritten;
-     * embed src / object data stand taken off, the original
-     * only as the encoded stash. */
+     * embed src / object data / fencedframe src stand taken
+     * off, the original only as the encoded stash. */
     const { encode, decode } = load('common/url-codec.js').urlCodec;
     const { SJ } = loadVendor();
     const { context, meta } = vendorContext(SJ, encode, decode);
@@ -4943,20 +5052,26 @@ describe('browser units', () => {
     }
     const embed = rewrite(
       '<embed src="/doc.pdf" type="application/pdf">' +
-      '<object data="/doc.pdf" type="application/pdf"></object>');
+      '<object data="/doc.pdf" type="application/pdf"></object>' +
+      '<fencedframe src="/doc.pdf"></fencedframe>');
     assert.ok(!/<embed[^>]* src=/.test(embed) &&
-      !/<object[^>]* data=/.test(embed),
-      'embed src and object data stand taken off: ' + embed);
+      !/<object[^>]* data=/.test(embed) &&
+      !/<fencedframe[^>]* src=/.test(embed),
+      'embed, object and fencedframe addresses stand taken ' +
+      'off: ' + embed);
     assert.ok(embed.includes('scramjet-attr-src=') &&
       embed.includes('scramjet-attr-data='),
       'the originals stand only as encoded stashes: ' + embed);
     assert.ok(!embed.includes('example.com') &&
       !embed.includes('/doc.pdf'),
-      'no plain real address in an embed/object: ' + embed);
+      'no plain real address in an embed/object/fencedframe: ' +
+      embed);
     const back = SJ.unrewriteHtml(embed);
     assert.ok(back.includes('src="/doc.pdf"') &&
-      back.includes('data="/doc.pdf"'),
-      'unrewrite restores the embed/object originals: ' + back);
+      back.includes('data="/doc.pdf"') &&
+      back.includes('<fencedframe src="/doc.pdf">'),
+      'unrewrite restores the embed/object/fencedframe ' +
+      'originals: ' + back);
 
     /* The copies and paths a unit judgement cannot reach are
      * pinned by their anchors; their behaviour is the browser
@@ -4965,14 +5080,14 @@ describe('browser units', () => {
       new URL('container/scramjet-patch.js', JS), 'utf8');
     for (const marker of [
       'function cleanDownloadFilename',
-      'filenameSegmenter.segment(stem.slice(0, cut + 2))',
+      'filenameSegmenter.segment(sliceOf(stem, 0, cut + 2))',
       'utf8ByteLength(text) > 255',
-      "o.addEventListener('cut', onCopyCut)",
+      "callFn(nativeAddEventListener, o, 'cut', onCopyCut)",
       'function realUrlInSrcset',
       "notifyShell('file-drop-blocked')",
       'function embedObject()',
       'nativeObjectUrl',
-      "nativeAddEventListener.call(o, 'pagehide', onPageHide)",
+      "callFn(nativeAddEventListener, o, 'pagehide', onPageHide)",
       'var restoreHref = neutralize(el, \'href\', NEUTRAL_HREF);',
     ]) {
       assert.ok(patch.includes(marker), 'patch present: ' + marker);
@@ -5034,6 +5149,18 @@ describe('browser units', () => {
     let nextResponse = null;
     let routedEvent = null;
     let fetchHandler = null;
+    let messageHandler = null;
+    const clientUrls = [
+      'http://app.example/internal/controller-host.html',
+      'http://app.example/sj/ctrl/frame/~.abc',
+      'about:srcdoc',
+      'blob:http://app.example/1234',
+      'data:text/html,hi',
+      'about:blank',
+      'http://app.example/internal/version.html',
+      'http://app.example/container.html',
+      'http://app.example/internal/newtab.html',
+    ];
     const sandbox = {
       console, URL, URLSearchParams, Response, TextDecoder, Headers,
       importScripts: () => {},
@@ -5045,8 +5172,12 @@ describe('browser units', () => {
         },
       },
       self: {
+        clients: {
+          matchAll: async () => clientUrls.map((url) => ({ url })),
+        },
         addEventListener: (type, handler) => {
           if (type === 'fetch') fetchHandler = handler;
+          if (type === 'message') messageHandler = handler;
         },
       },
     };
@@ -5263,6 +5394,48 @@ describe('browser units', () => {
       'the browser\'s header list stands unwritten');
     assert.equal(routedEvent.clientId, 'c1');
     assert.equal(routedEvent.resultingClientId, 'c2');
+
+    /* The cookie-sync broadcast's recipients stand narrowed
+     * to the jar-holding documents (NEW-T86): matchAll
+     * answers the controller host, the proxied document and
+     * the srcdoc, blob: and data: children, and no
+     * about:blank child, internal page or shell document. A
+     * message handler registered after the narrowing is
+     * called by form: a controller init from the controller
+     * host alone, a transport init or acknowledgement from
+     * the jar-holding documents and a frame's initial
+     * document (its source address empty or about:blank),
+     * and no other form or sender, a sourceless message
+     * included. */
+    assert.deepEqual(
+      (await sandbox.self.clients.matchAll()).map((c) => c.url),
+      clientUrls.slice(0, 5),
+      'matchAll answers only the jar-holding clients');
+    const heard = [];
+    sandbox.self.addEventListener('message',
+      (event) => heard.push(event.source.url));
+    assert.ok(messageHandler, 'message handler registered');
+    for (const url of clientUrls) {
+      messageHandler({ source: { url },
+        data: { $controller$init: {} } });
+    }
+    assert.deepEqual(heard, clientUrls.slice(0, 1),
+      'only the controller host sends a controller init');
+    heard.length = 0;
+    for (const url of clientUrls) {
+      messageHandler({ source: { url },
+        data: { $sw$initRemoteTransport: {} } });
+      messageHandler({ source: { url },
+        data: { $sw$setCookieDone: {} } });
+    }
+    messageHandler({ source: { url: '' },
+      data: { $sw$initRemoteTransport: {} } });
+    messageHandler({ source: { url: clientUrls[0] }, data: {} });
+    messageHandler({ source: null,
+      data: { $sw$setCookieDone: {} } });
+    assert.deepEqual(heard,
+      [...clientUrls.slice(0, 6).flatMap((url) => [url, url]), ''],
+      'transport and acknowledgement senders stand narrowed');
   });
 
 

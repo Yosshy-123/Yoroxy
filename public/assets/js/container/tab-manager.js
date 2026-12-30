@@ -81,6 +81,30 @@
       }
     }
 
+    /* The frame prefix a document address stands under
+     * ({PROXY_PREFIX}{controllerId}/{frameId}/, common/url-utils.js),
+     * or null when the address is in no proxied form. Judged on
+     * the address as it stands, never on a prefix cached before
+     * a controller generation change. */
+    function proxiedPrefixOf(href) {
+      try {
+        var pathname = new URL(href).pathname;
+        if (pathname.indexOf(C.PROXY_PREFIX) !== 0) return null;
+        var parts = pathname.split('/');
+        /* ['', controllerId, frameId, encoded] for '/sj/...':
+         * the prefix is the first three segments and the slash
+         * behind them, whatever PROXY_PREFIX's own segments. */
+        var prefixSegments = C.PROXY_PREFIX.split('/').length - 1;
+        if (parts.length <= prefixSegments + 2 ||
+            !parts[prefixSegments] || !parts[prefixSegments + 1]) {
+          return null;
+        }
+        return parts.slice(0, prefixSegments + 2).join('/') + '/';
+      } catch (err) {
+        return null;
+      }
+    }
+
     /* Brings tab.muted in line with its site. Muting applies at
      * once, including to a page still loading; unmuting waits
      * until no load is in flight, so the page being left cannot
@@ -171,7 +195,16 @@
      * the same step, so no update ever carries the old site's
      * level for the new page. Returns whether anything changed. */
     function refreshTab(tab) {
+      var timedOutBefore = tab.loadTimeoutNotice;
       var changed = Poller.refresh(tab, registry.rename);
+      /* A load that just timed out settles on whatever document
+       * stands: its icon is read again, as at a load landing or
+       * a Stop, instead of the page being left keeping its icon
+       * on a tab that now stands elsewhere (or nowhere). */
+      if (!timedOutBefore && tab.loadTimeoutNotice) {
+        Favicon.updateFavicon(tab, onFaviconChange,
+          faviconFramePrefix, faviconFetchProxied);
+      }
       if (syncZoom(tab)) changed = true;
       return changed;
     }
@@ -360,6 +393,12 @@
       var iframe = tab.iframe;
       if (iframe.__yoroxyReleased) return; // one release per use of the element
       iframe.__yoroxyReleased = true;
+      /* The tab's session storage dies with the tab: its
+       * entries stand under the frame prefix bound to this
+       * element, and left standing they would resurrect in the
+       * unrelated tab that reuses the element from the pool
+       * (container-scramjet.js forgetSession). */
+      if (opts.scramjet.forgetSession) opts.scramjet.forgetSession(tab);
       iframe.__yoroxyTab = null;
       iframe.style.zoom = '';
       iframe.classList.remove('is-active');
@@ -511,9 +550,14 @@
     /*
      * o: { target, active = true, openerId, origin = 'user', name, index,
      *      history, favicon, faviconSource, title, pinned,
-     *      sandboxRestrictions }
+     *      sandboxRestrictions, sessionFrom, sessionEntries }
      *   history: a tab history snapshot to start from (duplicate); favicon
      *   and title are what the duplicate shows until its page loads
+     *   sessionFrom: the tab whose session storage this tab starts
+     *   with a copy of, as a browser clones it for a duplicate or
+     *   an auxiliary tab (window.open, a _blank link or form);
+     *   sessionEntries: such a copy already taken
+     *   (container-scramjet.js snapshotSession), for a reopened tab
      * Returns the tab, or null when the tab limit is reached.
      */
     /* How many tabs may be open: the user's setting. Loading the
@@ -557,12 +601,33 @@
         }
       }
       iframe.__yoroxyTab = tab;
+      /* The session-storage copy this tab starts with, taken
+       * now - the source tab may close or move on before this
+       * tab's first load - and written into this tab's frame
+       * namespace before that load where the frame already
+       * stands; where no controller stands yet it stays
+       * pending and the first web load (or form target) adopts
+       * it (container-scramjet.js adoptSession). An internal
+       * page reads no session storage, so no frame is made
+       * for one: the copy lands at its first web load. */
+      tab.pendingSessionEntries = o.sessionEntries ||
+        (o.sessionFrom && opts.scramjet.snapshotSession
+          ? opts.scramjet.snapshotSession(o.sessionFrom) : null);
+      var target = validateTarget(o.target || { kind: 'internal', name: 'newtab' });
 
       registry.insert(tab, o);
       content.appendChild(iframe);
+      if (tab.pendingSessionEntries &&
+          (target.kind === 'web' || target.kind === 'blank') &&
+          opts.scramjet.ensureFrame && opts.scramjet.adoptSession) {
+        var prefix = null;
+        try { prefix = opts.scramjet.ensureFrame(tab); }
+        catch (err) { /* no frame stands; the copy stays pending */ }
+        if (prefix) opts.scramjet.adoptSession(tab, prefix);
+      }
 
       emit('tabs');
-      navigate(tab, validateTarget(o.target || { kind: 'internal', name: 'newtab' }));
+      navigate(tab, target);
       if (syncMuted(tab) || syncZoom(tab)) emit('update', tab);
       if (tab.pendingKind === 'web') {
         if (typeof o.favicon === 'string' && /^data:image\//i.test(o.favicon) &&
@@ -744,6 +809,23 @@
       /* the initial about:blank load that precedes our first navigation */
       if (tab.awaiting && href === 'about:blank' && !tab.wantBlank) return;
 
+      /* The prefix this document stands under names the tab's
+       * session-storage namespace: recorded for a load the
+       * shell did not start (a page-started navigation, a form
+       * post), whose prefix no navigate() adopted, and a copied
+       * session still pending lands there. A prefix the tab
+       * already stands under a different one from is left to
+       * the next shell load's adopt, which moves the entries
+       * before that load reads them. */
+      var landedPrefix = proxiedPrefixOf(href);
+      if (landedPrefix && opts.scramjet.adoptSession) {
+        if (tab.pendingSessionEntries) {
+          opts.scramjet.adoptSession(tab, landedPrefix);
+        } else if (!tab.sessionPrefix) {
+          tab.sessionPrefix = landedPrefix;
+        }
+      }
+
       /* A web navigation whose load has not been handed to the frame yet
        * (the controller is still starting) has not caused this load: the
        * page navigated itself, or a native traversal landed. That
@@ -823,6 +905,26 @@
                   owner.iframe.__yoroxyTab !== owner) return;
               owner.loadState = 'loading';
               owner.loadStarted = performance.now();
+              emit('update', owner);
+            });
+            /* A document restored from the back/forward cache
+             * fires pageshow, not load: without this the loading
+             * state its pagehide set stands until the loading
+             * timeout calls it failed. Only a persisted restore
+             * with no navigation pending is settled here - an
+             * ordinary pageshow follows its load event, which
+             * has already settled the tab, and a pending
+             * navigation's landing is still its own to record.
+             * Whether these frames are cache-eligible at all is
+             * not measured; where they are not, this never
+             * fires persisted and changes nothing. */
+            win.addEventListener('pageshow', function (event) {
+              var owner = listened.tab;
+              if (!event.persisted || !owner || owner.closed ||
+                  owner.iframe.__yoroxyTab !== owner) return;
+              if (owner.pending || owner.loadState !== 'loading') return;
+              owner.loadState = 'loaded';
+              refreshTab(owner);
               emit('update', owner);
             });
           } catch (err) { /* ignore */ }
@@ -1160,6 +1262,10 @@
         origin: 'user',
         index: indexOf(id) + 1,
         history: snapshot,
+        /* The copy starts with the source's session storage,
+         * cloned as a browser clones it for a duplicate; from
+         * there the two tabs' entries are their own. */
+        sessionFrom: src,
         /* The icon and title are the showing page's: they carry
          * over only when the copy opens that same page, not a
          * step's target or a pending destination, whose own
@@ -1185,6 +1291,46 @@
       if (!tab || tab.closed) return;
       var win = frameWindow(tab);
       if (!win) return;
+      /* A web navigation already handed to the frame is the
+       * load Reload acts on, as a browser's Reload reloads the
+       * destination still loading. Its whole address stands
+       * only while it fits the display cap uncapped; past it,
+       * the pending form is the capped one and cannot be
+       * reopened as the address. */
+      var startedPendingWeb = !!tab.pending &&
+        tab.pendingKind === 'web' &&
+        tab.navStartedToken === tab.navToken;
+      var pendingDest = startedPendingWeb && !tab.pendingUrlTruncated
+        ? tab.pending : null;
+      var pendingReplace = startedPendingWeb &&
+        tab.replaceNavToken === tab.navToken;
+      var pendingInitiator = startedPendingWeb
+        ? tab.pendingInitiatorOrigin : null;
+      /* Restart the pending destination as the navigation it
+       * was - its replacement intent and initiator standing -
+       * instead of reloading the document being left, which is
+       * what location.reload() does while the destination has
+       * not committed: it discards the destination and reloads
+       * the old page. A step in flight keeps its target: the
+       * restart goes through the navigation alone, not the
+       * manager's navigate, which would cancel the step and
+       * push the destination as a new entry. The referrer the
+       * first load carried is not held on the tab and does not
+       * stand again. */
+      function restartPending() {
+        var desc = { kind: 'web', url: pendingDest, via: 'url',
+          initiatorOrigin: pendingInitiator };
+        if (tab.history.pendingIndex() !== -1) {
+          tab.replaceNextAt = 0;
+          tab.reloadLoad = false;
+          tab.committedLoadDoc = null;
+          Nav.navigate(tab, desc, navCtx, { replace: pendingReplace });
+          if (syncZoom(tab)) emit('update', tab);
+          audio.scan(tab);
+        } else {
+          navigate(tab, desc, { replace: pendingReplace });
+        }
+      }
       /* A web tab standing on the browser's error document
        * (the server stopped under it, the worker was gone):
        * reloading that document reloads the failed proxied
@@ -1200,30 +1346,86 @@
         try { void win.location.href; }
         catch (err) { unreadable = true; }
         if (unreadable || tab.loadState === 'failed') {
+          if (unreadable && pendingDest) {
+            restartPending();
+            return;
+          }
           tab.loadState = 'loading';
           navigate(tab, { kind: 'web', url: tab.url, via: 'url' },
             { replace: true });
           return;
         }
       }
-      if (traversal) traversal.cancel(tab); // reloading supersedes a waiting step
+      /* Where a started pending load stands decides the reload:
+       * committed in the frame, location.reload() reloads the
+       * destination document; not yet committed, it would
+       * reload the page being left and discard the destination,
+       * so the destination is restarted instead - or, past the
+       * display cap, where its whole address is not held, left
+       * loading as it stands, with its timeout running from
+       * the Reload press. A committed load whose entry is
+       * already recorded reloads as an ordinary reload of that
+       * entry. One not yet recorded keeps its pending state,
+       * token and replacement mark, so its landing is recorded
+       * as the navigation it was, not as a page-started load
+       * the reload happened to produce. */
+      var keepPendingIdentity = false;
+      if (startedPendingWeb) {
+        var frameDoc = null;
+        var frameHref = '';
+        try {
+          frameDoc = win.document;
+          frameHref = win.location.href;
+        } catch (err) { /* no committed document can be named */ }
+        var recorded = !!frameDoc &&
+          (frameDoc === tab.loadPushDoc ||
+            frameDoc === tab.committedLoadDoc);
+        var frameIdentity = frameHref
+          ? Poller.identityUrl(frameHref) : null;
+        var committed = !!frameDoc && frameHref !== 'about:blank' &&
+          (recorded || (tab.recordedDoc
+            ? frameDoc !== tab.recordedDoc
+            : !!frameIdentity &&
+              Y.text.truncate(frameIdentity, C.MAX_BRIDGE_URL) ===
+                tab.pending));
+        if (!committed) {
+          if (pendingDest) {
+            restartPending();
+          } else {
+            tab.loadStarted = performance.now();
+            refreshTab(tab);
+            emit('update', tab);
+          }
+          return;
+        }
+        if (recorded) {
+          Model.clearPending(tab);
+          tab.awaiting = false;
+          tab.wantBlank = false;
+        } else {
+          keepPendingIdentity = true;
+        }
+      }
+      if (!keepPendingIdentity && traversal) {
+        traversal.cancel(tab); // reloading supersedes a waiting step
+      }
       /* A web navigation still resolving the controller host must not
        * load over the reload: advancing the token invalidates it.
        * Its pending destination goes with it: the reload loads
        * the page actually showing, and keeping the destination
        * as pending would record that load as the destination's
-       * arrival and keep naming it in the address bar. A load
-       * already handed to the frame keeps its pending state -
-       * reloading it reloads the destination. */
+       * arrival and keep naming it in the address bar. */
       if (tab.pending && tab.pendingKind === 'web' &&
           tab.navStartedToken !== tab.navToken) {
         Model.clearPending(tab);
         tab.awaiting = false;
         tab.wantBlank = false;
       }
-      tab.navToken = ++navSeq;
+      if (!keepPendingIdentity) {
+        tab.navToken = ++navSeq;
+        tab.replaceNavToken = 0;
+      }
       tab.replaceNextAt = 0;
-      tab.replaceNavToken = 0;
       tab.lateLoad = null;
       tab.fragmentRecorded = null;
       tab.loadTimeoutNotice = false;
@@ -1247,38 +1449,59 @@
        * again: if either is gone (the worker unregistered, the
        * host poisoned), reloading the proxied address in place
        * reaches the server unintercepted or a dead controller
-       * and loops there. Ensuring first rebuilds what is gone;
-       * a rebuilt controller has a new frame prefix, so the
-       * recorded address is navigated to afresh instead. A
+       * and loops there. Ensuring first rebuilds what is gone.
+       * Whether the document may then reload in place is judged
+       * on the prefix it actually stands under against the
+       * current controller's frame prefix: a document left
+       * standing on a discarded controller's prefix - a
+       * reconnect already rebuilt the controller before Reload
+       * was pressed - reloads natively into that dead prefix
+       * and hangs loading, however often Reload is pressed, so
+       * the recorded address is navigated to afresh instead,
+       * as it is for a document in no proxied form at all. A
        * reload superseded while ensuring (Stop, a navigation,
        * another reload) does not land. */
-      function prefixOf() {
-        try { return opts.scramjet.ensureFrame(tab); }
-        catch (err) { return null; }
-      }
-      var prefixBefore = prefixOf();
       refreshTab(tab);
       emit('update', tab);
       opts.scramjet.ensure().then(function () {
         if (tab.closed || tab.navToken !== token) return;
-        var prefixAfter = prefixOf();
-        if (prefixAfter && prefixAfter === prefixBefore) {
+        var prefixAfter = null;
+        try { prefixAfter = opts.scramjet.ensureFrame(tab); }
+        catch (err) { /* no frame stands on the current controller */ }
+        var documentPrefix = null;
+        try { documentPrefix = proxiedPrefixOf(win.location.href); }
+        catch (err) { /* the document names no prefix */ }
+        if (prefixAfter && documentPrefix === prefixAfter) {
           doReload();
-        } else if (tab.url && tab.url.length < C.MAX_BRIDGE_URL) {
+        } else if (keepPendingIdentity && pendingDest) {
+          /* The committed document stands on a discarded
+           * prefix: the destination is restarted as the
+           * navigation it was, not replaced over its entry. */
+          restartPending();
+        } else if (tab.url && tab.url.length < C.MAX_BRIDGE_URL &&
+            !keepPendingIdentity) {
           navigate(tab, { kind: 'web', url: tab.url, via: 'url' },
             { replace: true });
         } else {
+          Model.clearPending(tab);
+          tab.awaiting = false;
+          tab.wantBlank = false;
           tab.loadState = 'failed';
           emit('update', tab);
         }
       }, function () {
         if (tab.closed || tab.navToken !== token) return;
         navigate(tab, { kind: 'error', type: 'sw-failed',
-          url: tab.url || '' }, { replace: true });
+          url: tab.url || '' },
+          { replace: keepPendingIdentity ? pendingReplace : true });
       });
     }
 
-    function stop(tab) {
+    /* settledState is 'loaded' where the load ended without the
+     * user stopping it - a navigation that became a download
+     * leaves the standing page loaded, and announcing 'Loading
+     * stopped' for it would name a stop nobody made. */
+    function stop(tab, settledState) {
       if (!tab || tab.closed) return;
       var win = frameWindow(tab);
       try { if (win) win.stop(); } catch (err) { /* ignore */ }
@@ -1288,7 +1511,7 @@
       tab.navToken = ++navSeq;
       tab.loadTimeoutNotice = false;
       tab.reloadLoad = false;
-      tab.loadState = 'stopped';
+      tab.loadState = settledState === 'loaded' ? 'loaded' : 'stopped';
       Model.clearPending(tab);
       tab.awaiting = false;
       tab.wantBlank = false;
@@ -1299,6 +1522,11 @@
       tab.committedLoadDoc = null;
       if (traversal) traversal.cancel(tab);
       refreshTab(tab);
+      /* The document standing after the stop declares the icon,
+       * as at a load landing: the page being left must not keep
+       * its icon on the page that stayed. */
+      Favicon.updateFavicon(tab, onFaviconChange,
+        faviconFramePrefix, faviconFetchProxied);
       syncMuted(tab);
       audio.scan(tab);
       emit('update', tab);
@@ -1544,9 +1772,25 @@
       getTabs: function () { return tabs.slice(); },
       tabLimit: tabLimit,
       getActive: getActive,
-      framePrefix: function (tab) { return opts.scramjet.ensureFrame(tab); },
+      /* A form target's frame prefix: the submission loads
+       * under it, so the tab's session entries adopt into its
+       * namespace before the post, as a shell navigation's do. */
+      framePrefix: function (tab) {
+        var prefix = opts.scramjet.ensureFrame(tab);
+        if (prefix && opts.scramjet.adoptSession) {
+          opts.scramjet.adoptSession(tab, prefix);
+        }
+        return prefix;
+      },
+      /* The tab's session-storage copy, for a reopen snapshot
+       * (container.js): null where the tab holds none. */
+      snapshotSession: function (tab) {
+        return opts.scramjet.snapshotSession
+          ? opts.scramjet.snapshotSession(tab) : null;
+      },
       findByName: findByName,
       rename: registry.rename,
+      claimName: registry.claimName,
       findInternal: findInternal,
       tabForWindow: tabForWindow,
       consumeNativeTraverse: consumeNativeTraverse,

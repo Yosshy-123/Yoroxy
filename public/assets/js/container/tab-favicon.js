@@ -298,7 +298,15 @@
       doc = win.document;
       href = win.location.href;
     } catch (err) {
-      invalidate(tab); // the frame moved on; its icon fetch is stale
+      /* The frame's document cannot be read: the browser's own
+       * error document, or a document that left this origin.
+       * Neither declares this tab's icon, so the previous
+       * page's icon comes down instead of standing for it. */
+      cancelFavicon(tab);
+      tab.faviconSource = null;
+      tab.faviconCandidateKey = null;
+      tab.faviconFailed = null;
+      setFavicon(tab, null, onChange);
       return;
     }
     /*
@@ -416,14 +424,38 @@
       /* The icon fetch carries the site's cookies, as the page's
        * own <img> load of it would - except for a tab standing
        * under a sandbox list without allow-same-origin: that
-       * document is opaque and its loads carry no cookies, and
-       * this shell-started fetch has no $so mark to judge it by,
-       * so the tab's restrictions judge it here. */
+       * document is opaque and its loads carry no cookies, so
+       * the tab's restrictions judge the credentials here. The
+       * fetch starts in the controller host, not in the page,
+       * so the document that declares the icon is named as
+       * its initiator in the mark a rewritten subresource
+       * carries ($io, and $so for the opaque tab), in codec
+       * form: without it the request stands with a fetch site
+       * of none, judged as no site's load, where the page's
+       * own load stands same-origin or cross-site as the icon
+       * stands to the document. No referrer source is named:
+       * the shell cannot read the document's header referrer
+       * policy, so the fetch carries no referrer rather than
+       * one that policy would suppress, and its fetch
+       * destination reads empty, as a fetch's does, not
+       * image. */
       var opaqueTab = Array.isArray(tab.sandboxRestrictions) &&
         tab.sandboxRestrictions.some(function (list) {
           return Array.isArray(list) &&
             list.indexOf('allow-same-origin') === -1;
         });
+      var marks = [];
+      try {
+        marks.push('$io=' +
+          Y.urlCodec.encode(new URL(loc.url).origin));
+      } catch (err) { marks = []; }
+      if (opaqueTab) marks.push('$so=1');
+      if (marks.length) {
+        var hashAt = proxied.indexOf('#');
+        var path = hashAt === -1 ? proxied : proxied.slice(0, hashAt);
+        var hash = hashAt === -1 ? '' : proxied.slice(hashAt);
+        proxied = path + '?' + marks.join('&') + hash;
+      }
       var credentials = opaqueTab ? null : 'include';
       fetched = fetchProxied
         ? fetchProxied(proxied, controller ? controller.signal : null,

@@ -480,7 +480,7 @@
      * not the whole address: submitting it unchanged must not open
      * the truncated form as if it were the page. */
     var trimmedText = text.trim();
-    if (trimmedText.length === C.MAX_BRIDGE_URL &&
+    if ((tab.urlTruncated || (tab.url || '').length > C.MAX_BRIDGE_URL) &&
         trimmedText.charAt(trimmedText.length - 1) === '\u2026' &&
         Y.url.stripPassword(tab.url || '')
           .indexOf(trimmedText.slice(0, -1)) === 0) {
@@ -599,7 +599,12 @@
       wasActive: tabs.getActive() === tab,
       sandboxRestrictions: copySandboxRestrictions(
         tab.sandboxRestrictions),
-      history: tab.history.snapshot(true)
+      history: tab.history.snapshot(true),
+      /* The tab's session storage, taken before the close
+       * deletes it: a reopened tab starts with it again, as a
+       * browser's reopen restores it. In memory only, with the
+       * rest of the snapshot. */
+      sessionEntries: tabs.snapshotSession(tab)
     };
   }
 
@@ -612,7 +617,8 @@
    * (tab-history.js), so closing and reopening an unchanged tab
    * keeps one copy of its states however many records name it;
    * records whose states differ each hold their own, and there
-   * is no total size bound on the states the stack holds.
+   * is no total size bound on the states the stack holds, nor
+   * on the session-storage entries each snapshot carries.
    * One entry is one close
    * action, so closing
    * several tabs at once reopens them together. An entry is a
@@ -681,6 +687,7 @@
           origin: 'user',
           index: Math.min(snap.index, tabs.getTabs().length),
           history: snap.history,
+          sessionEntries: snap.sessionEntries || null,
           sandboxRestrictions: copySandboxRestrictions(
             snap.sandboxRestrictions),
           title: snap.title,
@@ -865,6 +872,43 @@
     restoreClosedRecord(record, true, true);
   }
 
+  /* A tab's history as a display names it: the recorded entries,
+   * with a load that has committed in the frame but is not
+   * recorded yet stood in as where the tab stands
+   * (tab-sync-poller.js committedLoad) - past the recorded
+   * position for a push, over the entry it replaces or steps
+   * to otherwise. Recording is not brought forward for a
+   * display. The entries ahead of a committed push are left
+   * out: its landing drops them, and Back / Forward already
+   * measure from the committed load. Entries before it keep
+   * their place and address, so a choice verified by both
+   * still names the same entry; the stood-in entry is the
+   * current one and is never chosen. */
+  function displayHistory(tab) {
+    var snapshot = tab.history.snapshot();
+    var urls = snapshot.urls.slice();
+    var titles = snapshot.titles.slice();
+    var hashes = snapshot.hashes.slice();
+    var index = snapshot.index;
+    var committed = Y.tabSyncPoller.committedLoad(tab);
+    if (committed) {
+      if (committed.replace && index >= 0) {
+        urls[index] = committed.url;
+        titles[index] = committed.title;
+        hashes[index] = null;
+      } else {
+        urls = urls.slice(0, index + 1);
+        titles = titles.slice(0, index + 1);
+        hashes = hashes.slice(0, index + 1);
+        urls.push(committed.url);
+        titles.push(committed.title);
+        hashes.push(null);
+        index += 1;
+      }
+    }
+    return { urls: urls, titles: titles, hashes: hashes, index: index };
+  }
+
   /* The entries for the Back / Forward list: at most fifteen,
    * nearest first, the current entry first and marked. Labels are
    * the addresses without passwords, capped; an internal page names
@@ -873,7 +917,7 @@
   function historyEntries(direction) {
     var tab = tabs.getActive();
     if (!tab) return [];
-    var snapshot = tab.history.snapshot();
+    var snapshot = displayHistory(tab);
     var index = snapshot.index;
     var out = [];
     var step = direction === 'back' ? -1 : 1;
@@ -1253,6 +1297,25 @@
     }
   }
 
+  /* Site data was deleted for a host (or, with no host, for
+   * every site): its block cooldowns go too, or the site would
+   * go on being refused without a prompt by a decision the
+   * deletion claimed to remove. A cooldown key names its
+   * origin first (permission-detail.js identityKey). */
+  function forgetPermissionCooldowns(host) {
+    permissionCooldownOrder.slice().forEach(function (key) {
+      if (!host) {
+        dropBlockCooldown(key);
+        return;
+      }
+      try {
+        if (new URL(key.split('\n')[0]).hostname === host) {
+          dropBlockCooldown(key);
+        }
+      } catch (err) { /* a key naming no origin stands */ }
+    });
+  }
+
   function validPermissionOrigin(origin) {
     return Y.settingsSchema.isPermissionOrigin(origin);
   }
@@ -1456,6 +1519,35 @@
     if (permissionActive !== entry) return;
     permissionActive = null;
     clearTimeout(entry.timer);
+    /* The waiters are answered and the queue pumped from the
+     * finally below, whatever the settling work does: a throw
+     * in it (a storage read, a toast, a focus return) left
+     * this entry's page waiting forever and every prompt
+     * behind it unshown, the queue stopped for the shell's
+     * life. The answer stands at the user's allowed part as
+     * soon as that is known, and at nothing before it, so a
+     * failure answers closed rather than not at all. */
+    var holder = { answer: [] };
+    try {
+      holder.answer = settlePermissionAnswer(entry, decision,
+        userDecided, grantedFeatures, holder);
+    } finally {
+      try {
+        answerWaiters(entry, holder.answer);
+      } finally {
+        pumpPermissionQueue();
+      }
+    }
+  }
+
+  /* The settling work itself: cooldown, the stored grant, the
+   * covered part read again and the focus return, answering
+   * the features the waiters may proceed with. The allowed
+   * part is written into the caller's holder as soon as it
+   * is known, so a failure after that point still answers
+   * with it. */
+  function settlePermissionAnswer(entry, decision, userDecided,
+      grantedFeatures, holder) {
     /* A withdrawn prompt's focus return arrives after this
      * settle and names it; a decided one's arrived before its
      * decision. The previous withdrawn entry's captured element
@@ -1473,6 +1565,11 @@
     var refused = entry.features.filter(function (feature) {
       return allowed.indexOf(feature) === -1;
     });
+    holder.answer = current
+      ? entry.requested.filter(function (feature) {
+        return allowed.indexOf(feature) !== -1;
+      })
+      : [];
     if (current && userDecided && decision !== 'dismiss' && refused.length) {
       noteBlockCooldown(entry.origin, refused, entry.detail);
     }
@@ -1507,14 +1604,13 @@
     else if (userDecided) entry.focusReturn = null;
     /* A withdrawn entry keeps its captured element for the
      * focus return that follows the withdrawal. */
-    answerWaiters(entry, current
+    return current
       ? entry.requested.filter(function (feature) {
         return allowed.indexOf(feature) !== -1 ||
           (entry.features.indexOf(feature) === -1 &&
             coveredNow.indexOf(feature) !== -1);
       })
-      : []);
-    pumpPermissionQueue();
+      : [];
   }
 
   function cancelPermission(entry) {
@@ -2657,17 +2753,41 @@
     if (document.hidden) flushSessionSave();
   });
 
+  /* The History page's open-tabs list is read from the shell
+   * when the page loads and when settings change; neither
+   * happens when its tab is brought forward after other tabs
+   * have moved, when another tab lands while it stands, or
+   * when a tab opens or closes under it, and hiding a frame
+   * with visibility fires no visibilitychange or pageshow in
+   * its document for the page to notice by. The shell tells
+   * it, and it re-reads (throttled there, with the re-read
+   * owed when the throttle window runs out). */
+  function notifyHistoryReRead() {
+    var active = tabs.getActive();
+    if (!active || active.kind !== 'internal' ||
+        active.internalName !== 'history') return;
+    try {
+      active.iframe.contentWindow.postMessage(
+        { type: 'yoroxy:reRead' }, Y.url.appOrigin());
+    } catch (err) { /* the page went away */ }
+  }
   tabs.on('tabs', function () {
     invalidateStalePermissions();
     pruneConfirms();
     find.prune(tabs.getTabs());
     sendTabs('ui:tabs');
     saveSessionSoon();
+    notifyHistoryReRead();
+  });
+  tabs.on('load', function (load) {
+    if (load.tab !== tabs.getActive()) notifyHistoryReRead();
   });
   tabs.on('active', function () {
-    find.setActive(tabs.getActive());
+    var active = tabs.getActive();
+    find.setActive(active);
     sendTabs('ui:active');
     saveSessionSoon();
+    notifyHistoryReRead();
     /* A permission request held for the tab just brought forward can
      * show now; the ones left behind resume their background
      * budget, and the one brought forward stops spending it. A
@@ -2939,7 +3059,7 @@
     var terms = String(queryText || '').trim().toLowerCase()
       .split(/\s+/).filter(Boolean);
     return tabs.getTabs().map(function (tab) {
-      var snapshot = tab.history.snapshot();
+      var snapshot = displayHistory(tab);
       var total = snapshot.urls.length;
       var tabTitle = Y.text.truncate(String(tab.title || ''),
         C.MAX_HISTORY_TITLE);
@@ -3158,8 +3278,11 @@
       historyList: historyListData,
       deleteCookies: function (host) {
         /* The zoom and mute this shell remembers for the site
-         * are site data too (tab-manager.js forgetSite). */
+         * are site data too (tab-manager.js forgetSite), as are
+         * its permission block cooldowns and, in the controller
+         * host, its interacted origins. */
         tabs.forgetSite(host || null);
+        forgetPermissionCooldowns(host || null);
         return scramjet.deleteCookies(host || null);
       },
       openHistory: function (tabId, index, url) {

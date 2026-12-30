@@ -16,9 +16,10 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import WebSocket from 'ws';
 import { assertStable, pollUntil } from '../../support/stable.mjs';
 import { WISP, wispAttempt, wispFetch, closeWs } from '../../support/wisp-client.mjs';
-import { listenLoopback, rawGetText as rawGet } from '../../support/in-process-server.mjs';
+import { exchangeRaw, listenLoopback, rawGetText as rawGet } from '../../support/in-process-server.mjs';
 import { createServer } from '../../../src/server/create-server.js';
 import { ServerStream } from '../../../src/server/wisp/server/connection.js';
 import { createWispGateway } from '../../../src/server/wisp-gateway.js';
@@ -26,7 +27,7 @@ import { readConfig } from '../../../src/server/config.js';
 import { resolveLimits } from '../../../src/server/limits.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
 import { createRateLimiter } from '../../../src/server/rate-limit.js';
-import { clientIp, forwardedChainStatus, isLocalUser, isSameSiteRequest, isSecureRequest, requestOrigin } from '../../../src/server/request-guard.js';
+import { clientIp, forwardedChainStatus, hasInvalidHost, isLocalUser, isSameSiteRequest, isSecureRequest, requestOrigin } from '../../../src/server/request-guard.js';
 import { buildCsp } from '../../../src/server/pages/csp.js';
 import { normalizeIp, parseCidr } from '../../../src/server/ip-address.js';
 import { metricsSnapshot, resetMetrics } from '../../../src/server/metrics.js';
@@ -473,9 +474,10 @@ describe('server: createServer', () => {
     // the download already flushed into the kernel on that
     // socket is not reset away over their unread bytes. The
     // Wisp client's socket is paused so the gateway's
-    // graceful close cannot finish first and let
-    // server.close() end these sockets before the reading
-    // reveals the work; its grace period bounds that wait.
+    // graceful close cannot finish first and let the drain
+    // judgement destroy these idle endings before the
+    // reading reveals the work; its grace period bounds
+    // that wait.
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-shutdown-ending-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     fs.writeFileSync(path.join(dir, 'index.html'),
@@ -557,12 +559,13 @@ describe('server: createServer', () => {
       const closing = app.close();
 
       // Each kind counted as its refusal: the three plain
-      // requests as drain refusals with no answer, the
-      // upgrade as a 503 refusal, the CONNECT under its own
-      // counter, the malformed request as a client error.
+      // requests and the CONNECT as drain refusals with no
+      // answer (the CONNECT under its own counter as well),
+      // the upgrade as a 503 refusal, the malformed request
+      // as a client error.
       await pollUntil(
         () => metricsSnapshot(),
-        (v) => v.http_drain_refused === 3 &&
+        (v) => v.http_drain_refused === 4 &&
           v.wisp_upgrade_rejected_503 === 1 &&
           v.http_connect_refused === 1 &&
           v.http_client_error === 1,
@@ -624,6 +627,110 @@ describe('server: createServer', () => {
       download.destroy();
       for (const socket of extras) socket.destroy();
       if (attempt?.ws) attempt.ws.terminate();
+      await app.close();
+    }
+  });
+
+  it('SRV-T2b2d: shutdown does not wait for a peer that never sent a request and never closes', async () => {
+    // The unsent counterpart of SRV-T2b2b's idle keep-alive
+    // socket: this connection presented no request at all
+    // (a browser preconnect, a pooled proxy backend socket),
+    // so nothing is in flight and nothing is unread, and
+    // README's shutdown paragraph promises the drain does
+    // not wait for such a peer after the server's FIN. The
+    // ending deadline is set far past the bound below, so a
+    // close() that waited for the peer - or for that
+    // deadline to destroy the socket - fails here instead
+    // of passing slowly; in the real process that wait is
+    // the lifecycle's 5-second forced exit, exit 1, over a
+    // socket that owed nothing.
+    const app = createServer({
+      testOnly: { disableRateLimit: true, headerDeadlineMs: 10000 },
+    });
+    const port = await listenLoopback(app.server);
+    const socket = net.connect({ port, host: '127.0.0.1', allowHalfOpen: true });
+    socket.on('error', () => {});
+    try {
+      await new Promise((resolve) => socket.once('connect', resolve));
+      // Admitted server-side before close, so the sweep
+      // judges it as an idle socket, not a drain-time connect.
+      await pollUntil(
+        () => app.gauges().http_sockets_current,
+        (v) => v === 1,
+        { timeoutMs: 10000, message: 'the unsent socket is admitted before close' },
+      );
+      const finSeen = new Promise((resolve) => socket.once('end', resolve));
+      socket.resume();
+      const closeStartedAt = Date.now();
+      let closingTimer = null;
+      await Promise.race([
+        app.close(),
+        new Promise((resolve, reject) => {
+          closingTimer = setTimeout(
+            () => reject(new Error('close held by an unsent idle socket')), 5000);
+        }),
+      ]).finally(() => clearTimeout(closingTimer));
+      assert.ok(Date.now() - closeStartedAt < 5000,
+        'close resolves without the peer closing, not at the ending deadline');
+      // The peer was sent FIN, not left hanging, and its
+      // socket budget count is released with the close.
+      let finTimer = null;
+      await Promise.race([
+        finSeen,
+        new Promise((resolve, reject) => {
+          finTimer = setTimeout(
+            () => reject(new Error('the unsent socket never saw FIN')), 5000);
+        }),
+      ]).finally(() => clearTimeout(finTimer));
+      await pollUntil(
+        () => app.gauges().http_sockets_current,
+        (v) => v === 0,
+        { timeoutMs: 5000, message: 'the unsent socket count is released' },
+      );
+    } finally {
+      socket.destroy();
+      await app.close();
+    }
+  });
+
+  it('SRV-T2b2e: one Wisp closer throwing at shutdown stops neither the rest nor the HTTP close', async () => {
+    // The graceful closer is the connection's shutdown, which
+    // sends the 1001 through the ws library; staged here as a
+    // throw from that send, once. Before the per-socket catch,
+    // the throw aborted the gateway's close sweep - the other
+    // connection never got its 1001 - rejected the gateway
+    // close, and left the HTTP server listening with an
+    // unhandled rejection beside it.
+    const app = await start();
+    const attempts = [];
+    const originalClose = WebSocket.prototype.close;
+    try {
+      for (let i = 0; i < 2; i++) {
+        const attempt = await wispAttempt(app.port);
+        assert.equal(attempt.status, 101);
+        attempts.push(attempt.ws);
+      }
+      const codes = attempts.map((ws) => new Promise((resolve) => ws.once('close', resolve)));
+      let thrown = false;
+      WebSocket.prototype.close = function (code, reason) {
+        if (code === 1001 && !thrown) {
+          thrown = true;
+          throw new Error('injected closer failure');
+        }
+        return originalClose.call(this, code, reason);
+      };
+      const closeStartedAt = Date.now();
+      await app.close();
+      assert.equal(thrown, true, 'the staged closer failure happened');
+      assert.equal(app.server.listening, false, 'the HTTP server closed despite the closer failure');
+      assert.ok(Date.now() - closeStartedAt < 5000,
+        'close resolves at the gateway grace, not at a deadline past it');
+      const settled = await Promise.all(codes);
+      assert.ok(settled.includes(1001),
+        `the other connection still got its graceful 1001 (got ${settled})`);
+    } finally {
+      WebSocket.prototype.close = originalClose;
+      for (const ws of attempts) ws.terminate();
       await app.close();
     }
   });
@@ -780,6 +887,29 @@ describe('server: createServer', () => {
         (v) => /HTTP\/1\.1 404/.test(v),
         { timeoutMs: 10000, message: 'the idle socket serves a later request' },
       );
+      // A small pipelined remainder behind a large accounted
+      // header: consuming the header leaves a tail far smaller
+      // than its chunk's backing buffer, which the accounting
+      // copies into its own buffer rather than pinning the
+      // backing (create-server.js consumeBuffered). The copy
+      // must keep the remainder byte-exact: completing it
+      // answers the second request.
+      const padded = runCase(
+        `GET /container.html HTTP/1.1\r\nHost: ${host}\r\nX-Pad: ${'a'.repeat(8000)}\r\n\r\n` +
+        `GET /nope HTTP/1.1\r\nHost: ${host}\r\n`,
+      );
+      await pollUntil(
+        () => statuses(padded),
+        (v) => v === '200',
+        { timeoutMs: 10000, message: 'the padded header is answered' },
+      );
+      padded.socket.write('\r\n');
+      await pollUntil(
+        () => statuses(padded),
+        (v) => v === '200,404',
+        { timeoutMs: 10000, message: 'the copied remainder completes as the second request' },
+      );
+      padded.socket.destroy();
       for (const c of [pipelined, body, idle, complete, chunked]) c.socket.destroy();
 
       // A header just under the 16 KiB cap whose final bytes
@@ -852,19 +982,20 @@ describe('server: Wisp stream drain ending', () => {
     // the voluntary close is pending behind the drain, and
     // then resets while that tail is still being written.
     // The announcement must be NetworkError, not the
-    // Voluntary the clean EOF earned - whether the error is
-    // reported to the stream as it lands (net.js on_error)
-    // or only visible on the attempt when the drain
-    // finishes (finish_drain_if_done re-judging it). A
+    // Voluntary the clean EOF earned: the error is visible
+    // on the attempt when the drain finishes
+    // (finish_drain_if_done re-judging it). A
     // stream the client itself closed in the same window
     // still gets no announcement at all. The gated send
     // makes the ordering exact, as in BP-T5.
     const NETWORK_ERROR = 0x03; // close_reasons.NetworkError (packet.js)
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const runDrain = async ({ reportError, clientCloses = false }) => {
+    const runDrain = async ({ clientCloses = false } = {}) => {
       const events = [];
       const conn = {
         adjust_queued_bytes: () => {},
+        charge_discarded_bytes: () => {},
+        count_discarded_bytes: () => {},
         over_byte_budget: () => false,
         stream_budget: null,
         last_activity: 0,
@@ -892,7 +1023,6 @@ describe('server: Wisp stream drain ending', () => {
       assert.deepEqual(events, [], 'nothing is announced while DATA is still queued');
       if (clientCloses) stream.client_close();
       socket.current_attempt.errored = true;
-      if (reportError) socket.on_error();
       for (let i = 0; i < 3; i++) {
         releaseSend();
         await sleep(20);
@@ -900,18 +1030,100 @@ describe('server: Wisp stream drain ending', () => {
       await Promise.all([wsTask, tcpTask]);
       return events;
     };
-    for (const reportError of [true, false]) {
-      assert.deepEqual(
-        await runDrain({ reportError }),
-        ['sent:97', 'sent:98', 'sent:99', 'fin', `close:${NETWORK_ERROR}:true`],
-        `queued DATA drains, then FIN, then NetworkError (reported: ${reportError})`,
-      );
-    }
     assert.deepEqual(
-      await runDrain({ reportError: true, clientCloses: true }),
+      await runDrain(),
+      ['sent:97', 'sent:98', 'sent:99', 'fin', `close:${NETWORK_ERROR}:true`],
+      'queued DATA drains, then FIN, then NetworkError',
+    );
+    assert.deepEqual(
+      await runDrain({ clientCloses: true }),
       ['sent:97', 'sent:98', 'sent:99', 'fin', 'close:null:false'],
       'a client-closed stream gets no announcement, error or not',
     );
+  });
+
+  it('SEC-T6i2d: a WebSocket send failure ends the stream as NetworkError, not a clean EOF', async () => {
+    // The upstream delivers a chunk and the frame cannot be
+    // handed to the client at all - the WebSocket is gone or
+    // closing, neither this stream's close nor the client's.
+    // That must not fall through to the clean-EOF judgement:
+    // no Voluntary pending behind a drain, and the DATA still
+    // queued for the destination is discarded with the stream
+    // instead of draining to it for a client that is no
+    // longer there.
+    const NETWORK_ERROR = 0x03; // close_reasons.NetworkError (packet.js)
+    const events = [];
+    const conn = {
+      adjust_queued_bytes: () => {},
+      charge_discarded_bytes: () => {},
+      count_discarded_bytes: () => {},
+      over_byte_budget: () => false,
+      stream_budget: null,
+      last_activity: 0,
+      ws: {
+        drop_unwanted_waiters: () => {},
+        send: async () => false,
+      },
+      close_stream: async (stream, reason, sendPacket) => {
+        events.push(`close:${reason}:${sendPacket}`);
+        stream.close_buffers();
+      },
+    };
+    let recvCalls = 0;
+    const socket = {
+      current_attempt: { errored: false },
+      recv: async () => {
+        recvCalls += 1;
+        return recvCalls === 1 ? Buffer.from('upstream bytes') : null;
+      },
+      send: async (data) => { events.push(`sent:${data[0]}`); return true; },
+      end: () => { events.push('fin'); },
+      close: () => { events.push('destroy'); },
+    };
+    const stream = new ServerStream(conn, 1, 'example.com', socket);
+    stream.opened = true;
+    stream.put_data(Buffer.alloc(1024, 0x61));
+    await stream.tcp_to_ws();
+    assert.deepEqual(events, [`close:${NETWORK_ERROR}:true`, 'destroy'],
+      'NetworkError at once, queued DATA discarded, no drain and no FIN');
+    assert.equal(stream.pending_close_reason, null, 'no Voluntary was left pending');
+    assert.equal(stream.draining, false, 'the stream did not enter the EOF drain');
+  });
+
+  it('SEC-T6i2c: a stream task internal error announces NetworkError', async () => {
+    // The tcp_to_ws task throws instead of ending: the stream
+    // must not simply vanish - the client is told NetworkError,
+    // once, as for an upstream reset.
+    const events = [];
+    const conn = {
+      conn_id: 'test',
+      adjust_queued_bytes: () => {},
+      charge_discarded_bytes: () => {},
+      count_discarded_bytes: () => {},
+      over_byte_budget: () => false,
+      stream_budget: null,
+      last_activity: 0,
+      ws: { drop_unwanted_waiters: () => {} },
+      close_stream: async (stream, reason, sendPacket) => {
+        events.push(`close:${reason}:${sendPacket}`);
+        stream.close_buffers();
+      },
+    };
+    const socket = {
+      current_attempt: { errored: false },
+      connect: async () => {},
+      recv: async () => { throw new Error('task blew up'); },
+      send: async () => true,
+      end: () => {},
+      close: () => {},
+    };
+    const stream = new ServerStream(conn, 1, 'example.com', socket);
+    await stream.setup(['192.0.2.1']);
+    const deadline = Date.now() + 5000;
+    while (events.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(events, ['close:3:true'], 'one NetworkError CLOSE for the failed task');
   });
 });
 
@@ -1061,6 +1273,119 @@ describe('server: pipeline bound and gateway prewarm', () => {
       resetMetrics();
       socket.destroy();
       heldSocket?.destroy();
+      await app.close();
+    }
+  });
+
+  it('SRV-T2d2: dropped excess past the per-socket cap spends the refusal bucket; past it the socket is destroyed', async () => {
+    // Each complete request Node drops past the cap queues its
+    // bare 503 and spends a refusal-bucket token, as every
+    // other answered refusal that never reaches admission
+    // does. Inside the bucket the socket ends as SRV-T2d
+    // states, every admitted response delivered. Past the
+    // bucket the socket is destroyed instead of answering 429
+    // (the bare 503 is Node's): later chunks are never parsed,
+    // so the drops counted are only the rest of the chunk
+    // already being parsed, and admitted responses still in
+    // flight ahead of the excess can be cut - the cost falls
+    // on a socket pipelining past the cap, which a sequential
+    // keep-alive client never does. The bucket the drops spent
+    // is the shared one: a later answered refusal meets it
+    // empty and answers 429, while a well-formed sequential
+    // request neither spends nor meets it and is served.
+    const app = await start({
+      testOnly: {
+        rateLimit: { capacity: 300, refillPerSecond: 60 },
+        refusalRateLimit: { capacity: 2, refillPerSecond: 0.01 },
+      },
+    });
+    const pipeline = () => {
+      const socket = net.connect({ port: app.port, host: '127.0.0.1' });
+      socket.on('error', () => {});
+      const seen = { text: '', closed: false };
+      socket.on('data', (chunk) => { seen.text += chunk.toString('latin1'); });
+      socket.once('close', () => { seen.closed = true; });
+      return { socket, seen };
+    };
+    const heads = (seen, status) =>
+      (seen.text.match(new RegExp(`HTTP/1\\.1 ${status} `, 'g')) || []).length;
+    let first = null;
+    let flood = null;
+    try {
+      resetMetrics();
+      // Two drops, exactly the bucket: no destroy, every
+      // admitted response arrives, and the socket closes.
+      first = pipeline();
+      await new Promise((resolve) => first.socket.once('connect', resolve));
+      first.socket.write(
+        `GET /assets/dist/shell-ui.css HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(258),
+      );
+      await pollUntil(
+        () => ({ heads: heads(first.seen, 200), closed: first.seen.closed }),
+        (v) => v.heads === 256 && v.closed,
+        {
+          timeoutMs: 30000,
+          pollMs: 100,
+          message: 'drops inside the refusal bucket do not cut admitted responses',
+        },
+      );
+      let snapshot = metricsSnapshot();
+      assert.equal(snapshot.http_requests_dropped_cap, 2,
+        'both excess requests were dropped and counted');
+      assert.equal(snapshot.http_refusal_rate_refused, undefined,
+        'a dropped request is not counted as a refusal-bucket 429');
+
+      // The bucket is empty: a pipelined flood is destroyed at
+      // its first drop past it. The rest of the chunk already
+      // being parsed is still parsed and counted, later chunks
+      // never are, so the drops land far below the excess sent.
+      const total = 3000;
+      flood = pipeline();
+      await new Promise((resolve) => flood.socket.once('connect', resolve));
+      flood.socket.write(
+        `GET /assets/dist/shell-ui.css HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(total),
+      );
+      await pollUntil(
+        () => flood.seen.closed,
+        (closed) => closed,
+        {
+          timeoutMs: 30000,
+          pollMs: 100,
+          message: 'the flood socket is destroyed past the refusal bucket',
+        },
+      );
+      // Drops in the chunk being parsed arrive with that parse;
+      // give any straggler a moment, then read the final count.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      snapshot = metricsSnapshot();
+      assert.ok(snapshot.http_requests_dropped_cap > 2,
+        'the flood excess was dropped and counted');
+      assert.ok(snapshot.http_requests_dropped_cap < 2 + (total - 256),
+        `later chunks were never parsed into drops (dropped ${snapshot.http_requests_dropped_cap} of ${total - 256} excess)`);
+      assert.equal(snapshot.http_refusal_rate_refused, undefined,
+        'destroying past the bucket is not a refusal-bucket 429 either');
+
+      // A well-formed sequential request is served with the
+      // bucket empty, and the next answered refusal meets the
+      // bucket the drops spent and answers 429 instead of its
+      // own status.
+      assert.match(
+        await exchangeRaw(app.port,
+          `GET /container.html HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\nConnection: close\r\n\r\n`),
+        /^HTTP\/1\.1 200 /,
+        'a sequential well-formed request is served with the refusal bucket empty',
+      );
+      const masked = await exchangeRaw(app.port,
+        `GET /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n` +
+        'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+        'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: not-a-key\r\n\r\n');
+      assert.match(masked, /^HTTP\/1\.1 429 /,
+        'the drops spent the shared refusal bucket, so a later refusal answers 429');
+      assert.match(masked, /\r\nRetry-After: \d+\r\n/, 'with Retry-After');
+    } finally {
+      resetMetrics();
+      first?.socket.destroy();
+      flood?.socket.destroy();
       await app.close();
     }
   });
@@ -1226,7 +1551,11 @@ describe('server: configuration', () => {
   it('SRV-T3: TRUSTED_PROXY is validated', () => {
     assert.equal(readConfig({}).trustedProxy, 0);
     assert.equal(readConfig({ TRUSTED_PROXY: '1' }).trustedProxy, 1);
-    for (const bad of ['', 'yes', '-1', '11', '1.5']) {
+    // No upper bound: a hop count past every chain a header
+    // can carry is never believed, which the chain judgement
+    // already spells, so it is not a start-up error.
+    assert.equal(readConfig({ TRUSTED_PROXY: '11' }).trustedProxy, 11);
+    for (const bad of ['', 'yes', '-1', '1.5']) {
       assert.throws(() => readConfig({ TRUSTED_PROXY: bad }), /TRUSTED_PROXY/, JSON.stringify(bad));
     }
   });
@@ -1241,12 +1570,22 @@ describe('server: configuration', () => {
     );
     assert.equal(readConfig({ HOST: '::1' }, { local: true }).host, '::1', 'an explicit loopback HOST is honoured');
     assert.equal(readConfig({ HOST: '[::1]' }, { local: true }).host, '::1', 'bracketed IP literal is unwrapped for listen()');
-    for (const host of ['0.0.0.0', '192.168.1.5', 'example.com']) {
+    // Brackets wrap either family, and an IPv6 zone id is kept
+    // for listen() so a link-local address can name its
+    // interface; unbracketed, the zone is the resolver's.
+    assert.equal(readConfig({ HOST: '[127.0.0.1]' }, { local: true }).host, '127.0.0.1', 'bracketed IPv4 is unwrapped too');
+    assert.equal(readConfig({ HOST: '[fe80::1%eth0]' }).host, 'fe80::1%eth0', 'a bracketed zone id is kept');
+    assert.equal(readConfig({ HOST: 'fe80::1%eth0' }).host, 'fe80::1%eth0', 'an unbracketed zone id is kept');
+    assert.equal(readConfig({ HOST: '[::1%lo]' }, { local: true }).host, '::1%lo', 'a zone on loopback stays loopback');
+    for (const host of ['0.0.0.0', '192.168.1.5', 'example.com', '[fe80::1%eth0]']) {
       assert.throws(() => readConfig({ HOST: host }, { local: true }), /loopback/, `local mode with HOST=${host} is refused`);
     }
     // Brackets hold an IP literal or nothing: '[]' must not become
-    // an empty host that binds every interface by accident.
-    for (const host of ['[]', '[localhost]', '[::1', '::1]']) {
+    // an empty host that binds every interface by accident, and
+    // double brackets or an empty or repeated zone are not an
+    // IP literal either, however the identity helper strips
+    // them (config.js).
+    for (const host of ['[]', '[localhost]', '[::1', '::1]', '[[::1]]', '[fe80::1%]', '[fe80::1%eth0%eth0]', '[127.0.0.1%lo]']) {
       assert.throws(() => readConfig({ HOST: host }), /HOST/, `HOST=${host} is refused`);
       assert.throws(() => readConfig({ HOST: host }, { local: true }), /HOST/, `local HOST=${host} is refused`);
     }
@@ -1547,6 +1886,19 @@ describe('server: /wisp/ guard', () => {
       assert.equal(await status({ Origin: 'null' }), 403);
       assert.equal(await status({ Origin: `http://127.0.0.1:${app.port + 1}` }), 403, 'same host, other port');
       assert.equal(await status({ 'Sec-Fetch-Site': 'cross-site' }), 403);
+      // The field says cross-site however it is cased, and a
+      // repeated header reaches the guard as the comma list
+      // Node joins it into: either element saying it refuses.
+      assert.equal(await status({ 'Sec-Fetch-Site': 'Cross-Site' }), 403, 'case does not hide cross-site');
+      assert.equal(await status({ 'Sec-Fetch-Site': 'cross-site, same-origin' }), 403, 'a joined list still says cross-site');
+      assert.equal(await status({ 'Sec-Fetch-Site': 'same-origin, cross-site' }), 403);
+      // An Origin is a serialized origin, nothing longer: a
+      // path (even a lone slash), a query or userinfo names a
+      // URL that merely mentions this host, not this site.
+      assert.equal(await status({ Origin: `${app.base}/` }), 403, 'a lone slash is not a serialized origin');
+      assert.equal(await status({ Origin: `${app.base}/foo` }), 403, 'a path is not a serialized origin');
+      assert.equal(await status({ Origin: `${app.base}/?x=1` }), 403, 'a query is not a serialized origin');
+      assert.equal(await status({ Origin: `http://user:pass@127.0.0.1:${app.port}` }), 403, 'userinfo is not part of an origin');
       assert.equal(await status({ Origin: app.base }), 101);
       assert.equal(await status({ 'Sec-Fetch-Site': 'same-origin' }), 101);
       assert.equal(await status({}), 101);
@@ -1591,7 +1943,18 @@ describe('server: /wisp/ guard', () => {
         destroy() { this.destroyed = true; },
       };
       assert.equal(gateway.handleUpgrade(
-        { url: '/wisp/', method: 'GET', headers: { host: '127.0.0.1' }, socket: { remoteAddress: '127.0.0.1' } },
+        {
+          url: '/wisp/',
+          method: 'GET',
+          headers: {
+            host: '127.0.0.1',
+            connection: 'Upgrade',
+            upgrade: 'websocket',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          },
+          socket: { remoteAddress: '127.0.0.1' },
+        },
         refused,
         Buffer.alloc(0),
       ), 'rejected');
@@ -1769,6 +2132,285 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
+  it('SEC-T6c4: a malformed upgrade is refused as what it is, whatever the gateway state', async () => {
+    // Method and handshake malformedness are judged before
+    // shutdown, the local gate, the origin check and the caps:
+    // the same malformed upgrade is the same refusal cross-site,
+    // in local mode and past a full cap, and the forwarded-chain
+    // diagnostic does not run for it.
+    const rawUpgrade = (port, { method = 'GET', host = `127.0.0.1:${port}`, headers = {} } = {}) =>
+      new Promise((resolve, reject) => {
+        const socket = net.connect(port, '127.0.0.1', () => {
+          socket.write(
+            `${method} /wisp/ HTTP/1.1\r\nHost: ${host}\r\n` +
+            'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+            'Sec-WebSocket-Version: 13\r\n' +
+            'Sec-WebSocket-Key: not-a-key\r\n' +
+            Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('') +
+            '\r\n',
+          );
+        });
+        let data = '';
+        socket.on('data', (d) => { data += d.toString(); });
+        socket.on('error', reject);
+        socket.once('close', () => resolve(Number(/^HTTP\/1\.1 (\d{3}) /.exec(data)?.[1])));
+        setTimeout(() => { socket.destroy(); resolve(Number(/^HTTP\/1\.1 (\d{3}) /.exec(data)?.[1])); }, 3000);
+      });
+    const app = await start();
+    const local = await start({ local: true });
+    const proxied = await start({ trustedProxy: 1 });
+    const capped = createServer({
+      limits: resolveLimits('standard', { maxWispConnectionsTotal: 1 }),
+      testOnly: { disableRateLimit: true },
+    });
+    const cappedPort = await listenLoopback(capped.server);
+    let held = null;
+    try {
+      resetMetrics();
+      assert.equal(await rawUpgrade(app.port, { headers: { Origin: 'https://evil.example' } }), 400,
+        'cross-site and malformed is the malformed 400, not the origin 403');
+      assert.equal(await rawUpgrade(app.port, { method: 'POST', headers: { Origin: 'https://evil.example' } }), 405,
+        'a non-GET malformed upgrade is the method 405');
+      assert.equal(await rawUpgrade(local.port, { host: 'proxy.example.com' }), 400,
+        'a rebound name with a malformed handshake is the 400, not the local gate 403');
+      const first = await wispAttempt(cappedPort);
+      assert.equal(first.status, 101);
+      held = first.ws;
+      assert.equal(await rawUpgrade(cappedPort), 400,
+        'past the total cap and malformed is the 400, not the cap 503');
+      assert.equal((await attemptStatus(cappedPort)).status, 503,
+        'a well-formed upgrade past the cap is still the cap 503');
+      // The forwarded-chain diagnostic runs only for a
+      // well-formed upgrade: the malformed one above the
+      // gateway never reaches it.
+      const chain = { 'X-Forwarded-For': '203.0.113.9', 'X-Forwarded-Host': `127.0.0.1:${proxied.port}` };
+      assert.equal(await rawUpgrade(proxied.port, { headers: chain }), 400);
+      assert.equal(metricsSnapshot().forwarded_chain_x_forwarded_proto_missing, undefined,
+        'no chain diagnostic for a malformed upgrade');
+      assert.equal((await attemptStatus(proxied.port, { headers: chain })).status, 101);
+      assert.equal(metricsSnapshot().forwarded_chain_x_forwarded_proto_missing, 1,
+        'the well-formed upgrade is diagnosed');
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_rejected_403_origin, undefined, 'no origin refusal was counted');
+      assert.equal(snapshot.wisp_upgrade_rejected_403_local, undefined, 'no local refusal was counted');
+    } finally {
+      resetMetrics();
+      if (held) await closeWs(held);
+      await Promise.all([app.close(), local.close(), proxied.close(), capped.close()]);
+    }
+  });
+
+  it('SEC-T6c5: answered upgrade refusals spend a refusal bucket keyed by the socket address', async () => {
+    // Two refusal tokens: malformed upgrades claiming a
+    // different forwarded identity each time still drain the
+    // one bucket their socket address owns, the third refusal
+    // answers 429 instead of its own status, and a well-formed
+    // upgrade is accepted with the bucket empty - accepted
+    // traffic neither spends nor meets it. A cap refusal spends
+    // the same bucket.
+    const rawMalformed = (port, forwardedFor) => new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1', () => {
+        socket.write(
+          `GET /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+          'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+          'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: not-a-key\r\n' +
+          `X-Forwarded-For: ${forwardedFor}\r\n` +
+          `X-Forwarded-Host: 127.0.0.1:${port}\r\nX-Forwarded-Proto: http\r\n\r\n`,
+        );
+      });
+      let data = '';
+      socket.on('data', (d) => { data += d.toString(); });
+      socket.on('error', reject);
+      socket.once('close', () => resolve(data));
+      setTimeout(() => { socket.destroy(); resolve(data); }, 3000);
+    });
+    const app = await start({
+      trustedProxy: 1,
+      testOnly: {
+        rateLimit: { capacity: 300, refillPerSecond: 60 },
+        refusalRateLimit: { capacity: 2, refillPerSecond: 0.01 },
+      },
+    });
+    const capped = createServer({
+      limits: resolveLimits('standard', { maxWispConnectionsTotal: 1 }),
+      testOnly: {
+        rateLimit: { capacity: 300, refillPerSecond: 60 },
+        refusalRateLimit: { capacity: 1, refillPerSecond: 0.01 },
+      },
+    });
+    const cappedPort = await listenLoopback(capped.server);
+    let held = null;
+    try {
+      resetMetrics();
+      assert.match(await rawMalformed(app.port, '203.0.113.1'), /^HTTP\/1\.1 400 /);
+      assert.match(await rawMalformed(app.port, '203.0.113.2'), /^HTTP\/1\.1 400 /,
+        'a different claimed identity does not mint a fresh bucket');
+      const third = await rawMalformed(app.port, '203.0.113.3');
+      assert.match(third, /^HTTP\/1\.1 429 /, 'past the refusal bucket the answer is 429');
+      assert.match(third, /\r\nRetry-After: \d+\r\n/, 'with Retry-After');
+      const chain = (forwardedFor) => ({
+        'X-Forwarded-For': forwardedFor,
+        'X-Forwarded-Host': `127.0.0.1:${app.port}`,
+        'X-Forwarded-Proto': 'http',
+      });
+      assert.equal((await attemptStatus(app.port, { headers: chain('203.0.113.4') })).status, 101,
+        'a well-formed upgrade is accepted with the refusal bucket empty');
+      assert.equal((await attemptStatus(app.port, {
+        headers: { ...chain('203.0.113.5'), Origin: 'https://evil.example' },
+      })).status, 429, 'a cross-site refusal past the bucket answers 429, not 403');
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_rejected_400, 2, 'the two answered malformed refusals');
+      assert.equal(snapshot.wisp_upgrade_rejected_429, 2, 'both bucket refusals in the 429 total');
+      assert.equal(snapshot.wisp_upgrade_rejected_429_refusal_rate, 2, 'counted as the refusal bucket');
+      assert.equal(snapshot.wisp_upgrade_rejected_403, undefined, 'the masked 403 is not counted');
+
+      const first = await wispAttempt(cappedPort);
+      assert.equal(first.status, 101);
+      held = first.ws;
+      assert.equal((await attemptStatus(cappedPort)).status, 503, 'the cap refusal spends the one token');
+      assert.equal((await attemptStatus(cappedPort)).status, 429,
+        'the next cap refusal answers the bucket 429');
+    } finally {
+      resetMetrics();
+      if (held) await closeWs(held);
+      await Promise.all([app.close(), capped.close()]);
+    }
+  });
+
+  it('SEC-T6c6: clientError and upgrade-only refusals spend the same refusal bucket', async () => {
+    // Three refusal tokens, spent by three refusal shapes
+    // that never reach admission - a malformed request the
+    // parser refuses, a plain request on an upgrade-only
+    // socket, a CONNECT on one - and past the bucket each
+    // shape answers 429 with Retry-After instead of its own
+    // status, as an upgrade refusal past the same bucket does.
+    // A masked upgrade-only refusal counts as the bucket
+    // cause, not as the refusal it masks; a masked malformed
+    // request counts as both. Well-formed traffic neither
+    // spends nor meets the bucket.
+    const app = createServer({
+      limits: resolveLimits('standard', { maxHttpConnections: 1, maxHttpConnectionsPerClient: 1 }),
+      testOnly: { refusalRateLimit: { capacity: 3, refillPerSecond: 0.01 } },
+    });
+    const port = await listenLoopback(app.server);
+    // The one counted HTTP socket; every later socket is
+    // upgrade-only until it closes.
+    const serverTookHeld = new Promise((resolve) => app.server.once('connection', resolve));
+    const held = net.connect(port, '127.0.0.1');
+    held.on('error', () => {});
+    const originalWarn = console.warn;
+    console.warn = () => {}; // the malformed requests log their parse error
+    try {
+      resetMetrics();
+      await serverTookHeld;
+      const malformed = () => exchangeRaw(port, 'FOO /container.html HTTP/1.1\r\nHost: x\r\n\r\n');
+      const plain = () => exchangeRaw(port,
+        'GET /container.html HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n');
+      const connect = () => exchangeRaw(port,
+        'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+      assert.match(await malformed(), /^HTTP\/1\.1 400 /, 'the malformed request spends a token');
+      assert.match(await plain(), /^HTTP\/1\.1 503 /, 'the upgrade-only plain refusal spends one');
+      assert.match(await connect(), /^HTTP\/1\.1 503 /, 'the upgrade-only CONNECT refusal spends one');
+      const maskedMalformed = await malformed();
+      assert.match(maskedMalformed, /^HTTP\/1\.1 429 /, 'past the bucket the malformed request answers 429');
+      assert.match(maskedMalformed, /\r\nRetry-After: \d+\r\n/, 'with Retry-After');
+      const maskedPlain = await plain();
+      assert.match(maskedPlain, /^HTTP\/1\.1 429 /, 'past the bucket the plain refusal answers 429');
+      assert.match(maskedPlain, /\r\nRetry-After: \d+\r\n/, 'with Retry-After');
+      assert.match(maskedPlain, /\r\nConnection: close\r\n/, 'and the connection still closes');
+      assert.match(maskedPlain, /\{"error":"too many requests"\}/, 'in the ordinary error shape');
+      const maskedConnect = await connect();
+      assert.match(maskedConnect, /^HTTP\/1\.1 429 /, 'past the bucket the CONNECT refusal answers 429');
+      assert.match(maskedConnect, /\r\nRetry-After: \d+\r\n/, 'with Retry-After');
+      // The same bucket the upgrade refusals spend: alternating
+      // shapes does not multiply the rate.
+      const maskedUpgrade = await exchangeRaw(port,
+        `GET /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+        'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+        'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: not-a-key\r\n\r\n');
+      assert.match(maskedUpgrade, /^HTTP\/1\.1 429 /, 'an upgrade refusal past the bucket answers 429');
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.http_client_error, 2, 'both malformed requests counted as client errors');
+      assert.equal(snapshot.http_connection_refused_total, 2,
+        'only the answered upgrade-only 503s counted as such');
+      assert.equal(snapshot.http_refusal_rate_refused, 3, 'the three masked refusals counted as the bucket cause');
+      assert.equal(snapshot.http_connect_refused, 2, 'both CONNECTs counted as CONNECT refusals');
+      assert.equal(snapshot.wisp_upgrade_rejected_429_refusal_rate, 1,
+        'the masked upgrade refusal counted under its own cause');
+      // Well-formed traffic is not refused by the empty bucket:
+      // once the counted socket closes, a plain request is served.
+      held.destroy();
+      await pollUntil(() => app.gauges().http_sockets_current, (n) => n === 0,
+        { message: 'the held socket count is released' });
+      assert.equal((await fetch(`http://127.0.0.1:${port}/container.html`)).status, 200,
+        'a well-formed request is served with the refusal bucket empty');
+    } finally {
+      console.warn = originalWarn;
+      resetMetrics();
+      held.destroy();
+      await app.close();
+    }
+  });
+
+  it('SEC-T6c7: the shutdown upgrade 503 spends no refusal token', async () => {
+    // One refusal token. Two well-formed upgrades whose headers
+    // complete only after shutdown began both meet the drain
+    // refusal: like the plain and CONNECT drain 503s it spends
+    // nothing, so the second still answers 503, not the bucket
+    // 429 a charged refusal past the one token would answer.
+    const app = await start({
+      testOnly: {
+        rateLimit: { capacity: 300, refillPerSecond: 60 },
+        refusalRateLimit: { capacity: 1, refillPerSecond: 0.01 },
+      },
+    });
+    const sockets = [];
+    try {
+      // Load the gateway first, so the refusals below are the
+      // gateway's own closed refusal.
+      const warm = await wispAttempt(app.port);
+      assert.equal(warm.status, 101);
+      await closeWs(warm.ws);
+      resetMetrics();
+      const partials = [];
+      for (let i = 0; i < 2; i++) {
+        const socket = net.connect(app.port, '127.0.0.1');
+        socket.on('error', () => {});
+        sockets.push(socket);
+        let received = '';
+        socket.on('data', (chunk) => { received += chunk.toString('latin1'); });
+        const serverSawPartial = new Promise((resolve) => {
+          app.server.once('connection', (serverSocket) => serverSocket.once('data', resolve));
+        });
+        await new Promise((resolve) => socket.once('connect', resolve));
+        socket.write(
+          `GET /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n` +
+          'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+          'Sec-WebSocket-Version: 13\r\n' +
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n',
+        );
+        await serverSawPartial;
+        partials.push({ socket, received: () => received });
+      }
+      const closing = app.close();
+      for (const { socket } of partials) socket.write('\r\n');
+      await closing;
+      for (const { received } of partials) {
+        assert.match(received(), /^HTTP\/1\.1 503 /,
+          'each shutdown upgrade refusal answers its own 503');
+      }
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_rejected_503_closed, 2,
+        'both counted as the shutdown refusal');
+      assert.equal(snapshot.wisp_upgrade_rejected_429_refusal_rate, undefined,
+        'neither masked by the refusal bucket');
+    } finally {
+      resetMetrics();
+      for (const socket of sockets) socket.destroy();
+      await app.close();
+    }
+  });
+
   it('SEC-T6f: simultaneous connections per client are capped at 32', async () => {
     const app = await start();
     const open = [];
@@ -1807,7 +2449,7 @@ describe('server: /wisp/ guard', () => {
 
   it('SEC-T6f3: equal small per-client and total caps admit the configured number', async () => {
     // The per-client cap steps down as the aggregate fills
-    // (wisp-gateway.js effectiveCap), but a per-client cap at
+    // (limits.js effectiveCap), but a per-client cap at
     // the total waives the per-client restriction: with both
     // caps at 4 one client holds 4, not the 2 the step-down
     // alone would leave it. Below the total the step-down
@@ -2082,6 +2724,599 @@ describe('server: /wisp/ guard', () => {
     }
   });
 
+  it('SEC-T6f12: the upgrade-only per-client bound steps down with the Wisp total', async () => {
+    // The waiting bound is the per-client Wisp cap the socket
+    // is waiting to enter, stepped down at the Wisp total's
+    // current fill (limits.js effectiveCap), not the whole
+    // cap at every fill: caps 8/10 with five Wisp connections
+    // held leave a waiting bound of 4, so a client already
+    // holding six waiting sockets - taken while the total was
+    // empty, and kept, not evicted, as the bound stepped down
+    // past them - cannot take a seventh. When the total
+    // drains back below half, the whole cap is the bound
+    // again and a further waiting socket is admitted.
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 10,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 8,
+      maxWispConnectionsTotal: 10,
+    });
+    const app = createServer({ limits, testOnly: { disableRateLimit: true } });
+    const port = await listenLoopback(app.server);
+    const sockets = [];
+    const openSocket = () => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('error', () => {});
+      sockets.push(socket);
+      return socket;
+    };
+    const open = [];
+    try {
+      const held = openSocket();
+      await new Promise((resolve) => {
+        held.once('connect', () => held.write(
+          `GET /container.html HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+        ));
+        held.once('data', () => resolve());
+      });
+      const waiting = [];
+      for (let i = 0; i < 6; i++) waiting.push(openSocket());
+      await Promise.all(waiting.map((socket) =>
+        new Promise((resolve) => socket.once('connect', resolve))));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(app.gauges().http_upgrade_only_sockets_current, 6,
+        'six waiting sockets under the whole cap while the Wisp total is empty');
+      for (let i = 0; i < 5; i++) {
+        const attempt = await wispAttempt(port);
+        assert.equal(attempt.status, 101, `Wisp connection ${i + 1} of 5`);
+        open.push(attempt.ws);
+      }
+      assert.equal(app.gauges().wisp_connections_current, 5);
+      assert.ok(waiting.every((socket) => !socket.destroyed),
+        'waiting sockets past the stepped bound keep their places');
+      resetMetrics();
+      const excess = openSocket();
+      const outcome = await Promise.race([
+        new Promise((resolve) => excess.once('close', () => resolve('closed'))),
+        new Promise((resolve) => setTimeout(() => resolve('still open'), 5000)),
+      ]);
+      assert.equal(outcome, 'closed',
+        'past the stepped waiting bound, refused at connect');
+      assert.equal(metricsSnapshot().http_socket_refused_per_client, 1);
+      assert.equal(app.gauges().http_upgrade_only_sockets_current, 6,
+        'the refused socket took no waiting place');
+      await closeWs(open.pop());
+      const deadline = Date.now() + 5000;
+      while (app.gauges().wisp_connections_current !== 4) {
+        assert.ok(Date.now() < deadline, 'the closed Wisp connection never left the total');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const admitted = openSocket();
+      await new Promise((resolve) => admitted.once('connect', resolve));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(admitted.destroyed, false,
+        'below half full the whole cap bounds waiting again');
+      assert.equal(app.gauges().http_upgrade_only_sockets_current, 7);
+    } finally {
+      resetMetrics();
+      for (const socket of sockets) socket.destroy();
+      await Promise.all(open.map(closeWs));
+      await app.close();
+    }
+  });
+
+  it('SEC-T6f13: the forwarded upgrade-only bound steps down with the Wisp total', async () => {
+    // Behind a trusted proxy the waiting place is taken at
+    // assignment (assignForwardedClient), and the bound there
+    // is the same stepped cap as at connect (SEC-T6f12): caps
+    // 8/10 with nine Wisp connections held - one of them the
+    // target client's - leave a bound of 1, where the whole
+    // cap would leave 8. A waiting place behind a proxy is
+    // held only while its refusal flushes (SEC-T6f10), so the
+    // bound is staged with partial upgrades completing
+    // together (SEC-T6f11): the first takes the one place and
+    // meets the gateway's cap 429, and the rest, completing
+    // while that refusal is still flushing, are past the
+    // stepped bound at assignment and answer its 503 instead
+    // of reaching the gateway. Under the whole cap every one
+    // of them would reach the gateway and answer 429.
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 10,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 8,
+      maxWispConnectionsTotal: 10,
+    });
+    const app = createServer({ trustedProxy: 1, limits, testOnly: { disableRateLimit: true } });
+    const port = await listenLoopback(app.server);
+    const held = [];
+    const open = [];
+    try {
+      for (let i = 1; i <= 9; i++) {
+        const attempt = await wispAttempt(port, {
+          headers: {
+            'X-Forwarded-For': `203.0.113.${i}`,
+            'X-Forwarded-Host': `127.0.0.1:${port}`,
+            'X-Forwarded-Proto': 'http',
+          },
+        });
+        assert.equal(attempt.status, 101, `Wisp connection for client ${i}`);
+        open.push(attempt.ws);
+      }
+      assert.equal(app.gauges().wisp_connections_current, 9);
+      // The target client's one counted HTTP socket, held
+      // open, so its upgrades move to upgrade-only at
+      // assignment.
+      const plain = net.connect(port, '127.0.0.1');
+      plain.on('error', () => {});
+      held.push(plain);
+      await new Promise((resolve, reject) => {
+        let data = '';
+        plain.on('data', (chunk) => {
+          data += chunk.toString();
+          if (data.includes('\r\n\r\n')) resolve();
+        });
+        plain.once('error', reject);
+        plain.once('connect', () => plain.write(
+          'GET /container.html HTTP/1.1\r\n' +
+          `Host: 127.0.0.1:${port}\r\n` +
+          'X-Forwarded-For: 203.0.113.1\r\n' +
+          `X-Forwarded-Host: 127.0.0.1:${port}\r\n` +
+          'X-Forwarded-Proto: http\r\n' +
+          'Connection: keep-alive\r\n\r\n',
+        ));
+      });
+      const partials = [];
+      for (let i = 0; i < 8; i++) {
+        const socket = net.connect(port, '127.0.0.1');
+        socket.on('error', () => {});
+        held.push(socket);
+        let received = '';
+        socket.on('data', (chunk) => { received += chunk.toString('latin1'); });
+        const done = new Promise((resolve) => socket.once('close', resolve));
+        const serverSawPartial = new Promise((resolve) => {
+          app.server.once('connection', (serverSocket) =>
+            serverSocket.once('data', resolve));
+        });
+        await new Promise((resolve) => socket.once('connect', resolve));
+        socket.write(
+          `GET /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+          'X-Forwarded-For: 203.0.113.1\r\n' +
+          `X-Forwarded-Host: 127.0.0.1:${port}\r\n` +
+          'X-Forwarded-Proto: http\r\n' +
+          'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+          'Sec-WebSocket-Version: 13\r\n' +
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n',
+        );
+        await serverSawPartial;
+        partials.push({ socket, received: () => received, done });
+      }
+      resetMetrics();
+      for (const { socket } of partials) socket.write('\r\n');
+      await Promise.all(partials.map(({ done }) => done));
+      const statuses = partials.map(({ received }) =>
+        Number(received().split(' ')[1]));
+      assert.ok(statuses.every((status) => status === 429 || status === 503),
+        `every partial upgrade answers the cap or the bound, got ${statuses}`);
+      assert.ok(statuses.includes(429),
+        'the first takes the one waiting place and meets the gateway cap');
+      assert.ok(statuses.includes(503),
+        'the rest are past the stepped bound at assignment');
+      assert.ok(metricsSnapshot().wisp_upgrade_rejected_503_per_client >= 1,
+        'counted as the per-client bound that refused them');
+    } finally {
+      resetMetrics();
+      for (const socket of held) socket.destroy();
+      await Promise.all(open.map(closeWs));
+      await app.close();
+    }
+  });
+
+  it('SEC-T6f14: the per-client HTTP cap steps down as the HTTP total fills', async () => {
+    // The plain-HTTP per-client cap is judged by the same
+    // stepped cap as every per-client budget (limits.js
+    // effectiveCap), at connect and at forwarded-client
+    // assignment alike: caps 4/2, B taking both its sockets
+    // while the total is under half and A one after, leave
+    // three held and a bound of 1, so A's second socket is
+    // upgrade-only and answers 503 where the whole cap
+    // would have admitted it and left the last place to A
+    // instead of a new client C. At
+    // connect, caps 8/6 admit one client four sockets and
+    // refuse the fifth at half full (bound 3), where the
+    // whole cap would have admitted six; once the total
+    // drains below half the whole cap admits again.
+    const plain = (port, held, forwardedFor = null) => new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('error', reject);
+      let data = '';
+      socket.on('data', (chunk) => {
+        data += chunk.toString();
+        if (!data.includes('\r\n\r\n')) return;
+        held.push(socket);
+        resolve(Number(data.split(' ')[1]));
+      });
+      socket.once('connect', () => socket.write(
+        'GET /container.html HTTP/1.1\r\n' +
+        `Host: 127.0.0.1:${port}\r\n` +
+        (forwardedFor ? `X-Forwarded-For: ${forwardedFor}\r\n` : '') +
+        'Connection: keep-alive\r\n\r\n',
+      ));
+    });
+    const forwarded = createServer({
+      trustedProxy: 1,
+      limits: resolveLimits('standard', {
+        maxHttpConnections: 4,
+        maxHttpConnectionsPerClient: 2,
+      }),
+      testOnly: { disableRateLimit: true },
+    });
+    const forwardedPort = await listenLoopback(forwarded.server);
+    const heldForwarded = [];
+    try {
+      resetMetrics();
+      assert.equal(await plain(forwardedPort, heldForwarded, '203.0.113.2'), 200, 'B first');
+      assert.equal(await plain(forwardedPort, heldForwarded, '203.0.113.2'), 200, 'B second');
+      assert.equal(await plain(forwardedPort, heldForwarded, '203.0.113.1'), 200, 'A first');
+      assert.equal(await plain(forwardedPort, heldForwarded, '203.0.113.1'), 503,
+        'A second is past the stepped bound at three quarters full');
+      assert.equal(metricsSnapshot().http_connection_refused_per_client, 1,
+        'counted under the same per-client reason');
+      assert.equal(await plain(forwardedPort, heldForwarded, '203.0.113.3'), 200,
+        'the last place goes to a new client, not to A');
+    } finally {
+      resetMetrics();
+      for (const socket of heldForwarded) socket.destroy();
+      await forwarded.close();
+    }
+    const direct = createServer({
+      limits: resolveLimits('standard', {
+        maxHttpConnections: 8,
+        maxHttpConnectionsPerClient: 6,
+      }),
+      testOnly: { disableRateLimit: true },
+    });
+    const directPort = await listenLoopback(direct.server);
+    const heldDirect = [];
+    try {
+      for (let i = 0; i < 4; i++) {
+        assert.equal(await plain(directPort, heldDirect), 200, `held socket ${i + 1}`);
+      }
+      resetMetrics();
+      assert.equal(await plain(directPort, heldDirect), 503,
+        'the fifth is past the stepped bound at half full');
+      assert.equal(metricsSnapshot().http_connection_refused_per_client, 1);
+      heldDirect.splice(0, 2).forEach((socket) => socket.destroy());
+      const deadline = Date.now() + 5000;
+      while (direct.gauges().http_sockets_current !== 2) {
+        assert.ok(Date.now() < deadline, 'the closed sockets never left the total');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(await plain(directPort, heldDirect), 200,
+        'below half full the whole cap admits again');
+    } finally {
+      resetMetrics();
+      for (const socket of heldDirect) socket.destroy();
+      await direct.close();
+    }
+  });
+
+  it('SEC-T6f9: behind a trusted proxy the per-client HTTP cap applies at the first request', async () => {
+    // Every visitor arrives from the proxy's address, so the
+    // per-client cap cannot be judged at connect: the socket
+    // takes its forwarded client at its first request and the
+    // cap is applied retroactively. Before this, key=null at
+    // connect meant one forwarded client could hold plain
+    // sockets up to the total cap and no per-client bound
+    // applied at all.
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 10,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 2,
+      maxWispConnectionsTotal: 3,
+    });
+    const app = createServer({ trustedProxy: 1, limits, testOnly: { disableRateLimit: true } });
+    const port = await listenLoopback(app.server);
+    const held = [];
+    const plain = (forwardedFor, { keepAlive = false } = {}) => new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('error', reject);
+      let data = '';
+      socket.on('data', (chunk) => {
+        data += chunk.toString();
+        if (!data.includes('\r\n\r\n')) return;
+        const status = Number(data.split(' ')[1]);
+        if (keepAlive) {
+          held.push(socket);
+          resolve({ status, socket, head: data });
+        } else {
+          socket.destroy();
+          resolve({ status, head: data });
+        }
+      });
+      socket.once('connect', () => socket.write(
+        'GET /container.html HTTP/1.1\r\n' +
+        `Host: 127.0.0.1:${port}\r\n` +
+        `X-Forwarded-For: ${forwardedFor}\r\n` +
+        `Connection: ${keepAlive ? 'keep-alive' : 'close'}\r\n\r\n`,
+      ));
+    });
+    let ws = null;
+    try {
+      resetMetrics();
+      // The first forwarded client takes its one HTTP socket.
+      const first = await plain('203.0.113.1', { keepAlive: true });
+      assert.equal(first.status, 200);
+      // A second plain socket for the same forwarded client is
+      // past its cap at its first request: the same explicit
+      // 503 an over-cap socket meets without a proxy, counted
+      // as the per-client refusal.
+      const excess = await plain('203.0.113.1');
+      assert.equal(excess.status, 503, 'a second HTTP socket for one forwarded client is refused');
+      assert.equal(metricsSnapshot().http_connection_refused_per_client, 1);
+      // Another forwarded client is not in the first one's
+      // bucket, although both arrive from the proxy's address.
+      const other = await plain('203.0.113.2', { keepAlive: true });
+      assert.equal(other.status, 200, 'a different forwarded client has its own allowance');
+      // The first identity is the socket's for its life: a
+      // later request on the held socket naming the second
+      // client - a proxy pooling backend connections across
+      // clients - is still counted to the first and served,
+      // although the second client's allowance is full. That
+      // misattribution is the stated cost of judging the
+      // socket rather than each request on it.
+      const pooled = await new Promise((resolve, reject) => {
+        let data = '';
+        const onData = (chunk) => {
+          data += chunk.toString();
+          if (!data.includes('\r\n\r\n')) return;
+          first.socket.removeListener('data', onData);
+          resolve(Number(data.split(' ')[1]));
+        };
+        first.socket.on('data', onData);
+        first.socket.once('error', reject);
+        first.socket.write(
+          'GET /container.html HTTP/1.1\r\n' +
+          `Host: 127.0.0.1:${port}\r\n` +
+          'X-Forwarded-For: 203.0.113.2\r\n' +
+          'Connection: keep-alive\r\n\r\n',
+        );
+      });
+      assert.equal(pooled, 200, 'the held socket keeps its first forwarded client');
+      // Past the HTTP cap is upgrade-only, not refused
+      // outright: the same forwarded client's upgrade is
+      // admitted from the Wisp budget.
+      const attempt = await wispAttempt(port, { headers: { 'X-Forwarded-For': '203.0.113.1' } });
+      assert.equal(attempt.status, 101, 'the upgrade is admitted past the per-client HTTP cap');
+      ws = attempt.ws;
+      // A CONNECT past the cap meets the upgrade-only refusal
+      // on that entry too, not admission.
+      const connect = await new Promise((resolve, reject) => {
+        const socket = net.connect(port, '127.0.0.1');
+        let data = '';
+        socket.on('data', (chunk) => { data += chunk.toString(); });
+        socket.on('error', () => {});
+        socket.once('close', () => resolve(data));
+        socket.once('connect', () => socket.write(
+          'CONNECT example.com:443 HTTP/1.1\r\n' +
+          `Host: 127.0.0.1:${port}\r\n` +
+          'X-Forwarded-For: 203.0.113.1\r\n\r\n',
+        ));
+        setTimeout(() => { socket.destroy(); reject(new Error('CONNECT not answered')); }, 5000).unref();
+      });
+      assert.match(connect, /^HTTP\/1\.1 503 /, 'a CONNECT past the forwarded cap is refused');
+      assert.equal(metricsSnapshot().http_connection_refused_per_client, 2);
+      // Releasing everything returns both socket categories to
+      // zero: the retroactive counts are released with their
+      // sockets, not leaked into the next client's allowance.
+      await closeWs(ws);
+      ws = null;
+      for (const socket of held) socket.destroy();
+      held.length = 0;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline &&
+          (app.gauges().http_sockets_current !== 0 ||
+           app.gauges().http_upgrade_only_sockets_current !== 0)) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(app.gauges().http_sockets_current, 0);
+      assert.equal(app.gauges().http_upgrade_only_sockets_current, 0);
+      const again = await plain('203.0.113.1');
+      assert.equal(again.status, 200, 'the forwarded allowance is reusable once sockets close');
+    } finally {
+      resetMetrics();
+      if (ws) await closeWs(ws);
+      for (const socket of held) socket.destroy();
+      await app.close();
+    }
+  });
+
+  it('SEC-T6f11: shutdown and origin are judged before the forwarded socket budget', async () => {
+    // Behind a trusted proxy, assigning the forwarded client
+    // can refuse an upgrade past the upgrade-only bound. That
+    // budget refusal must not mask the judgements the gateway
+    // makes ahead of its caps: a cross-site upgrade is the
+    // origin 403, and a well-formed upgrade while draining is
+    // the shutdown 503 that spends no refusal token - not the
+    // budget's 503, which would spend one and could answer
+    // 429 past the bucket. The bound is staged with two
+    // partial upgrades completing together (SEC-T6f10): the
+    // first takes the client's one upgrade-only place and
+    // holds it while its refusal flushes, so the second is
+    // past the bound at assignment.
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 10,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 1,
+      maxWispConnectionsTotal: 3,
+    });
+    // The forwarded client's one counted HTTP socket, held
+    // open, so its upgrades move to upgrade-only at assignment.
+    const fillHttpPlace = async (port, held) => {
+      const plain = net.connect(port, '127.0.0.1');
+      plain.on('error', () => {});
+      held.push(plain);
+      await new Promise((resolve, reject) => {
+        let data = '';
+        plain.on('data', (chunk) => {
+          data += chunk.toString();
+          if (data.includes('\r\n\r\n')) resolve();
+        });
+        plain.once('error', reject);
+        plain.once('connect', () => plain.write(
+          'GET /container.html HTTP/1.1\r\n' +
+          `Host: 127.0.0.1:${port}\r\n` +
+          'X-Forwarded-For: 203.0.113.1\r\n' +
+          'Connection: keep-alive\r\n\r\n',
+        ));
+      });
+    };
+    const partialUpgrades = async (app, port, held, extraHeaders = '') => {
+      const partials = [];
+      for (let i = 0; i < 2; i++) {
+        const socket = net.connect(port, '127.0.0.1');
+        socket.on('error', () => {});
+        held.push(socket);
+        let received = '';
+        socket.on('data', (chunk) => { received += chunk.toString('latin1'); });
+        const done = new Promise((resolve) => socket.once('close', resolve));
+        const serverSawPartial = new Promise((resolve) => {
+          app.server.once('connection', (serverSocket) => serverSocket.once('data', resolve));
+        });
+        await new Promise((resolve) => socket.once('connect', resolve));
+        socket.write(
+          `GET /wisp/ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+          'X-Forwarded-For: 203.0.113.1\r\n' +
+          extraHeaders +
+          'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+          'Sec-WebSocket-Version: 13\r\n' +
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n',
+        );
+        await serverSawPartial;
+        partials.push({ socket, received: () => received, done });
+      }
+      return partials;
+    };
+
+    const originApp = createServer({ trustedProxy: 1, limits, testOnly: { disableRateLimit: true } });
+    const originPort = await listenLoopback(originApp.server);
+    const originHeld = [];
+    try {
+      await fillHttpPlace(originPort, originHeld);
+      const partials = await partialUpgrades(
+        originApp, originPort, originHeld, 'Origin: https://evil.example\r\n',
+      );
+      resetMetrics();
+      for (const { socket } of partials) socket.write('\r\n');
+      await Promise.all(partials.map(({ done }) => done));
+      for (const { received } of partials) {
+        assert.match(received(), /^HTTP\/1\.1 403 /,
+          'each cross-site upgrade answers the origin 403');
+      }
+      assert.equal(metricsSnapshot().wisp_upgrade_rejected_403_origin, 2);
+      assert.equal(metricsSnapshot().wisp_upgrade_rejected_503_per_client, undefined,
+        'the socket budget did not refuse either first');
+    } finally {
+      resetMetrics();
+      for (const socket of originHeld) socket.destroy();
+      await originApp.close();
+    }
+
+    // One refusal token: two upgrades completing only after
+    // shutdown began both answer the shutdown 503, so neither
+    // spent it (SEC-T6c7), although the second is past the
+    // socket budget above.
+    const drainApp = createServer({
+      trustedProxy: 1,
+      limits,
+      testOnly: {
+        rateLimit: { capacity: 300, refillPerSecond: 60 },
+        refusalRateLimit: { capacity: 1, refillPerSecond: 0.01 },
+      },
+    });
+    const drainPort = await listenLoopback(drainApp.server);
+    const drainHeld = [];
+    try {
+      await fillHttpPlace(drainPort, drainHeld);
+      const partials = await partialUpgrades(drainApp, drainPort, drainHeld);
+      resetMetrics();
+      const closing = drainApp.close();
+      for (const { socket } of partials) socket.write('\r\n');
+      await closing;
+      for (const { received } of partials) {
+        assert.match(received(), /^HTTP\/1\.1 503 /,
+          'each shutdown upgrade refusal answers its own 503');
+      }
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.wisp_upgrade_rejected_503_closed, 2,
+        'both counted as the shutdown refusal, not the socket budget');
+      assert.equal(snapshot.wisp_upgrade_rejected_503_per_client, undefined);
+      assert.equal(snapshot.wisp_upgrade_rejected_429_refusal_rate, undefined,
+        'neither masked by the refusal bucket');
+    } finally {
+      resetMetrics();
+      for (const socket of drainHeld) socket.destroy();
+      await drainApp.close();
+    }
+  });
+
+  it('SEC-T6f10: a socket refused at connect is counted under the upgrade-only bound that refused it', async () => {
+    // The socket is past the per-client HTTP cap, which is
+    // what makes it upgrade-only; the bound that refuses it
+    // at connect is the upgrade-only total, already held by
+    // the first waiting socket. The refusal is counted under
+    // that bound, not the HTTP cap. (The forwarded-client
+    // assignment behind a trusted proxy names its refusing
+    // bound the same way; its window - a place held only
+    // while a refusal flushes - cannot be staged open.)
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 10,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 10,
+      maxWispConnectionsTotal: 1,
+    });
+    const app = createServer({ limits, testOnly: { disableRateLimit: true } });
+    const port = await listenLoopback(app.server);
+    const sockets = [];
+    const openSocket = () => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('error', () => {});
+      sockets.push(socket);
+      return socket;
+    };
+    try {
+      const held = openSocket();
+      await new Promise((resolve) => {
+        held.once('connect', () => held.write(
+          `GET /container.html HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+        ));
+        held.once('data', () => resolve());
+      });
+      // Past the per-client HTTP cap, admitted upgrade-only:
+      // it holds the one upgrade-only place in total.
+      const waiting = openSocket();
+      await new Promise((resolve) => waiting.once('connect', resolve));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(waiting.destroyed, false, 'the first upgrade-only socket waits');
+      assert.equal(app.gauges().http_upgrade_only_sockets_current, 1);
+      resetMetrics();
+      const excess = openSocket();
+      const outcome = await Promise.race([
+        new Promise((resolve) => excess.once('close', () => resolve('closed'))),
+        new Promise((resolve) => setTimeout(() => resolve('still open'), 5000)),
+      ]);
+      assert.equal(outcome, 'closed', 'past the upgrade-only total, refused at connect');
+      const snapshot = metricsSnapshot();
+      assert.equal(snapshot.http_socket_refused_total, 1,
+        'counted under the total bound that refused it');
+      assert.equal(snapshot.http_socket_refused_per_client, undefined,
+        'not under the per-client HTTP cap that made it upgrade-only');
+    } finally {
+      resetMetrics();
+      for (const socket of sockets) socket.destroy();
+      await app.close();
+    }
+  });
+
   it('SEC-T6f6: upgrade refusals at the boundary are counted and end the socket at once', async () => {
     const app = await start();
     const raw = (request) => new Promise((resolve, reject) => {
@@ -2321,6 +3556,41 @@ describe('server: /wisp/ guard', () => {
       assert.equal(requestOrigin(req({ host })), null, `unspellable host refused: ${JSON.stringify(host)}`);
     }
 
+    // A Host that cannot be a host at all is invalid, refused
+    // 400 by the callers (hasInvalidHost): an empty hostname,
+    // brackets that do not wrap the whole host, and '\', '?'
+    // or '#', which the URL parser would cut the host at -
+    // 'example.com\evil.com' was served 200 with the CSP
+    // naming the truncated http://example.com origin. A
+    // trusted X-Forwarded-Host is judged by the same split:
+    // it spells no origin and matches no Origin, though the
+    // request itself is refused only for its own Host header.
+    for (const host of [
+      '[]', ':8080', '[example.com]', '[127.0.0.1]', '[example.com', 'example.com]',
+      'example.com\\evil.com', 'example.com#evil.com', 'example.com?evil.com',
+    ]) {
+      assert.equal(hasInvalidHost(req({ host })), true,
+        `malformed Host is invalid: ${JSON.stringify(host)}`);
+      assert.equal(requestOrigin(req({ host })), null,
+        `malformed Host spells no origin: ${JSON.stringify(host)}`);
+      assert.equal(
+        requestOrigin(req({ host: 'internal:3000', 'x-forwarded-host': host }), 1), null,
+        `malformed forwarded host spells no origin: ${JSON.stringify(host)}`);
+      assert.equal(isSameSiteRequest(req({
+        host: 'internal:3000', origin: 'http://example.com', 'x-forwarded-host': host,
+      }), 1), false, `malformed forwarded host matches no Origin: ${JSON.stringify(host)}`);
+    }
+    // The routable spellings a browser would not put in an
+    // origin stay routable: not invalid, simply origin-less.
+    for (const host of ['a_b.example', '%65xample.com', '[::1]:8080']) {
+      assert.equal(hasInvalidHost(req({ host })), false,
+        `routable Host is not invalid: ${JSON.stringify(host)}`);
+    }
+    assert.equal(requestOrigin(req({ host: 'a_b.example' })), null,
+      'an underscore host spells no origin');
+    assert.equal(requestOrigin(req({ host: '%65xample.com' })), null,
+      'a percent host spells no origin');
+
     // The hop count applies to X-Forwarded-Host / -Proto exactly as
     // to X-Forwarded-For: the rightmost trustedProxy entries are the
     // trusted segment, its leftmost entry is adopted, and a shorter
@@ -2363,6 +3633,29 @@ describe('server: /wisp/ guard', () => {
       origin: 'https://evil.example',
       'x-forwarded-host': 'evil.example, real.example',
     }), 1), false, 'the spoofed entry to the left is not the host');
+    // A Unicode IDN Host is the same site as the punycode Origin a
+    // browser spells, directly and through a trusted forwarded
+    // host: the expected host is normalized as requestOrigin
+    // normalizes it, not compared raw against the URL parser's
+    // spelling. The spellings domainToASCII does not read (an
+    // IPv6 literal) and the routable underscore name keep
+    // matching as they did.
+    assert.equal(isSameSiteRequest(req({
+      host: '例え.テスト', origin: 'https://xn--r8jz45g.xn--zckzah',
+    })), true, 'Unicode IDN Host matches its punycode Origin');
+    assert.equal(isSameSiteRequest(proxied({
+      origin: 'https://xn--r8jz45g.xn--zckzah',
+      'x-forwarded-host': '例え.テスト',
+    }), 1), true, 'Unicode IDN forwarded host matches its punycode Origin');
+    assert.equal(isSameSiteRequest(req({
+      host: '例え.テスト', origin: 'https://xn--mnchen-3ya.de',
+    })), false, 'a different IDN is still another site');
+    assert.equal(isSameSiteRequest(req({
+      host: '[::1]:8080', origin: 'http://[::1]:8080',
+    })), true, 'an IPv6 Host still matches');
+    assert.equal(isSameSiteRequest(req({
+      host: 'a_b.example', origin: 'http://a_b.example',
+    })), true, 'an underscore Host still matches');
 
     // buildCsp spells the explicit origin next to 'self'.
     assert.match(buildCsp([], { selfOrigin: 'https://example.com:8443' }).header, /style-src 'self' https:\/\/example\.com:8443/);

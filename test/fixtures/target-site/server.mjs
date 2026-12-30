@@ -31,7 +31,7 @@ import {
   handleExposureProbe,
   handleMsgProbe,
 } from './routes/probes.mjs';
-import { handleIconSized, handleFaviconPage, handleTitlePage } from './routes/icons.mjs';
+import { handleIconSized, handleFaviconPage, handleFaviconHeadersPage, handleTitlePage } from './routes/icons.mjs';
 import { handleUiAttack } from './routes/ui-attack.mjs';
 import { handleFind, handleFindInner } from './routes/find.mjs';
 import {
@@ -109,24 +109,53 @@ import {
   handleMsgFrame,
   handleIsoChild,
   handleIsoEmbed,
+  handleXmlSvgDoc,
+  handleXmlXhtmlDoc,
+  handleXmlXsltDoc,
+  handleProbeXsl,
+  handleXmlXsltMalformed,
+  handleXmlDocFrame,
+  handleLinkImagesrcset,
+  handleProbeFont,
+  handleFontWorkerScript,
+  handleThrowWorkerScript,
+  handleSandboxFontFrame,
+  handleImportmapIntegrityProbe,
+  handleIntegrityPolicyPage,
+  handleIntegrityPolicyScript,
+  handleReferrerMetaPage,
+  handleReferrerHeaderPage,
+  handleMetaCspPage,
+  handleDataFramePage,
+  handleDataFramesetPage,
+  handlePaintWorkletImport,
+  handleAudioWorkletImport,
+  handleModuleWorkerCross,
+  handleChildLocationPage,
+  handlePaintWorkletRel,
+  handleNestedImportModule,
 } from './routes/behaviour.mjs';
 
 // No arguments are defined (the harness spawns this file with
 // none, PORT in the environment); one passed anyway is a usage
-// error, not silently ignored while a server starts.
+// error, not silently ignored while a server starts. The
+// usage error counts the arguments without echoing them, as
+// the production entry points do: an argument can carry a
+// credential.
 const args = process.argv.slice(2);
 if (args.length > 0) {
-  console.error(`usage: node test/fixtures/target-site/server.mjs (got: ${args.join(' ')})`);
+  console.error(`usage: node test/fixtures/target-site/server.mjs (got ${args.length} argument(s))`);
   process.exit(2);
 }
 
 // PORT is operator input (the harness pins a free port through
 // it): decimal digits naming a real port, or unset for the
 // default. Anything else is a usage error here, not a listen()
-// throw naming a NaN or an out-of-range port.
+// throw naming a NaN or an out-of-range port. The value is
+// not echoed, for the same reason as the arguments above.
 const rawPort = process.env.PORT;
 if (rawPort !== undefined && rawPort !== '' && (!/^\d+$/.test(rawPort) || Number(rawPort) > 65535)) {
-  console.error(`usage: PORT must be a port number 0-65535 (got: ${rawPort})`);
+  console.error('usage: PORT must be a port number 0-65535');
   process.exit(2);
 }
 const PORT = rawPort ? Number(rawPort) : 9100;
@@ -136,6 +165,104 @@ const ROUTES = [
   { method: 'GET', path: '/p2', desc: 'Simple page with a window.close() link and a back link', handler: (req, res) => send(res, 200, page('Page 2', '<h1>Page 2</h1><a href="#" onclick="window.close();return false">close</a><a id="back" href="/">home</a>')) },
   { method: 'GET', path: '/p3', desc: 'Simple page (named-target destination)', handler: (req, res) => send(res, 200, page('Page 3', '<h1>Page 3</h1>')) },
   { method: 'GET', path: '/inner', desc: 'Simple page loaded into a named in-page <iframe name="inner">', handler: (req, res) => send(res, 200, page('Inner', '<h1>Inner</h1>')) },
+  { method: 'GET', path: '/permission-elements', desc: 'Permission elements in served markup, declarative shadow trees included (NEW-T79)', handler: (req, res) => send(res, 200, page('Permission Elements',
+    '<h1>Permission Elements</h1>' +
+    '<camera id="pe-served-camera"></camera>' +
+    '<microphone id="pe-served-microphone"></microphone>' +
+    '<usermedia id="pe-served-usermedia"></usermedia>' +
+    '<geolocation id="pe-served-geo" autolocate></geolocation>' +
+    '<div id="pe-open-host"><template shadowrootmode="open">' +
+    '<geolocation id="pe-open-geo" autolocate></geolocation>' +
+    '<camera id="pe-open-camera"></camera></template></div>' +
+    '<div id="pe-closed-host"><template shadowrootmode="closed">' +
+    '<geolocation id="pe-closed-geo" autolocate></geolocation>' +
+    '<camera id="pe-closed-camera"></camera></template></div>')) },
+  { method: 'GET', path: '/closed-shadow-links', desc: 'Links, forms and an area in declarative closed shadow trees, open and script-made controls beside them (NEW-T80)', handler: (req, res) => send(res, 200, page('Closed Shadow Links',
+    '<h1>Closed Shadow Links</h1>' +
+    '<a id="cs-doc-link" href="/p2">document link</a>' +
+    '<div id="cs-blank-host" class="host"><template shadowrootmode="closed">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<a class="ctl" href="/p3" target="_blank">blank</a></template></div>' +
+    '<div id="cs-top-host" class="host"><template shadowrootmode="closed">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<a class="ctl" href="/p3" target="_top">top</a></template></div>' +
+    '<div id="cs-plain-host" class="host"><template shadowrootmode="closed">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<a class="ctl" href="/p2">plain</a></template></div>' +
+    '<div id="cs-download-host" class="host"><template shadowrootmode="closed">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<a class="ctl" href="/p3" download="cs.txt">download</a></template></div>' +
+    '<div id="cs-external-host" class="host"><template shadowrootmode="closed">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<a class="ctl" href="yoroxytest://open">external</a></template></div>' +
+    '<div id="cs-data-host" class="host"><template shadowrootmode="closed">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<a class="ctl" href="data:text/html,&lt;h1&gt;data&lt;/h1&gt;">data</a></template></div>' +
+    '<div id="cs-area-host" class="host"><template shadowrootmode="closed">' +
+    '<img src="/icon.png" usemap="#cs-map" width="300" height="44" alt="area">' +
+    '<map name="cs-map"><area href="/p3" target="_blank" shape="rect" coords="0,0,300,44" alt="area"></map>' +
+    '</template></div>' +
+    '<div id="cs-form-host" class="host"><template shadowrootmode="closed">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<form method="post" action="/post" target="_blank">' +
+    '<input type="hidden" name="a" value="1"><button class="ctl" type="submit">form blank</button></form></template></div>' +
+    '<div id="cs-formtarget-host" class="host"><template shadowrootmode="closed">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<form method="post" action="/post">' +
+    '<input type="hidden" name="a" value="1"><button class="ctl" type="submit" formtarget="_blank">formtarget blank</button></form></template></div>' +
+    '<div id="cs-form-external-host" class="host"><template shadowrootmode="closed">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<form action="yoroxytest://open">' +
+    '<button class="ctl" type="submit">form external</button></form></template></div>' +
+    '<div id="cs-open-host" class="host"><template shadowrootmode="open">' +
+    '<style>.ctl{display:block;width:300px;height:44px}</style>' +
+    '<a class="ctl" href="/p3" target="_blank">open blank</a></template></div>' +
+    '<div id="cs-made-host" class="host"></div>',
+    '<base target="_blank">' +
+    '<style>.host{display:block;width:300px;height:44px}' +
+    '.ctl{display:block;width:300px;height:44px}</style>')) },
+  { method: 'GET', path: '/sandbox-tokens-frame', desc: 'Sandboxed frames with and without the modal, pointer-lock, orientation-lock and storage-access tokens (NEW-T80)', handler: (req, res) => send(res, 200, page('Sandbox Tokens Frame',
+    '<h1>Sandbox Tokens Frame</h1>' +
+    '<iframe id="tokens-none" sandbox="allow-scripts allow-same-origin" ' +
+    'src="/sandbox-tokens-inner" style="width:400px;height:300px"></iframe>' +
+    '<iframe id="tokens-all" sandbox="allow-scripts allow-same-origin allow-modals ' +
+    'allow-pointer-lock allow-orientation-lock allow-storage-access-by-user-activation" ' +
+    'src="/sandbox-tokens-inner" style="width:400px;height:300px"></iframe>')) },
+  { method: 'GET', path: '/sandbox-tokens-inner', desc: 'Probe of showModal, pointer lock, orientation lock, storage access and print under sandbox tokens (NEW-T80)', handler: (req, res) => send(res, 200, page('Sandbox Tokens Inner',
+    '<h1>Sandbox Tokens Inner</h1>' +
+    '<dialog id="dlg">hi</dialog><div id="pl-target">pointer</div>' +
+    '<button id="probe">probe</button>' +
+    '<script>' +
+    'document.getElementById("probe").addEventListener("click", async function () {' +
+    '  var settle = function (p) { return Promise.race([' +
+    '    Promise.resolve(p).then(function (v) {' +
+    '        return v === undefined ? "resolved" : "resolved: " + v; },' +
+    '      function (e) { return e.name + ": " + e.message; }),' +
+    '    new Promise(function (r) { setTimeout(function () { r("pending"); }, 4000); })]); };' +
+    '  var out = { pointerLockErrors: 0, printEvents: [] };' +
+    '  document.addEventListener("pointerlockerror", function () {' +
+    '    out.pointerLockErrors++; });' +
+    '  var pl = document.getElementById("pl-target").requestPointerLock();' +
+    '  out.pointerLock = await settle(pl);' +
+    '  try { document.exitPointerLock(); } catch (e) {}' +
+    '  out.orientationInvalid = await settle(screen.orientation.lock("bogus"));' +
+    '  out.orientation = await settle(screen.orientation.lock("portrait"));' +
+    '  try { screen.orientation.unlock(); } catch (e) {}' +
+    '  out.hasStorageAccess = await settle(document.hasStorageAccess()' +
+    '    .then(function (v) { return String(v); }));' +
+    '  out.requestStorageAccess = await settle(document.requestStorageAccess());' +
+    '  var dlg = document.getElementById("dlg");' +
+    '  try { dlg.showModal(); out.showModal = String(dlg.open); dlg.close(); }' +
+    '  catch (e) { out.showModal = e.name + ": " + e.message; }' +
+    '  window.addEventListener("beforeprint", function () {' +
+    '    out.printEvents.push("before"); });' +
+    '  window.addEventListener("afterprint", function () {' +
+    '    out.printEvents.push("after"); });' +
+    '  window.print();' +
+    '  await new Promise(function (r) { setTimeout(r, 400); });' +
+    '  window.__probeResult = out;' +
+    '});' +
+    '</script>')) },
   { method: 'GET', path: '/search?q=', desc: 'Echoes the q= query param, for verifying search-engine substitution', handler: (req, res, url) => {
       const q = url.searchParams.get('q') || '';
       send(res, 200, page('Search ' + escapeHtml(q), '<h1>Search</h1><p id="q">' + escapeHtml(q) + '</p>'));
@@ -181,11 +308,12 @@ const ROUTES = [
   { method: 'GET', path: '/xss-favicon', desc: 'Page + link whose visible attributes contain HTML-tag-shaped text', handler: (req, res) => handleXssFavicon(res) },
   { method: 'GET', path: '/large-favicon.bin', desc: 'Content-Type: text/html served at an icon URL (non-image payload)', handler: (req, res) => send(res, 200, '<html>not an image</html>', { 'content-type': 'text/html' }) },
   { method: 'GET', path: '/top-probe', desc: 'Inline <script> that probes window.top from a real (Scramjet-rewritten) page script', handler: (req, res) => handleTopProbe(res) },
-  { method: 'GET', path: '/reach-probe', desc: 'Inline <script> that tries 24 ways to reach the shell document (SEC-T1)', handler: (req, res) => handleReachProbe(res) },
+  { method: 'GET', path: '/reach-probe', desc: 'Inline <script> that tries 24 ways to reach the shell document, every eval route, and the Function-family constructors (SEC-T1)', handler: (req, res) => handleReachProbe(res) },
   { method: 'GET', path: '/csp-probe', desc: 'Script that tries the descriptor route to the shell and to run code in the window it reaches (SEC-T2)', handler: (req, res) => handleCspProbe(res) },
   { method: 'GET', path: '/exposure-probe', desc: 'Reads what shell surface a page can name through the descriptor route (SEC-T3)', handler: (req, res) => handleExposureProbe(res) },
   { method: 'GET', path: '/msg-probe', desc: 'Posts forged internal-page messages to the shell from a proxied page (SEC-T11)', handler: (req, res) => handleMsgProbe(res, `http://${req.headers.host}`) },
   { method: 'GET', path: '/favicon-page?bytes=N&mode=length|chunked', desc: 'Page whose icon is /icon-sized with the same parameters (SEC-T8)', handler: (req, res, url) => handleFaviconPage(res, url.searchParams) },
+  { method: 'GET', path: '/favicon-headers-page', desc: 'Page whose icon is the header echo, setting a Strict cookie (NEW-T84)', handler: (req, res) => handleFaviconHeadersPage(res) },
   { method: 'GET', path: '/icon-sized?bytes=N&mode=length|chunked', desc: 'N bytes of a valid image/png (padded), with a Content-Length or chunked without one', handler: (req, res, url) => handleIconSized(res, url.searchParams) },
   { method: 'GET', path: '/title-page?bytes=N', desc: 'Page whose document.title is N characters long (TAB-T2)', handler: (req, res, url) => handleTitlePage(res, url.searchParams) },
   { method: 'GET', path: '/ui-attack', desc: 'Forges interface <-> container messages from a proxied page (SEC-T10)', handler: (req, res) => handleUiAttack(res, `http://${req.headers.host}`) },
@@ -282,8 +410,48 @@ const ROUTES = [
   { method: 'GET', path: '/msg-frame', desc: 'Records postMessage deliveries with origin and source identity (NEW-T44)', handler: (req, res) => handleMsgFrame(res) },
   { method: 'GET', path: '/iso-embed', desc: 'Frame-isolation embedder with same/cross/sandboxed children (SEC-T1)', handler: (req, res) => handleIsoEmbed(res) },
   { method: 'GET', path: '/iso-child', desc: 'Frame-isolation child probing parent/top reach (SEC-T1)', handler: (req, res) => handleIsoChild(res) },
+  { method: 'GET', path: '/xml-svg-doc', desc: 'An SVG document naming absolute destinations in a stylesheet instruction, style @import, image href/xlink:href, script href, an inline CDATA fetch and a link (NEW-T61)', handler: (req, res) => handleXmlSvgDoc(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/xml-xhtml-doc', desc: 'An XHTML document naming absolute destinations in a stylesheet link, script, image, an inline CDATA fetch and a link (NEW-T61)', handler: (req, res) => handleXmlXhtmlDoc(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/xml-doc-frame', desc: 'The SVG and XHTML documents in nested frames (NEW-T61)', handler: (req, res) => handleXmlDocFrame(res) },
+  { method: 'GET', path: '/xml-xslt-doc', desc: 'An XML document naming XSLT stylesheets in both xml-stylesheet types beside a CSS one (NEW-T69)', handler: (req, res) => handleXmlXsltDoc(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/probe.xsl', desc: 'An XSLT stylesheet including another sheet and reading a document by absolute address (NEW-T69)', handler: (req, res) => handleProbeXsl(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/xml-xslt-malformed', desc: 'An XSLT stylesheet instruction on malformed XML (NEW-T69)', handler: (req, res) => handleXmlXsltMalformed(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/link-imagesrcset', desc: 'A Link header preloading an image through an imagesrcset parameter with absolute candidates, beside a quoted title carrying a comma and semicolon (NEW-T61)', handler: (req, res) => handleLinkImagesrcset(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/probe-font.woff2', desc: 'The test font as a site font (NEW-T62)', handler: (req, res) => handleProbeFont(res) },
+  { method: 'GET', path: '/font-worker.js', desc: 'Worker loading the test font by relative addresses (NEW-T62)', handler: (req, res) => handleFontWorkerScript(res) },
+  { method: 'GET', path: '/throw-worker.js', desc: 'Worker script that throws (NEW-T62)', handler: (req, res) => handleThrowWorkerScript(res) },
+  { method: 'GET', path: '/sandbox-font-frame', desc: 'Page starting a blob worker that loads the test font, reporting to its embedder (NEW-T62)', handler: (req, res) => handleSandboxFontFrame(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/importmap-integrity-probe', desc: 'Import map with a wrong integrity hash for the module it maps (NEW-T64)', handler: (req, res) => handleImportmapIntegrityProbe(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/integrity-policy-page', desc: 'A page under Integrity-Policy blocked-destinations=(script), report-only beside it (NEW-T71)', handler: (req, res) => handleIntegrityPolicyPage(res) },
+  { method: 'GET', path: '/integrity-policy-script.js', desc: 'The external script the Integrity-Policy page loads (NEW-T71)', handler: (req, res) => handleIntegrityPolicyScript(res) },
+  { method: 'GET', path: '/referrer-meta-page', desc: 'A page whose referrer meta names a plain address with a token, no policy (NEW-T71)', handler: (req, res) => handleReferrerMetaPage(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/referrer-header-page?hdr=', desc: 'A page under a named Referrer-Policy header value (NEW-T71)', handler: (req, res, url) => handleReferrerHeaderPage(req, res, url) },
+  { method: 'GET', path: '/meta-csp-page', desc: 'A page carrying a meta Content-Security-Policy in its head and another in its body (NEW-T72)', handler: (req, res) => handleMetaCspPage(res) },
+  { method: 'GET', path: '/data-frame-page', desc: 'Static data: iframe documents naming cross-origin loads (NEW-T75)', handler: (req, res) => handleDataFramePage(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/data-frameset-page', desc: 'A frameset whose frame stands a data: document (NEW-T75)', handler: (req, res) => handleDataFramesetPage(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/paint-worklet-import.js', desc: 'Paint worklet module statically importing the other origin (NEW-T77)', handler: (req, res) => handlePaintWorkletImport(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/audio-worklet-import.js', desc: 'Audio worklet module statically importing the other origin (NEW-T77)', handler: (req, res) => handleAudioWorkletImport(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/child-location-page', desc: 'A page navigating child frames by location to data: documents (NEW-T75)', handler: (req, res) => handleChildLocationPage(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/paint-worklet-rel.js', desc: 'Paint worklet module importing relatively (NEW-T77)', handler: (req, res) => handlePaintWorkletRel(res) },
+  { method: 'GET', path: '/nested-import-module.js', desc: 'A module importing the other origin (NEW-T77)', handler: (req, res) => handleNestedImportModule(res, `http://${req.headers.host}`) },
+  { method: 'GET', path: '/module-worker-cross.js', desc: 'Module worker script statically importing the other origin (NEW-T78)', handler: (req, res) => handleModuleWorkerCross(res, `http://${req.headers.host}`) },
   { method: 'GET', path: '/__test/health', desc: 'This route list, as JSON', handler: (req, res) => send(res, 200, JSON.stringify({ routes: ROUTES }, null, 2), { 'content-type': 'application/json' }) },
 ];
+
+// Dispatch takes the first route whose pathname matches, so a
+// second entry for one pathname (a query shape or another
+// method does not separate them) would stand in the health
+// list unreachable; refused at startup instead.
+{
+  const seen = new Set();
+  for (const route of ROUTES) {
+    const pathname = route.path.split('?')[0];
+    if (seen.has(pathname)) {
+      throw new Error(`duplicate fixture route path: ${pathname}`);
+    }
+    seen.add(pathname);
+  }
+}
 
 const server = http.createServer((req, res) => {
   // A request the fixture cannot parse or a handler that throws

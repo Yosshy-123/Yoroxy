@@ -8,8 +8,9 @@
  *            are refused without a prompt, their permission
  *            queries and idle-detection answer denied, an invalid
  *            protocol handler registration is refused, and a
- *            printed page's links carry the real address
- *   NEW-T50  rich text copied out and pasted back into a
+ *            synthetic beforeprint leaves a link's href proxied
+ *            in the document the browser holds
+ *   NEW-T54  rich text copied out and pasted back into a
  *            contentEditable, markup copied outside the shell,
  *            and a link dragged into the editor all insert with
  *            their addresses proxied in the document the browser
@@ -19,11 +20,18 @@
  *            fire and undo removes the paste, and a plain-text
  *            paste, a file paste and a page-claimed paste stand
  *            native
- *   NEW-T51  execCommand insertHTML (absolute and relative
- *            addresses), insertImage and createLink stand
+ *   NEW-T55  execCommand insertHTML (absolute and relative
+ *            addresses, and single fragments carrying an
+ *            address only in attributionsrc, SMIL values/to,
+ *            presentation attributes, pluginspage/pluginurl,
+ *            speculation-rules or import-map JSON, or a
+ *            backslash, C0-led, tab-split or CSS escaped/
+ *            image-set form), insertImage and createLink stand
  *            proxied with no direct request and read back as
- *            written, and a cut whose clipboard data is scrubbed
- *            fires input, carries the real address and undoes
+ *            written, the usemap and meta media scrub judges
+ *            the same parser forms, and a cut whose clipboard
+ *            data is scrubbed fires input, carries the real
+ *            address and undoes
  *   NEW-T14  same-page anchors whose ids contain a space or non-ASCII, or
  *            start with '~', scroll to their target, by link click and by
  *            a page script assigning location.hash
@@ -96,6 +104,7 @@ import {
 } from '../support/stable.mjs';
 import {
   decide,
+  expectApi,
   promptVisible,
   waitForPrompt,
 } from '../support/permission-dialog.mjs';
@@ -103,6 +112,7 @@ import {
   atUrl,
   atAnchor,
   clickBack,
+  assertNoDirect,
   assertNoRealPage,
   watchDirect,
   rawAttrEntries,
@@ -129,8 +139,7 @@ describe('proxied-page behaviour', () => {
             img.focus();
           });
           await page.keyboard.press('Control+c');
-          await page.waitForTimeout(500);
-          assert.deepEqual(direct, [],
+          await assertNoDirect(direct, 500,
             'copying an image selection makes no direct request');
           const copyHtml = await page.evaluate(async () => {
             const items = await navigator.clipboard.read();
@@ -201,16 +210,31 @@ describe('proxied-page behaviour', () => {
           assert.equal(refused.printHref,
             `${fixtureBase}/p2?blockedkeyword=youtube-link`);
           assert.equal(refused.afterPrintHref, refused.printHref);
+          // The beforeprint / afterprint above were synthetic: a
+          // page dispatching its own must not leave the link
+          // standing with its real href in the document the
+          // browser holds (only a trusted print swaps it, for
+          // the print itself). The page-visible href above reads
+          // real either way, so the raw attribute is judged.
+          const raw = await rawAttrEntries(page, context);
+          if (raw) {
+            const link = raw.find((item) => item.attrs.id === 'kw-link');
+            assert.ok(link, 'the link stands in the document');
+            assert.ok(link.attrs.href.includes('/sj/'),
+              `a synthetic beforeprint leaves the href proxied: ${link.attrs.href}`);
+            assert.ok(!link.attrs.href.includes(fixtureBase),
+              `a synthetic beforeprint leaves no real href: ${link.attrs.href}`);
+          }
           assert.equal(await promptVisible(page), false,
             'no prompt is shown for a request that cannot succeed');
         });
       });
   });
 
-  it('NEW-T50: pasting or dropping rich text back into an editor inserts it proxied, never direct', async () => {
+  it('NEW-T54: pasting or dropping rich text back into an editor inserts it proxied, never direct', async () => {
     await withShellTest({ loadPath: '/keyword-urls?blockedkeyword=youtube' },
       async (page, { appBase, fixtureBase, context }) => {
-        await withFailureArtifacts('NEW-T50', page, async () => {
+        await withFailureArtifacts('NEW-T54', page, async () => {
           await context.grantPermissions(
             ['clipboard-read', 'clipboard-write'], { origin: appBase });
           const frame = await activeFrame(page);
@@ -254,8 +278,7 @@ describe('proxied-page behaviour', () => {
           await focusEnd();
           direct.length = 0;
           await page.keyboard.press('Control+v');
-          await page.waitForTimeout(600);
-          assert.deepEqual(direct, [],
+          await assertNoDirect(direct, 600,
             'pasting copied rich text back makes no direct request');
           const pasted = await frame.evaluate(() => {
             const ed = document.getElementById('paste-ed');
@@ -313,8 +336,7 @@ describe('proxied-page behaviour', () => {
           await focusEnd();
           direct.length = 0;
           await page.keyboard.press('Control+v');
-          await page.waitForTimeout(700);
-          assert.deepEqual(direct, [],
+          await assertNoDirect(direct, 700,
             'pasting external HTML makes no direct request');
           const ext = await frame.evaluate(() => {
             const ed = document.getElementById('paste-ed');
@@ -338,6 +360,49 @@ describe('proxied-page behaviour', () => {
             .includes('javascript:'),
             'no javascript: address stands in the pasted markup');
 
+          // Markup carrying an address only in attributionsrc,
+          // an image-set() string, a backslash src or a
+          // presentation attribute pastes proxied the same
+          // way, with no direct request.
+          await page.evaluate(async (fixture) => {
+            const host = new URL(fixture).host;
+            const html =
+              `<img id="paste-attrsrc" ` +
+              `attributionsrc="${fixture}/attr?paste=1">` +
+              `<span id="paste-imageset" ` +
+              `style="background-image:image-set(` +
+              `'${fixture}/icon.png?paste=is' 1x)">s</span>` +
+              `<img id="paste-backslash" ` +
+              `src="https:\\\\${host}/icon.png?paste=bs">` +
+              `<svg><rect id="paste-fill" ` +
+              `fill="url(${fixture}/icon.png?paste=fill)"/></svg>`;
+            await navigator.clipboard.write([new ClipboardItem({
+              'text/html': new Blob([html], { type: 'text/html' }),
+              'text/plain': new Blob(['forms'], { type: 'text/plain' }),
+            })]);
+          }, fixtureBase);
+          await focusEnd();
+          direct.length = 0;
+          await page.keyboard.press('Control+v');
+          await assertNoDirect(direct, 700,
+            'pasting attributionsrc, image-set, backslash and ' +
+            'presentation forms makes no direct request');
+          const pasteRaw = await rawAttrEntries(page, context);
+          if (pasteRaw) {
+            for (const id of ['paste-attrsrc', 'paste-imageset',
+              'paste-backslash', 'paste-fill']) {
+              const entry = pasteRaw.find(
+                (item) => item.attrs.id === id);
+              assert.ok(entry, `${id} stands in the document`);
+              for (const [name, value] of
+                Object.entries(entry.attrs)) {
+                assert.ok(!value.includes(fixtureBase),
+                  `${id} ${name} carries no plain real address: ` +
+                  value);
+              }
+            }
+          }
+
           // A plain-text paste and a file paste stand native.
           await page.evaluate(async (fixture) => {
             await navigator.clipboard.writeText(`${fixture}/p2?plain=1`);
@@ -345,8 +410,8 @@ describe('proxied-page behaviour', () => {
           await focusEnd();
           direct.length = 0;
           await page.keyboard.press('Control+v');
-          await page.waitForTimeout(400);
-          assert.deepEqual(direct, [], 'a plain-text paste loads nothing');
+          await assertNoDirect(direct, 400,
+            'a plain-text paste loads nothing');
           assert.ok((await frame.evaluate(() =>
             document.getElementById('paste-ed').textContent))
             .includes(`${fixtureBase}/p2?plain=1`),
@@ -366,12 +431,12 @@ describe('proxied-page behaviour', () => {
             document.getElementById('paste-ed')
               .querySelectorAll('img').length);
           await page.keyboard.press('Control+v');
-          await page.waitForTimeout(600);
+          await assertNoDirect(direct, 600,
+            'a file paste loads nothing directly');
           assert.ok(await frame.evaluate(() =>
             document.getElementById('paste-ed')
               .querySelectorAll('img').length) > imgsBefore,
             'a pasted image file still inserts an image');
-          assert.deepEqual(direct, [], 'a file paste loads nothing directly');
 
           // A page handler that claims the paste keeps it.
           await frame.evaluate(() => {
@@ -437,8 +502,7 @@ describe('proxied-page behaviour', () => {
             frameBox.x + pts.to.x, frameBox.y + pts.to.y, { steps: 12 });
           await page.waitForTimeout(300);
           await page.mouse.up();
-          await page.waitForTimeout(700);
-          assert.deepEqual(direct, [],
+          await assertNoDirect(direct, 700,
             'dropping a link into the editor makes no direct request');
           const dropped = await frame.evaluate(() => {
             const ed = document.getElementById('paste-ed');
@@ -458,10 +522,10 @@ describe('proxied-page behaviour', () => {
       });
   });
 
-  it('NEW-T51: insertHTML, insertImage and createLink stand proxied, and a scrubbed cut undoes', async () => {
+  it('NEW-T55: insertHTML, insertImage and createLink stand proxied, and a scrubbed cut undoes', async () => {
     await withShellTest({ loadPath: '/p2' },
       async (page, { appBase, fixtureBase, context }) => {
-        await withFailureArtifacts('NEW-T51', page, async () => {
+        await withFailureArtifacts('NEW-T55', page, async () => {
           await context.grantPermissions(
             ['clipboard-read', 'clipboard-write'], { origin: appBase });
           const frame = await activeFrame(page);
@@ -486,9 +550,8 @@ describe('proxied-page behaviour', () => {
                 .map((img) => img.getAttribute('src')),
             };
           }, fixtureBase);
-          await page.waitForTimeout(600);
           assert.equal(inserted.ok, true, 'insertHTML succeeds');
-          assert.deepEqual(direct, [],
+          await assertNoDirect(direct, 600,
             'insertHTML makes no direct request');
           assert.equal(inserted.link, `${fixtureBase}/p3?exec=1`);
           assert.deepEqual(inserted.imgs,
@@ -505,9 +568,8 @@ describe('proxied-page behaviour', () => {
             return { ok, src: imgs[imgs.length - 1]
               ?.getAttribute('src') };
           }, fixtureBase);
-          await page.waitForTimeout(600);
           assert.equal(imaged.ok, true, 'insertImage succeeds');
-          assert.deepEqual(direct, [],
+          await assertNoDirect(direct, 600,
             'insertImage makes no direct request');
           assert.equal(imaged.src, `${fixtureBase}/icon.png?exec=image`);
           const linked = await frame.evaluate((fixture) => {
@@ -541,6 +603,148 @@ describe('proxied-page behaviour', () => {
                 `an editor destination stands proxied: ${value}`);
               assert.ok(!value.startsWith(fixtureBase),
                 `no editor destination is the real address: ${value}`);
+            }
+          }
+          // Single fragments carrying an address only in a
+          // form beyond href/src: attributionsrc, SMIL
+          // values/to, presentation attributes, pluginspage/
+          // pluginurl, speculation-rules and import-map JSON,
+          // and the backslash, C0-led, tab-split and CSS
+          // escaped/image-set forms the URL and CSS parsers
+          // resolve to the real host. Each stands proxied in
+          // the document the browser holds, with no direct
+          // request and no plain real address in the raw
+          // attributes or script text.
+          const host = new URL(fixtureBase).host;
+          const fragments = [
+            ['exec-attrsrc',
+              `<img id="exec-attrsrc" ` +
+              `attributionsrc="${fixtureBase}/attr?exec=1 ` +
+              `${fixtureBase}/attr?exec=2">`, 'attributionsrc'],
+            ['exec-smil',
+              `<svg><a><animate id="exec-smil" ` +
+              `attributeName="href" ` +
+              `values="${fixtureBase}/p3?exec=smil1;` +
+              `${fixtureBase}/p3?exec=smil2"/></a></svg>`,
+              'values'],
+            ['exec-smil-set',
+              `<svg><image><set id="exec-smil-set" ` +
+              `attributeName="href" ` +
+              `to="${fixtureBase}/icon.png?exec=smil3"/>` +
+              `</image></svg>`, 'to'],
+            ['exec-fill',
+              `<svg><rect id="exec-fill" ` +
+              `fill="url(${fixtureBase}/icon.png?exec=fill)" ` +
+              `marker-start="url(${fixtureBase}/icon.png?exec=marker)" ` +
+              `cursor="url(${fixtureBase}/icon.png?exec=cursor)"/>` +
+              `</svg>`, 'fill'],
+            ['exec-plugin',
+              `<embed id="exec-plugin" ` +
+              `pluginspage="${fixtureBase}/p3?exec=plug1" ` +
+              `pluginurl="${fixtureBase}/p3?exec=plug2">`,
+              'pluginspage'],
+            ['exec-spec',
+              `<script id="exec-spec" type="speculationrules">` +
+              `{"prefetch":[{"urls":` +
+              `["${fixtureBase}/p3?exec=spec"]}]}</scr` + 'ipt>',
+              null],
+            ['exec-importmap',
+              `<script id="exec-importmap" type=" importmap ">` +
+              `{"imports":{"x":"${fixtureBase}/p3?exec=im"}}` +
+              `</scr` + 'ipt>', null],
+            ['exec-backslash',
+              `<img id="exec-backslash" ` +
+              `src="https:\\\\${host}/icon.png?exec=bs">`, 'src'],
+            ['exec-bs-link',
+              `<a id="exec-bs-link" ` +
+              `href="\\\\${host}/p3?exec=bs2">b</a>`, 'href'],
+            ['exec-c0',
+              `<img id="exec-c0" ` +
+              `src="\x01${fixtureBase}/icon.png?exec=c0">`, 'src'],
+            ['exec-tab',
+              `<img id="exec-tab" ` +
+              `src="ht\ttps://${host}/icon.png?exec=tab">`, 'src'],
+            ['exec-scheme-only',
+              `<img id="exec-scheme-only" ` +
+              `src="http:${host}/icon.png?exec=scheme">`, 'src'],
+            ['exec-imageset',
+              `<span id="exec-imageset" ` +
+              `style="background-image:image-set(` +
+              `'${fixtureBase}/icon.png?exec=is' 1x)">s</span>`,
+              'style'],
+            ['exec-css-escape',
+              `<span id="exec-css-escape" ` +
+              `style="background-image:\\75rl(` +
+              `${fixtureBase}/icon.png?exec=esc)">s</span>`,
+              'style'],
+            ['exec-css-bs',
+              `<span id="exec-css-bs" ` +
+              `style="background-image:url(` +
+              `https:\\\\${host}/icon.png?exec=cssbs)">s</span>`,
+              'style'],
+          ];
+          for (const [id, html, attr] of fragments) {
+            await frame.evaluate(() => {
+              document.getElementById('exec-ed').innerHTML = 'start ';
+            });
+            await focusEnd();
+            direct.length = 0;
+            await frame.evaluate((markup) =>
+              document.execCommand('insertHTML', false, markup),
+            html);
+            await assertNoDirect(direct, 250,
+              `${id} insertHTML makes no direct request`);
+            const entries = await rawAttrEntries(page, context);
+            if (entries) {
+              const entry = entries.find(
+                (item) => item.attrs.id === id);
+              assert.ok(entry, `${id} stands in the document`);
+              const standing = attr ? entry.attrs[attr] : entry.text;
+              assert.ok(standing && standing.includes('/sj/'),
+                `${id} stands proxied: ${standing}`);
+              for (const [name, value] of
+                Object.entries(entry.attrs)) {
+                assert.ok(!value.includes(fixtureBase),
+                  `${id} ${name} carries no plain real address: ` +
+                  value);
+              }
+              assert.ok(!entry.text.includes(fixtureBase),
+                `${id} text carries no plain real address: ` +
+                entry.text);
+            }
+          }
+          // The document scrub for the attributes the vendor
+          // table does not reach (usemap, a meta media
+          // address) judges the same parser forms.
+          direct.length = 0;
+          await frame.evaluate((fixture) => {
+            const fixtureHost = new URL(fixture).host;
+            const img = document.createElement('img');
+            img.id = 'exec-usemap-bs';
+            img.setAttribute('usemap',
+              'https:\\\\' + fixtureHost + '/p3?exec=um');
+            document.body.appendChild(img);
+            const meta = document.createElement('meta');
+            meta.id = 'exec-meta-media';
+            meta.setAttribute('property', 'og:image');
+            meta.setAttribute('content',
+              'ht\ttps://' + fixtureHost + '/icon.png?exec=og');
+            document.head.appendChild(meta);
+          }, fixtureBase);
+          await assertNoDirect(direct, 400,
+            'the usemap and meta media scrub loads nothing direct');
+          const scrubbed = await rawAttrEntries(page, context);
+          if (scrubbed) {
+            for (const [id, attr] of [['exec-usemap-bs', 'usemap'],
+              ['exec-meta-media', 'content']]) {
+              const entry = scrubbed.find(
+                (item) => item.attrs.id === id);
+              assert.ok(entry, `${id} stands in the document`);
+              assert.ok(entry.attrs[attr]?.includes('/sj/'),
+                `${id} ${attr} stands proxied: ${entry.attrs[attr]}`);
+              assert.ok(!entry.attrs[attr].includes(host),
+                `${id} ${attr} carries no plain real host: ` +
+                entry.attrs[attr]);
             }
           }
           // A cut whose clipboard data is scrubbed (the selection
@@ -989,7 +1193,8 @@ describe('proxied-page behaviour', () => {
           "another site's blob is not imported");
         assert.ok(judged.ownAfter.includes('ran'),
           "revoking another site's blob leaves this site's standing");
-        if (judged.workletCross !== undefined) {
+        if (expectApi('CSS.paintWorklet',
+          judged.workletCross !== undefined, ['chromium'])) {
           assert.equal(judged.workletCross, 'AbortError',
             'a cross-origin worklet module is refused');
           assert.equal(judged.workletSame, 'loaded',
@@ -1033,6 +1238,58 @@ describe('proxied-page behaviour', () => {
         await pollUntil(closes, (n) => n > before, {
           timeoutMs: 5000,
           message: 'self.close closed the relayed socket',
+        });
+
+        /* Deleting the own terminate / close, or calling the
+         * prototype's directly, still closes the relay: the
+         * relay stands on the prototype, not on an own property
+         * a page can drop. The shared worker's port close is
+         * judged the same way. */
+        before = await closes();
+        await frame.evaluate(() => window.__workerSocket(null, false));
+        await frame.evaluate(() => {
+          delete window.__relayWorker.terminate;
+          Worker.prototype.terminate.call(window.__relayWorker);
+        });
+        await pollUntil(closes, (n) => n > before, {
+          timeoutMs: 5000,
+          message: 'prototype terminate closed the relayed socket',
+        });
+        await frame.evaluate(() => {
+          const script = document.createElement('script');
+          script.textContent = 'window.__sharedSocket = function () {' +
+            '  return new Promise(function (resolve, reject) {' +
+            '    var timer = setTimeout(function () {' +
+            '      reject(new Error("shared socket timed out"));' +
+            '    }, 10000);' +
+            '    var code = "onconnect = function (e) {" +' +
+            '      "  var port = e.ports[0]; port.start();" +' +
+            '      "  var ws = new WebSocket(" +' +
+            '      "    location.origin.replace(/^http/, \\"ws\\") +" +' +
+            '      "    \\"/compat-ws\\");" +' +
+            '      "  ws.onopen = function () {" +' +
+            '      "    port.postMessage(\\"open\\"); };" +' +
+            '      "};";' +
+            '    var shared = new SharedWorker(URL.createObjectURL(' +
+            '      new Blob([code], { type: "text/javascript" })));' +
+            '    window.__relayShared = shared;' +
+            '    shared.port.start();' +
+            '    shared.port.onmessage = function () {' +
+            '      clearTimeout(timer); resolve(true);' +
+            '    };' +
+            '  });' +
+            '};';
+          document.body.appendChild(script);
+        });
+        before = await closes();
+        await frame.evaluate(() => window.__sharedSocket());
+        await frame.evaluate(() => {
+          delete window.__relayShared.port.close;
+          MessagePort.prototype.close.call(window.__relayShared.port);
+        });
+        await pollUntil(closes, (n) => n > before, {
+          timeoutMs: 5000,
+          message: 'prototype port close closed the relayed socket',
         });
 
         /* A page script's location is the site's, whole: the
@@ -1490,9 +1747,12 @@ describe('proxied-page behaviour', () => {
         assert.deepEqual(probeB.opfs, [], 'B OPFS directory is its own');
         await seed(frameB, 'B');
         // B's broadcast did not reach A; A's own does.
-        await page.waitForTimeout(400);
-        assert.deepEqual(await frameA.evaluate(() => window.__bc), [],
-          'broadcast channel does not cross sites');
+        await assertStable(
+          () => frameA.evaluate(() => window.__bc), {
+            windowMs: 400,
+            expected: [],
+            message: 'broadcast channel does not cross sites',
+          });
         await frameA.evaluate(() =>
           new BroadcastChannel('chan').postMessage('from-a'));
         await frameA.waitForFunction(() => window.__bc.length === 1,

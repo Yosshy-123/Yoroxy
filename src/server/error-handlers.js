@@ -17,7 +17,7 @@ import { count } from './metrics.js';
  * `stylesheet` carries a stylesheet entry's CORP exception onto an
  * error answering for that entry (static-routes.js sendEntry).
  */
-export function sendJsonError(req, res, status, error, { stylesheet = false } = {}) {
+export function sendJsonError(req, res, status, error, { stylesheet = false, secure = false } = {}) {
   if (res.headersSent) {
     // A partial response cannot be replaced by an error body; cutting the
     // connection is the only honest signal left.
@@ -29,14 +29,15 @@ export function sendJsonError(req, res, status, error, { stylesheet = false } = 
   // already set for it (a page's CSP, a variant's encoding) must not
   // ride along on the error body. Allow, Retry-After and Connection
   // are the exceptions: they belong to the error itself (405, 429,
-  // and an answer that ends the connection - the drain and
-  // upgrade-only 503s and every answer to a request carrying a
-  // body in create-server.js set Connection: close before
-  // calling here) and are set by its caller.
+  // and an answer that ends the connection - the drain 503, the
+  // upgrade-only refusal and every answer to a request carrying a
+  // body in create-server.js, and admission's rate refusal in
+  // static-routes.js, set Connection: close before calling here)
+  // and are set by its caller.
   for (const name of res.getHeaderNames?.() ?? []) {
     if (name !== 'allow' && name !== 'retry-after' && name !== 'connection') res.removeHeader(name);
   }
-  applyAssetHeaders(res, { stylesheet });
+  applyAssetHeaders(res, { stylesheet, secure });
   res.setHeader('Cache-Control', 'no-store');
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json');
@@ -45,8 +46,8 @@ export function sendJsonError(req, res, status, error, { stylesheet = false } = 
 }
 
 /** 404 for anything no route handled. */
-export function notFound(req, res) {
-  sendJsonError(req, res, 404, 'not found');
+export function notFound(req, res, { secure = false } = {}) {
+  sendJsonError(req, res, 404, 'not found', { secure });
 }
 
 /**
@@ -58,13 +59,19 @@ export function notFound(req, res) {
  * backstop for a peer that never reads and so never lets the flush
  * complete; a completed flush clears it. `headers` are extra
  * response headers (Allow, Retry-After) beyond the security set
- * every bare refusal carries. The Date header rides along as on
- * every other response this server sends: RFC 9110 requires a
- * sender to generate one in every response.
+ * every bare refusal carries. `secure` is the caller's HTTPS
+ * judgement for HSTS (security-headers.js); with no parsed
+ * request to judge - the parser-level clientError refusal - it
+ * defaults to the socket's own encryption, a forwarded scheme
+ * inside unparsed bytes being nothing that can be believed. The
+ * Date header rides along as on every other response this
+ * server sends, the successful WebSocket upgrade (101) the ws
+ * library writes excepted: RFC 9110 requires a sender to
+ * generate one in every response.
  */
-export function refuseSocket(socket, status, headers = {}, { stylesheet = false } = {}) {
+export function refuseSocket(socket, status, headers = {}, { stylesheet = false, secure = socket.encrypted === true } = {}) {
   const extra = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('');
-  const security = securityHeaderLines({ stylesheet }).join('\r\n');
+  const security = securityHeaderLines({ stylesheet, secure }).join('\r\n');
   const timer = setTimeout(() => socket.destroy(), 1000);
   timer.unref();
   socket.end(
@@ -100,7 +107,7 @@ export function watchStreams(req, res) {
  * request. `req` is passed through so a HEAD request gets headers
  * only, like every other error response.
  */
-export function handleRoutingError(err, res, req = null, { stylesheet = false } = {}) {
+export function handleRoutingError(err, res, req = null, { stylesheet = false, secure = false } = {}) {
   if (isIgnorableNetworkError(err)) {
     // The peer is gone either way; leaving the response open would
     // hold the socket until a timeout notices.
@@ -109,7 +116,7 @@ export function handleRoutingError(err, res, req = null, { stylesheet = false } 
   }
 
   errorLimited('routing', 'Request routing error:', err);
-  sendJsonError(req, res, 500, 'internal error', { stylesheet });
+  sendJsonError(req, res, 500, 'internal error', { stylesheet, secure });
 }
 
 /*
@@ -130,13 +137,18 @@ export function handleUpgradeError(err, socket) {
 
 /**
  * Server-level events: malformed requests and listener errors.
- * `destroySilently(socket)` reports whether a plain response is
- * still being written on the socket, or the connection is
- * already closing with an answer that said so (create-server.js
- * owns that accounting); it decides whether a clientError may
- * be answered on the socket at all, below.
+ * `settleSilently(socket)` decides a clientError that may not
+ * be answered on the socket at all, below: it returns true
+ * when the socket's fate is already settled without a bare
+ * status - destroyed there, or left to an answer already
+ * closing the connection (create-server.js owns that
+ * accounting). `chargeRefusal(socket)`
+ * spends one token of the caller's refusal bucket for the
+ * socket's own address (create-server.js): null when an answered
+ * refusal may answer with its own status, else the Retry-After
+ * seconds for the 429 that answers instead.
  */
-export function installServerErrorHandlers(server, destroySilently = () => false) {
+export function installServerErrorHandlers(server, settleSilently = () => false, chargeRefusal = null) {
   server.on('clientError', (err, socket) => {
     if (isIgnorableNetworkError(err)) {
       socket.destroy();
@@ -146,37 +158,32 @@ export function installServerErrorHandlers(server, destroySilently = () => false
     // Not the error object: for a malformed request Node attaches the raw
     // bytes it received (`rawPacket`), which can hold cookies or credentials.
     // Rate-limited: a client can produce these at line rate.
-    // No token bucket is charged here, and none could be: the
-    // request never parsed, so there is no client identity to
-    // charge - behind a trusted proxy the forwarded chain is
-    // inside the unparsed bytes and cannot be believed, and
-    // charging the connection address would bill the proxy for
-    // every visitor. The churn is bounded instead by the
-    // socket budgets and ceiling (create-server.js) and by the
-    // refusal destroying its socket once flushed, so each
-    // malformed request costs a fresh connection.
+    // An answered refusal here spends a refusal-bucket token
+    // for the socket's own address (below, create-server.js):
+    // the request never parsed, so there is no client identity
+    // to charge - behind a trusted proxy the forwarded chain is
+    // inside the unparsed bytes and cannot be believed - and
+    // the socket address is the only key that cannot be
+    // claimed. Behind that proxy the bucket is therefore the
+    // proxy's, shared by every visitor, exactly as an upgrade
+    // refusal's is: one churner can empty it and mask other
+    // visitors' refusals as 429s until it refills, but cannot
+    // refuse their well-formed requests, which never meet it.
     warnLimited('client-error', 'clientError:', err.code || err.name, err.message);
     count('http_client_error');
-    // A malformed request pipelined behind a plain request
-    // whose response is still in flight gets no bare status:
-    // written now it would reach the client as if it answered
-    // the earlier request, whose response would then be lost
-    // or arrive after it - the same refusal shape as an
-    // upgrade pipelined behind an in-flight response
-    // (create-server.js). Destroying cuts the earlier response
-    // off with the connection, and the client retries on a new
-    // one; the error is still logged and counted above. A
-    // malformed body behind an answer that already said
-    // Connection: close (a request carrying a body nobody
-    // reads, create-server.js) is the same: the client was
-    // told the connection ends with that answer, so a bare
-    // 400 after it would be a second answer to a request it
-    // was told to retry elsewhere, and destroying is the
-    // close it was promised.
-    if (destroySilently(socket)) {
-      socket.destroy();
-      return;
-    }
+    // A clientError that settleSilently settles gets no bare
+    // status: written now it would reach the client as if it
+    // answered a request ahead of it, whose response would
+    // then be lost or arrive after it. Which sockets those
+    // are, and whether the socket is destroyed at once or
+    // left to an answer already closing the connection, is
+    // create-server.js's accounting; the error is logged and
+    // counted above either way. That unanswered refusal
+    // spends no refusal-bucket token: no 429 could be written
+    // for it either, and the request ahead of it on the
+    // socket already spent its token (or the socket is
+    // draining).
+    if (settleSilently(socket)) return;
     // No request was parsed here, so no target can be judged a
     // stylesheet entry's and the bare refusal keeps the
     // same-origin CORP default (static-routes.js
@@ -192,10 +199,21 @@ export function installServerErrorHandlers(server, destroySilently = () => false
     const status = err.code === 'HPE_HEADER_OVERFLOW' ? 431 : 400;
 
     if (socket.writable && !socket.destroyed) {
-      // Destroyed as soon as the refusal has flushed
-      // (refuseSocket): the socket holds a plain-HTTP budget
-      // count and a ceiling slot until it closes.
-      refuseSocket(socket, status);
+      // The answered refusal spends its refusal-bucket token
+      // here, where it is known an answer can be written: past
+      // the bucket the answer is a bare 429 with Retry-After
+      // instead of the 400/431, counted as that cause as well
+      // as the client error it is (metrics.js). Destroyed as
+      // soon as the refusal has flushed (refuseSocket): the
+      // socket holds a plain-HTTP budget count and a ceiling
+      // slot until it closes.
+      const retryAfter = chargeRefusal ? chargeRefusal(socket) : null;
+      if (retryAfter !== null) {
+        count('http_refusal_rate_refused');
+        refuseSocket(socket, 429, { 'Retry-After': String(retryAfter) });
+      } else {
+        refuseSocket(socket, status);
+      }
     } else {
       socket.destroy();
     }

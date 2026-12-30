@@ -334,6 +334,33 @@ describe('security: site permissions', () => {
         assert.ok(!xrDesc.includes('bounded-floor'), `no flipped feature: ${xrDesc}`);
         await decideChecked(page, 'block');
         assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+
+        // XR inline: a feature beyond viewer / local / dom-overlay
+        // is prompted on with the mode named, as an immersive
+        // session is; only those features run unprompted.
+        await ask(
+          'navigator.xr.requestSession("inline", ' +
+          '{ optionalFeatures: ["camera-access"] })');
+        await waitForPrompt(page);
+        const inlineDesc = await desc();
+        assert.ok(inlineDesc.includes('inline'),
+          `the prompt names the inline mode: ${inlineDesc}`);
+        assert.ok(inlineDesc.includes('camera-access'),
+          `the prompt names the feature: ${inlineDesc}`);
+        await decideChecked(page, 'block');
+        assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+        const inlineOutcome = await frame.evaluate(() =>
+          navigator.xr.requestSession('inline', {
+            optionalFeatures: ['viewer', 'local', 'dom-overlay'],
+          }).then(
+            (session) => session.end().then(() => 'resolved'),
+            (err) => 'error:' + err.name));
+        assert.ok(inlineOutcome === 'resolved' ||
+          inlineOutcome.startsWith('error:'),
+          'a harmless inline session reaches the native call: ' +
+            inlineOutcome);
+        assert.equal(await promptVisible(page), false,
+          'no prompt for a harmless inline session');
         }
 
         // File system handle: a mode whose toString flips from read

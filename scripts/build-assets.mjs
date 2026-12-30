@@ -39,16 +39,28 @@
  *
  * The build fails, before writing anything, when the manifest or a page
  * does not match what the bundles assume: duplicate page names, page
- * paths or sources; a page under public/ missing from the manifest; a
+ * paths or sources, a source spelled other than as the plain path
+ * it names (assets/css/../css/tokens.css is tokens.css again, and
+ * would stand in the bundle twice beside its plain spelling); a
+ * page under public/ missing from the manifest; a
  * .js/.css source in no bundle; a <script> or <link> tag in a page
  * (outside comments) other than the manifest's
  * bundle (or its source list), the page's vendored scripts and an
- * inline data: favicon; a prefetch that is not a manifest page or
- * bundle; a vendored hash reference inside a vendored file that does
- * not name the file it loads; an
- * empty stylesheet list on a page that links a stylesheet; a reference
- * out of a stylesheet (url() to anything but a data: URL, @import,
- * image-set(), image(), cross-fade()); a script source, or the
+ * inline data: favicon; a meta refresh, an anchor or area
+ * href or any xlink:href other than a fragment, a
+ * root-relative path, or one of the stated external links
+ * carrying target="_blank" and rel="noopener noreferrer",
+ * or a SMIL animate/set of href or xlink:href
+ * (assertKnownTags); a prefetch
+ * that is not a manifest page or
+ * a bundle file (a shared CSS bundle is prefetched by its own
+ * file name, not by another page sharing it); a vendored hash
+ * reference inside a vendored file that does not name the file
+ * it loads; an empty stylesheet list on a page that links a
+ * stylesheet; a reference
+ * out of a stylesheet in a form read here (url() to anything but
+ * a data: URL, @import, image-set(), image(), cross-fade()); a
+ * script source, or the
  * generated bundle, that does not parse as a classic script
  * (import/export included); or any esbuild warning. Every page is
  * generated and checked in memory first, and outputs are staged to
@@ -63,21 +75,27 @@
  *
  * The bundle directory is created (mkdir, recursive) after
  * generation and before staging, so a missing public/assets/dist/
- * is not an error. Symlinks are not special-cased beyond what the
- * filesystem operations do: a symlinked bundle directory is
- * followed (bundles are written and dropped through the link), an
- * output path that is a symlink is read through for the
- * already-matching check and left alone when the bytes match, and
- * otherwise the staged rename replaces the link itself, never its
- * target; a restore after a failed rename recreates the link with
- * its recorded target (a dangling link included), rather than
- * writing the bytes it pointed at. An output path that is
- * neither a regular file nor a symlink (a FIFO, say) is an
- * explicit error before anything is staged: reading it for the
- * already-matching check could block forever, and replacing it
- * by rename would silently destroy something that is not build
- * output. Dropping stale output removes
- * only regular .js/.css files no page produces any more.
+ * is not an error. A symlinked bundle directory is followed
+ * (bundles are written and dropped through the link). Any
+ * other symlink or special file under public/ is an explicit
+ * error: pages and sources are regular files, so nothing the
+ * server serves stands outside the manifest and source
+ * checks through a link. An output
+ * path that is a symlink to a regular file is read through for
+ * the already-matching check and left alone when the bytes
+ * match, and otherwise the staged rename replaces the link
+ * itself, never its target; a dangling link has no bytes to
+ * match and is replaced the same way, and a restore after a
+ * failed rename recreates the link with its recorded target
+ * (a dangling link included), rather than writing the bytes it
+ * pointed at. An output path that is neither a regular file
+ * nor a symlink (a FIFO, say), or a symlink to something that
+ * is not a regular file, is an explicit error before anything
+ * is staged: reading it, or reading through the link, for the
+ * already-matching check could block forever. Dropping stale
+ * output removes only regular .js/.css files and .js/.css
+ * symlinks (a link removed as a link, never followed to its
+ * target) no page produces any more.
  * Staging names carry the staging process's pid: a build removes
  * its own staging files when staging or a rename fails, and
  * before staging it sweeps staging remnants (in the bundle
@@ -118,7 +136,11 @@ const BOOT_SEAL = 'assets/js/common/boot-seal.js';
  * for exactly those browsers rather than a language level that
  * would let newer syntax through to a browser at the floor.
  * esbuild prefixes or rewrites newer syntax for them (for example
- * -webkit-backdrop-filter for Safari 16.2). */
+ * -webkit-backdrop-filter for Safari 16.2). The target covers
+ * syntax and CSS only - an API name newer than the floor passes
+ * through it - so eslint.config.js carries a representative
+ * post-floor API list for the browser sources; neither is a
+ * catalogue of everything newer than the floor. */
 const BROWSER_TARGET = ['chrome111', 'firefox121', 'safari16.2'];
 
 /* The generated source carrying the vendored files' hashed URLs into
@@ -134,7 +156,7 @@ const VENDORED_URL_SOURCE = 'assets/js/container/vendored-urls.js';
  * controller answers under each tab frame's prefix carries the
  * module's hash as its query, so its immutable answer is keyed to
  * the module it encodes. */
-function vendoredUrls() {
+export function vendoredUrls() {
   const hashed = (name) =>
     `/scramjet/${name}?v=${versionHashOf(fs.readFileSync(path.join(PUBLIC, 'scramjet', name)))}`;
   const scramjetWasm = hashed('scramjet.wasm');
@@ -156,8 +178,10 @@ function vendoredUrls() {
 }
 
 /* The generated source's exact text: a pure function of the vendored
- * files, written by main() beside the bundles it feeds. */
-function vendoredUrlSource(urls) {
+ * files, written by main() beside the bundles it feeds. Exported,
+ * with vendoredUrls above, so the tests can compare the committed
+ * generated source against this text whole. */
+export function vendoredUrlSource(urls) {
   const entries = Object.entries(urls.generated)
     .map(([name, url]) => `    ${name}: '${url}'`)
     .join(',\n');
@@ -188,18 +212,27 @@ ${entries}
  * and sw.js imports the controller worker script by its hashed URL.
  * Either one stale fails the build naming the reference the file
  * must carry; the file is then edited by hand and its checksum
- * re-recorded (vendor/scramjet/UPSTREAM.md). */
+ * re-recorded (vendor/scramjet/UPSTREAM.md). The reference must
+ * stand as a statement at a line's start (indentation aside), not
+ * merely occur in the file: the correct text in a comment beside a
+ * stale statement loads nothing, and a substring check would pass
+ * it. A statement-shaped line inside a block comment still passes
+ * this reader; the files are vendored and checksum-recorded, so
+ * that shape arrives only by a deliberate edit the checksum
+ * re-recording already reviews. */
 function assertVendoredHashReferences(urls) {
   const libcurl = fs.readFileSync(path.join(PUBLIC, 'scramjet', 'libcurl.js'), 'utf8');
   const wasmName = urls.libcurlWasm.slice('/scramjet/'.length);
-  if (!libcurl.includes(`wasmBinaryFile = "${wasmName}"`)) {
+  const standsAsStatement = (text, statement) =>
+    text.split('\n').some((line) => line.trimStart().startsWith(statement));
+  if (!standsAsStatement(libcurl, `wasmBinaryFile = "${wasmName}";`)) {
     throw new Error(
       `public/scramjet/libcurl.js: wasmBinaryFile must be "${wasmName}" ` +
       '(the libcurl.wasm content hash); update the patch and re-record its checksum',
     );
   }
   const sw = fs.readFileSync(path.join(PUBLIC, 'scramjet', 'sw.js'), 'utf8');
-  if (!sw.includes(`importScripts('${urls.controllerSw}')`)) {
+  if (!standsAsStatement(sw, `importScripts('${urls.controllerSw}');`)) {
     throw new Error(
       `public/scramjet/sw.js: the controller worker import must be ` +
       `importScripts('${urls.controllerSw}') (the controller.sw.js content hash); ` +
@@ -440,6 +473,19 @@ export const PAGES = [
   },
 ];
 
+/* The file a page's bundle is written to: a JS bundle is named
+ * for its page, and a CSS bundle for the first page in the
+ * manifest with that source list (the header above), so a page
+ * sharing a stylesheet list loads, and a prefetch names, that
+ * one file rather than a file named for the sharing page. */
+function bundleFileName(page, kind) {
+  if (kind === 'js') return `${page.name}.js`;
+  const first = PAGES.find(
+    (entry) => JSON.stringify(entry.css) === JSON.stringify(page.css),
+  );
+  return `${first.name}.css`;
+}
+
 function readSources(files, overrides = {}) {
   return files.map((rel) => [
     rel,
@@ -496,9 +542,10 @@ export function bundleJs(files, overrides = {}) {
 }
 
 /*
- * A reference out of the stylesheet, by form: url() to anything but
- * a data: URL (a data: URL is self-contained by construction, so it
- * is the one reference a bundle may carry), @import, and the image
+ * A reference out of the stylesheet, in the forms read here:
+ * url() to anything but a data: URL (a data: URL is
+ * self-contained by construction, so it is the one of these
+ * forms a bundle may carry), @import, and the image
  * functions that take a URL without url() (image-set(), image(),
  * cross-fade()). The last two kinds are refused as forms, whatever
  * they name - a data: URL inside image-set() included - because
@@ -551,16 +598,19 @@ function cssReference(code) {
   return null;
 }
 
-export function bundleCss(files) {
-  const joined = readSources(files).map(([rel, code]) => {
-    /* The stylesheets are self-contained, by form (cssReference
-     * above): only a data: url() may appear, so @import and the
-     * image functions are refused whatever they name. */
+export function bundleCss(files, overrides = {}) {
+  const joined = readSources(files, overrides).map(([rel, code]) => {
+    /* The stylesheets are self-contained in the forms read here
+     * (cssReference above): url() to anything but a data: URL,
+     * @import, image-set(), image() and cross-fade() are refused,
+     * the last four whatever they name. */
     const reference = cssReference(code);
     if (reference) {
       throw new Error(
         `${rel}: ${reference[0]} is not allowed in a stylesheet; ` +
-        'stylesheets must be self-contained (only a data: url() may appear)',
+        'stylesheets must be self-contained in the forms read here ' +
+        '(url() to anything but a data: URL, @import, image-set(), ' +
+        'image() and cross-fade() are refused)',
       );
     }
     return code;
@@ -580,8 +630,9 @@ export function bundleCss(files) {
   if (reference) {
     throw new Error(
       `CSS bundle of ${files.join(', ')}: ${reference[0]} is not allowed ` +
-      'in a stylesheet; stylesheets must be self-contained ' +
-      '(only a data: url() may appear)',
+      'in a stylesheet; stylesheets must be self-contained in the ' +
+      'forms read here (url() to anything but a data: URL, @import, ' +
+      'image-set(), image() and cross-fade() are refused)',
     );
   }
   return Buffer.from(result.code, 'utf8');
@@ -685,6 +736,21 @@ function walkFiles(dir) {
     // Only the bundle output directory is build output; a directory
     // named dist anywhere else holds sources like any other.
     if (entry.isDirectory()) return rel === 'assets/dist' ? [] : walkFiles(full);
+    // A symlink (or a FIFO, a socket) is refused rather than
+    // listed as a file or skipped: a symlinked directory's
+    // pages and sources would stand outside the manifest and
+    // source checks below while the server served through the
+    // link, and a symlinked source would be read through
+    // without the link itself ever being judged. The bundle
+    // directory is the one stated exception (header comment):
+    // a symlinked assets/dist is build output, followed when
+    // bundles are written, and holds no sources to judge.
+    if (!entry.isFile()) {
+      if (rel === 'assets/dist' && entry.isSymbolicLink()) return [];
+      throw new Error(
+        `${rel}: not a regular file; a symlink or special file ` +
+        'under public/ stands outside the manifest and source checks');
+    }
     return [rel];
   }).sort();
 }
@@ -721,6 +787,20 @@ function assertManifest() {
         if (!rel.startsWith(prefix) || !rel.endsWith(`.${kind}`)) {
           throw new Error(`${page.html}: ${kind} source is not a .${kind} file under ${prefix}: ${rel}`);
         }
+        // The plain spelling only: a source naming its file
+        // through a ./, ../ or doubled-slash detour is the same
+        // file as its plain spelling, so beside that spelling
+        // it would enter the bundle twice while the duplicate
+        // check above, reading spellings, saw two sources -
+        // and the used-source set and the shared-CSS list
+        // comparison read spellings the same way. Refused
+        // rather than normalised, so the manifest states each
+        // source the one way every reader reads it.
+        if (path.posix.normalize(rel) !== rel) {
+          throw new Error(
+            `${page.html}: ${kind} source is not spelled as the plain ` +
+            `path it names (${path.posix.normalize(rel)}): ${rel}`);
+        }
       }
     }
     if (page.js.at(-1) !== BOOT_SEAL) {
@@ -736,8 +816,19 @@ function assertManifest() {
       } else if (/^\/assets\/dist\/[a-z0-9-]+\.(?:js|css)$/.test(url)) {
         const [name, kind] = url.slice('/assets/dist/'.length).split('.');
         const owner = PAGES.find((p) => p.name === name);
-        if (!owner || owner[kind].length === 0) {
-          throw new Error(`${page.html}: prefetched bundle is not a manifest bundle: ${url}`);
+        // The bundle file itself, not a page sharing it: a shared
+        // CSS bundle is written under the first such page's name,
+        // so naming a later sharing page names no file the build
+        // produces, and the rewritten tag would carry a name this
+        // check then refused on the next build.
+        const fileName = owner && owner[kind].length > 0
+          ? bundleFileName(owner, kind)
+          : null;
+        if (!fileName || url !== `/assets/dist/${fileName}`) {
+          throw new Error(
+            `${page.html}: prefetched bundle is not a manifest bundle: ${url}` +
+            (fileName ? ` (the bundle file is /assets/dist/${fileName})` : ''),
+          );
         }
       } else {
         throw new Error(`${page.html}: prefetch is not a manifest page or bundle path: ${url}`);
@@ -764,17 +855,22 @@ function assertManifest() {
 }
 
 /* Every source file must belong to at least one bundle: an unlisted file
- * would ship unminified or not at all, and either way unnoticed. Only
- * .js/.css files are sources; anything else in those trees is not the
- * build's to judge. `sources` (the candidate source paths present) is
- * injectable so the structure spec can pin the refusal without a full
- * build; by default the trees are walked. */
+ * would ship unminified or not at all, and either way unnoticed. A
+ * .js, .css or .mjs file in either source tree is a source candidate:
+ * a stylesheet standing in the js tree, a script in the css tree, or a
+ * module (.mjs) in either is in no bundle list - the manifest takes
+ * .js under assets/js/ and .css under assets/css/ only - and fails
+ * here instead of standing unnoticed beside the sources; anything
+ * else in those trees is not the build's to judge. `sources` (the
+ * candidate source paths present) is injectable so the structure spec
+ * can pin the refusal without a full build; by default the trees are
+ * walked. */
 export function assertAllSourcesUsed(sources = null) {
   const used = new Set(PAGES.flatMap((p) => [...p.js, ...p.css]));
-  const unused = (sources ?? [
-    ...walkFiles(path.join(PUBLIC, 'assets', 'js')).filter((rel) => rel.toLowerCase().endsWith('.js')),
-    ...walkFiles(path.join(PUBLIC, 'assets', 'css')).filter((rel) => rel.toLowerCase().endsWith('.css')),
-  ]).filter((rel) => !used.has(rel));
+  const unused = (sources ?? ['js', 'css'].flatMap((tree) =>
+    walkFiles(path.join(PUBLIC, 'assets', tree))
+      .filter((rel) => /\.(?:js|css|mjs)$/i.test(rel)))
+  ).filter((rel) => !used.has(rel));
   if (unused.length > 0) {
     throw new Error(`sources in no bundle: ${unused.join(', ')} (add them to a page above)`);
   }
@@ -787,26 +883,169 @@ export function assertAllSourcesUsed(sources = null) {
  * bundle (or source list), and none at all when the CSS list is empty;
  * prefetch links are exactly the page's `prefetch` list, and the only
  * other link allowed is one inline data: favicon. Tags must carry
- * exactly the attributes of those forms, so an inline script, a module
+ * exactly the attributes of those forms, each once - a repeated
+ * attribute, whose later spelling HTML silently drops, is not
+ * the form it reads as - so an inline script, a module
  * script, extra attributes or an external reference fail the build
  * instead of shipping unchecked. `expected` holds the acceptable URL
  * sequences per kind, each entry a string or a RegExp (the bundle
  * reference before the rewrite, whose ?v= hash is whatever the last
  * build wrote, at whatever length it wrote it).
  *
- * Only <script> and <link> are judged: they are what the manifest
- * owns. The rest of the page is the author's markup, and what it
- * may load is governed by the page's CSP, not by this build.
+ * The navigation forms no CSP directive governs are judged
+ * here too: a page's CSP (csp.js) bounds what the page may
+ * load and where a form may submit, but no directive bounds
+ * where an anchor or area href navigates or a meta refresh
+ * sends the page, so a real address standing in one of
+ * those positions would ship unchecked behind the CSP
+ * claim. A meta refresh stands in no page and is refused
+ * outright, delayed or not. An anchor or area href, and
+ * an xlink:href on any element (an SVG anchor navigates
+ * by it as by href), is a fragment, a root-relative path
+ * carrying no real address in its query or fragment -
+ * plain or percent-encoded, judged as written and once
+ * percent-decoded - or one of the two stated external links
+ * below - the Discord invite and the Corresponding Source
+ * repository, each opening a real browser tab with
+ * target="_blank" and rel="noopener noreferrer" - and
+ * nothing else: a relative, protocol-relative, script or
+ * other external href, an external link without that
+ * target and rel, a ping attribute (a load the click
+ * sends), and a SMIL animate or set whose attributeName
+ * is href or xlink:href - which rewrites the judged
+ * address after this check, whatever values it carries -
+ * all fail the build. Attribute values are read as
+ * written, entities undecoded (html-tags.js), so a judged
+ * value carrying an & - which the browser decodes before
+ * it navigates, ref&#114;esh and /&#47;host included - is
+ * refused rather than decoded here, as is an href carrying
+ * a tab or newline, which the URL parser removes before
+ * resolving (/<tab>/host is //host); no page carries either
+ * outside a fragment, where neither can leave the page.
+ * The stated links are spelled
+ * here as the pages spell them; changing the invite or the
+ * repository updates this list in the same change, or the
+ * build refuses the page carrying the new address. The
+ * rest of the page is the author's markup, and what it may
+ * load is governed by the page's CSP, not by this build.
  */
+const EXTERNAL_ANCHORS = new Set([
+  'https://discord.gg/QcrEzNtgVc',
+  'https://github.com/Yosshy-123/Yoroxy',
+]);
+
 export function assertKnownTags(html, page, expected) {
   const tags = parseLiveTags(html);
   const scripts = [];
   const stylesheets = [];
   const prefetches = [];
   let icons = 0;
+  // One navigation address judged, wherever it stands: an
+  // anchor or area href, and an xlink:href on any element
+  // (an SVG anchor navigates by it exactly as by href, and
+  // an image loads by it). A fragment or a root-relative
+  // path stands only carrying no real address in its query
+  // or fragment, plain or percent-encoded: the value is
+  // judged as written and once percent-decoded, so
+  // ?next=https%3A%2F%2Fhost and ?next=%2F%2Fhost fail as
+  // their plain spellings do (a doubly-encoded value
+  // decodes to an encoded one, not an address, and stands).
+  // A malformed percent escape decodes to nothing here and
+  // the value is judged as written.
+  const judgeHref = (tag, attr, href) => {
+    if (typeof href !== 'string' || href === '') return;
+    let decoded = href;
+    try {
+      decoded = decodeURIComponent(href);
+    } catch { /* judged as written below */ }
+    const carriesRealAddress = (value) =>
+      /:[\\/]{2}/.test(value) || /[?#=&][\\/]{2}/.test(value);
+    if (href.startsWith('#')) {
+      if (carriesRealAddress(href) || carriesRealAddress(decoded)) {
+        throw new Error(
+          `${page.html}: ${tag.name} ${attr} carries a real address ` +
+          `in its fragment: ${tag.raw.slice(0, 80)}`);
+      }
+      return;
+    }
+    if (href.includes('&') || /[\t\n\r]/.test(href)) {
+      throw new Error(
+        `${page.html}: ${tag.name} ${attr} carries an entity or a ` +
+        `tab/newline: ${tag.raw.slice(0, 80)}`);
+    }
+    if (EXTERNAL_ANCHORS.has(href)) {
+      const rel = (tag.attrs.get('rel') ?? '').split(/\s+/);
+      if (tag.attrs.get('target') !== '_blank' ||
+          !rel.includes('noopener') || !rel.includes('noreferrer')) {
+        throw new Error(
+          `${page.html}: external ${tag.name} link does not carry ` +
+          `target="_blank" and rel="noopener noreferrer": ${tag.raw.slice(0, 80)}`);
+      }
+      return;
+    }
+    if (/^\/(?![/\\])/.test(href) &&
+        !carriesRealAddress(href) && !carriesRealAddress(decoded)) return;
+    throw new Error(
+      `${page.html}: ${tag.name} ${attr} is not a fragment, a root-relative ` +
+      `path, or a stated external link: ${tag.raw.slice(0, 80)}`);
+  };
   for (const tag of tags) {
+    // A repeated judged attribute is refused as on a script
+    // or link tag: HTML keeps the first spelling and drops
+    // the rest, so the tag is not the form it reads as.
+    const judged = tag.name === 'meta'
+      ? ['http-equiv']
+      : tag.name === 'a' || tag.name === 'area'
+        ? ['href', 'xlink:href', 'target', 'rel', 'ping']
+        : tag.name === 'animate' || tag.name === 'set'
+          ? ['attributename', 'xlink:href']
+          : ['xlink:href'];
+    for (const name of judged) {
+      if (tag.attrList.filter((attr) => attr.name === name).length > 1) {
+        throw new Error(
+          `${page.html}: ${tag.name} tag repeats ${name}: ${tag.raw.slice(0, 80)}`);
+      }
+    }
+    if (tag.name === 'meta') {
+      const equiv = tag.attrs.get('http-equiv');
+      if (typeof equiv === 'string' && equiv.includes('&')) {
+        throw new Error(
+          `${page.html}: meta http-equiv carries an entity: ${tag.raw.slice(0, 80)}`);
+      }
+      if (typeof equiv === 'string' &&
+          equiv.trim().toLowerCase() === 'refresh') {
+        throw new Error(
+          `${page.html}: meta refresh is not allowed: ${tag.raw.slice(0, 80)}`);
+      }
+      continue;
+    }
+    // SMIL animating href or xlink:href rewrites the
+    // navigation address after the static judgement above,
+    // so the form is refused outright, whatever values it
+    // carries; no page animates either.
+    if (tag.name === 'animate' || tag.name === 'set') {
+      const attributeName = tag.attrs.get('attributename');
+      if (typeof attributeName === 'string' &&
+          ['href', 'xlink:href']
+            .includes(attributeName.trim().toLowerCase())) {
+        throw new Error(
+          `${page.html}: ${tag.name} animates ${attributeName.trim()}: ` +
+          tag.raw.slice(0, 80));
+      }
+    }
+    if ((tag.name === 'a' || tag.name === 'area') &&
+        tag.attrs.has('ping')) {
+      throw new Error(
+        `${page.html}: ${tag.name} tag carries ping: ${tag.raw.slice(0, 80)}`);
+    }
+    if (tag.name === 'a' || tag.name === 'area') {
+      judgeHref(tag, 'href', tag.attrs.get('href'));
+    }
+    if (tag.attrs.has('xlink:href')) {
+      judgeHref(tag, 'xlink:href', tag.attrs.get('xlink:href'));
+    }
     if (tag.name !== 'script' && tag.name !== 'link') continue;
-    const keys = [...tag.attrs.keys()];
+    const keys = tag.attrList.map((attr) => attr.name);
     if (tag.name === 'script') {
       const src = tag.attrs.get('src');
       if (keys.length !== 1 || typeof src !== 'string' || (tag.content ?? '').trim() !== '') {
@@ -906,7 +1145,7 @@ function main() {
       let bundle = sourceList === null ? undefined : cssBySourceList.get(sourceList);
       if (!bundle) {
         const body = kind === 'js' ? build(files, sourceOverrides) : build(files);
-        const fileName = `${page.name}.${kind}`;
+        const fileName = bundleFileName(page, kind);
         bundle = { fileName, body, url: `/assets/dist/${fileName}?v=${versionHashOf(body)}` };
         if (sourceList !== null) cssBySourceList.set(sourceList, bundle);
         bundleOutputs.push(bundle);
@@ -998,7 +1237,13 @@ function main() {
      * recreated as a link to its recorded target, not as a regular
      * file holding the target's bytes, and a dangling link (which
      * existsSync and readFileSync both miss) is not lost either.
-     * The already-matching check still reads through a link. */
+     * The already-matching check reads through a link only to a
+     * regular file: the target's kind is stated first, so a link
+     * to a FIFO is refused by name like a FIFO standing at the
+     * destination itself, instead of blocking the read. A link
+     * whose target cannot be stated (dangling, a loop, or
+     * unreadable) has no bytes to match and is replaced by the
+     * staged rename like any other non-matching output. */
     let stat = null;
     try {
       stat = fs.lstatSync(output.dest);
@@ -1006,11 +1251,24 @@ function main() {
       if (err.code !== 'ENOENT') throw err;
     }
     if (stat?.isSymbolicLink()) {
-      let previous = null;
+      let target = null;
       try {
-        previous = fs.readFileSync(output.dest);
+        target = fs.statSync(output.dest);
       } catch { /* dangling or unreadable target: no bytes to match */ }
-      return { ...output, previous, linkTarget: fs.readlinkSync(output.dest) };
+      if (target && !target.isFile()) {
+        throw new Error(
+          `${path.relative(ROOT, output.dest)} is a symlink to something that ` +
+          'is not a regular file; refusing to read or replace it'
+        );
+      }
+      let previous = null;
+      if (target) {
+        try {
+          previous = fs.readFileSync(output.dest);
+        } catch { /* unreadable target: no bytes to match */ }
+      }
+      return { ...output, previous, linkTarget: fs.readlinkSync(output.dest),
+        mode: target?.isFile() ? target.mode & 0o7777 : null };
     }
     if (stat && !stat.isFile()) {
       // Neither a regular file nor a symlink: reading it could
@@ -1025,6 +1283,7 @@ function main() {
       ...output,
       previous: stat ? fs.readFileSync(output.dest) : null,
       linkTarget: null,
+      mode: stat ? stat.mode & 0o7777 : null,
     };
   }).filter((output) => !output.previous?.equals(output.body));
   const staged = [];
@@ -1039,6 +1298,11 @@ function main() {
       const entry = { ...output, temp, renamed: false };
       staged.push(entry);
       fs.writeFileSync(temp, output.body, { flag: 'wx' });
+      // The rename replaces the destination, so a standing
+      // destination's mode is carried onto the staged file
+      // first; a fresh temp file's default mode would
+      // silently widen or narrow it.
+      if (output.mode !== null) fs.chmodSync(temp, output.mode);
     }
     for (const output of staged) {
       fs.renameSync(output.temp, output.dest);
@@ -1088,9 +1352,11 @@ function main() {
  * fails loudly instead of exiting 0 having built nothing; an
  * unrelated argv[1] is an import, and simply does not run.
  * This check is duplicated in verify-vendor.mjs rather than shared:
- * each script must stand alone when copied by itself into a scratch
- * tree (the structure spec does exactly that), where an import of a
- * shared helper would not resolve. */
+ * the structure spec copies each script into a scratch tree with
+ * only its own inputs - this one with the src/server modules and
+ * esbuild it imports, verify-vendor.mjs with nothing but the
+ * vendored files it measures - so a helper shared between the two
+ * would be one more file both scratch copies must carry. */
 const invokedDirectly = (() => {
   if (process.argv[1] === undefined) return false;
   try {

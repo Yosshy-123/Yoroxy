@@ -8,6 +8,9 @@
  *   clientKey(req)         the address rate limits are counted against
  *   isSameSiteRequest(req) rejects browser requests made from another origin
  *   isLocalUser(req)       the person using the proxy is on this machine
+ *   webSocketHandshakeRefusal(req)
+ *                          the method/handshake judgement an upgrade
+ *                          meets before the gateway's admission
  *
  * The first two do not stop a non-browser client, which can send any headers
  * it likes. isLocalUser decides who may use the proxy to reach this machine's
@@ -230,6 +233,10 @@ export function clientIp(req, trustedProxy = 0, trustedProxySources = null) {
  */
 export function parseRequestTarget(url) {
   const target = typeof url === 'string' ? url : '';
+  // A fragment is never part of a request-target, in any form:
+  // refusing only the absolute form left the same spelling
+  // routing as 404 or 200 in origin-form.
+  if (target.includes('#')) return null;
   const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(target);
   if (!scheme) return { target, authority: null };
   if (!['http', 'https'].includes(scheme[1].toLowerCase())) return null;
@@ -237,12 +244,8 @@ export function parseRequestTarget(url) {
   const authorityEnd = rest.search(/[/?#]/);
   const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
   const remainder = authorityEnd === -1 ? '' : rest.slice(authorityEnd);
-  if (remainder.includes('#')) return null;
-  if (authority.includes('%') || authority.includes('\\')) return null;
-  const parts = splitHost(authority);
-  if (!parts) return null;
-  if (parts.bracketed && net.isIP(parts.hostname) !== 6) return null;
-  if (!parts.bracketed && /[[\]]/.test(authority)) return null;
+  if (authority.includes('%')) return null;
+  if (!splitHost(authority)) return null;
   return {
     target: remainder === '' ? '/' : remainder.startsWith('?') ? `/${remainder}` : remainder,
     authority,
@@ -319,9 +322,8 @@ export function isMissingHost(req) {
 /*
  * True when a Host header is present but its value cannot be a
  * host at all: splitHost refuses it (a port outside 1-65535, an
- * unbracketed colon, whitespace, '/' or '@'), or it is a
- * bracketed literal that is not an IPv6 address - brackets are
- * IPv6 spelling, so [example.com] and [127.0.0.1] name no host.
+ * unbracketed colon, whitespace, '/', '@', '\', '?' or '#', an
+ * empty hostname, brackets that do not wrap an IPv6 literal).
  * That is the whole judgement: a name a browser would not spell
  * in an origin (an underscore label, a percent spelling) is
  * not refused here - requestOrigin simply spells no origin
@@ -339,9 +341,7 @@ export function isMissingHost(req) {
 export function hasInvalidHost(req) {
   const host = req.headers.host;
   if (typeof host !== 'string') return false;
-  const parts = splitHost(host);
-  if (!parts) return true;
-  return parts.bracketed && net.isIP(parts.hostname) !== 6;
+  return splitHost(host) === null;
 }
 
 /*
@@ -426,6 +426,113 @@ export function hasUnsupportedHttpVersion(req) {
   return !(major === 1 && (minor === 0 || minor === 1));
 }
 
+/*
+ * The upgrade must actually be a WebSocket handshake (RFC 6455
+ * 4.2.1) before the gateway's admission judges it: method and
+ * handshake malformedness are properties of the request itself,
+ * so their answer does not depend on the origin, the local
+ * gate, a connection cap or shutdown - a malformed upgrade is
+ * the same refusal however full or closed the gateway is, and
+ * it spends no connection-rate budget and is never counted
+ * accepted. (The refusal itself is charged to the refusal
+ * bucket, create-server.js, against the socket's own
+ * address, never an identity the request claims.) Returns null
+ * for a well-formed handshake, else the refusal to answer: a
+ * 405 for a method other than GET (RFC 6455 4.1), a 400 for a
+ * malformed handshake, a 426 only for the one case RFC 6455
+ * 4.2.2 names - a Sec-WebSocket-Version was presented and is
+ * not the supported 13 - carrying the Upgrade and
+ * Sec-WebSocket-Version headers that tell the client what to
+ * retry with, and a 417 for an otherwise well-formed handshake
+ * carrying an Expect this server does not understand (RFC 9110
+ * 10.1.1; Node emits its Expect entries only on the plain
+ * path, so without this the expectation would be silently
+ * ignored and the upgrade accepted). The Expect judgement is
+ * the shared list judgement (hasUnknownExpect above): every
+ * named element must be 100-continue. A missing version is
+ * malformed (400), not a version negotiation. Judged in
+ * create-server.js before the socket's forwarded client and
+ * its cap are assigned, and again at the gateway's door, so
+ * neither answer depends on the other having run.
+ */
+export function webSocketHandshakeRefusal(req) {
+  const badRequest = { status: 400, headers: {} };
+  // A version this server does not speak is a 505, as on the
+  // plain and CONNECT paths; create-server.js refuses it
+  // before this judgement is reached there, and it is repeated
+  // here so the gateway's own answer does not depend on its
+  // caller. RFC 6455 4.1: the handshake is an
+  // HTTP/1.1 request. An HTTP/1.0 upgrade is refused here,
+  // before any version negotiation: 426 would invite a retry
+  // this server would refuse again on the same terms.
+  if (hasUnsupportedHttpVersion(req)) return { status: 505, headers: {} };
+  // A WebSocket handshake is a GET (RFC 6455 4.1). Any other
+  // method is refused here, before admission: handed to the
+  // ws stack it would answer a bare 405 of its own after
+  // admission had charged the client and counted the upgrade
+  // as accepted.
+  if (req.method !== 'GET') return { status: 405, headers: { Allow: 'GET' } };
+  const major = req.httpVersionMajor ?? 1;
+  const minor = req.httpVersionMinor ?? 1;
+  if (major < 1 || (major === 1 && minor < 1)) return badRequest;
+  // The handshake carries no body: a Content-Length naming
+  // bytes, or any Transfer-Encoding, would hand those bytes
+  // to the frame receiver as if they were frames. Refused
+  // here like the rest of a malformed handshake; a
+  // Content-Length of 0 is no body.
+  if (hasRequestBody(req)) return badRequest;
+  const h = req.headers;
+  const hasToken = (value, token) =>
+    typeof value === 'string' && value.toLowerCase().split(',').map((t) => t.trim()).includes(token);
+  if (!hasToken(h.connection, 'upgrade')) return badRequest;
+  // Upgrade names the one protocol being switched to, exactly:
+  // the ws stack compares the whole value (case-insensitively),
+  // so 'websocket, h2c' would pass a token check here, pass
+  // admission and count as accepted, then draw the ws
+  // stack's own bare 400. Refuse it here instead.
+  if (typeof h.upgrade !== 'string' || h.upgrade.trim().toLowerCase() !== 'websocket') return badRequest;
+  if (h['sec-websocket-version'] !== '13') {
+    // An empty value presents no version, like a missing one.
+    return h['sec-websocket-version'] === undefined || h['sec-websocket-version'].trim() === ''
+      ? badRequest
+      : { status: 426, headers: { Upgrade: 'websocket', 'Sec-WebSocket-Version': '13' } };
+  }
+  const key = h['sec-websocket-key'];
+  // The key is a base64-encoded 16-byte nonce: exactly 24 characters,
+  // canonical alphabet and padding, decoding to 16 bytes that
+  // re-encode to the same text. Buffer.from alone is too forgiving -
+  // it skips characters outside the alphabet and tolerates missing
+  // padding - so spellings a real client never sends are refused.
+  if (typeof key !== 'string' || !/^[A-Za-z0-9+/]{22}==$/.test(key)) return badRequest;
+  if (Buffer.from(key, 'base64').toString('base64') !== key) return badRequest;
+  // Sec-WebSocket-Protocol, when present, is a comma-separated
+  // list of RFC 9110 tokens (RFC 6455 4.1). Anything else - a
+  // space inside a token, an empty entry, a separator character -
+  // is a malformed handshake, refused here like the rest instead
+  // of reaching the ws stack, which would answer its own bare
+  // 400 after admission had already charged the client and
+  // counted the upgrade as accepted. A repeated token is the
+  // same shape: the ws stack's subprotocol parser refuses it.
+  // Tokens compare exactly, as the ws stack's parser does, so
+  // case variants are distinct offers. The value is not
+  // otherwise interpreted: any well-formed list selects the v2
+  // handshake (wisp/server/http.js).
+  const protocol = h['sec-websocket-protocol'];
+  if (protocol !== undefined) {
+    const token = "[!#$%&'*+\\-.^_`|~0-9A-Za-z]+";
+    if (typeof protocol !== 'string' ||
+        !new RegExp(`^${token}(?:[ \\t]*,[ \\t]*${token})*$`).test(protocol)) return badRequest;
+    const offered = protocol.split(',').map((t) => t.trim());
+    if (new Set(offered).size !== offered.length) return badRequest;
+  }
+  // Judged last, on an otherwise well-formed handshake: a
+  // malformed one is the 400 (or 426) above whatever Expect it
+  // also carries, and only a handshake that would have been
+  // accepted meets the 417 instead of the 101.
+  if (hasUnknownExpect(req)) return { status: 417, headers: {} };
+  return null;
+}
+
 function expectedHost(req, trustedProxy, trustedProxySources = null) {
   const forwarded = chainValue(req, 'x-forwarded-host', trustedProxy, trustedProxySources);
   if (forwarded !== null) return forwarded;
@@ -449,19 +556,33 @@ export function isSecureRequest(req, trustedProxy = 0, trustedProxySources = nul
 /*
  * Splits a Host header value into hostname and port (null when absent).
  * Returns null for a value that cannot be a host at all, a port
- * outside 1-65535 included: every caller judges the same hosts.
+ * outside 1-65535 included: every caller judges the same hosts -
+ * the Host header (hasInvalidHost), the absolute-form authority
+ * (parseRequestTarget) and a trusted X-Forwarded-Host
+ * (requestOrigin, isSameSiteRequest) alike. An empty hostname
+ * (':8080', '[]'), brackets that do not wrap the whole host
+ * ('[example.com', 'example.com]') or wrap something that is
+ * not an IPv6 literal ('[example.com]', '[127.0.0.1]' -
+ * brackets are IPv6 spelling), and '\', '?' or '#' - which
+ * the URL parser would silently cut the host at, spelling an
+ * origin for a prefix the client did not name alone - are not
+ * hosts. An underscore or percent spelling still is one here:
+ * routable, it simply spells no origin (requestOrigin).
  */
 function splitHost(value) {
   const text = String(value).trim().toLowerCase();
-  if (text === '' || /[\s/@]/.test(text)) return null;
+  if (text === '' || /[\s/@\\?#]/.test(text)) return null;
   let hostname;
   let port = null;
   let bracketed = false;
   const bracketedMatch = /^\[([^\]]+)\](?::(\d+))?$/.exec(text);
   if (bracketedMatch) {
     hostname = bracketedMatch[1];
+    if (net.isIP(hostname) !== 6) return null;
     port = bracketedMatch[2] ? Number(bracketedMatch[2]) : null;
     bracketed = true;
+  } else if (/[[\]]/.test(text)) {
+    return null;
   } else {
     const colon = text.lastIndexOf(':');
     if (colon === -1) {
@@ -476,6 +597,7 @@ function splitHost(value) {
       port = Number(portText);
     }
   }
+  if (hostname === '') return null;
   if (port !== null && (port < 1 || port > 65535)) return null;
   return { hostname, port, bracketed };
 }
@@ -518,7 +640,7 @@ export function requestOrigin(req, trustedProxy = 0, trustedProxySources = null)
   const scheme = isSecureRequest(req, trustedProxy, trustedProxySources) ? 'https' : 'http';
   let host;
   if (bracketed) {
-    if (net.isIP(hostname) !== 6) return null;
+    // splitHost has judged the brackets wrap an IPv6 literal.
     // The URL parser's spelling: compressed, lower-case, an
     // IPv4-mapped tail in hex groups.
     host = new URL(`http://[${hostname}]`).hostname;
@@ -536,40 +658,87 @@ export function requestOrigin(req, trustedProxy = 0, trustedProxySources = null)
 }
 
 /*
+ * The Origin header parsed as a URL, or null when it is not a
+ * serialized origin: http(s) "://" host [":" port] and nothing
+ * else - no userinfo, no path (not even a lone '/'), no query,
+ * no fragment. That is the only form a browser sends (RFC 6454
+ * 6.2); reading just the host out of a longer URL would let a
+ * value no browser spells pass as the site it merely mentions.
+ * The raw spelling is checked for the delimiters because the
+ * URL parser erases some of them (a lone '/' or '?' leaves no
+ * trace in the parsed parts, a backslash becomes a '/'). Case,
+ * a spelled-out default port and a Unicode IDN name are left to
+ * the parser's normalization. Both Origin judgements below
+ * share this, and so does the operator's ALLOWED_ORIGINS list
+ * (config.js originList), so a form one refuses the others
+ * refuse too: an entry spelled with a delimiter the parser
+ * would erase - a lone '/', a backslash, an empty userinfo, a
+ * tab inside the name - is a start-up error there rather than
+ * an origin silently normalized into a different spelling
+ * than the operator wrote.
+ */
+export function serializedOrigin(value) {
+  if (typeof value !== 'string' || /\s/.test(value)) return null;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) return null;
+  const authority = value.slice(url.protocol.length);
+  if (!authority.startsWith('//') || /[/?#\\@]/.test(authority.slice(2))) return null;
+  return url;
+}
+
+/*
  * True unless a browser says the request comes from another site:
- *   - Sec-Fetch-Site: cross-site, or
+ *   - Sec-Fetch-Site naming cross-site, or
  *   - an Origin whose host differs from the host being requested (this
  *     includes the opaque origin "null").
  * A request without Origin is allowed: same-origin GETs do not send one.
+ *
+ * Sec-Fetch-Site is one token a browser spells lower-case, but
+ * Node joins a repeated header into a comma list and a proxy may
+ * re-case the value, so the judgement is over the list elements,
+ * case-insensitively (as Expect is judged): a field that says
+ * cross-site anywhere in it is cross-site. A value naming none
+ * of the known tokens grants nothing a missing header would
+ * not, so it is not refused for its spelling alone.
  *
  * Host comparison is by hostname and effective port: an Origin of
  * https://example.com and a Host of example.com:443 are the same host,
  * as are http://example.com and example.com. The scheme itself is not
  * compared - behind a TLS-terminating proxy the Origin scheme is https
  * while this server sees plain HTTP - but a non-web scheme is refused.
- * Hostnames compare after trailing-dot removal; address spellings
- * compare after normalization, so [0:0:0:0:0:0:0:1] matches [::1].
+ * Hostnames compare after trailing-dot removal, and the expected
+ * host goes through domainToASCII as requestOrigin spells it: the
+ * Origin's hostname is already the URL parser's punycode, so a
+ * Unicode IDN Host compared raw would never match its own site.
+ * Address spellings compare after normalization, so
+ * [0:0:0:0:0:0:0:1] matches [::1].
  */
 export function isSameSiteRequest(req, trustedProxy = 0, trustedProxySources = null) {
-  if (req.headers['sec-fetch-site'] === 'cross-site') return false;
-  const origin = req.headers.origin;
-  if (origin === undefined) return true;
-  if (typeof origin !== 'string') return false;
-  let url;
-  try {
-    url = new URL(origin);
-  } catch {
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (typeof fetchSite === 'string' &&
+      fetchSite.split(',').some((value) => value.trim().toLowerCase() === 'cross-site')) {
     return false;
   }
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  const url = serializedOrigin(origin);
+  if (!url) return false;
   const defaultPort = DEFAULT_PORTS[url.protocol];
-  if (defaultPort === undefined) return false;
   const expected = splitHost(expectedHost(req, trustedProxy, trustedProxySources));
   if (!expected) return false;
   const originPort = url.port === '' ? defaultPort : Number(url.port);
   const expectedPort = expected.port === null ? defaultPort : expected.port;
   if (originPort !== expectedPort) return false;
   const originName = url.hostname.replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
-  const expectedName = expected.hostname.replace(/\.$/, '');
+  // domainToASCII reads no IPv6 literal (it answers ''), so the
+  // raw spelling stands where it has nothing to say.
+  const expectedRaw = expected.hostname.replace(/\.$/, '');
+  const expectedName = domainToASCII(expectedRaw) || expectedRaw;
   if (originName === expectedName) return true;
   // Same address, different spelling (mapped / expanded / leading
   // zeros), compared exactly: a neighbouring address in the same
@@ -616,21 +785,15 @@ export function isLocalUser(req, trustedProxy = 0) {
  * comparison is on the origin as a browser spells it - scheme,
  * host and port, normalized by the URL parser on both sides - so
  * a default port spelled out, or an IDN name in Unicode, still
- * matches its canonical entry. An opaque origin ("null") and a
- * missing Origin are not allowed by the list: the list names
+ * matches its canonical entry. An opaque origin ("null"), a
+ * missing Origin and a longer URL that merely mentions a
+ * listed origin are not allowed by the list: the list names
  * sites, and a request that does not name one is judged by the
  * same-site check alone.
  */
 export function isAllowedOrigin(req, allowedOrigins) {
   if (!allowedOrigins || allowedOrigins.length === 0) return false;
-  const origin = req.headers.origin;
-  if (typeof origin !== 'string') return false;
-  let url;
-  try {
-    url = new URL(origin);
-  } catch {
-    return false;
-  }
-  if (!['http:', 'https:'].includes(url.protocol)) return false;
+  const url = serializedOrigin(req.headers.origin);
+  if (!url) return false;
   return allowedOrigins.includes(url.origin);
 }

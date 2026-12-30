@@ -34,6 +34,24 @@ function loadPermissionDetail() {
 /* Objects made inside the vm context have another Object.prototype. */
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
+/* Every entry of a literal-list block, in order: the block must
+ * stand as comma-separated string literals alone, each in the
+ * stated entry form. Extracting only the entries already in
+ * that form would pass an entry in another - a "camera *"
+ * delegation beside the "camera 'self'" one, a double-quoted
+ * name in a single-quoted list - unseen, while the inventory
+ * it widens stays the one judged. */
+function literalEntries(block, entry, what) {
+  const entries = [...block.matchAll(/"([^"]*)"|'([^']*)'|`([^`]*)`/g)]
+    .map((m) => m[1] ?? m[2] ?? m[3]);
+  assert.match(block.replace(/"[^"]*"|'[^']*'|`[^`]*`/g, ''),
+    /^[\s,]*$/, `${what}: entries are plain string literals`);
+  for (const e of entries) {
+    assert.match(e, entry, `${what} entry ${JSON.stringify(e)}`);
+  }
+  return entries;
+}
+
 describe('permission detail and denied policy features', () => {
   it('R-UNIT-56: payment-method and identity-provider origins are a request detail, and deferred fetch is denied everywhere', () => {
     const { normalize, key } = loadPermissionDetail();
@@ -74,6 +92,14 @@ describe('permission detail and denied policy features', () => {
     assert.equal(
       normalize({ identityProviders: [''] }, ['identity-credentials-get']),
       undefined);
+    // An inline XR session asking for a wider feature is a detail
+    // of the same shape as an immersive one.
+    assert.deepEqual(
+      plain(normalize(
+        { xrMode: 'inline', xrOptionalFeatures: ['camera-access'] },
+        ['xr-spatial-tracking'])),
+      { xrMode: 'inline', xrRequiredFeatures: [],
+        xrOptionalFeatures: ['camera-access'] });
 
     // Every Permissions-Policy list denies the six features by name:
     // a feature left unnamed keeps its default 'self' delegation,
@@ -131,11 +157,12 @@ describe('permission detail and denied policy features', () => {
       'language-detector', 'language-model', 'local-network',
       'local-network-access', 'loopback-network', 'magnetometer',
       'navigation-override',
-      'on-device-speech-recognition', 'private-state-token-issuance',
-      'private-state-token-redemption', 'run-ad-auction',
+      'on-device-speech-recognition', 'private-aggregation',
+      'private-state-token-issuance', 'private-state-token-redemption',
+      'proofreader', 'rewriter', 'run-ad-auction',
       'shared-autofill', 'shared-storage', 'shared-storage-select-url',
       'summarizer', 'sync-xhr', 'translator', 'unload', 'vertical-scroll',
-      'web-app-installation'
+      'web-app-installation', 'writer'
     ];
     const delegated = [
       'autoplay', 'bluetooth', 'camera', 'clipboard-read',
@@ -151,9 +178,10 @@ describe('permission detail and denied policy features', () => {
     const inventory = [...denied, ...delegated].sort();
 
     const tabModel = read('public/assets/js/container/tab-model.js');
-    const tabAllow = /var TAB_ALLOW_ENTRIES = \[([\s\S]*?)\];/.exec(tabModel)[1];
-    const tabEntries = [...tabAllow.matchAll(/"([a-z0-9-]+) '(self|none)'"/g)]
-      .map((m) => [m[1], m[2]]);
+    const tabAllow = /var TAB_ALLOW_ENTRIES = Object\.freeze\(\[([\s\S]*?)\]\);/.exec(tabModel)[1];
+    const tabEntries = literalEntries(tabAllow,
+      /^[a-z0-9-]+ '(?:self|none)'$/, 'TAB_ALLOW_ENTRIES')
+      .map((e) => e.slice(0, -1).split(" '"));
     assert.deepEqual(tabEntries.map(([f]) => f).sort(), inventory,
       'TAB_ALLOW names the whole inventory');
     assert.deepEqual(
@@ -187,31 +215,80 @@ describe('permission detail and denied policy features', () => {
       'container.html denies every feature it names');
 
     const securityHeaders = read('src/server/security-headers.js');
-    const headerDenied = [.../DENIED_FEATURES = \[([\s\S]*?)\];/
-      .exec(securityHeaders)[1].matchAll(/'([a-z0-9-]+)'/g)].map((m) => m[1]);
-    const headerDelegated = [.../DELEGATED_FEATURES = \[([\s\S]*?)\];/
-      .exec(securityHeaders)[1].matchAll(/'([a-z0-9-]+)'/g)].map((m) => m[1]);
+    const headerDenied = literalEntries(
+      /DENIED_FEATURES = \[([\s\S]*?)\];/.exec(securityHeaders)[1],
+      /^[a-z0-9-]+$/, 'DENIED_FEATURES');
+    const headerDelegated = literalEntries(
+      /DELEGATED_FEATURES = \[([\s\S]*?)\];/.exec(securityHeaders)[1],
+      /^[a-z0-9-]+$/, 'DELEGATED_FEATURES');
     assert.deepEqual([...headerDenied].sort(), [...denied].sort(),
       'the header denies exactly the denied list');
     assert.deepEqual([...headerDelegated].sort(), [...delegated].sort(),
       'the header delegates exactly the delegated list');
 
     // The worker prelude's gated list is the shell's one
-    // definition (config PERMISSION_FEATURES) plus the two query
-    // names that differ from their feature, so a feature added
+    // definition (config PERMISSION_FEATURES) less the
+    // ceremonies and idle-detection the page refuses outright
+    // (they stand in the prelude's denied list, below), plus
+    // the query names that differ from their feature
+    // (payment-handler, push, the background-sync pair riding
+    // on notifications, top-level-storage-access riding on
+    // storage-access) and the query names with no shell
+    // feature of their own (background-fetch, pointer-lock,
+    // keyboard-lock, clipboard-write), so a feature added
     // to the prompt cannot stay readable as granted in a worker.
     const config = read('public/assets/js/common/config.js');
-    const permissionFeatures = [.../PERMISSION_FEATURES: Object\.freeze\(\[([\s\S]*?)\]\)/
-      .exec(config)[1].matchAll(/'([a-z0-9-]+)'/g)].map((m) => m[1]);
+    const permissionFeatures = literalEntries(
+      /PERMISSION_FEATURES: Object\.freeze\(\[([\s\S]*?)\]\)/
+        .exec(config)[1],
+      /^[a-z0-9-]+$/, 'PERMISSION_FEATURES');
     const controllerApi = read('public/scramjet/controller.api.js');
     const preludeAt = controllerApi.indexOf('Yoroxy worker permission prelude');
     assert.ok(preludeAt !== -1, 'the worker prelude is in controller.api.js');
     const gatedBlock = /var GATED = \{([\s\S]*?)\};/
       .exec(controllerApi.slice(preludeAt))[1];
     const gated = [...gatedBlock.matchAll(/'([a-z0-9-]+)': 1/g)].map((m) => m[1]);
+    // The block stands as those entries alone: a key in another
+    // form ("zz-feature": 1, 'zz-feature': 2) gates a name the
+    // extraction above does not read, so what is left once the
+    // read entries are removed must be commas and whitespace.
+    assert.match(gatedBlock.replace(/'[a-z0-9-]+': 1/g, ''),
+      /^[\s,]*$/, 'GATED entries are plain \'name\': 1 pairs');
+    const refusedOutright = [
+      'idle-detection', 'publickey-credentials-get',
+      'publickey-credentials-create', 'identity-credentials-get',
+    ];
     assert.deepEqual([...gated].sort(),
-      [...permissionFeatures, 'payment-handler', 'push'].sort(),
+      [...permissionFeatures.filter(
+        (f) => !refusedOutright.includes(f)),
+       'payment-handler', 'push',
+       'background-sync', 'periodic-background-sync',
+       'top-level-storage-access', 'background-fetch',
+       'pointer-lock', 'keyboard-lock', 'clipboard-write'].sort(),
       'the prelude gates exactly the shell feature list');
+
+    // The prelude's denied list is the page's denied answers:
+    // battery, nfc and the motion sensors, the
+    // delegation-denied names a browser answers as a query
+    // name, and the ceremonies and idle-detection refused
+    // outright above, so none of them answers prompt in a
+    // worker where the page answers denied.
+    const deniedBlock = /var DENIED = \{([\s\S]*?)\};/
+      .exec(controllerApi.slice(preludeAt))[1];
+    const preludeDenied =
+      [...deniedBlock.matchAll(/'([a-z0-9-]+)': 1/g)].map((m) => m[1]);
+    assert.match(deniedBlock.replace(/'[a-z0-9-]+': 1/g, ''),
+      /^[\s,]*$/, 'DENIED entries are plain \'name\': 1 pairs');
+    assert.deepEqual([...preludeDenied].sort(),
+      ['battery', 'nfc', 'ambient-light-sensor', 'accelerometer',
+       'gyroscope', 'magnetometer', 'captured-surface-control',
+       'local-network', 'local-network-access', 'loopback-network',
+       'web-app-installation', ...refusedOutright].sort(),
+      'the prelude denies exactly the page-denied query names');
+    for (const name of preludeDenied) {
+      assert.ok(!gated.includes(name),
+        `${name} stands in one prelude list alone`);
+    }
     for (const marker of [
       "'getBattery'", "'query'", "'getDevices'", "'getPorts'",
       "'requestDevice'", "'requestPort'", 'Notification',

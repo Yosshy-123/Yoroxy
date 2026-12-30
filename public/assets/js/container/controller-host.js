@@ -28,7 +28,24 @@
  *                                          first when it has not, so
  *                                          the deletion propagates to
  *                                          open pages and other shell
- *                                          windows either way
+ *                                          windows either way; the
+ *                                          host's interacted origins
+ *                                          (the autoplay allowance)
+ *                                          are forgotten with them
+ *   dumpState(): object|null               the cookie jar and the
+ *                                          interacted origins, for the
+ *                                          shell to hand to the next
+ *                                          host document when this one
+ *                                          is discarded; the seeded
+ *                                          state while no controller
+ *                                          has started, null with
+ *                                          neither
+ *   seedState(state)                       take a previous host's
+ *                                          dumped state: applied to
+ *                                          the controller as it is
+ *                                          built, before ensure()
+ *                                          answers, or at once when
+ *                                          it already stands
  *   isPoisoned(): boolean                  this document can no longer serve
  * getShell() returns the shell bridge object (bridge-proxy.js) for the
  * patch plugin; it is called in the shell realm.
@@ -65,6 +82,41 @@
   var ensuringDeadline = 0;
   var poisoned = null; // Error once this document can no longer serve
   var frames = new WeakMap(); // tab iframe -> Scramjet frame
+  /* A previous host document's cookie jar and interacted
+   * origins, seeded by the shell as this document loads and
+   * applied to the controller as it is built (see dumpState /
+   * seedState in the header). */
+  var seededState = null;
+
+  function applyState(state) {
+    try {
+      if (typeof state.cookies === 'string') {
+        controller.cookieJar.load(state.cookies);
+      }
+    } catch (err) { /* the jar stands as it was */ }
+    try {
+      if (Y.seedInteractedOrigins) {
+        Y.seedInteractedOrigins(state.interactedOrigins);
+      }
+    } catch (err) { /* the allowance stands as it was */ }
+  }
+
+  function dumpState() {
+    if (controller) {
+      return {
+        cookies: controller.cookieJar.dump(),
+        interactedOrigins: Y.dumpInteractedOrigins
+          ? Y.dumpInteractedOrigins() : []
+      };
+    }
+    return seededState;
+  }
+
+  function seedState(state) {
+    if (!state || typeof state !== 'object') return;
+    if (controller) applyState(state);
+    else seededState = state;
+  }
 
   function wispUrl() {
     var base = new URL('/', document.baseURI);
@@ -335,6 +387,14 @@
       clearTimeout(timer);
       if (poisoned) throw poisoned;
       controller = created;
+      /* The previous host's cookies and interacted origins,
+       * in place before ensure() answers: the first load or
+       * deletion through this controller already sees them. */
+      if (seededState) {
+        var carried = seededState;
+        seededState = null;
+        applyState(carried);
+      }
       ensuring = null;
       ensuringDeadline = 0;
     }, function (err) {
@@ -362,7 +422,7 @@
     return frame;
   }
 
-  function navigate(iframe, url, getShell, isValid, budgetMs, initiatorOrigin, referrer) {
+  function navigate(iframe, url, getShell, isValid, budgetMs, initiatorOrigin, referrer, onFrame) {
     return ensure(budgetMs).then(function () {
       /* The document may have been poisoned after the controller started
        * (the transport module aborting): loading through it would strand
@@ -373,7 +433,14 @@
        * Reload, a newer navigation, the tab closing): a stale load must
        * not overwrite whatever replaced it. */
       if (isValid && !isValid()) return;
-      frameFor(iframe, getShell).go(url, initiatorOrigin, referrer);
+      var frame = frameFor(iframe, getShell);
+      /* The shell moves the tab's session storage into this
+       * frame's namespace before the load starts under it
+       * (container-scramjet.js adoptSession). */
+      if (onFrame) {
+        try { onFrame(frame.prefix); } catch (err) { /* the load stands */ }
+      }
+      frame.go(url, initiatorOrigin, referrer);
     });
   }
 
@@ -390,6 +457,10 @@
      * reach them either way; a start that fails rejects, and
      * the caller reports the failure instead of zero. */
     return ensure().then(function () {
+      /* The autoplay allowance the shell remembers for the site
+       * is site data too: left standing, it would say the user
+       * had visited a site whose data was just deleted. */
+      if (Y.forgetInteractedOrigins) Y.forgetInteractedOrigins(host);
       return host ? controller.deleteCookiesForHost(host)
         : controller.deleteAllCookies();
     });
@@ -420,7 +491,8 @@
     value: Object.freeze({
       ensure: ensure, navigate: navigate, ensureFrame: ensureFrame,
       fetchProxied: fetchProxied,
-      deleteCookies: deleteCookies, isPoisoned: isPoisoned
+      deleteCookies: deleteCookies, isPoisoned: isPoisoned,
+      dumpState: dumpState, seedState: seedState
     }),
     writable: false,
     configurable: false,

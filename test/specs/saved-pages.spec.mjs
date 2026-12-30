@@ -137,9 +137,26 @@ describe('saved pages and address signals', () => {
             /Restored 5 of 6 saved tab\(s\); 1 could not be opened/);
           assert.match(await page.textContent('#toasts'),
             /remain in the saved session/);
-          // Past the session-save debounce: the save of the five
-          // open tabs must still carry the sixth.
-          await new Promise((resolve) => { setTimeout(resolve, 3500); });
+          // Pinning an open tab changes the stored form, so a
+          // stored pin proves a save ran after the partial
+          // restore (a save whose stored form already stands
+          // keeps its saved-at time, so the time alone cannot
+          // prove one ran); that save of the five open tabs
+          // must still carry the sixth.
+          await page.evaluate(() => {
+            const tabs = window.Yoroxy.shell.tabs;
+            tabs.setPinned(tabs.getTabs()[0].id, true);
+          });
+          await page.waitForFunction(
+            () => {
+              const stored = JSON.parse(
+                localStorage.getItem('yoroxy:session') || 'null');
+              return stored &&
+                stored.tabs.some((tab) => tab.pinned === true);
+            },
+            null,
+            { timeout: 15000, polling: 100 },
+          );
           const stored = await page.evaluate(
             () => JSON.parse(localStorage.getItem('yoroxy:session') || 'null'),
           );
@@ -181,9 +198,22 @@ describe('saved pages and address signals', () => {
             assert.deepEqual(restrictions,
               [['allow-scripts', 'allow-popups']],
               'the restored tab keeps its sandbox restrictions');
-            await new Promise((resolve) => {
-              setTimeout(resolve, 3500);
+            // As in the overflow case above, the pin is what
+            // proves the following save ran.
+            await page.evaluate(() => {
+              const tabs = window.Yoroxy.shell.tabs;
+              tabs.setPinned(tabs.getTabs()[0].id, true);
             });
+            await page.waitForFunction(
+              () => {
+                const stored = JSON.parse(
+                  localStorage.getItem('yoroxy:session') || 'null');
+                return stored && stored.tabs.length === 1 &&
+                  stored.tabs[0].pinned === true;
+              },
+              null,
+              { timeout: 15000, polling: 100 },
+            );
             const stored = await page.evaluate(
               () => JSON.parse(
                 localStorage.getItem('yoroxy:session') || 'null'));
@@ -220,12 +250,31 @@ describe('saved pages and address signals', () => {
               'no unrestricted tab stands in its place');
             assert.ok(!String(active.url).endsWith('/p2'),
               'the malformed entry was not restored');
-            await new Promise((resolve) => {
-              setTimeout(resolve, 3500);
+            // A refused save writes nothing, so no stored form
+            // can prove one was attempted: count the attempts
+            // at the store boundary instead. Opening a tab is
+            // a tab change, so a save is scheduled; the count
+            // moving is the debounced save reaching the store
+            // and being refused there.
+            const before = await page.evaluate(() => {
+              window.__sessionSaveAttempts = 0;
+              const settings = window.Yoroxy.settings;
+              const saveSession = settings.saveSession;
+              settings.saveSession = function (...args) {
+                window.__sessionSaveAttempts++;
+                return saveSession.apply(this, args);
+              };
+              return localStorage.getItem('yoroxy:session');
             });
+            await page.click('#new-tab-btn');
+            await page.waitForFunction(
+              () => window.__sessionSaveAttempts > 0,
+              null,
+              { timeout: 15000, polling: 100 },
+            );
             const stored = await page.evaluate(
               () => localStorage.getItem('yoroxy:session'));
-            assert.ok(stored && stored.includes('Allow Scripts'),
+            assert.equal(stored, before,
               'the unreadable session stands as stored');
           });
       },

@@ -143,6 +143,32 @@ describe('server routes', () => {
       assert.equal(res.status, 404, JSON.stringify(headers));
       assert.deepEqual(JSON.parse(res.text), { error: 'not found' });
     }
+    // Fetch metadata is a token list, judged as Sec-Fetch-Site
+    // is: a proxy may re-case the value and Node joins a
+    // repeated header into a comma list, so a re-cased or
+    // repeated navigate/document pair is the same navigation.
+    for (const headers of [
+      { 'sec-fetch-mode': 'Navigate', 'sec-fetch-dest': 'Document' },
+      { 'sec-fetch-mode': 'navigate, navigate', 'sec-fetch-dest': 'iframe, iframe' },
+      { 'sec-fetch-mode': ['navigate', 'navigate'], 'sec-fetch-dest': ['document', 'document'] },
+    ]) {
+      const res = await request('/sj/ctrl/frame/~.abcDEF-123', { headers });
+      assert.equal(res.status, 303, JSON.stringify(headers));
+      assert.equal(res.headers.location,
+        '/internal/error.html?type=sw-failed&url=%7E.abcDEF-123', JSON.stringify(headers));
+    }
+    // A list that also names a non-navigation - or an empty
+    // element - is not a document navigation, however else it
+    // reads: every element must name the navigation.
+    for (const headers of [
+      { 'sec-fetch-mode': 'navigate, cors', 'sec-fetch-dest': 'document' },
+      { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document, empty' },
+      { 'sec-fetch-mode': 'navigate,', 'sec-fetch-dest': 'document' },
+    ]) {
+      const res = await request('/sj/ctrl/frame/~.abcDEF-123', { headers });
+      assert.equal(res.status, 404, JSON.stringify(headers));
+      assert.deepEqual(JSON.parse(res.text), { error: 'not found' });
+    }
     // An unknown path that is not a proxied address is a 404
     // whatever navigates to it.
     const other = await request('/other', { headers: navigate('iframe') });

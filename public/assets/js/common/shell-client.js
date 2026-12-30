@@ -26,6 +26,12 @@
  *                                    through its history to the entry
  *                                    at `index` naming `url`
  *   Y.shellClient.back()             step this tab back (Error page)
+ *   Y.shellClient.onReRead(cb)       cb runs when the shell asks
+ *                                    this page to re-read what it
+ *                                    shows (the History page's
+ *                                    open-tabs list, when its tab
+ *                                    is brought forward or another
+ *                                    tab lands or closes)
  *   Y.shellClient.deleteCookies(host) Promise of how many of the
  *                                    host's cookies the shell's
  *                                    controller held and deleted,
@@ -142,10 +148,20 @@
    * null - the caller shows nothing rather than waiting. */
   var requestSeq = 0;
   var pendingRequests = Object.create(null);
+  /* Listeners for the shell's re-read notice. Hiding a tab
+   * frame fires no visibilitychange or pageshow in its
+   * document, so a page whose contents other tabs can move
+   * (History) cannot notice a tab switch, another tab landing,
+   * or a tab closing itself. */
+  var reReadListeners = [];
   global.addEventListener('message', function (ev) {
     if (ev.origin !== global.location.origin) return;
     if (!global.parent || ev.source !== global.parent) return;
     var msg = ev.data;
+    if (msg && msg.type === 'yoroxy:reRead') {
+      reReadListeners.slice().forEach(function (cb) { cb(); });
+      return;
+    }
     if (!msg || msg.type !== 'yoroxy:response' ||
         typeof msg.id !== 'string') return;
     var pending = pendingRequests[msg.id];
@@ -222,6 +238,9 @@
       });
     },
     back: function () { return post({ type: 'yoroxy:back' }); },
+    onReRead: function (cb) {
+      if (typeof cb === 'function') reReadListeners.push(cb);
+    },
     /* No host deletes every site's cookies. The wait covers a
      * controller start (the shell starts one when none has, so
      * the deletion propagates either way), which the usual

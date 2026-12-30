@@ -10,7 +10,10 @@
  *           redirect status with no Location renders its body; a
  *           site's own 500 whose body begins with the controller's
  *           failure text stands as the site's answer; duplicate
- *           response headers combine; a blocked port and a refused
+ *           response headers combine and the policy headers
+ *           (Set-Login, Origin-Agent-Cluster,
+ *           Service-Worker-Allowed, Timing-Allow-Origin among
+ *           them) are deleted; a blocked port and a refused
  *           connection are named as such on the error page; a
  *           cacheable response is fetched again (no HTTP cache)
  *           and a response header block past roughly 100 KiB fails
@@ -40,6 +43,7 @@ import net from 'node:net';
 import {
   activeFrame, tabsInfo, typeAddress, withShellTest,
 } from '../support/shell.mjs';
+import { assertStable, pollUntil } from '../support/stable.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -99,7 +103,11 @@ function startUpstream() {
           `Content-Length: ${body.length}\r\n\r\n${body}`);
       } else if (path === '/dup') {
         send('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n' +
-          'X-Dup: one\r\nX-Dup: two\r\nContent-Length: 8\r\n\r\ndup-body');
+          'X-Dup: one\r\nX-Dup: two\r\n' +
+          'Set-Login: logged-in\r\nOrigin-Agent-Cluster: ?1\r\n' +
+          'Service-Worker-Allowed: /\r\n' +
+          'Timing-Allow-Origin: *\r\n' +
+          'Content-Length: 8\r\n\r\ndup-body');
       } else if (path === '/cache') {
         send('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n' +
           'Cache-Control: max-age=3600\r\nContent-Length: 10\r\n\r\ncache-body');
@@ -274,7 +282,7 @@ describe('network boundary', () => {
     const upstream = await startUpstream();
     const base = `http://127.0.0.1:${upstream.port}`;
     try {
-      await withShellTest({ loadPath: '/p2', allowPageErrors: true },
+      await withShellTest({ loadPath: '/p2' },
         async (page) => {
           /* An IPv6 literal opens, and the destination sees the
            * literal Host the page addressed. */
@@ -295,6 +303,9 @@ describe('network boundary', () => {
                 return {
                   status: response.status,
                   xdup: response.headers.get('x-dup'),
+                  policy: ['set-login', 'origin-agent-cluster',
+                    'service-worker-allowed', 'timing-allow-origin']
+                    .map((name) => response.headers.get(name)),
                   text,
                 };
               } catch (err) {
@@ -320,6 +331,8 @@ describe('network boundary', () => {
           assert.equal(probe.text, 'Internal Service Worker Error: ours');
           probe = await fetchProbe(`${base}/dup`);
           assert.equal(probe.xdup, 'one, two');
+          assert.deepEqual(probe.policy, [null, null, null, null],
+            'the policy headers are deleted from the answer');
 
           /* No HTTP cache: a cacheable response is fetched again.
            * A header block past the transport's limit fails where
@@ -369,7 +382,7 @@ describe('network boundary', () => {
   it('NET-T4: a destination that never answers fails as a timeout', async () => {
     const upstream = await startUpstream();
     try {
-      await withShellTest({ loadPath: '/p2', allowPageErrors: true },
+      await withShellTest({ loadPath: '/p2' },
         async (page) => {
           const started = Date.now();
           const { tab, frameText } = await navigate(
@@ -387,7 +400,7 @@ describe('network boundary', () => {
     const upstream = await startUpstream();
     const base = `http://127.0.0.1:${upstream.port}`;
     try {
-      await withShellTest({ loadPath: '/p2', allowPageErrors: true },
+      await withShellTest({ loadPath: '/p2' },
         async (page) => {
           await navigate(page, `${base}/probe-page`);
           const frame = await activeFrame(page);
@@ -473,13 +486,28 @@ describe('network boundary', () => {
           /* A navigation answering 304 stays on the page
            * showing; one answering a redirect status with no
            * Location renders its body. */
+          /* The tab title syncs from the document title on its
+           * own schedule, so it can still read 'Probe' here
+           * though the document has read 'ProbeDone' since the
+           * probes finished; wait for the tab to show it, so
+           * the stability check below judges the 304
+           * navigation and not that sync landing inside its
+           * window. */
+          await pollUntil(
+            async () => (await tabsInfo(page)).find((t) => t.active)?.title,
+            (title) => title === 'ProbeDone',
+            { timeoutMs: 10000, message: 'tab title reaches ProbeDone' });
           await frame.click('#to304');
-          await sleep(1500);
-          let tab = (await tabsInfo(page)).find((t) => t.active);
-          assert.equal(tab.title, 'ProbeDone');
+          await assertStable(
+            async () => (await tabsInfo(page)).find((t) => t.active)?.title,
+            {
+              windowMs: 1500,
+              expected: 'ProbeDone',
+              message: 'a 304 navigation stays on the page showing',
+            });
           await frame.click('#to302noloc');
           await sleep(1500);
-          tab = (await tabsInfo(page)).find((t) => t.active);
+          let tab = (await tabsInfo(page)).find((t) => t.active);
           assert.equal(tab.title, 'NoLocPage');
 
           /* A navigation answering 101 lands on the error page

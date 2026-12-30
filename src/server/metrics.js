@@ -28,6 +28,14 @@
  * metricsSnapshot(gauges) below; they are not stored here,
  * because the live values already have owners and a second
  * copy kept in step by hand would drift from them.
+ *   The four wisp_*_current gauges read 0 from the moment
+ *     gateway shutdown begins, not from when the last
+ *     connection finishes closing: close() zeroes the totals
+ *     it owns as it takes the connections over
+ *     (wisp-gateway.js), so a snapshot taken during the
+ *     shutdown drain shows them at 0 while sockets are still
+ *     closing. The http_*_current gauges below are read from
+ *     the sockets themselves and fall as they close.
  *   wisp_connections_current  Wisp connections the gateway
  *     tracks now, against maxWispConnectionsTotal.
  *   wisp_streams_current / wisp_streams_connecting_current
@@ -52,13 +60,15 @@
  * Counter meanings that are easy to misread:
  *   http_response_<class>xx  a plain-HTTP response that finished,
  *     counted once at its finish event by status class - 304s,
- *     error bodies and upgrade-only 503s included. Upgrade
+ *     error bodies and upgrade-only refusals included. Upgrade
  *     refusals and clientError answers are not responses in this
  *     sense (wisp_upgrade_rejected_* and http_client_error count
  *     those), and a response cut off before it finished is not
  *     counted at all.
- *   http_client_error  a malformed request answered 400 (or 431
- *     for an oversized header block); one pipelined behind a
+ *   http_client_error  a malformed request answered 400 (431
+ *     for an oversized header block, or 429 with Retry-After
+ *     past the refusal bucket, counted in
+ *     http_refusal_rate_refused as well); one pipelined behind a
  *     response still in flight, or parsed only after the
  *     shutdown sweep ended its socket and the FIN is already
  *     sent, is counted here too but answered with nothing -
@@ -72,24 +82,38 @@
  *     gate refusing a non-local user in local mode, and the
  *     same-site / ALLOWED_ORIGINS check refusing another
  *     site's page (wisp-gateway.js).
- *   wisp_upgrade_rejected_503_closed / _503_total  two causes
- *     of a 503, counted alongside the
+ *   wisp_upgrade_rejected_503_closed / _503_total /
+ *     _503_per_client  causes of a 503, counted alongside the
  *     wisp_upgrade_rejected_503 total: shutdown had begun
  *     (the gateway's own closed refusal, and create-server.js
- *     refusing before the gateway import), and the total
- *     Wisp connection cap. They do not sum to the total: it
+ *     refusing before the gateway import), the total Wisp
+ *     connection cap, and - behind a trusted proxy, where a
+ *     socket's client is known only at its first request - a
+ *     socket past the upgrade-only bound for its forwarded
+ *     client (or, counted _503_total, for the total) when it
+ *     presents its upgrade (create-server.js
+ *     assignForwardedClient). They do not sum to the total: it
  *     also includes an upgrade pipelined behind a response
  *     still in flight and one parsed only after the shutdown
  *     sweep ended its socket, both refused by destroying the
  *     socket with nothing written (create-server.js), and an
  *     upgrade whose wait for the gateway import ran out -
  *     none of those carries a reason counter. The rest are
- *     answered 503.
+ *     answered 503, unless the refusal bucket answers a
+ *     would-be cap 503 as its 429 instead (below); the closed
+ *     503 spends no refusal token and is never masked.
  *   http_socket_refused_<total|per_client>  a socket destroyed
  *     at connect, with no response, past the upgrade-only bound
  *     (create-server.js). Distinct from
  *     http_connection_refused_<total|per_client>: a plain
- *     request on an admitted upgrade-only socket, answered 503.
+ *     request or CONNECT refused as upgrade-only, answered
+ *     503 - on an admitted upgrade-only socket, or at
+ *     forwarded-client assignment past the upgrade-only
+ *     bound itself, where the socket keeps the count it was
+ *     admitted under (counted HTTP, or the upgrade-only
+ *     total) until it closes - or, past the refusal bucket,
+ *     a 429 counted in http_refusal_rate_refused instead of
+ *     here.
  *   http_socket_dropped_ceiling  a socket Node dropped at
  *     connect, with no response, past the combined maxConnections
  *     ceiling, before the connection handler saw it
@@ -111,18 +135,32 @@
  *     is not a finished response and counts in no
  *     http_response_* class (http_connect_refused below); a
  *     CONNECT parsed after that FIN is destroyed with
- *     nothing written and counts only there.
+ *     nothing written and counts here and in
+ *     http_connect_refused, and in no http_response_* class.
  *   http_response_flush_stall  a plain-HTTP socket destroyed
  *     because its buffered response bytes made no flushing
  *     progress for the stall window (create-server.js
  *     checkResponseFlush): the reader stopped draining. A slow
  *     reader that keeps progressing is never counted here, and
  *     the cut response counts in no http_response_* class.
+ *   http_static_bytes_sent  page and static entry body bytes
+ *     flushed to clients (static-routes.js), in the encoding
+ *     sent, counted as each write flushes: a body cut off
+ *     mid-write counts the slices that flushed and not the
+ *     rest, and headers, error bodies, redirects, 304s and
+ *     HEAD answers count nothing. These bytes are not
+ *     proxied bytes and the per-client byte rate does not
+ *     charge them (config.js MAX_CLIENT_BYTES_PER_SECOND);
+ *     this counter is where that volume is visible, apart
+ *     from bytes_to_client, which counts proxied bytes only.
  *   http_connect_refused  a CONNECT request refused by the
  *     connect listener (create-server.js), whatever answered
- *     it: the ordinary bare 405, a drain or upgrade-only bare
- *     503 (counted in http_drain_refused /
- *     http_connection_refused_* as well), an admission refusal
+ *     it: the ordinary bare 405, a drain bare 503 or the
+ *     after-FIN destroy below (each counted in
+ *     http_drain_refused as well), an upgrade-only bare 503
+ *     (counted in http_connection_refused_* as well) or its
+ *     refusal-bucket bare 429 (counted in
+ *     http_refusal_rate_refused as well), an admission refusal
  *     in the bare shape - a rate 429, a target or Host 400, an
  *     unsupported-version 505, a local-mode 403, counted in http_rate_refused /
  *     http_local_refused as well where the plain path counts
@@ -134,6 +172,21 @@
  *     after the shutdown sweep ended its socket and the FIN
  *     was already sent. Never a finished response, so never
  *     in http_response_*.
+ *   http_refusal_rate_refused  an answered refusal that never
+ *     reached admission - a malformed request (counted in
+ *     http_client_error as well), a plain request or CONNECT
+ *     refused as upgrade-only - on an admitted upgrade-only
+ *     socket, or at assignment past the bound itself (a
+ *     CONNECT counted in http_connect_refused as well) -
+ *     answered 429 with
+ *     Retry-After because the socket address's refusal bucket
+ *     was empty, instead of its own status (create-server.js,
+ *     error-handlers.js). A masked upgrade-only refusal counts
+ *     here and not in http_connection_refused_*; a masked
+ *     upgrade refusal is wisp_upgrade_rejected_429_refusal_rate
+ *     instead. The plain 429 also counts in http_response_4xx
+ *     when it finishes; the bare ones count in no
+ *     http_response_* class.
  *   http_expectation_refused  a request whose Expect this
  *     server does not understand, answered 417: in the
  *     ordinary JSON error shape on the plain paths
@@ -141,7 +194,7 @@
  *     Node emitted it through), bare on a CONNECT (counted in
  *     http_connect_refused as well). The plain 417 also counts
  *     in http_response_4xx when it finishes; a refusal ahead
- *     of either - a drain or upgrade-only 503, a rate 429, a
+ *     of either - a drain 503, an upgrade-only refusal, a rate 429, a
  *     target or Host 400, an unsupported-version 505, a
  *     local-mode 403 - counts there
  *     instead and not here. An upgrade's 417 is
@@ -155,25 +208,42 @@
  *     and the socket's ending once the admitted responses
  *     finish may cut queued 503s before they reach the
  *     client: this counter records the drops, not 503s
- *     delivered. Excess in later chunks is never parsed (the
- *     socket is paused at the cap) and counts nothing here,
- *     except past the cap while plain requests parsed after
- *     a shutdown FIN are being discarded: those emissions
- *     still count against Node's cap, the bare 503 cannot be
- *     written past the FIN, and the drop counts here.
- *   wisp_upgrade_rejected_429_cap / _429_rate  the two causes
- *     of a gateway 429, counted alongside the
- *     wisp_upgrade_rejected_429 total they sum to: the
- *     per-client simultaneous-connection cap (effectiveCap,
- *     wisp-gateway.js), and the per-client connection rate.
- *     A malformed handshake refused 400 (or 426 for a
- *     presented unsupported Sec-WebSocket-Version, or 417 for
- *     an Expect this server does not understand on an
- *     otherwise well-formed handshake, counted in
- *     wisp_upgrade_rejected_417, or 505 for an HTTP version
- *     this server does not speak, counted in
- *     wisp_upgrade_rejected_505) spends no rate budget and
- *     counts in neither.
+ *     delivered. Each drop spends a refusal-bucket token, and
+ *     past that bucket its socket is destroyed instead of
+ *     answering 429 - the bare 503 is Node's - so those drops
+ *     count here and not in http_refusal_rate_refused. Excess
+ *     in later chunks is never parsed (the socket is paused at
+ *     the cap, and destroyed past the bucket) and counts
+ *     nothing here, except past the cap while plain requests
+ *     parsed after a shutdown FIN are being discarded: those
+ *     emissions still count against Node's cap, the bare 503
+ *     cannot be written past the FIN, the drop counts here,
+ *     and it spends no bucket token.
+ *   wisp_upgrade_rejected_429_cap / _429_rate /
+ *   _429_refusal_rate  the causes of an upgrade 429, counted
+ *     alongside the wisp_upgrade_rejected_429 total they sum
+ *     to: the per-client simultaneous-connection cap
+ *     (effectiveCap, limits.js), the per-client
+ *     connection rate, and the refusal bucket
+ *     (create-server.js) - a refusal of any other status,
+ *     answered 429 instead once the socket address's refusal
+ *     bucket is empty, counted here and not under the status
+ *     it would have had. A malformed handshake refused 400
+ *     (or 426 for a presented unsupported
+ *     Sec-WebSocket-Version, or 417 for an Expect this server
+ *     does not understand on an otherwise well-formed
+ *     handshake, counted in wisp_upgrade_rejected_417, or 505
+ *     for an HTTP version this server does not speak, counted
+ *     in wisp_upgrade_rejected_505) is judged before the
+ *     gateway's admission, spends no connection-rate budget,
+ *     and counts in none of the three unless the refusal
+ *     bucket itself answers it.
+ *   static_prewarm_failed  the idle-time pre-compression of
+ *     the large static bodies failed (create-server.js
+ *     prewarm): the bodies are then built on first request
+ *     instead, as a gate refusal there leaves them. A zlib
+ *     failure inside a build counts compression_failed, not
+ *     this; this is the prewarm itself failing around them.
  *   compression_gate_refused / compression_failed  a compressed
  *     variant build the process-wide gate refused under load,
  *     versus one zlib failed to build (static-routes.js). They
@@ -196,7 +266,8 @@
  *   wisp_upgrade_rejected_500  an upgrade refused with a bare
  *     500 because the gateway import failed before the gateway
  *     was reached, so nothing had been written on its socket
- *     yet (create-server.js). A throw from the gateway's own
+ *     yet (create-server.js); past the refusal bucket that
+ *     refusal is answered and counted as its 429 instead. A throw from the gateway's own
  *     handleUpgrade is not counted here and writes nothing:
  *     it may come after the 101 was sent, so its socket is
  *     only destroyed (error-handlers.js handleUpgradeError).
@@ -228,6 +299,25 @@
  *     their cap, pong replies included: a pong reply crossing
  *     a cap other control frames filled counts here, not
  *     separately.
+ *   wisp_post_close_flood_close  traffic past the post-close
+ *     flood bounds - a burst of frame events, or the inbound
+ *     queue byte limit in discarded bytes - after the
+ *     connection had already ended, terminated instead of
+ *     being parsed until the close grace deadline
+ *     (websocket.js). The ending that preceded it counts
+ *     under its own counter where it has one; this counts
+ *     the flood cut, once per connection.
+ *   wisp_send_failed  one frame (a pong reply included) whose
+ *     handover to the WebSocket threw instead of flushing or
+ *     failing through its callback (websocket.js send): its
+ *     reservation is returned and the frame is dropped, but
+ *     the connection is not closed by this alone.
+ *   wisp_routing_error  one packet that parsed but whose
+ *     routing threw (connection.js run): an internal error,
+ *     counted and logged apart, the packet dropped and the
+ *     connection kept. A packet that does not parse is not
+ *     here; it is invalid_packet, as is every other protocol
+ *     violation note_invalid counts.
  *   stream_throttled_close / stream_idle_close  one stream
  *     closed by this server's own queue/budget limit
  *     (ConnThrottled) or idle timeout (TransferTimeout),
@@ -272,8 +362,41 @@
  *     the wait: a chunk whose stream closes during the wait
  *     still counts, and a transfer of many chunks counts many
  *     times. Upstream chunks discarded after a client CLOSE
- *     count here too: they wait out the same rate. It is not
- *     a duration, a byte count, or a per-connection count.
+ *     count here too: they wait out the same rate. Proxied
+ *     DATA discarded without a stream task taking it is
+ *     charged to the rate without waiting (connection.js
+ *     charge_discarded_bytes, bytes_discarded below), so it
+ *     counts nothing here. It is not a duration, a byte count,
+ *     or a per-connection count.
+ *   bytes_discarded  proxied bytes discarded undelivered,
+ *     charged to the client's byte rate: without waiting
+ *     (connection.js charge_discarded_bytes) for client DATA
+ *     for a gone or draining stream, past the send-queue
+ *     limit, still queued toward the destination or unrouted
+ *     in the inbound queue at teardown, consumed by a failed
+ *     v2 handshake, an unfinished inbound message at its
+ *     estimated wire size, and upstream bytes still queued
+ *     toward the client or unread in the destination socket's
+ *     readable buffer at teardown, a losing, failed or
+ *     deadline-cut connect attempt's included (net.js; bytes
+ *     still in the kernel's receive buffer were never pulled
+ *     and are not counted); and, counted here without a second
+ *     charge (connection.js count_discarded_bytes), a chunk a
+ *     stream task took and charged, then discarded - the
+ *     stream closed during its byte-rate wait, the destination
+ *     send failed, the frame could not be handed to the
+ *     client, or its flush failed after handover. Bytes
+ *     discarded after gateway shutdown begins are counted
+ *     here but take on no byte-rate debt: the budget is shut
+ *     and its limiter disposed (wisp-gateway.js close), so
+ *     there is no later traffic of this process for a debt
+ *     to delay.
+ *     Counted apart from bytes_to_client /
+ *     bytes_from_client, which count delivered bytes only.
+ *     Upstream bytes read after a client CLOSE are not here:
+ *     they wait out the rate and count in
+ *     bytes_discarded_after_client_close below instead, so
+ *     the two counters do not overlap.
  *   bytes_discarded_after_client_close  upstream bytes read
  *     after the client closed the stream and discarded
  *     instead of sent, while its queued DATA drains to the

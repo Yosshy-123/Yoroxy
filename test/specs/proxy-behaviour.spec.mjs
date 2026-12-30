@@ -909,6 +909,29 @@ describe('proxied-page behaviour', () => {
             // The ping destination is taken off the element and
             // sent through the proxy on click (judged by its
             // request below); no ping attribute stands in the DOM.
+            // The converted object / embed iframes carry only the
+            // allowlisted attributes: srcdoc (a document loaded
+            // as written), sandbox, allow, allowfullscreen, csp,
+            // credentialless, nonce, integrity, the handler and
+            // the data-* value stay behind, and the carried
+            // title / width survive.
+            for (const [id, title, width] of [
+              ['kw-object', 'kw object', '120'],
+              ['kw-embed', 'kw embed', '130'],
+            ]) {
+              const attrs = attrsOf(
+                nodes.find((n) => attrsOf(n).id === id));
+              for (const name of ['srcdoc', 'sandbox', 'allow',
+                'allowfullscreen', 'csp', 'credentialless', 'nonce',
+                'integrity', 'onload', 'data-next']) {
+                assert.equal(attrs[name], undefined,
+                  `#${id} iframe carries no ${name}: ${attrs[name]}`);
+              }
+              assert.equal(attrs.title, title,
+                `#${id} iframe keeps its title`);
+              assert.equal(attrs.width, width,
+                `#${id} iframe keeps its width`);
+            }
             const ping = nodes.find((n) => attrsOf(n).id === 'kw-ping');
             assert.equal(attrsOf(ping).ping, undefined,
               'a[ping] is removed from the element');
@@ -1077,6 +1100,8 @@ describe('proxied-page behaviour', () => {
             transfer.setData('text/html',
               `<a href="${proxiedPageUrl}" ` +
               'scramjet-attr-href="~b64:aHR0cHM6Ly9leGFtcGxl">link</a>');
+            transfer.setData('DownloadURL',
+              'application/octet-stream:file.bin:' + proxiedPageUrl);
             link.dispatchEvent(new DragEvent('dragstart', {
               bubbles: true, cancelable: true, dataTransfer: transfer,
             }));
@@ -1091,6 +1116,8 @@ describe('proxied-page behaviour', () => {
               uriList: transfer.getData('text/uri-list'),
               dragPlain: transfer.getData('text/plain'),
               dragHtml: transfer.getData('text/html'),
+              downloadUrl: transfer.getData('DownloadURL'),
+              types: [...transfer.types],
             };
           }, frame.url());
           // The copy itself is a real one: a synthetic
@@ -1115,6 +1142,11 @@ describe('proxied-page behaviour', () => {
             `drag html carries the real address: ${result.dragHtml}`);
           assert.ok(!result.dragHtml.includes('scramjet-attr-'),
             `drag html carries no stash original: ${result.dragHtml}`);
+          assert.equal(result.downloadUrl, '',
+            'a DownloadURL entry stands taken off the drag');
+          assert.ok(!result.types.includes('downloadurl'),
+            'no downloadurl type stands on the drag: ' +
+            result.types.join(','));
           assert.ok(result.copyHtml.includes(realLink),
             `selection copy html carries the real link address: ${result.copyHtml}`);
           assert.ok(!result.copyHtml.includes('/sj/'),

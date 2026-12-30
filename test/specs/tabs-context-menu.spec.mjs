@@ -12,7 +12,7 @@ import {
   waitForTabCount,
   withShellTest,
 } from '../support/shell.mjs';
-import { pollUntil } from '../support/stable.mjs';
+import { assertStable, pollUntil } from '../support/stable.mjs';
 
 async function openMenuOn(page, nth) {
   const tab = page.locator(`.tab:nth-child(${nth})`);
@@ -102,23 +102,35 @@ describe('tab context menu', () => {
         const tab = '.tab:nth-child(1)';
         const activeBefore = (await tabsInfo(page)).findIndex((t) => t.active);
         // A pen that leaves the tab while pressed does not open
-        // the menu when the long-press time runs out.
+        // the menu when the long-press time runs out. The
+        // window runs past the 500ms long-press timer
+        // (tab-bar.js); the margin past it is the sleep this
+        // check waited before, an unproven constant in
+        // stable.mjs's sense.
         await dispatchPointer(page, tab, 'pointerdown',
           { pointerId: 1, pointerType: 'pen' });
         await dispatchPointer(page, tab, 'pointerleave',
           { pointerId: 1, pointerType: 'pen' });
-        await new Promise((resolve) => setTimeout(resolve, 700));
-        assert.equal(await contextMenuOpen(page), false,
-          'a pen that left the tab opens no menu');
+        await assertStable(() => contextMenuOpen(page), {
+          windowMs: 700,
+          expected: false,
+          message: 'a pen that left the tab opens no menu',
+        });
         // A second pointer neither restarts the press nor cancels
         // it by releasing: the menu opens on the first pointer's
         // hold, and not at once.
         await dispatchPointer(page, tab, 'pointerdown', { pointerId: 2 });
         await dispatchPointer(page, tab, 'pointerdown', { pointerId: 3 });
         await dispatchPointer(page, tab, 'pointerup', { pointerId: 3 });
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        assert.equal(await contextMenuOpen(page), false,
-          'the menu does not open on a short hold');
+        // 150ms is well inside the 500ms long-press timer: the
+        // menu must stay shut for the whole of it, then the
+        // poll below is the positive control that the same
+        // hold does open it.
+        await assertStable(() => contextMenuOpen(page), {
+          windowMs: 150,
+          expected: false,
+          message: 'the menu does not open on a short hold',
+        });
         await pollUntil(() => contextMenuOpen(page), (open) => open,
           { timeoutMs: 5000, message: 'the long press opens the tab menu' });
         /* The release and the click it produces, in one task as

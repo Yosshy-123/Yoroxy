@@ -167,7 +167,10 @@
     audible: V.bool,
     audibleUnknown: V.bool,
     /* the tab's page zoom, exactly one of the shell's levels */
-    zoom: V.oneOf(C.ZOOM_LEVELS)
+    zoom: V.oneOf(C.ZOOM_LEVELS),
+    /* the address shown is the capped form of a longer one,
+     * marked with an ellipsis (tab-view.js) */
+    truncated: V.bool
   }, function (tab) {
     /* An icon sent without its id could not be cached or shown. */
     return tab.favicon === null || tab.faviconId !== null;

@@ -10,6 +10,14 @@
  *     CONNECT packets are charged per client across its
  *     connections, since each one costs DNS and socket work, and
  *     proxied bytes are charged per client against a byte rate.
+ *     A refused upgrade is charged to the refusal bucket
+ *     (create-server.js) against the socket's own address -
+ *     never an identity the request claims - and a refusal past
+ *     that bucket is answered 429 instead of its own status, so
+ *     refusal churn is bounded without an accepted upgrade ever
+ *     spending or meeting that bucket. The shutdown ('closed')
+ *     503 is the exception: it spends nothing, as the plain and
+ *     CONNECT drain 503s spend nothing.
  *
  * A client key is an egress address: behind shared NAT it is a
  * whole school or office, so per-client caps are sized for many
@@ -53,6 +61,14 @@
  * class. The test-only allowLocalTargets switch is the one
  * bypass, and only tests set it.
  *
+ * Method and handshake malformedness (request-guard.js
+ * webSocketHandshakeRefusal) are judged before all of that -
+ * shutdown, the local gate, the origin check and the caps
+ * included - so a malformed upgrade's answer does not depend
+ * on gateway state; create-server.js judges them first, before
+ * the socket's forwarded client is assigned, and the gateway
+ * repeats the judgement at its own door.
+ *
  * Only /wisp/ upgrades are Wisp traffic. A plain HTTP request to /wisp/
  * and an upgrade to any other path are not handled here: the caller
  * answers the first as a plain route (404 for /wisp/ itself) and the
@@ -67,45 +83,21 @@
 import {
   clientKey,
   forwardedChainStatus,
-  hasRequestBody,
-  hasUnknownExpect,
-  hasUnsupportedHttpVersion,
   isAllowedOrigin,
   isLocalUser,
   isSameSiteRequest,
+  isSecureRequest,
   parseRequestTarget,
+  webSocketHandshakeRefusal,
 } from './request-guard.js';
 import { createByteRateLimiter, createRateLimiter } from './rate-limit.js';
-import { resolveLimits } from './limits.js';
+import { effectiveCap, resolveLimits } from './limits.js';
 import { warnLimited } from './log-limit.js';
 import { count } from './metrics.js';
 import { routeRequest } from './wisp/server/http.js';
 import { refuseSocket } from './error-handlers.js';
 import { options as wispOptions } from './wisp/server/options.js';
 import { WISP_PATH } from './wisp-path.js';
-
-/*
- * The per-client cap that applies at a given aggregate fill. Up
- * to half full, every client may hold its whole cap (sized for
- * shared NAT, limits.js); past that the cap steps down, so the
- * remaining connections spread across clients instead of going
- * to whoever already holds the most. Clients above the stepped
- * cap keep what they hold and simply cannot add until the
- * aggregate drains or they close some. A per-client cap at or
- * above the aggregate cap never steps down: configuring it
- * that way waives the per-client restriction and leaves the
- * aggregate as the only ceiling (config.js), so a small
- * deployment that sets both caps to the same number admits
- * that many connections from one client, not half of them.
- */
-function effectiveCap(cap, total, totalCap) {
-  if (cap >= totalCap) return cap;
-  const fill = totalCap > 0 ? total / totalCap : 1;
-  if (fill < 0.5) return cap;
-  if (fill < 0.75) return Math.max(1, Math.ceil(cap / 2));
-  if (fill < 0.9) return Math.max(1, Math.ceil(cap / 4));
-  return Math.max(1, Math.ceil(cap / 8));
-}
 
 // The path must be exactly /wisp/; a query string is allowed and
 // ignored. An absolute-form target routes on its raw path part,
@@ -117,101 +109,14 @@ function isWispPath(req) {
   return parsed !== null && parsed.target.split('?')[0] === WISP_PATH;
 }
 
-/*
- * The upgrade must actually be a WebSocket handshake (RFC 6455 4.2.1)
- * before it may spend rate-limit budget: a malformed request is refused
- * for free instead of charging the client it claims to be. Returns
- * null for a well-formed handshake, else the refusal to answer:
- * a 400 for a malformed one, a 426 only for the one case
- * RFC 6455 4.2.2 names - a Sec-WebSocket-Version was presented
- * and is not the supported 13 - carrying the Upgrade and
- * Sec-WebSocket-Version headers that tell the client what to
- * retry with, and a 417 for an otherwise well-formed handshake
- * carrying an Expect this server does not understand (RFC 9110
- * 10.1.1; Node emits its Expect entries only on the plain
- * path, so without this the expectation would be silently
- * ignored and the upgrade accepted). The judgement is the
- * shared list judgement (hasUnknownExpect, request-guard.js):
- * every named element must be 100-continue. A missing version
- * is malformed (400), not a version negotiation. Every
- * refusal here is
- * before the rate charge, the 417 included.
- */
-function webSocketHandshakeRefusal(req) {
-  const badRequest = { status: 400, headers: {} };
-  // A version this server does not speak is a 505, as on the
-  // plain and CONNECT paths (request-guard.js); create-server.js
-  // refuses it before the gateway is reached, and the judgement
-  // is repeated here so the gateway's own answer does not
-  // depend on its caller. RFC 6455 4.1: the handshake is an
-  // HTTP/1.1 request. An HTTP/1.0 upgrade is refused here,
-  // before any version negotiation: 426 would invite a retry
-  // this server would refuse again on the same terms.
-  if (hasUnsupportedHttpVersion(req)) return { status: 505, headers: {} };
-  const major = req.httpVersionMajor ?? 1;
-  const minor = req.httpVersionMinor ?? 1;
-  if (major < 1 || (major === 1 && minor < 1)) return badRequest;
-  // The handshake carries no body: a Content-Length naming
-  // bytes, or any Transfer-Encoding, would hand those bytes
-  // to the frame receiver as if they were frames. Refused
-  // here like the rest of a malformed handshake, before any
-  // rate budget is spent; a Content-Length of 0 is no body.
-  if (hasRequestBody(req)) return badRequest;
-  const h = req.headers;
-  const hasToken = (value, token) =>
-    typeof value === 'string' && value.toLowerCase().split(',').map((t) => t.trim()).includes(token);
-  if (!hasToken(h.connection, 'upgrade')) return badRequest;
-  // Upgrade names the one protocol being switched to, exactly:
-  // the ws stack compares the whole value (case-insensitively),
-  // so 'websocket, h2c' would pass a token check here, spend
-  // rate-limit budget and count as accepted, then draw the ws
-  // stack's own bare 400. Refuse it here instead.
-  if (typeof h.upgrade !== 'string' || h.upgrade.trim().toLowerCase() !== 'websocket') return badRequest;
-  if (h['sec-websocket-version'] !== '13') {
-    // An empty value presents no version, like a missing one.
-    return h['sec-websocket-version'] === undefined || h['sec-websocket-version'].trim() === ''
-      ? badRequest
-      : { status: 426, headers: { Upgrade: 'websocket', 'Sec-WebSocket-Version': '13' } };
-  }
-  const key = h['sec-websocket-key'];
-  // The key is a base64-encoded 16-byte nonce: exactly 24 characters,
-  // canonical alphabet and padding, decoding to 16 bytes that
-  // re-encode to the same text. Buffer.from alone is too forgiving -
-  // it skips characters outside the alphabet and tolerates missing
-  // padding - so spellings a real client never sends are refused.
-  if (typeof key !== 'string' || !/^[A-Za-z0-9+/]{22}==$/.test(key)) return badRequest;
-  if (Buffer.from(key, 'base64').toString('base64') !== key) return badRequest;
-  // Sec-WebSocket-Protocol, when present, is a comma-separated
-  // list of RFC 9110 tokens (RFC 6455 4.1). Anything else - a
-  // space inside a token, an empty entry, a separator character -
-  // is a malformed handshake, refused here like the rest instead
-  // of reaching the ws stack, which would answer its own bare
-  // 400 after admission had already charged the client and
-  // counted the upgrade as accepted. A repeated token is the
-  // same shape: the ws stack's subprotocol parser refuses it.
-  // Tokens compare exactly, as the ws stack's parser does, so
-  // case variants are distinct offers. The value is not
-  // otherwise interpreted: any well-formed list selects the v2
-  // handshake (wisp/server/http.js).
-  const protocol = h['sec-websocket-protocol'];
-  if (protocol !== undefined) {
-    const token = "[!#$%&'*+\\-.^_`|~0-9A-Za-z]+";
-    if (typeof protocol !== 'string' ||
-        !new RegExp(`^${token}(?:[ \\t]*,[ \\t]*${token})*$`).test(protocol)) return badRequest;
-    const offered = protocol.split(',').map((t) => t.trim());
-    if (new Set(offered).size !== offered.length) return badRequest;
-  }
-  // Judged last, on an otherwise well-formed handshake: a
-  // malformed one is the 400 (or 426) above whatever Expect it
-  // also carries, and only a handshake that would have been
-  // accepted meets the 417 instead of the 101.
-  if (hasUnknownExpect(req)) return { status: 417, headers: {} };
-  return null;
-}
-
 /**
  * @param {object} deps
- *   `limiter` is null when rate limiting is off (local mode, tests).
+ *   `limiter` is null when rate limiting is off (local mode, tests);
+ *   `chargeRefusal(socket)` spends one token of the caller's
+ *   refusal bucket, shared with every other answered refusal
+ *   that never reaches admission: null when the refusal may
+ *   answer with its own status, else the Retry-After seconds
+ *   for the 429 that answers instead (create-server.js).
  *   `allowLocalTargets` (test-only) lets every connection reach
  *   loopback / private destinations and bypasses the local gate;
  *   `localMode` gates the upgrade on isLocalUser and then opens
@@ -224,6 +129,7 @@ function webSocketHandshakeRefusal(req) {
  *   handleUpgrade(req, socket, head): 'accepted' | 'rejected' | false,
  *   gauges(): object,
  *   close(): Promise<void>,
+ *   streamBudgetFor(key): object,
  * }} handleUpgrade returns 'accepted' only when the socket was
  *   tracked as a Wisp connection (the caller then releases its
  *   plain-HTTP socket count), 'rejected' when this gateway
@@ -243,9 +149,13 @@ function webSocketHandshakeRefusal(req) {
  * counted as an invalid packet instead (connection.js). A CONNECT
  * the bucket refuses earns a throttled close and nothing else -
  * it is not a protocol violation - and routing on that connection
- * pauses for one refill interval, so refusal replies leave at the
- * refill rate rather than the sender's. Off when the connection
- * limiter is off (local mode, tests).
+ * pauses behind a pacing slot shared by every connection of the
+ * client (reserveConnectPace below), so refusal replies leave at
+ * the refill rate in aggregate rather than at that rate per
+ * connection, which multiplied it by the connection count; a
+ * connection that disconnects instead of waiting its slot out
+ * leaves no debt behind for the ones that stay.
+ * Off when the connection limiter is off (local mode, tests).
  */
 const CONNECT_RATE_LIMIT = Object.freeze({ capacity: 600, refillPerSecond: 100 });
 
@@ -261,6 +171,7 @@ const SHUTDOWN_CLOSE_GRACE_MS = 2_000;
 
 export function createWispGateway({
   limiter,
+  chargeRefusal = null,
   trustedProxy = 0,
   trustedProxySources = null,
   allowLocalTargets = false,
@@ -309,6 +220,16 @@ export function createWispGateway({
   let globalBudgetPaused = false;
   const clientBudgetPaused = new Map(); // client key -> boolean
   const budgetListeners = new Set(); // { key, notify }
+  // CONNECT refusal pacing, shared per client key across its
+  // connections (reserveConnectPace in streamBudgetFor):
+  // key -> { next, refs }, next being the monotonic time the
+  // client's next pacing slot opens. refs counts the live
+  // budgets holding the entry, so the map holds only clients
+  // with a live connection and cannot grow with every key
+  // that ever refused; a client that disconnects entirely
+  // and reconnects starts pacing afresh, which the connection
+  // rate and the still-empty CONNECT bucket price.
+  const connectPaceByClient = new Map();
 
   function notifyBudgetCleared(key) {
     for (const listener of budgetListeners) {
@@ -317,10 +238,30 @@ export function createWispGateway({
   }
 
   function adjustQueuedBytes(key, delta) {
+    // After close() zeroed the totals, the releases the graceful
+    // closes cause must not subtract a second time and drive the
+    // gauge negative (close below). The budget stays shut from
+    // then on - no new unit, no headroom, pause held - so the
+    // zeroed totals are never spent again while the existing
+    // connections are still cleaning up.
+    if (closed) return;
     totalQueuedBytes += delta;
     const mine = (queuedBytesByClient.get(key) || 0) + delta;
     if (mine === 0) queuedBytesByClient.delete(key);
     else queuedBytesByClient.set(key, mine);
+    // Both latches are judged and set before either is
+    // notified: a notified connection resumes reading at
+    // once, and the bytes that read pulls in adjust these
+    // totals reentrantly, inside the notify. Judging the
+    // client latch after the global notify, on the `mine`
+    // from before it, overwrote the latch that reentrant
+    // adjustment had just set - clearing a client pause its
+    // resumed reading had already re-earned. With the
+    // latches set first, the reentrant adjustment judges
+    // them on the totals it actually produced, and this
+    // call has nothing left to overwrite when it returns.
+    let cleared = null; // notify key: null = every client
+    let notify = false;
     if (totalQueuedBytes > limits.globalByteBudget) {
       globalBudgetPaused = true;
     } else if (
@@ -328,7 +269,7 @@ export function createWispGateway({
       totalQueuedBytes <= limits.globalByteBudget * wispOptions.budget_resume_fraction
     ) {
       globalBudgetPaused = false;
-      notifyBudgetCleared(null);
+      notify = true;
     }
     if (mine > limits.clientByteBudget) {
       clientBudgetPaused.set(key, true);
@@ -337,14 +278,30 @@ export function createWispGateway({
       mine <= limits.clientByteBudget * wispOptions.budget_resume_fraction
     ) {
       clientBudgetPaused.delete(key);
-      notifyBudgetCleared(key);
+      if (!notify) cleared = key;
+      notify = true;
     }
+    if (notify) notifyBudgetCleared(cleared);
   }
 
   function streamBudgetFor(key) {
     const listener = { key, notify: () => {} };
+    // This budget's share of the client's pacing entry
+    // (connectPaceByClient above), held only while pacing can
+    // happen at all: with the bucket off takeConnect never
+    // refuses and no slot is ever reserved.
+    let pace = null;
+    if (connectLimiter !== null) {
+      pace = connectPaceByClient.get(key);
+      if (!pace) {
+        pace = { next: 0, refs: 0 };
+        connectPaceByClient.set(key, pace);
+      }
+      pace.refs += 1;
+    }
     return {
       tryAcquire(hostname) {
+        if (closed) return false;
         if (totalStreams >= limits.streamLimitGlobal) return false;
         const mine = streamsByClient.get(key) || 0;
         if (mine >= effectiveCap(
@@ -383,6 +340,7 @@ export function createWispGateway({
       // many addresses - cannot fan out sockets without limit
       // while established streams stay under their own caps.
       tryAcquireConnecting() {
+        if (closed) return false;
         if (totalConnecting >= limits.connectingLimitGlobal) return false;
         const mine = connectingByClient.get(key) || 0;
         if (mine >= effectiveCap(
@@ -401,37 +359,86 @@ export function createWispGateway({
         else connectingByClient.set(key, mine);
       },
       takeConnect() {
+        if (closed) return false;
         return connectLimiter === null || connectLimiter.take(key);
       },
-      // One refill interval of the CONNECT bucket, for pacing
-      // routing after a refusal (connection.js); 0 when the
-      // bucket is off and takeConnect never refuses.
-      connectRefillMs: connectLimiter === null
-        ? 0
-        : 1000 / CONNECT_RATE_LIMIT.refillPerSecond,
+      // Reserves this client's next CONNECT-refusal pacing
+      // slot and returns how long routing on this connection
+      // pauses before its next packet (connection.js): one
+      // refill interval for a lone refusal, as before, and
+      // one interval more for each refusal another connection
+      // of the same client has already reserved a slot for.
+      // The slots are virtual - reserving one only advances
+      // the client's next-open time - so concurrent refusers
+      // queue behind each other in reservation order and the
+      // aggregate refusal rate is the refill rate, where a
+      // fixed per-connection pause multiplied it by the
+      // connection count (measured at roughly 670 replies a
+      // second over eight connections against a 100/s refill).
+      // Outstanding reservations are bounded by the client's
+      // live connections, each of which waits its slot out
+      // before it can reserve another - but only if the debt
+      // a departed connection leaves behind is forgiven: a
+      // connection that reserves and disconnects at once,
+      // beside a keeper connection holding the entry open,
+      // otherwise stacks one interval per churned connection
+      // onto pace.next without limit, and the keeper's next
+      // refusal waits the whole stack (measured at two
+      // seconds after two hundred churned reservations, with
+      // one live connection left). The slot is therefore
+      // capped at one interval per live budget, this one
+      // included: no wait exceeds refs intervals, however
+      // the debt was accrued. The cost is that churn can
+      // earn refusal replies faster than the refill rate -
+      // each churned connection's slot is capped instead of
+      // queued behind its predecessors' - priced by the
+      // connection admission that churn itself spends, where
+      // the uncapped queue priced a live connection's
+      // routing pause by connections that no longer exist.
+      // A further cost is that a refused connection's queued
+      // packets - DATA for its live streams included - wait
+      // the shared queue's length, not one interval, while
+      // other connections of the client are also being
+      // refused; a connection that is not refused never
+      // waits. 0 when the bucket is off and takeConnect
+      // never refuses. Monotonic time, as the buckets use
+      // (rate-limit.js): a wall-clock step must not open
+      // every slot at once or freeze them.
+      reserveConnectPace() {
+        if (closed || pace === null) return 0;
+        const intervalMs = 1000 / CONNECT_RATE_LIMIT.refillPerSecond;
+        const now = performance.now();
+        const slot = Math.min(
+          Math.max(now, pace.next),
+          now + (pace.refs - 1) * intervalMs,
+        );
+        pace.next = slot + intervalMs;
+        return slot - now + intervalMs;
+      },
       // Milliseconds this stream should pause before moving
       // `bytes` more, under the client's byte rate; 0 when the
       // rate is off or the client is within it.
       waitBytes(bytes) {
+        if (closed) return 0;
         return byteRateLimiter === null ? 0 : byteRateLimiter.waitMs(key, bytes);
       },
       adjustBytes(delta) {
         adjustQueuedBytes(key, delta);
       },
       overBytes(extra = 0) {
-        return (
+        return closed ||
           (queuedBytesByClient.get(key) || 0) + extra > limits.clientByteBudget ||
-          totalQueuedBytes + extra > limits.globalByteBudget
-        );
+          totalQueuedBytes + extra > limits.globalByteBudget;
       },
       budgetPauseActive() {
-        return globalBudgetPaused || clientBudgetPaused.get(key) === true;
+        return closed || globalBudgetPaused || clientBudgetPaused.get(key) === true;
       },
       // Bytes this client's connections may still add to the
       // counted total before a budget is crossed, the tighter
       // of the client's and the overall budget (connection.js
       // budget_headroom).
       byteHeadroom() {
+        if (closed) return 0;
         return Math.min(
           limits.clientByteBudget - (queuedBytesByClient.get(key) || 0),
           limits.globalByteBudget - totalQueuedBytes,
@@ -439,17 +446,26 @@ export function createWispGateway({
       },
       // An upstream socket is waiting for headroom: reading
       // stopped at a budget instead of crossing it, so the
-      // hysteresis latches are armed while the totals are
+      // hysteresis latch of each level that bound the
+      // headroom - its remainder at or under it, ties
+      // included - is armed while that level's total is
       // still above the resume fraction, and the drain back
       // under it notifies the waiting connections
-      // (connection.js note_budget_waiting).
-      markBudgetWaiting() {
-        if ((queuedBytesByClient.get(key) || 0) >
-            limits.clientByteBudget * wispOptions.budget_resume_fraction) {
+      // (connection.js note_budget_waiting). A level with
+      // remainder to spare does not arm: its budget never
+      // bound the read, and pausing for it would stall
+      // reads until it drains to its fraction.
+      markBudgetWaiting(headroom) {
+        if (closed) return;
+        const clientBytes = queuedBytesByClient.get(key) || 0;
+        if (limits.clientByteBudget - clientBytes <= headroom &&
+            clientBytes >
+              limits.clientByteBudget * wispOptions.budget_resume_fraction) {
           clientBudgetPaused.set(key, true);
         }
-        if (totalQueuedBytes >
-            limits.globalByteBudget * wispOptions.budget_resume_fraction) {
+        if (limits.globalByteBudget - totalQueuedBytes <= headroom &&
+            totalQueuedBytes >
+              limits.globalByteBudget * wispOptions.budget_resume_fraction) {
           globalBudgetPaused = true;
         }
       },
@@ -459,6 +475,13 @@ export function createWispGateway({
       },
       dispose() {
         budgetListeners.delete(listener);
+        if (pace !== null) {
+          pace.refs -= 1;
+          if (pace.refs <= 0 && connectPaceByClient.get(key) === pace) {
+            connectPaceByClient.delete(key);
+          }
+          pace = null;
+        }
       },
     };
   }
@@ -503,11 +526,33 @@ export function createWispGateway({
       return 'rejected';
     }
     const reject = (status, headers = {}, reason = null) => {
+      // Every answered refusal spends one refusal-bucket token
+      // for the socket's own address (a forwarded identity a
+      // malformed or cross-site request claims is never
+      // charged, create-server.js), except the shutdown
+      // ('closed') 503, which spends nothing like the plain
+      // and CONNECT drain 503s.
+      // Past the bucket the answer is a 429 with Retry-After
+      // instead of the refusal's own status, counted as that
+      // cause: the churn is bounded, and an accepted upgrade
+      // neither spends nor meets this bucket, so sharing the
+      // socket address - shared NAT, or the proxy every visitor
+      // arrives through - can mask a refusal's status but
+      // cannot refuse a well-formed upgrade.
+      const retryAfter = chargeRefusal && !(status === 503 && reason === 'closed')
+        ? chargeRefusal(socket)
+        : null;
+      if (retryAfter !== null) {
+        status = 429;
+        headers = { 'Retry-After': String(retryAfter) };
+        reason = 'refusal_rate';
+      }
       count(`wisp_upgrade_rejected_${status}`);
       // A refusal status can have unlike causes - a 403 is
       // the local gate or the origin check, a 503 shutdown or
-      // the total connection cap, a 429 the per-client cap or
-      // the connection rate - and the status counter alone
+      // the total connection cap, a 429 the per-client cap,
+      // the connection rate or the refusal bucket - and the
+      // status counter alone
       // cannot say which one a burst of them was, so the
       // reason is counted alongside it (metrics.js). The
       // status counter stays: it is the total.
@@ -519,19 +564,25 @@ export function createWispGateway({
       // count - and a slot of the combined socket ceiling -
       // for the whole linger, free for a client to
       // mass-produce.
-      refuseSocket(socket, status, headers);
+      refuseSocket(socket, status, headers, {
+        secure: isSecureRequest(req, trustedProxy, trustedProxySources),
+      });
     };
-    if (closed) {
-      reject(503, {}, 'closed');
+    // Method and handshake first (request-guard.js): a
+    // malformed upgrade is refused as what it is, whatever the
+    // gateway's state - draining, local mode, a foreign origin
+    // or a full cap does not rename it - and the forwarded-
+    // chain diagnostic below never runs for one. The caller
+    // has usually judged this already, before assigning the
+    // socket's forwarded client (create-server.js); repeating
+    // it keeps this door's order its own.
+    const handshakeRefusal = webSocketHandshakeRefusal(req);
+    if (handshakeRefusal) {
+      reject(handshakeRefusal.status, handshakeRefusal.headers);
       return 'rejected';
     }
-    // A WebSocket handshake is a GET (RFC 6455 4.1). Any other
-    // method is refused here, with the same headers as every
-    // other refusal and before it can spend rate-limit budget or
-    // be counted as accepted: handed to the ws stack it would
-    // answer a bare 405 of its own after admission.
-    if (req.method !== 'GET') {
-      reject(405, { Allow: 'GET' });
+    if (closed) {
+      reject(503, {}, 'closed');
       return 'rejected';
     }
     // The local gate (see the top of this file) comes before the
@@ -549,7 +600,8 @@ export function createWispGateway({
     // naming its chain, its fallback and the fix for that
     // status (request-guard.js) - a missing X-Forwarded-Host
     // does not move client identity, and the log must not say
-    // it does. This runs on the Wisp upgrade only: plain HTTP
+    // it does. This runs only for a well-formed Wisp upgrade
+    // past the local gate: plain HTTP
     // requests fall back the same way, undiagnosed. Rate-
     // limited per chain and status, and nothing about the
     // client is logged.
@@ -578,33 +630,37 @@ export function createWispGateway({
       reject(429, {}, 'cap');
       return 'rejected';
     }
-    const handshakeRefusal = webSocketHandshakeRefusal(req);
-    if (handshakeRefusal) {
-      reject(handshakeRefusal.status, handshakeRefusal.headers);
-      return 'rejected';
-    }
     if (limiter && !limiter.take(key)) {
       reject(429, { 'Retry-After': String(limiter.retryAfterSeconds(key)) }, 'rate');
       return 'rejected';
     }
     count('wisp_upgrade_accepted');
     track(key, socket);
-    routeRequest(req, socket, head, {
-      allowLocalTargets,
-      destinationPolicy: destinationPolicyFor(req, sameSite),
-      destinationCidrs,
-      destinationPorts,
-      streamBudget: streamBudgetFor(key),
-      clientKey: key,
-      onConnection: (conn) => {
-        closers.set(socket, () => conn.shutdown());
-        socket.once('close', () => closers.delete(socket));
-        // Shutdown began while the WebSocket handshake was still
-        // completing: this connection missed the close sweep, so
-        // it closes itself the moment it exists.
-        if (closed) conn.shutdown();
-      },
-    });
+    const streamBudget = streamBudgetFor(key);
+    try {
+      routeRequest(req, socket, head, {
+        allowLocalTargets,
+        destinationPolicy: destinationPolicyFor(req, sameSite),
+        destinationCidrs,
+        destinationPorts,
+        streamBudget,
+        clientKey: key,
+        onConnection: (conn) => {
+          closers.set(socket, () => conn.shutdown());
+          socket.once('close', () => closers.delete(socket));
+          // Shutdown began while the WebSocket handshake was still
+          // completing: this connection missed the close sweep, so
+          // it closes itself the moment it exists.
+          if (closed) conn.shutdown();
+        },
+      });
+    } catch (err) {
+      // No connection took ownership of the budget, so its
+      // pacing share is handed back here instead of standing
+      // until the gateway closes.
+      streamBudget.dispose();
+      throw err;
+    }
     return 'accepted';
   }
 
@@ -649,8 +705,11 @@ export function createWispGateway({
    * Closes every live Wisp connection gracefully and releases
    * the limiters' timers. Each connection is sent a 1001 close
    * (going away) through its registered closer, so a client can
-   * tell shutdown from a dropped connection; a socket whose peer
-   * does not answer within SHUTDOWN_CLOSE_GRACE_MS - including one whose
+   * tell shutdown from a dropped connection; one closer throwing
+   * is logged and does not stop the rest - that socket is left
+   * to the grace destroy below, like a peer that never answers.
+   * A socket whose peer does not answer within
+   * SHUTDOWN_CLOSE_GRACE_MS - including one whose
    * WebSocket handshake never completed, so no closer ever
    * registered - is destroyed then. The returned promise
    * resolves when every socket has closed or the grace has run
@@ -658,7 +717,17 @@ export function createWispGateway({
    * same promise. Admission stops at once (closed, above), and
    * the budget totals are zeroed here: the close events the
    * graceful closes cause must not subtract a second time
-   * (track's forget checks closed).
+   * (track's forget checks closed). Zeroing alone would hand
+   * the whole budget back while those connections are still
+   * cleaning up - a connect walk still running could take a
+   * fresh connecting unit, upstream reads would see a full
+   * byte headroom again, and an old stream's release would
+   * then subtract from a unit taken after the zeroing - so
+   * closed also shuts the budget itself (streamBudgetFor):
+   * no new stream or connecting unit, no byte headroom, the
+   * pause held, no CONNECT token, pacing slot or byte-rate
+   * debt taken on a budget that outlives the close. Releases after that subtract from totals
+   * already at zero and stay there.
    */
   function close() {
     if (closePromise) return closePromise;
@@ -676,6 +745,7 @@ export function createWispGateway({
     globalBudgetPaused = false;
     clientBudgetPaused.clear();
     budgetListeners.clear();
+    connectPaceByClient.clear();
     if (connectLimiter) connectLimiter.dispose();
     if (byteRateLimiter) byteRateLimiter.dispose();
     if (limiter) limiter.dispose();
@@ -701,7 +771,11 @@ export function createWispGateway({
             continue;
           }
           socket.once('close', done);
-          closers.get(socket)?.();
+          try {
+            closers.get(socket)?.();
+          } catch (err) {
+            warnLimited('gateway-close', 'Graceful Wisp close failed:', err.code || err.name);
+          }
         }
       });
     })();
@@ -724,5 +798,10 @@ export function createWispGateway({
     };
   }
 
-  return { handleUpgrade, gauges, close };
+  // streamBudgetFor is the budget handleUpgrade hands each
+  // connection; it is returned as well so tests can drive a
+  // budget through shutdown directly, where staging the same
+  // window through live connections is a race with their
+  // cleanup.
+  return { handleUpgrade, gauges, close, streamBudgetFor };
 }

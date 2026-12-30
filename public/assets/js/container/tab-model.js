@@ -78,7 +78,7 @@
    * (container-scramjet.js, container.html) and in the
    * Permissions-Policy header (security-headers.js).
    */
-  var TAB_ALLOW_ENTRIES = [
+  var TAB_ALLOW_ENTRIES = Object.freeze([
     "accelerometer 'none'", "ambient-light-sensor 'none'",
     "aria-notify 'none'", "attribution-reporting 'none'",
     "autoplay 'self'", "battery 'none'", "bluetooth 'self'",
@@ -115,10 +115,12 @@
     "microphone 'self'", "midi 'self'", "navigation-override 'none'",
     "on-device-speech-recognition 'none'", "otp-credentials 'self'",
     "payment 'self'", "picture-in-picture 'self'",
+    "private-aggregation 'none'",
     "private-state-token-issuance 'none'",
-    "private-state-token-redemption 'none'",
+    "private-state-token-redemption 'none'", "proofreader 'none'",
     "publickey-credentials-create 'self'",
-    "publickey-credentials-get 'self'", "run-ad-auction 'none'",
+    "publickey-credentials-get 'self'", "rewriter 'none'",
+    "run-ad-auction 'none'",
     "screen-wake-lock 'self'", "serial 'self'",
     "shared-autofill 'none'", "shared-storage 'none'",
     "shared-storage-select-url 'none'", "speaker-selection 'self'",
@@ -126,8 +128,9 @@
     "translator 'none'", "unload 'none'", "usb 'self'",
     "vertical-scroll 'none'", "web-app-installation 'none'",
     "web-share 'self'", "window-management 'self'",
+    "writer 'none'",
     "xr-spatial-tracking 'self'"
-  ];
+  ]);
   var TAB_ALLOW = TAB_ALLOW_ENTRIES.join('; ');
   /* The inventory's feature names alone, for the shell's own hidden
    * documents to deny every one of them (container-scramjet.js
@@ -193,6 +196,14 @@
        * mark expires with the loading timeout (tab-manager.js) */
       replaceNextAt: 0,
       pending: null,
+      /* the pending address is the capped form of a longer one
+       * (tab-navigation.js): its whole form is not held here, so
+       * nothing may reopen the capped form as the address */
+      pendingUrlTruncated: false,
+      /* the displayed address (url) is likewise the capped form
+       * of a longer one (tab-sync-poller.js refresh): the view
+       * marks it with an ellipsis (tab-view.js) */
+      urlTruncated: false,
       pendingKind: null,
       pendingTitle: null,
       pendingInternal: null,
@@ -325,7 +336,18 @@
        * traversal lands after the call returns, so a
        * pushState / replaceState in the same tick is still
        * made from the entry being left */
-      pageTraversalCall: false
+      pageTraversalCall: false,
+      /* focus is owed to the load in flight (focusTab while the
+       * page was loading): the landing pays it (tab-manager.js) */
+      focusOnLoad: false,
+      /* session-storage entries copied from the tab this one was
+       * duplicated from, waiting for the prefix they land under
+       * ({ fromPrefix, entries }), or null (container-scramjet.js) */
+      pendingSessionEntries: null,
+      /* the proxied-URL prefix this tab stands under, naming its
+       * session-storage namespace, or null before its first
+       * proxied document (container-scramjet.js) */
+      sessionPrefix: null
     };
   }
 
@@ -333,6 +355,7 @@
    * load settles, stops or times out. */
   function clearPending(tab) {
     tab.pending = null;
+    tab.pendingUrlTruncated = false;
     tab.pendingKind = null;
     tab.pendingTitle = null;
     tab.pendingInternal = null;

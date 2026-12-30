@@ -9,8 +9,10 @@
  *   2. Prints human-readable ('spec') output, and writes a JUnit XML
  *      report to reports/junit.xml for CI.
  *   3. Exits non-zero if any test failed, was skipped, or was marked
- *      todo (a skipped suite counts too: its tests never run), or a
- *      spec file exited without completing its tests. Report files
+ *      todo or expectFailure (a skipped suite counts too: its
+ *      tests never run), a
+ *      spec file exited without completing its tests, or a spec
+ *      file ran no tests at all. Report files
  *      name spec files by their path relative to the repository
  *      root. The failures/ and visual-diffs/ artifact directories
  *      are emptied and the summary and JUnit reports are removed at
@@ -23,7 +25,16 @@
  *      the first run's reports under it. A lock whose pid is dead
  *      (a killed run) is dropped and the run proceeds; a lock that
  *      names no pid is left for a person to remove, since nothing
- *      here can tell a starting run from a leftover.
+ *      here can tell a starting run from a leftover. A lock path
+ *      that is not a regular file (a dangling symlink, a FIFO) is
+ *      refused the same way rather than read: reading it would
+ *      loop on the dangling link's ENOENT or block on the FIFO,
+ *      and no run of this script creates either. The reports
+ *      directory itself must likewise be a real directory: a
+ *      symlink there is refused before the lock is taken or
+ *      anything is emptied, since the emptying and the report
+ *      writes would otherwise delete and overwrite whatever the
+ *      link points at.
  *
  * Parallelism: YOROXY_TEST_JOBS caps how many spec files run at once
  * (default: min(2, available parallelism) — most workers drive a
@@ -48,7 +59,9 @@
  * repository-relative path contains any of the substrings; a
  * substring matching no spec file refuses to start, as a serial
  * pin does: a misspelled filter would otherwise silently run a
- * narrower set than the one asked for)
+ * narrower set than the one asked for; an empty substring is
+ * a usage error, not a filter every path contains, which
+ * would silently run the whole suite)
  */
 import { run } from 'node:test';
 import { spec as SpecReporter } from 'node:test/reporters';
@@ -56,11 +69,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createSummary, recordEvent, toJUnitXml } from './support/run-report.mjs';
+import { createSummary, finishSummary, recordEvent, toJUnitXml } from './support/run-report.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.dirname(here);
 const filters = process.argv.slice(2);
+// Before the lock or any report is touched (header comment):
+// an empty filter is contained in every path, so judged as a
+// filter it would select the whole suite.
+if (filters.includes('')) {
+  console.error(
+    'An empty filter substring is not a filter. ' +
+    'Usage: node test/run-all.mjs [substring ...]');
+  process.exit(1);
+}
 
 /*
  * The exclusive lock above, taken before anything reads or empties
@@ -73,6 +95,23 @@ const filters = process.argv.slice(2);
  * behind; the next run drops it by the dead-pid check.
  */
 const lockPath = path.join(here, 'reports', '.run-all.lock');
+// Judged by lstat before the lock or any emptying (header
+// comment): mkdir recursive would accept a symlink to a
+// directory as the reports directory it names.
+let reportsStat;
+try {
+  reportsStat = fs.lstatSync(path.dirname(lockPath));
+} catch (err) {
+  if (err.code !== 'ENOENT') throw err;
+}
+if (reportsStat && !reportsStat.isDirectory()) {
+  console.error(
+    'test/reports exists but is not a real directory, so emptying ' +
+    'and writing the reports would delete and overwrite whatever ' +
+    'it points at. Replace it with a real directory and retry.'
+  );
+  process.exit(1);
+}
 fs.mkdirSync(path.dirname(lockPath), { recursive: true });
 for (;;) {
   try {
@@ -80,6 +119,25 @@ for (;;) {
     break;
   } catch (err) {
     if (err.code !== 'EEXIST') throw err;
+  }
+  // Judged by lstat before any read (header comment): the wx
+  // create above failed EEXIST on whatever stands there, and
+  // only a regular file is a lock this script could have made.
+  let lockStat;
+  try {
+    lockStat = fs.lstatSync(lockPath);
+  } catch (err) {
+    if (err.code === 'ENOENT') continue; // the holder finished meanwhile
+    throw err;
+  }
+  if (!lockStat.isFile()) {
+    console.error(
+      'test/reports/.run-all.lock exists but is not a regular file, so no ' +
+      'test/run-all.mjs run created it and its holder cannot be read. ' +
+      'If no test/run-all.mjs run is in progress in this checkout, ' +
+      'delete that path and retry.'
+    );
+    process.exit(1);
   }
   let holder;
   try {
@@ -137,7 +195,15 @@ function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) out.push(...walk(full));
-    else if (entry.name.endsWith('.spec.mjs')) out.push(full);
+    // A symlink or other non-regular file is refused rather
+    // than skipped: the specs behind a symlinked directory
+    // would run nowhere while the run reported the set it
+    // found as the whole suite.
+    else if (!entry.isFile()) {
+      throw new Error(
+        `${relativeFile(full)}: not a regular file; a symlink in a ` +
+        'spec tree stands outside the runner that enumerates it');
+    } else if (entry.name.endsWith('.spec.mjs')) out.push(full);
   }
   return out;
 }
@@ -233,7 +299,7 @@ for (const report of ['summary.json', 'junit.xml']) {
 // API shape changes between Node versions, and so we can emit a plain
 // JUnit XML file for CI without depending on node:test's own JUnit
 // reporter transform (which would require consuming the stream twice).
-const summary = createSummary();
+const summary = createSummary(files.map(relativeFile));
 
 async function runBatch(batchFiles, concurrency) {
   if (batchFiles.length === 0) return;
@@ -251,13 +317,17 @@ async function runBatch(batchFiles, concurrency) {
 
 await runBatch(parallelFiles, jobs);
 await runBatch(serialFiles, 1);
+// A selected file that produced no test event (a bare describe)
+// fails here, before the reports are written, so the summary and
+// the JUnit report carry it as the failure it is.
+finishSummary(summary);
 
 fs.writeFileSync(path.join(here, 'reports', 'summary.json'), JSON.stringify(summary, null, 2));
 fs.writeFileSync(path.join(here, 'reports', 'junit.xml'), toJUnitXml(summary));
 const testsFailed = summary.fail > 0;
 
 console.log('');
-console.log(`${summary.pass} passed, ${summary.fail} failed (${summary.skipped} skipped, ${summary.todo} todo).`);
+console.log(`${summary.pass} passed, ${summary.fail} failed (${summary.skipped} skipped, ${summary.todo} todo, ${summary.expectFailure} expectFailure).`);
 if (summary.fail > 0) {
   console.log('Failed tests:');
   for (const f of summary.failures) console.log(`  - [${f.file}] ${f.name}: ${f.error}`);

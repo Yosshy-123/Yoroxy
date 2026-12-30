@@ -54,7 +54,20 @@ async function attackShell(launch, { appBase, fixtureBase }, name) {
         s.textContent = 'window.__csp_direct_inline = 1';
         document.body.appendChild(s);
         try { setTimeout('window.__csp_direct_timer = 1', 0); } catch { /* refused */ }
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        // Both flags landing is the positive condition and ends
+        // the wait as soon as it holds (the control run, where
+        // the policy is bypassed, is that positive control).
+        // The refused side has no arrival to poll for, so it
+        // stands on the window alone: an injection slower than
+        // the window would false-pass there, which the control
+        // run bounds only by showing both mechanisms land
+        // promptly in the same session shape.
+        const deadline = Date.now() + 300;
+        while (!(window.__csp_direct_inline === 1 &&
+            window.__csp_direct_timer === 1) &&
+            Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
         return {
           inline: window.__csp_direct_inline === 1,
           timer: window.__csp_direct_timer === 1,
@@ -112,10 +125,11 @@ const DENIED_EVERYWHERE = [
   'language-model', 'local-network', 'local-network-access',
   'loopback-network', 'magnetometer',
   'navigation-override', 'on-device-speech-recognition',
-  'private-state-token-issuance', 'private-state-token-redemption',
-  'run-ad-auction', 'shared-autofill', 'shared-storage',
+  'private-aggregation', 'private-state-token-issuance',
+  'private-state-token-redemption', 'proofreader',
+  'rewriter', 'run-ad-auction', 'shared-autofill', 'shared-storage',
   'shared-storage-select-url', 'summarizer', 'sync-xhr', 'translator',
-  'unload', 'vertical-scroll', 'web-app-installation',
+  'unload', 'vertical-scroll', 'web-app-installation', 'writer',
 ];
 const DELEGATED = [
   'autoplay', 'bluetooth', 'camera', 'clipboard-read', 'clipboard-write',

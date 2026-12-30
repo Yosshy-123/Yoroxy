@@ -79,10 +79,12 @@ function describeConfig(config) {
  *     (ordinary clients, and an ALLOWED_ORIGINS embedding page
  *     in either mode), those plus loopback and this host's own
  *     addresses for a same-site connection from this machine
- *     in public mode, and every class for that connection in
- *     local mode. So in local mode a list only the same-site
- *     connection can use warns only when an embedding origin is
- *     configured to be left with nothing, and a list even
+ *     in public mode - where the HOST bind and the trusted-
+ *     proxy setting admit such a connection at all - and every
+ *     class for that connection in local mode. So in local
+ *     mode a list only the same-site connection can use warns
+ *     only when an embedding origin is configured to be left
+ *     with nothing, and a list even
  *     same-site cannot use is always-refused space only.
  *   - ALLOWED_DESTINATION_PORTS emptied by the drops config.js
  *     makes (every port it names is built-in blocked or also
@@ -143,8 +145,10 @@ function configWarnings(config) {
       );
       warnings.push(localGrantReachable
         ? 'ALLOWED_DESTINATION_CIDRS leaves no destination reachable for ' +
-          'ordinary clients: only same-site connections from this machine ' +
-          'can reach an address in its ranges. The ranges narrow reach and ' +
+          'ordinary clients: only a same-site connection from this machine ' +
+          'over loopback can reach an address in its ranges, where the ' +
+          'HOST bind and the trusted-proxy setting admit one at all. ' +
+          'The ranges narrow reach and ' +
           'do not open a destination class; set the matching ' +
           'ALLOW_*_DESTINATIONS flag if every client should reach them.'
         : 'ALLOWED_DESTINATION_CIDRS allows no reachable destination: every ' +
@@ -187,12 +191,44 @@ function configWarnings(config) {
 }
 
 export function startServer({ local = false } = {}) {
+  // Start-up warnings go to stderr with the warn level, like
+  // every other warning (log-limit.js), not to stdout with
+  // the listening line: an operator who separates the streams
+  // must not find the informational line in one and lose the
+  // warnings in it. They are printed before the server is
+  // built or listens, not from the listening callback: a
+  // start that then fails - an invalid configuration, a page
+  // that cannot be served, a listen error - must not swallow
+  // the warnings that may explain it, a mistyped variable
+  // name beside the failure above all. The cost is log
+  // order: warnings now precede the listening line, and a
+  // failed start carries warning lines it did not before.
+  const warn = (warnings) => {
+    for (const warning of warnings) {
+      console.warn(`${timestamp()} warn: ${warning}`);
+    }
+  };
   let config;
   try {
     config = readConfig(process.env, { local });
   } catch (err) {
+    // A mistyped variable name is ignored by readConfig; it
+    // rides on the error (config.js) so it is named here too.
+    warn(err.envWarnings ?? []);
     console.error(`${timestamp()} error: Invalid configuration: ${err.message}`);
     process.exit(1);
+  }
+  warn(config.envWarnings);
+  warn(configWarnings(config));
+  // Only when it was never set: an explicit TRUSTED_PROXY=0
+  // is the operator's choice made, and warning anyway would
+  // train them to ignore the line.
+  if (!config.local && !config.trustedProxyConfigured) {
+    console.warn(
+      `${timestamp()} warn: TRUSTED_PROXY is 0: if a reverse proxy fronts this server, ` +
+      'every visitor shares its address and one rate-limit bucket. ' +
+      'Set TRUSTED_PROXY to the number of proxies in front.',
+    );
   }
 
   let app;
@@ -257,29 +293,5 @@ export function startServer({ local = false } = {}) {
     const bound = app.server.address();
     const boundHost = bound.family === 'IPv6' ? `[${bound.address}]` : bound.address;
     console.log(`${timestamp()} Server Listening on ${boundHost}:${bound.port} (${describeConfig(config)})`);
-    // Start-up warnings go to stderr with the warn level, like
-    // every other warning (log-limit.js), not to stdout with
-    // the listening line: an operator who separates the streams
-    // must not find the informational line in one and lose the
-    // warnings in it.
-    // A mistyped variable name is ignored by readConfig; name
-    // it here so the intended setting sitting at its default
-    // is visible in the same log (config.js envWarnings).
-    for (const warning of config.envWarnings) {
-      console.warn(`${timestamp()} warn: ${warning}`);
-    }
-    for (const warning of configWarnings(config)) {
-      console.warn(`${timestamp()} warn: ${warning}`);
-    }
-    // Only when it was never set: an explicit TRUSTED_PROXY=0
-    // is the operator's choice made, and warning anyway would
-    // train them to ignore the line.
-    if (!config.local && !config.trustedProxyConfigured) {
-      console.warn(
-        `${timestamp()} warn: TRUSTED_PROXY is 0: if a reverse proxy fronts this server, ` +
-        'every visitor shares its address and one rate-limit bucket. ' +
-        'Set TRUSTED_PROXY to the number of proxies in front.',
-      );
-    }
   });
 }

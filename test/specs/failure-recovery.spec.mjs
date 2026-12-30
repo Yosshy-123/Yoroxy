@@ -13,6 +13,12 @@
  *            reading storage meets the native refusal
  *   NEW-T37  the service worker gone: navigating re-registers
  *            it and loads, instead of looping on the error page
+ *   NEW-T94  a reconnect rebuilds the controller: the active
+ *            tab reloads onto it instead of hanging loading on
+ *            the discarded controller's prefix, a background
+ *            tab left standing on that prefix reloads the same
+ *            way when asked, and the cookie jar and each tab's
+ *            session storage survive the generation change
  *
  * NEW-T34 and NEW-T35 run their own app server (test/support/
  * start-app.mjs, the suite's test configuration) because they
@@ -30,9 +36,12 @@ import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { launchBrowser, closeBrowser } from '../support/browser.mjs';
 import {
   activeFrame,
+  frameOf,
   loadFixturePath,
   openShell,
+  tabsInfo,
   typeAddress,
+  waitForTabCount,
   withShellTest,
 } from '../support/shell.mjs';
 import { pollUntil } from '../support/stable.mjs';
@@ -361,6 +370,95 @@ describe('failure and recovery', () => {
         assert.equal(await page.evaluate(async () =>
           (await navigator.serviceWorker.getRegistrations()).length), 1,
         'the worker is registered again after Reload');
+      });
+    });
+  });
+
+  it('NEW-T94: a reconnect reloads onto the new controller, cookies and session storage intact', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('NEW-T94', page, async () => {
+        const frameA = await activeFrame(page);
+        await frameA.evaluate(() => {
+          document.cookie = 'c1=keep; path=/';
+          sessionStorage.setItem('s1', 'orig');
+        });
+        const tabA = (await tabsInfo(page))[0].id;
+        // A second tab on the same site, with its own session.
+        await typeAddress(page, fixtureBase + '/p3', { alt: true });
+        await waitForTabCount(page, 2);
+        await page.waitForFunction(
+          () => window.Yoroxy.shell.tabs.getActive().loadState ===
+            'loaded',
+          null, { timeout: 20000, polling: 100 });
+        const frameB = await activeFrame(page);
+        await frameB.evaluate(() => sessionStorage.setItem('s1', 'other'));
+        const tabB = (await tabsInfo(page)).find((t) => t.id !== tabA).id;
+        await page.evaluate((id) =>
+          window.Yoroxy.shell.tabs.activate(id), tabA);
+
+        // Going offline offers the reconnect; taking it rebuilds
+        // the controller and reloads the active tab onto it.
+        // The tab must finish loading: reloading its document in
+        // place would load the discarded controller's prefix
+        // and hang in the loading state.
+        await page.evaluate(() =>
+          window.dispatchEvent(new Event('offline')));
+        await page.getByRole('button', { name: 'Reconnect' }).click();
+        await page.waitForFunction(
+          (id) => {
+            const t = window.Yoroxy.shell.tabs.getTabs()
+              .find((tab) => tab.id === id);
+            return t && t.loadState === 'loaded' &&
+              t.title === 'Page 2';
+          },
+          tabA, { timeout: 20000, polling: 100 });
+        assert.deepEqual(
+          await (await frameOf(page, tabA)).evaluate(() => ({
+            cookie: document.cookie,
+            session: sessionStorage.getItem('s1'),
+          })),
+          { cookie: 'c1=keep', session: 'orig' },
+          'the reconnected tab keeps its cookie and session');
+
+        // The background tab still stands on the discarded
+        // controller's prefix: Reload navigates it afresh onto
+        // the current one instead of reloading that prefix.
+        await page.evaluate((id) => {
+          const tabs = window.Yoroxy.shell.tabs;
+          tabs.activate(id);
+          tabs.reload(tabs.getActive());
+        }, tabB);
+        await page.waitForFunction(
+          (id) => {
+            const t = window.Yoroxy.shell.tabs.getTabs()
+              .find((tab) => tab.id === id);
+            return t && t.loadState === 'loaded' &&
+              t.title === 'Page 3';
+          },
+          tabB, { timeout: 20000, polling: 100 });
+        assert.deepEqual(
+          await (await frameOf(page, tabB)).evaluate(() => ({
+            cookie: document.cookie,
+            session: sessionStorage.getItem('s1'),
+          })),
+          { cookie: 'c1=keep', session: 'other' },
+          'the background tab reloads with its own session');
+
+        // A fresh tab reads the cookie from the handed-over jar
+        // and starts with no session of its own.
+        await typeAddress(page, fixtureBase + '/p2', { alt: true });
+        await waitForTabCount(page, 3);
+        await page.waitForFunction(
+          () => window.Yoroxy.shell.tabs.getActive().loadState ===
+            'loaded',
+          null, { timeout: 20000, polling: 100 });
+        assert.deepEqual(
+          await (await activeFrame(page)).evaluate(() => ({
+            cookie: document.cookie,
+            session: sessionStorage.getItem('s1'),
+          })),
+          { cookie: 'c1=keep', session: null },
+          'a new tab keeps the cookie, not another tab session');
       });
     });
   });

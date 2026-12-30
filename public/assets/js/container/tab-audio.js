@@ -6,8 +6,12 @@
  * and its nested frames are same-origin documents of this shell),
  * so this walks them directly - no patch hook and no message from
  * the page is involved, and nothing here trusts the page: media
- * state is read from the elements themselves, and the only write
- * is the `muted` property of media elements.
+ * state is read and written through this realm's native media
+ * accessors, captured below, never the element's own
+ * properties, so a descriptor the page defines on an element
+ * (muted reading true, volume reading 0, an audioTracks of
+ * length 0 where the browser carries none) cannot stand in
+ * for the medium's state or take the site mute's write.
  *
  *   var audio = Y.tabAudio.create({ onChange(tab) });
  *   audio.scan(tab)   re-read the tab: apply tab.muted to every
@@ -26,7 +30,12 @@
  * than the tab reading as silent.
  *
  * Muting remembers each element's own muted state and restores it
- * on unmute, so a page that muted its own media stays muted. An
+ * on unmute, so a page that muted its own media stays muted. A
+ * page muting its media while the site mute already holds it
+ * muted is not observable from here (a same-value set fires no
+ * volumechange); the patch holds that intent in the page realm
+ * and puts the mute back as the restore's volumechange passes
+ * (scramjet-patch.js). An
  * element is audible when it is playing, has volume, and would be
  * heard but for the site mute; a video with no audio track the
  * browser reports (audioTracks, where present) is not audible.
@@ -71,6 +80,35 @@
   var MAX_MEDIA_PER_DOCUMENT = 200;
   var MAX_MEDIA_EXAMINED = 1000;
 
+  /* This realm's native accessors, captured as the script
+   * loads: called on an element of a proxied document they
+   * answer for the element itself, whatever descriptor the
+   * page defined on it or on its own realm's prototype. A
+   * property this browser's media element does not carry
+   * (audioTracks in Chromium) has no getter here and is not
+   * read live either: a page-defined stand-in would answer
+   * in its place. */
+  function nativeGetter(ctor, prop) {
+    var desc = ctor && ctor.prototype &&
+      Object.getOwnPropertyDescriptor(ctor.prototype, prop);
+    return desc && typeof desc.get === 'function' ? desc.get : null;
+  }
+  var mediaMutedDesc = global.HTMLMediaElement &&
+    Object.getOwnPropertyDescriptor(
+      global.HTMLMediaElement.prototype, 'muted');
+  var getMuted = mediaMutedDesc && mediaMutedDesc.get;
+  var setMuted = mediaMutedDesc && mediaMutedDesc.set;
+  var getVolume = nativeGetter(global.HTMLMediaElement, 'volume');
+  var getPaused = nativeGetter(global.HTMLMediaElement, 'paused');
+  var getEnded = nativeGetter(global.HTMLMediaElement, 'ended');
+  var getAudioTracks = nativeGetter(global.HTMLMediaElement, 'audioTracks');
+  var getShadowRoot = nativeGetter(global.Element, 'shadowRoot');
+  var nativeAddEventListener = global.EventTarget &&
+    global.EventTarget.prototype.addEventListener;
+  function read(getter, el) {
+    return getter ? getter.call(el) : undefined;
+  }
+
   function create(opts) {
     var onChange = (opts && opts.onChange) || function () {};
     /* element -> the muted state the page itself had, recorded
@@ -95,7 +133,7 @@
       watched.set(doc, record);
       ['play', 'playing', 'pause', 'ended', 'volumechange'].forEach(function (type) {
         try {
-          doc.addEventListener(type, function () {
+          nativeAddEventListener.call(doc, type, function () {
             if (record.tab && !record.tab.closed) scan(record.tab);
           }, true);
         } catch (err) { /* a document going away mid-scan */ }
@@ -105,30 +143,32 @@
     function applyTo(tab, el) {
       try {
         if (tab.muted) {
-          if (!pageMuted.has(el)) pageMuted.set(el, !!el.muted);
-          else if (!el.muted) {
+          if (!pageMuted.has(el)) pageMuted.set(el, !!read(getMuted, el));
+          else if (!read(getMuted, el)) {
             /* The page unmuted its own media under the site mute:
              * that is its current intent, remembered for the
              * unmute, and the element is silenced again at once. */
             pageMuted.set(el, false);
           }
-          if (!el.muted) el.muted = true;
+          if (!read(getMuted, el)) setMuted.call(el, true);
         } else if (pageMuted.has(el)) {
           var own = pageMuted.get(el);
           pageMuted.delete(el);
-          if (!!el.muted !== own) el.muted = own;
+          if (!!read(getMuted, el) !== own) setMuted.call(el, own);
         }
       } catch (err) { /* an element going away mid-scan */ }
     }
 
     function isAudible(tab, el) {
       try {
-        if (el.paused || el.ended || !(el.volume > 0)) return false;
+        if (read(getPaused, el) || read(getEnded, el) ||
+            !(read(getVolume, el) > 0)) return false;
         /* Muted by the page itself is silent; muted by the site
          * mute is playing sound the user chose not to hear. */
-        var ownMuted = pageMuted.has(el) ? pageMuted.get(el) : !!el.muted;
+        var ownMuted = pageMuted.has(el) ? pageMuted.get(el)
+          : !!read(getMuted, el);
         if (ownMuted) return false;
-        var tracks = el.audioTracks;
+        var tracks = read(getAudioTracks, el);
         if (tracks && typeof tracks.length === 'number' && tracks.length === 0) {
           return false;
         }
@@ -202,7 +242,7 @@
             }
             examined++;
             var shadow = null;
-            try { shadow = element.shadowRoot; }
+            try { shadow = read(getShadowRoot, element); }
             catch (err) { /* an element going away mid-scan */ }
             if (shadow) queue.push(shadow);
           }
@@ -278,7 +318,10 @@
         for (i = 0; i < media.length; i++) {
           if (i >= MAX_MEDIA_EXAMINED) { incomplete = true; break; }
           var playing = false;
-          try { playing = !media[i].paused && !media[i].ended; }
+          try {
+            playing = !read(getPaused, media[i]) &&
+              !read(getEnded, media[i]);
+          }
           catch (err) { /* an element going away */ }
           if (!playing) continue;
           if (playingBudget <= 0) { incomplete = true; continue; }
@@ -289,7 +332,10 @@
         for (i = 0; i < media.length && pausedBudget > 0; i++) {
           if (i >= MAX_MEDIA_EXAMINED) { incomplete = true; break; }
           var isPaused = false;
-          try { isPaused = media[i].paused || media[i].ended; }
+          try {
+            isPaused = read(getPaused, media[i]) ||
+              read(getEnded, media[i]);
+          }
           catch (err) { /* an element going away */ }
           if (!isPaused) continue;
           pausedBudget--;

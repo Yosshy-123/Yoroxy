@@ -28,6 +28,7 @@ import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
 import { activeFrame, withShellTest } from '../../support/shell.mjs';
 import { browserEngineName } from '../../support/browser.mjs';
+import { assertStable, pollUntil } from '../../support/stable.mjs';
 
 const REACHED = new Set([]);
 const EXPECTED = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [i + 1, REACHED.has(i + 1)]));
@@ -84,26 +85,100 @@ describe('security: reaching the shell from a proxied page', () => {
     });
   });
 
+  it('SEC-T1d: no eval route answers the native eval, and the Function-family constructors generate', async () => {
+    await withShellTest({ loadPath: '/reach-probe' }, async (page) => {
+      await withFailureArtifacts('SEC-T1d', page, async () => {
+        const frame = await activeFrame(page);
+        await frame.waitForFunction(() => document.title === 'Reach Probe Done', null, { timeout: 15000, polling: 100 });
+        const seen = JSON.parse(await frame.textContent('#result'));
+        // Every route to window.eval - Reflect, the descriptor
+        // routes, globalThis/self/defaultView, an about:blank and
+        // a srcdoc child's realm - answers the rewriting
+        // indirect-eval wrapper, so code it runs names the judged
+        // parent, never the container or interface document.
+        assert.deepEqual(seen.evalRoutes, {
+          reflect: false, gopd: false, gopds: false, reflectDesc: false,
+          globalThisReflect: false, selfReflect: false,
+          defaultViewReflect: false, indirect: false,
+          childBlankReflect: false, childBlankGopd: false,
+          childBlankOwnReflect: false, ownComputed: false,
+          childBlankComputed: false, childBlankOwnGopd: false,
+          ownDestructure: false, childBlankDestructure: false,
+          srcdocReflect: false, srcdocGopd: false, srcdocOwnReflect: false,
+          srcdocComputed: false, proxyReflect: false, proxyGopd: false,
+          inheritedReflect: false, childProxyReflect: false,
+          sameAsMember: true,
+          descShape: 'true/false/true',
+          lookupGetter: 'undefined', lookupSetter: 'undefined',
+          directLocal: true, indirectValue: true,
+          claimedMember: 'MARK', claimedReflect: 'MARK', claimedDesc: 'MARK',
+          afterDeleteMember: 'undefined', afterDeleteReflect: 'undefined',
+          enumValues: true, enumEntries: true, enumAssign: 'ENUM',
+        }, 'eval routes answer the judged wrapper, claimed eval stands');
+        assert.deepEqual(seen.fnCtors, {
+          functionType: 'function', functionValue: 42,
+          asyncType: 'function', asyncCtor: true, asyncValue: 42,
+          asyncNewType: 'function', asyncNewValue: 42,
+          asyncReachType: 'function', asyncReach: false,
+          generatorType: 'function', generatorCtor: true, generatorValue: 42,
+          generatorReachType: 'function', generatorReach: false,
+          asyncGeneratorType: 'function', asyncGeneratorCtor: true,
+          asyncGeneratorValue: 42,
+        }, 'Async/Generator/AsyncGeneratorFunction generate rewritten functions');
+      });
+    });
+  });
+
   it('SEC-T1c: cross-origin and sandboxed frames reach embedder, siblings and children only through the facade', async () => {
     await withShellTest({ loadPath: '/iso-embed' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('SEC-T1c', page, async () => {
         const frame = await activeFrame(page);
         await frame.evaluate(() => window.__isoReady);
-        await frame.waitForTimeout(600);
-        const children = {};
-        const childFrames = {};
-        let siblingMsgs = null;
-        for (const f of page.frames()) {
-          const iso = await f.evaluate(() => window.__iso || null)
-            .catch(() => null);
-          if (iso) {
-            children[iso.variant] = iso;
-            childFrames[iso.variant] = f;
-          }
-          const msgs = await f.evaluate(() => window.__msgs || null)
-            .catch(() => null);
-          if (msgs) siblingMsgs = msgs;
-        }
+        // The children's probes stand by __isoReady (each child
+        // script runs before its load), but their postMessages
+        // and the embedder's replies land asynchronously: those
+        // arrivals are the positive condition polled for here,
+        // rather than sampled after a fixed sleep that a slow
+        // delivery could outlast and a fast one wastes. The
+        // counts are the ones asserted below.
+        const { children, childFrames, siblingMsgs, parentMsgs } =
+          await pollUntil(async () => {
+            const seenChildren = {};
+            const seenChildFrames = {};
+            let seenSiblingMsgs = null;
+            for (const f of page.frames()) {
+              const iso = await f.evaluate(() => window.__iso || null)
+                .catch(() => null);
+              if (iso) {
+                seenChildren[iso.variant] = iso;
+                seenChildFrames[iso.variant] = f;
+              }
+              const msgs = await f.evaluate(() => window.__msgs || null)
+                .catch(() => null);
+              if (msgs) seenSiblingMsgs = msgs;
+            }
+            const seenParentMsgs = await frame.evaluate(
+              () => window.__isoMsgs).catch(() => null);
+            const replyCounts = {};
+            for (const [variant, childFrame] of
+                Object.entries(seenChildFrames)) {
+              replyCounts[variant] = await childFrame.evaluate(
+                () => window.__isoMsgs?.length ?? 0).catch(() => 0);
+            }
+            return { children: seenChildren,
+              childFrames: seenChildFrames,
+              siblingMsgs: seenSiblingMsgs,
+              parentMsgs: seenParentMsgs, replyCounts };
+          }, (seen) =>
+            Object.keys(seen.children).length === 5 &&
+            seen.siblingMsgs?.length === 15 &&
+            seen.parentMsgs?.length === 5 &&
+            Object.values(seen.replyCounts).length === 5 &&
+            Object.values(seen.replyCounts).every((n) => n === 1), {
+            timeoutMs: 5000,
+            message: 'the five children report and their ' +
+              'postMessages and replies land',
+          });
         assert.deepEqual(Object.keys(children).sort(),
           ['cross', 'crossSand', 'same', 'sand', 'sandSame']);
         const blocked = ['parentDoc', 'topDoc', 'parentLS', 'parentSS',
@@ -156,8 +231,8 @@ describe('security: reaching the shell from a proxied page', () => {
         /* postMessage source identity: the embedder's handler
          * names the sending frame, a reply through e.source
          * reaches that frame, and indexed/named sibling
-         * postMessage delivers. */
-        const parentMsgs = await frame.evaluate(() => window.__isoMsgs);
+         * postMessage delivers. parentMsgs is the collection
+         * the poll above landed on. */
         assert.equal(parentMsgs.length, 5);
         for (const msg of parentMsgs) {
           assert.equal(msg.data, 'iso-hello');
@@ -382,9 +457,11 @@ describe('security: reaching the shell from a proxied page', () => {
               'topAssign', 'siblingAssign', 'parentClose']) {
             await child.evaluate((k) => window.__isoNav(k), kind);
           }
-          await frame.waitForTimeout(300);
-          assert.equal(await page.inputValue('#address'),
-            fixtureBase + '/iso-embed', variant + ' navigation');
+          await assertStable(() => page.inputValue('#address'), {
+            windowMs: 300,
+            expected: fixtureBase + '/iso-embed',
+            message: variant + ' navigation',
+          });
         }
 
         /* Window-boundary claims and deletions: claiming a

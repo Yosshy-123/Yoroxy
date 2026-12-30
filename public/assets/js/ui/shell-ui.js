@@ -302,7 +302,7 @@
       }
       var actions = document.createElement('div');
       actions.className = 'site-panel-actions';
-      var truncated = data.tab.address.charAt(data.tab.address.length - 1) === '\u2026';
+      var truncated = !!data.tab.truncated;
       if (truncated) {
         var truncNote = document.createElement('p');
         truncNote.className = 'site-panel-note';
@@ -999,7 +999,7 @@
   }
 
   function syncToolbar(tab, force) {
-    toolbar.setUrl(tab.address, force);
+    toolbar.setUrl(tab.address, force, tab.truncated);
     toolbar.setNav(tab);
     /* A forced sync is a tab switch: re-label without announcing
      * the incoming tab's earlier load outcome. */
@@ -1105,7 +1105,7 @@
       a.address === b.address && a.bookmarked === b.bookmarked &&
       a.pinned === b.pinned && a.muted === b.muted &&
       a.audible === b.audible && a.audibleUnknown === b.audibleUnknown &&
-      a.zoom === b.zoom &&
+      a.zoom === b.zoom && a.truncated === b.truncated &&
       a.permissionWaiting === b.permissionWaiting;
   }
 

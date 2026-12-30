@@ -5,16 +5,28 @@
  * test's name under test/reports/failures/<test-name>/, then rethrows.
  * Wrap the body of an `it(...)` in this to get automatic failure artifacts
  * without every test having to remember to do it.
+ *
+ * The artifact directory's components must each be a real
+ * directory where one stands: mkdir recursive accepts a symlink
+ * to a directory as the directory it names, so without the
+ * check a planted link at reports/, failures/ or the test's own
+ * directory would land the screenshot and state outside the
+ * tree. A component that is not there yet is the mkdir's to
+ * create.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const reportsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../reports/failures');
+const reportsRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../reports');
+const reportsDir = path.join(reportsRoot, 'failures');
 
-/** File-name-safe form of a test/screenshot name (also keeps paths inside their directory). */
+/** File-name-safe form of a test/screenshot name (also keeps paths inside their directory).
+ * A name with no slug characters at all stands as 'unnamed', so its
+ * artifacts land in a directory of their own instead of the failures
+ * root every such name would share. */
 export function slug(name) {
-  return name.replace(/[^a-z0-9-]+/gi, '-').replace(/^-+|-+$/g, '').toLowerCase();
+  return name.replace(/[^a-z0-9-]+/gi, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'unnamed';
 }
 
 export async function withFailureArtifacts(name, page, fn) {
@@ -22,7 +34,28 @@ export async function withFailureArtifacts(name, page, fn) {
     return await fn();
   } catch (err) {
     try {
-      const dir = path.join(reportsDir, slug(name));
+      const slugName = slug(name);
+      const dir = path.join(reportsDir, slugName);
+      // Judged before the mkdir (header comment), outermost
+      // first, so a refused component is named as it stands.
+      for (const [component, label] of [
+        [reportsRoot, 'test/reports'],
+        [reportsDir, 'test/reports/failures'],
+        [dir, `test/reports/failures/${slugName}`],
+      ]) {
+        let stat;
+        try {
+          stat = await fs.lstat(component);
+        } catch (err) {
+          if (err.code === 'ENOENT') continue;
+          throw err;
+        }
+        if (!stat.isDirectory()) {
+          throw new Error(`${label} is not a real directory; refusing ` +
+            'to save failure artifacts through a symlink or special file',
+          { cause: err });
+        }
+      }
       await fs.mkdir(dir, { recursive: true });
       await page.screenshot({ path: path.join(dir, 'screenshot.png'), timeout: 5000 }).catch(() => {});
       // Bounded: artifact collection must not hang a failing test on a

@@ -1,21 +1,43 @@
 /*
  * Resource budgets at the Wisp gateway's edge: resolver slots are
  * capped per client, simultaneous connection attempts spend the
- * connecting budget, a forwarded-for entry that is not an address
- * never becomes a client identity, and the anycast ranges stay
- * refused by the destination allow-list.
+ * connecting budget, shutdown does not hand the aggregate budget
+ * back while connections clean up, a forwarded-for entry that is
+ * not an address never becomes a client identity, and the
+ * anycast ranges stay refused by the destination allow-list.
  */
 import { describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { listenLoopback } from '../../support/in-process-server.mjs';
-import { LookupSlotPool, NodeTCPSocket, evict_dns_cache, lookup_ip } from '../../../src/server/wisp/server/net.js';
+import { DnsResolver, LookupSlotPool, NodeTCPSocket, evict_dns_cache, lookup_concurrency, lookup_ip, select_addresses } from '../../../src/server/wisp/server/net.js';
+// Exported for tests alone (see operator-config.spec.mjs).
 import { is_ip_blocked } from '../../../src/server/wisp/server/filter.js';
 import { clientIp, clientKey } from '../../../src/server/request-guard.js';
+import { createWispGateway } from '../../../src/server/wisp-gateway.js';
+import { resolveLimits } from '../../../src/server/limits.js';
 import { normalizeIp } from '../../../src/server/ip-address.js';
 import { metricsSnapshot, resetMetrics } from '../../../src/server/metrics.js';
 
 describe('server: DNS lookup slots', () => {
+  it('SEC-T6o8: lookup submissions follow the libuv thread pool, capped at sixteen', () => {
+    // dns.lookup runs on the thread pool: submitting past its
+    // threads only queues invisibly inside the lookup deadline.
+    // The cap follows UV_THREADPOOL_SIZE (four by default, and
+    // for a value that is not a positive integer), never past
+    // sixteen however large the pool, and the per-client share
+    // stays three eighths of it.
+    assert.deepEqual(lookup_concurrency(undefined), { max_concurrent: 4, max_per_client: 2 });
+    assert.deepEqual(lookup_concurrency('4'), { max_concurrent: 4, max_per_client: 2 });
+    assert.deepEqual(lookup_concurrency('8'), { max_concurrent: 8, max_per_client: 3 });
+    assert.deepEqual(lookup_concurrency('16'), { max_concurrent: 16, max_per_client: 6 });
+    assert.deepEqual(lookup_concurrency('64'), { max_concurrent: 16, max_per_client: 6 },
+      'a larger pool does not raise lookups past the cap');
+    assert.deepEqual(lookup_concurrency('1'), { max_concurrent: 1, max_per_client: 1 });
+    assert.deepEqual(lookup_concurrency('0'), { max_concurrent: 4, max_per_client: 2 });
+    assert.deepEqual(lookup_concurrency('abc'), { max_concurrent: 4, max_per_client: 2 });
+  });
+
   it('SEC-T6o: one client cannot hold every resolver slot or fill the wait queue', async () => {
     const pool = new LookupSlotPool({
       max_concurrent: 6,
@@ -60,6 +82,194 @@ describe('server: DNS lookup slots', () => {
     assert.equal(await bQueued, true);
     small.release('b');
     assert.equal(small.running, 0);
+  });
+});
+
+describe('server: DNS slot failure isolation', () => {
+  // A resolver whose answers are settled by hand, over a pool
+  // small enough that one client fills its slot and its waiter
+  // share exactly: the queue-full shape is staged, not raced
+  // against a real resolver.
+  function stagedResolver({ queueTimeoutMs = 1000, lookupTimeoutMs = 1000 } = {}) {
+    const pool = new LookupSlotPool({
+      max_concurrent: 4,
+      max_per_client: 1,
+      max_waiters: 16,
+      max_waiters_per_client: 1,
+    });
+    const calls = [];
+    const pending = new Map(); // hostname -> { resolve, reject }
+    const resolver = new DnsResolver({
+      pool,
+      queue_timeout_ms: queueTimeoutMs,
+      lookup_timeout_ms: lookupTimeoutMs,
+      resolve: (hostname) => {
+        calls.push(hostname);
+        return new Promise((resolve, reject) => {
+          pending.set(hostname, { resolve, reject });
+        });
+      },
+    });
+    // One client holding its slot (a lookup that does not
+    // answer yet) and its one waiter place.
+    const fillClient = (client) => {
+      const blocker = resolver.lookup(`blocker-${client}.example`, client);
+      const filler = resolver.lookup(`filler-${client}.example`, client);
+      return { blocker, filler };
+    };
+    const settle = (hostname, addresses) => pending.get(hostname).resolve(addresses);
+    return { pool, resolver, calls, fillClient, settle };
+  }
+
+  it('SEC-T6o4: a queue-full failure is not cached and does not refuse other clients', async () => {
+    const { pool, resolver, calls, fillClient, settle } = stagedResolver();
+    const a = fillClient('a');
+    assert.equal(pool.running, 1, 'client a holds its one slot');
+    assert.equal(pool.waiters.length, 1, 'and its one waiter place');
+
+    // Client a starts a lookup of the target: its waiter share
+    // is full, so it is refused a slot at once. A joiner from
+    // client a shares that refusal; joiners from other clients
+    // retry under their own keys - one starts the retry, the
+    // rest join it - instead of inheriting a's queue position.
+    const aTarget = resolver.lookup('target.example', 'a');
+    const aJoiner = resolver.lookup('target.example', 'a');
+    const bJoiner = resolver.lookup('target.example', 'b');
+    const cJoiner = resolver.lookup('target.example', 'c');
+    const dJoiner = resolver.lookup('target.example', 'd');
+    await assert.rejects(aTarget, (error) => {
+      assert.equal(error.close_reason, 'ConnThrottled');
+      assert.equal(error.slot_failure, true);
+      return true;
+    });
+    await assert.rejects(aJoiner, (error) => error.slot_failure === true,
+      'a joiner from the refused client does not retry against itself');
+    await new Promise((resolve) => setImmediate(resolve));
+    // The retry reached the resolver under a joiner\'s own key:
+    // client b held no slot, and a\'s waiters cannot run at
+    // a\'s cap, so the retry was granted at once.
+    assert.deepEqual(calls.filter((name) => name === 'target.example'), ['target.example'],
+      'the target was resolved once, by the retry, not by the refused start');
+    settle('target.example', ['192.0.2.1']);
+    assert.deepEqual(await bJoiner, ['192.0.2.1'], 'the other client is not refused');
+    assert.deepEqual(await cJoiner, ['192.0.2.1']);
+    assert.deepEqual(await dJoiner, ['192.0.2.1']);
+
+    // Not cached: with a\'s queue still full, a fresh lookup of
+    // a name a was refused for is refused for its queue
+    // position again - and once a\'s slot frees, the same name
+    // resolves at once instead of serving a cached refusal.
+    const aOther = resolver.lookup('other.example', 'a');
+    await assert.rejects(aOther, (error) => error.slot_failure === true);
+    settle('blocker-a.example', ['192.0.2.2']);
+    assert.deepEqual(await a.blocker, ['192.0.2.2']);
+    // The filler takes a\'s freed slot; the other name queues
+    // behind it (a\'s waiter place is free again) and resolves
+    // when the filler answers - no cached refusal in between.
+    const aRetry = resolver.lookup('other.example', 'a');
+    settle('filler-a.example', ['192.0.2.3']);
+    assert.deepEqual(await a.filler, ['192.0.2.3']);
+    await new Promise((resolve) => setImmediate(resolve));
+    settle('other.example', ['192.0.2.4']);
+    assert.deepEqual(await aRetry, ['192.0.2.4'],
+      'a slot failure left nothing in the cache to refuse the retry');
+  });
+
+  it('SEC-T6o5: a retry that also meets a full queue is throttled once, not looped', async () => {
+    const { pool, resolver, calls, fillClient, settle } = stagedResolver();
+    const a = fillClient('a');
+    const b = fillClient('b');
+    // Both clients\' waiter shares are full. B\'s joiners retry
+    // once under b\'s key, meet b\'s full queue, and are
+    // throttled: the retry goes through the pool like any
+    // lookup, so the waiter caps bound how many can queue,
+    // and one retry per caller bounds the rest.
+    const aTarget = resolver.lookup('target.example', 'a');
+    const bJoiner1 = resolver.lookup('target.example', 'b');
+    const bJoiner2 = resolver.lookup('target.example', 'b');
+    await assert.rejects(aTarget, (error) => error.slot_failure === true);
+    await assert.rejects(bJoiner1, (error) => error.slot_failure === true);
+    await assert.rejects(bJoiner2, (error) => error.slot_failure === true);
+    assert.equal(calls.includes('target.example'), false,
+      'no resolver work was started for a name nobody got a slot for');
+    assert.equal(pool.waiters.length, 2, 'only the two staged fillers are queued');
+    settle('blocker-a.example', ['192.0.2.2']);
+    settle('blocker-b.example', ['192.0.2.5']);
+    await Promise.all([a.blocker, b.blocker]);
+    settle('filler-a.example', ['192.0.2.3']);
+    settle('filler-b.example', ['192.0.2.6']);
+    await Promise.all([a.filler, b.filler]);
+    assert.equal(pool.running, 0);
+    assert.equal(pool.waiters.length, 0);
+  });
+
+  it('SEC-T6o7: a queue deadline is a slot failure, not a resolver timeout', async () => {
+    const { resolver, calls, settle } = stagedResolver({ queueTimeoutMs: 30 });
+    const aBlocker = resolver.lookup('blocker-a.example', 'a');
+    // A second name from client a queues at a\'s cap and its
+    // queue deadline passes - slots sit free overall the
+    // whole time. A joiner from client b retries under its
+    // own key and resolves, where sharing a\'s queue deadline
+    // would have refused it for a\'s cap.
+    const aQueued = resolver.lookup('queued.example', 'a');
+    const bJoiner = resolver.lookup('queued.example', 'b');
+    await assert.rejects(aQueued, (error) => {
+      assert.equal(error.close_reason, 'ConnThrottled');
+      assert.equal(error.slot_failure, true);
+      return true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    settle('queued.example', ['192.0.2.7']);
+    assert.deepEqual(await bJoiner, ['192.0.2.7']);
+    assert.deepEqual(calls.filter((name) => name === 'queued.example'), ['queued.example'],
+      'only the retry reached the resolver');
+    settle('blocker-a.example', ['192.0.2.2']);
+    assert.deepEqual(await aBlocker, ['192.0.2.2']);
+  });
+
+  it('SEC-T6o9: a many-address answer is bounded per family before caching', async () => {
+    // The cache counts entries, not addresses, and every CONNECT
+    // re-judges the cached answer whole: an answer naming
+    // thousands of addresses would be held and re-scanned outside
+    // every byte budget. What is kept is at most the connect
+    // walk's attempt cap per family, in resolver order.
+    const { resolver, settle } = stagedResolver();
+    const many = resolver.lookup('many.example', 'a');
+    const v4 = Array.from({ length: 40 }, (_, i) => `192.0.2.${i + 1}`);
+    const v6 = Array.from({ length: 40 }, (_, i) => `2001:db8::${i + 1}`);
+    await new Promise((resolve) => setImmediate(resolve));
+    settle('many.example', [...v4, ...v6]);
+    const kept = await many;
+    assert.deepEqual(kept, [...v4.slice(0, 16), ...v6.slice(0, 16)]);
+    assert.deepEqual(await resolver.lookup('many.example', 'b'), kept,
+      'the cached answer is the bounded one');
+  });
+
+  it('SEC-T6o6: a resolver timeout is shared by joiners and cached briefly', async () => {
+    const { resolver, calls } = stagedResolver({ lookupTimeoutMs: 30 });
+    // The name holds a slot and does not answer: that is the
+    // name and resolver, not a client\'s queue position, so a
+    // joiner from another client shares the timeout instead
+    // of retrying, and the next caller is served the cached
+    // failure without new resolver work.
+    const aLookup = resolver.lookup('slow.example', 'a');
+    const bJoiner = resolver.lookup('slow.example', 'b');
+    await assert.rejects(aLookup, (error) => {
+      assert.equal(error.close_reason, 'NoResponse');
+      assert.equal(error.slot_failure, false);
+      return true;
+    });
+    await assert.rejects(bJoiner, (error) => error.close_reason === 'NoResponse');
+    assert.deepEqual(calls, ['slow.example'], 'one resolver attempt for both callers');
+    resetMetrics();
+    try {
+      await assert.rejects(resolver.lookup('slow.example', 'c'),
+        (error) => error.close_reason === 'NoResponse');
+      assert.deepEqual(calls, ['slow.example'], 'the cached timeout starts no new attempt');
+      assert.equal(metricsSnapshot().dns_cache_hit_failure, 1);
+    } finally {
+      resetMetrics();
+    }
   });
 });
 
@@ -164,6 +374,30 @@ describe('server: connecting budget', () => {
       socket.close();
     }
 
+    // Budget exhausted, then freed by another stream while the
+    // running attempt is still blackholed: the walk asks again
+    // on its stagger timer and starts the next address within
+    // a stagger interval of the unit returning, instead of
+    // waiting for the running attempt to fail a whole connect
+    // timeout later. The first attempt is still in flight
+    // when the second starts, so the second spends the unit.
+    {
+      let budgetFree = false;
+      const { socket, attempts, released } = stagedSocket(() => budgetFree);
+      const connecting = socket.connect(['192.0.2.1', '192.0.2.2']);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.equal(attempts.length, 1, 'the second address is budget-blocked at the stagger');
+      budgetFree = true;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.equal(attempts.length, 2,
+        'the freed unit is picked up on the retry, the first attempt still running');
+      attempts[1].settle.resolve();
+      await connecting;
+      assert.equal(released(), 1, 'the extra attempt returns its unit');
+      socket.close();
+      attempts[0].settle.reject(new Error('late failure'));
+    }
+
     // Budget exhausted and the running attempt never settles:
     // the walk deadline ends the walk with the second address
     // never started, and the rejection says so. That bit is
@@ -171,9 +405,11 @@ describe('server: connecting budget', () => {
     // answer on a walk that never tried it (connection.js).
     // Mock timers run the stagger and the walk deadline
     // (stagger plus one connect timeout) without waiting
-    // either out.
+    // either out. The retry keeps asking meanwhile; the
+    // deadline, not the retry, is what ends the walk.
     {
-      const { socket, attempts } = stagedSocket(() => false);
+      let acquireCalls = 0;
+      const { socket, attempts } = stagedSocket(() => { acquireCalls += 1; return false; });
       mock.timers.enable({ apis: ['setTimeout'] });
       try {
         const connecting = socket.connect(['192.0.2.1', '192.0.2.2']);
@@ -186,6 +422,7 @@ describe('server: connecting budget', () => {
         assert.equal(attempts.length, 1, 'the second address is budget-blocked');
         mock.timers.tick(20_000);
         await rejected;
+        assert.ok(acquireCalls > 1, 'the blocked walk kept asking the budget until the deadline');
         assert.equal(attempts.length, 1, 'and was never started');
         assert.equal(attempts[0].socket.destroyed, true,
           'the running attempt is destroyed at the deadline');
@@ -235,9 +472,11 @@ describe('server: connecting budget', () => {
 
     // Blocked while another attempt is still in flight: the
     // failure that frees a unit resumes the walk into a
-    // simultaneous attempt spending that unit.
+    // simultaneous attempt spending that unit. The retry asks
+    // once in between and is refused again (the second false),
+    // so the resume is the failure's, not the retry's.
     {
-      const grants = [true, false, true];
+      const grants = [true, false, false, true];
       const { socket, attempts, released } = stagedSocket(() => grants.shift());
       const connecting = socket.connect(['192.0.2.1', '192.0.2.2', '192.0.2.3']);
       await new Promise((resolve) => setTimeout(resolve, 400));
@@ -253,6 +492,289 @@ describe('server: connecting budget', () => {
       socket.close();
       attempts[0].settle.reject(new Error('late failure'));
     }
+
+    // The attempt the stream's own unit covered fails while
+    // the extra-unit attempt still runs: the next attempt
+    // starts at once under the unit already held, asking the
+    // budget for nothing further, so the stream's own unit
+    // plus the extra units held equals the attempts running
+    // and never counts one more.
+    {
+      let acquired = 0;
+      const { socket, attempts, released } = stagedSocket(
+        () => { acquired += 1; return true; });
+      const connecting = socket.connect(
+        ['192.0.2.1', '192.0.2.2', '192.0.2.3']);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.equal(attempts.length, 2,
+        'the staggered second attempt runs on a unit');
+      assert.equal(acquired, 1, 'one extra unit is held');
+      attempts[0].settle.reject(new Error('refused'));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(attempts.length, 3,
+        'the third attempt starts while the second still runs');
+      assert.equal(acquired, 1,
+        'under the unit already held, asking for no further unit');
+      attempts[2].settle.resolve();
+      await connecting;
+      assert.equal(released(), 1,
+        'the one extra unit returns when the phase ends');
+      socket.close();
+      attempts[1].settle.reject(new Error('late failure'));
+    }
+  });
+
+  it('SEC-T6p3: shutdown shuts the aggregate budget instead of resetting it', async () => {
+    // close() zeroes the budget totals while existing
+    // connections are still cleaning up (their graceful close
+    // handshake, or the grace destroying their sockets). The
+    // zeroed totals must not be spendable in that window: a
+    // connect walk still running takes no fresh connecting
+    // unit, no new stream is admitted, upstream reads see no
+    // byte headroom and the pause holds, and an old stream's
+    // release afterwards does not resurrect any of it. Driven
+    // at the budget the gateway hands a connection, where the
+    // window is exact instead of a race with cleanup.
+    const gateway = createWispGateway({
+      limiter: null,
+      limits: resolveLimits('standard', {
+        clientByteBudget: 1024 * 1024,
+        globalByteBudget: 1024 * 1024,
+      }),
+    });
+    const budget = gateway.streamBudgetFor('203.0.113.7');
+    const other = gateway.streamBudgetFor('203.0.113.8');
+    assert.equal(budget.tryAcquire('example.com'), true);
+    assert.equal(budget.tryAcquireConnecting(), true);
+    budget.adjustBytes(1024 * 1024);
+    assert.equal(budget.overBytes(), false, 'at the budget, not over it');
+    assert.equal(budget.byteHeadroom(), 0, 'the held bytes fill the headroom');
+    assert.deepEqual(gateway.gauges(), {
+      wisp_connections_current: 0,
+      wisp_streams_current: 1,
+      wisp_streams_connecting_current: 1,
+      wisp_queued_bytes_current: 1024 * 1024,
+    });
+
+    const closing = gateway.close();
+    // From the moment shutdown begins, before it completes:
+    assert.equal(budget.tryAcquire('example.com'), false,
+      'no new stream unit against the zeroed totals');
+    assert.equal(budget.tryAcquireConnecting(), false,
+      'a running connect walk takes no fresh connecting unit');
+    assert.equal(other.tryAcquireConnecting(), false,
+      'nor does another client');
+    assert.equal(budget.byteHeadroom(), 0,
+      'upstream reads get no headroom back');
+    assert.equal(budget.overBytes(), true, 'the byte budget reads over, not reset');
+    assert.equal(budget.budgetPauseActive(), true, 'the pause holds through shutdown');
+    budget.markBudgetWaiting(budget.byteHeadroom());
+    assert.equal(budget.budgetPauseActive(), true, 'and waiting does not clear it');
+    await closing;
+    assert.deepEqual(gateway.gauges(), {
+      wisp_connections_current: 0,
+      wisp_streams_current: 0,
+      wisp_streams_connecting_current: 0,
+      wisp_queued_bytes_current: 0,
+    }, 'the gauges read zero after close');
+
+    // The old stream's cleanup releases after the zeroing:
+    // nothing goes negative and nothing reopens.
+    budget.release('example.com');
+    budget.releaseConnecting();
+    budget.adjustBytes(-1024 * 1024);
+    assert.equal(budget.tryAcquire('example.com'), false,
+      'an old release does not resurrect the budget');
+    assert.equal(budget.tryAcquireConnecting(), false);
+    assert.equal(budget.byteHeadroom(), 0);
+    assert.equal(gateway.gauges().wisp_queued_bytes_current, 0,
+      'the byte gauge does not go negative');
+    budget.dispose();
+    other.dispose();
+  });
+
+  it('SEC-T6p4: a budget-cleared notify that reentrantly refills does not lose the client latch', async () => {
+    // A notified connection resumes reading inside the
+    // notify, and the bytes that read pulls in adjust the
+    // gateway totals reentrantly. Judging the client latch
+    // after the global notify, on the total from before it,
+    // cleared a client pause the reentrant refill had just
+    // re-earned: the client then read as unpaused while
+    // holding past its whole byte budget.
+    const gateway = createWispGateway({
+      limiter: null,
+      limits: resolveLimits('standard', {
+        clientByteBudget: 1024 * 1024,
+        globalByteBudget: 1024 * 1024,
+      }),
+    });
+    const budget = gateway.streamBudgetFor('203.0.113.7');
+    const other = gateway.streamBudgetFor('203.0.113.8');
+    let refilled = false;
+    budget.setBudgetClearedNotify(() => {
+      if (refilled) return;
+      refilled = true;
+      budget.adjustBytes(500 * 1024); // the resumed read, inside the notify
+    });
+    budget.adjustBytes(1100 * 1024);
+    assert.equal(budget.budgetPauseActive(), true, 'over both budgets, paused');
+    budget.adjustBytes(-400 * 1024);
+    assert.equal(refilled, true, 'the clear notified and the read refilled reentrantly');
+    assert.equal(budget.budgetPauseActive(), true,
+      'the refill put the client back over its budget, still paused');
+    // Drain the global total back under its resume fraction
+    // through another client: the global latch clears, and
+    // the first client's own latch is what must still hold.
+    other.adjustBytes(-500 * 1024);
+    assert.equal(other.budgetPauseActive(), false, 'the other client holds nothing');
+    assert.equal(budget.budgetPauseActive(), true,
+      'the client latch survives the global clear: it still holds 1200 KiB of 1024 KiB');
+    budget.dispose();
+    other.dispose();
+    await gateway.close();
+  });
+
+  it('SEC-T6p5: CONNECT refusal pacing slots are shared per client, not per connection', async () => {
+    // A refused CONNECT pauses routing behind a pacing slot
+    // (wisp-gateway.js reserveConnectPace). The slot queue is
+    // the client's, shared by its connections: a fixed
+    // per-connection pause multiplied the aggregate refusal
+    // rate by the connection count (measured at roughly 670
+    // replies a second over eight connections against the
+    // 100/s refill, one 10 ms interval). Driven at the budget
+    // the gateway hands a connection, where the reservations
+    // are exact instead of a timing race over live sockets.
+    const gateway = createWispGateway({
+      limiter: { take: () => true, retryAfterSeconds: () => 1, dispose: () => {} },
+    });
+    const first = gateway.streamBudgetFor('203.0.113.7');
+    const second = gateway.streamBudgetFor('203.0.113.7');
+    const other = gateway.streamBudgetFor('203.0.113.8');
+    try {
+      assert.equal(first.reserveConnectPace(), 10,
+        'a lone refusal pauses one refill interval');
+      const shared = second.reserveConnectPace();
+      assert.ok(shared > 10 && shared <= 20,
+        `a second connection of the same client queues behind the first slot (got ${shared}ms)`);
+      // No wait exceeds one interval per live budget of the
+      // client, however often reservations are made: debt past
+      // that bound can only have been left by connections that
+      // reserved and departed, and it is forgiven rather than
+      // charged to the connections that stay.
+      let last = 0;
+      for (let i = 0; i < 18; i += 1) last = first.reserveConnectPace();
+      assert.ok(last > 10 && last < 21,
+        `reservations are capped at one interval per live budget (got ${last}ms)`);
+      assert.equal(other.reserveConnectPace(), 10,
+        'another client has its own slot queue');
+    } finally {
+      first.dispose();
+      second.dispose();
+      other.dispose();
+    }
+    // A keeper budget holding the entry open while churned
+    // budgets reserve and dispose at once: the departed
+    // reservations stack no debt on the keeper, whose next
+    // refusal still pauses one interval, and no churned wait
+    // exceeds the two live budgets' intervals.
+    const keeper = gateway.streamBudgetFor('203.0.113.7');
+    try {
+      for (let i = 0; i < 50; i += 1) {
+        const churn = gateway.streamBudgetFor('203.0.113.7');
+        const wait = churn.reserveConnectPace();
+        assert.ok(wait > 0 && wait < 21,
+          `a churned reservation waits at most the live budgets' intervals (got ${wait}ms)`);
+        churn.dispose();
+      }
+      assert.equal(keeper.reserveConnectPace(), 10,
+        'the keeper inherits no pacing debt from departed connections');
+    } finally {
+      keeper.dispose();
+    }
+    // The entry lives only while a budget of the client does:
+    // once the last one is disposed a fresh budget paces from
+    // one interval again, so the map cannot grow with every
+    // key that ever refused.
+    const fresh = gateway.streamBudgetFor('203.0.113.7');
+    try {
+      assert.equal(fresh.reserveConnectPace(), 10,
+        'a client with no live budget left starts pacing afresh');
+    } finally {
+      fresh.dispose();
+      await gateway.close();
+    }
+  });
+
+  it('SEC-T6p6: a budget standing past gateway close takes no CONNECT token, pacing slot or byte debt', async () => {
+    const gateway = createWispGateway({
+      limiter: { take: () => true, retryAfterSeconds: () => 1, dispose: () => {} },
+      clientBytesPerSecond: 1024,
+    });
+    const budget = gateway.streamBudgetFor('203.0.113.7');
+    assert.equal(budget.takeConnect(), true,
+      'an open gateway hands out CONNECT tokens');
+    await gateway.close();
+    assert.equal(budget.takeConnect(), false,
+      'a closed gateway hands out no CONNECT token');
+    assert.equal(budget.reserveConnectPace(), 0,
+      'a closed gateway reserves no pacing slot');
+    assert.equal(budget.waitBytes(1024 * 1024), 0,
+      'a closed gateway takes on no byte-rate debt');
+    budget.dispose();
+  });
+
+  it('SEC-T6p7: waiting for headroom arms only the budget level that bound it', async () => {
+    // An upstream socket that stops at a budget arms that
+    // level's hysteresis latch (markBudgetWaiting), so the
+    // drain to the resume fraction notifies it. Arming a
+    // level that did not bind the read - the global latch
+    // above all, which pauses every client - stalls clients
+    // whose budget was never filled until that level drains
+    // to its fraction.
+    const gateway = createWispGateway({
+      limiter: null,
+      limits: resolveLimits('standard', {
+        clientByteBudget: 1024 * 1024,
+        globalByteBudget: 2 * 1024 * 1024,
+      }),
+    });
+    const a = gateway.streamBudgetFor('203.0.113.7');
+    const b = gateway.streamBudgetFor('203.0.113.8');
+    const c = gateway.streamBudgetFor('203.0.113.9');
+    try {
+      // A fills its client budget exactly while the global
+      // total stands past its resume fraction with headroom
+      // to spare: A's wait binds on the client level only,
+      // and B stays unpaused.
+      b.adjustBytes(600 * 1024);
+      a.adjustBytes(1024 * 1024);
+      assert.equal(a.byteHeadroom(), 0, 'the client budget binds A');
+      a.markBudgetWaiting(a.byteHeadroom());
+      assert.equal(a.budgetPauseActive(), true, 'the binding client latch is armed');
+      assert.equal(b.budgetPauseActive(), false,
+        'the global latch is not armed by a client-bound wait');
+      a.adjustBytes(-300 * 1024);
+      assert.equal(a.budgetPauseActive(), false,
+        'the client latch clears at its resume fraction');
+      // Now the global level binds: C fills the global
+      // budget while every client stays under its own, so
+      // C's wait arms the global latch and pauses everyone
+      // until the global total drains to its fraction.
+      c.adjustBytes(724 * 1024);
+      assert.equal(c.byteHeadroom(), 0, 'the global budget binds C');
+      c.markBudgetWaiting(c.byteHeadroom());
+      assert.equal(a.budgetPauseActive(), true, 'the global latch pauses A');
+      assert.equal(b.budgetPauseActive(), true, 'the global latch pauses B');
+      c.adjustBytes(-600 * 1024);
+      assert.equal(a.budgetPauseActive(), false, 'the global latch clears at its fraction');
+      assert.equal(b.budgetPauseActive(), false, 'and B with it');
+      assert.equal(c.budgetPauseActive(), false, 'no client latch was armed along the way');
+    } finally {
+      a.dispose();
+      b.dispose();
+      c.dispose();
+      await gateway.close();
+    }
   });
 
   it('SEC-T6o3: a failed stream evicts only the DNS answer it used, not a newer cached one', async () => {
@@ -266,8 +788,8 @@ describe('server: connecting budget', () => {
       await lookup_ip('localhost');
       assert.equal(metricsSnapshot().dns_cache_hit, 1, 'the newer answer survives a stale eviction');
       // An attempted subset of the cached set evicts nothing
-      // either: the addresses never tried (filtered out, or cut
-      // by the attempt cap) have not been shown stale.
+      // either: the addresses never tried have not been shown
+      // stale (the attempt-cap selection is SEC-T6o3b).
       evict_dns_cache('localhost', first.slice(1));
       await lookup_ip('localhost');
       assert.equal(metricsSnapshot().dns_cache_hit, 2, 'a subset failure leaves the cache alone');
@@ -282,6 +804,55 @@ describe('server: connecting budget', () => {
     } finally {
       resetMetrics();
     }
+  });
+
+  it('SEC-T6o3b: the selected set failing whole evicts a many-address answer; a filter subset does not', async () => {
+    // The cache keeps up to sixteen addresses per family
+    // (SEC-T6o9) while a connect walk attempts sixteen in
+    // total, selected deterministically (select_addresses):
+    // a seventeen-address answer's cut tail would never be
+    // attempted from that answer, so when the selected set
+    // fails whole the entry is evicted and the next stream
+    // resolves afresh instead of repeating the same failing
+    // selection until the TTL. A walk whose destination
+    // filter removed a selected address attempts a different
+    // set (the tail in its place); that set failing says
+    // nothing about the filtered address, and the entry
+    // stays.
+    const pool = new LookupSlotPool({
+      max_concurrent: 4,
+      max_per_client: 2,
+      max_waiters: 16,
+      max_waiters_per_client: 8,
+    });
+    let resolves = 0;
+    const addresses = [
+      ...Array.from({ length: 16 }, (_, i) => `203.0.113.${i + 1}`),
+      '2001:db8::1',
+    ];
+    const resolver = new DnsResolver({
+      pool,
+      resolve: async () => { resolves += 1; return addresses; },
+    });
+    const cached = await resolver.lookup('many.example', 'a');
+    assert.equal(cached.length, 17, 'the whole answer is cached');
+    const selected = select_addresses(cached);
+    assert.equal(selected.length, 16, 'the walk attempts sixteen');
+    assert.equal(selected.includes('203.0.113.16'), false,
+      'the tail address is cut by the attempt cap');
+    resolver.evict('many.example', selected);
+    await resolver.lookup('many.example', 'a');
+    assert.equal(resolves, 2,
+      'the selected set failing whole evicted the entry; the name resolved again');
+    // The filter removed the first (selected) address, so the
+    // walk attempts the tail in its place.
+    const attempted = select_addresses(cached.slice(1));
+    assert.equal(attempted.includes('203.0.113.16'), true,
+      'the filter subset attempts the tail instead');
+    resolver.evict('many.example', attempted);
+    await resolver.lookup('many.example', 'a');
+    assert.equal(resolves, 2,
+      'a filter subset failing leaves the cached answer alone');
   });
 });
 

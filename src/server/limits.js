@@ -11,7 +11,8 @@
  * behind shared NAT (a school or office egress address is one
  * client key for everyone behind it): the aggregate caps, not the
  * per-client ones, are what bound the process, and admission
- * tightens per client as the aggregate fills (wisp-gateway.js).
+ * tightens per client as the aggregate fills (effectiveCap
+ * below).
  */
 
 const LIMIT_PROFILES = Object.freeze({
@@ -51,7 +52,7 @@ const LIMIT_PROFILES = Object.freeze({
  * values for the same cap.
  */
 export const LIMIT_RANGES = Object.freeze({
-  maxWispConnectionsPerClient: [1, 4096],
+  maxWispConnectionsPerClient: [1, 65536],
   maxWispConnectionsTotal: [1, 65536],
   maxHttpConnections: [1, 65536],
   maxHttpConnectionsPerClient: [1, 65536],
@@ -94,4 +95,34 @@ export function resolveLimits(profile = 'standard', overrides = {}) {
   // above the global one would make the client pause unreachable,
   // which is the same shape. Both are left as configured.
   return Object.freeze(limits);
+}
+
+/*
+ * The per-client cap that applies at a given aggregate fill.
+ * Below half full, every client may hold its whole cap (sized
+ * for shared NAT, above); from half full the cap steps down
+ * (at three quarters and nine tenths likewise), so the
+ * remaining connections spread across clients instead of going
+ * to whoever already holds the most. Clients above the stepped
+ * cap keep what they hold and simply cannot add until the
+ * aggregate drains or they close some. A per-client cap at or
+ * above the aggregate cap never steps down: configuring it
+ * that way waives the per-client restriction and leaves the
+ * aggregate as the only ceiling (config.js), so a small
+ * deployment that sets both caps to the same number admits
+ * that many connections from one client, not half of them.
+ * Shared by every per-client cap judged against an aggregate:
+ * Wisp connections, streams and connecting units
+ * (wisp-gateway.js), the plain-HTTP socket cap and the
+ * upgrade-only waiting bound (create-server.js), so a socket
+ * waiting to enter the Wisp budget is bounded by the same
+ * stepped cap it would meet there.
+ */
+export function effectiveCap(cap, total, totalCap) {
+  if (cap >= totalCap) return cap;
+  const fill = totalCap > 0 ? total / totalCap : 1;
+  if (fill < 0.5) return cap;
+  if (fill < 0.75) return Math.max(1, Math.ceil(cap / 2));
+  if (fill < 0.9) return Math.max(1, Math.ceil(cap / 4));
+  return Math.max(1, Math.ceil(cap / 8));
 }

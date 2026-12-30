@@ -145,7 +145,7 @@
  *                                 the tab's top document gained or lost
  *                                 a beforeunload handler, so closing
  *                                 the tab can ask first.
- *   openerHandle(win)             -> { postMessage, closed } | null
+ *   openerHandle(win)             -> handle | null
  *                                              for the tab whose top
  *                                              document `win` is, a handle
  *                                              to its opener tab, or null
@@ -238,7 +238,14 @@
      * none yet. Named tabs only resolve inside their group, so a site can
      * only reuse names its own opener chain created. */
     function groupOf(tab) {
-      if (!tab.groupId) tab.groupId = 'group-' + (++groupSeq);
+      if (!tab.groupId) {
+        tab.groupId = 'group-' + (++groupSeq);
+        /* A name the tab set before it had a group was never
+         * claimed (the registry claims inside a group): claim
+         * it now, or a named open from its own opener chain
+         * duplicates the tab instead of reusing it. */
+        if (tabs.claimName) tabs.claimName(tab);
+      }
       return tab.groupId;
     }
 
@@ -397,8 +404,13 @@
             name: tabName,
             groupId: groupId,
             /* The pop-up the user lets through stands under the
-             * restrictions it would have inherited unblocked. */
-            sandboxRestrictions: sandboxRestrictions
+             * restrictions it would have inherited unblocked,
+             * and starts with the opener's session storage as
+             * it stands now, as a fresh window.open child's
+             * does. */
+            sandboxRestrictions: sandboxRestrictions,
+            sessionFrom: openerTab && !openerTab.closed
+              ? openerTab : null
           });
           /* The child reports back to the opener document standing
            * now, as a fresh window.open child's does. */
@@ -469,7 +481,11 @@
         origin: noopener ? 'user' : source,
         name: name,
         groupId: noopener ? newGroup() : groupOf(openerTab),
-        sandboxRestrictions: sandboxRestrictions
+        sandboxRestrictions: sandboxRestrictions,
+        /* An auxiliary tab starts with a clone of the opener's
+         * session storage, noopener included: the clone is the
+         * browsing context's, not the opener link's. */
+        sessionFrom: openerTab
       });
       if (!tab) return { blocked: true, window: null }; /* MAX_TABS (toast shown by the shell) */
       /* window.opener.postMessage(msg, '*') in the child reaches
@@ -597,7 +613,10 @@
         origin: noopener ? 'user' : source,
         name: name,
         groupId: noopener ? newGroup() : groupOf(openerTab),
-        sandboxRestrictions: sandboxRestrictions
+        sandboxRestrictions: sandboxRestrictions,
+        /* A form's new tab is an auxiliary tab too: it starts
+         * with a clone of the opener's session storage. */
+        sessionFrom: openerTab
       });
       if (!tab) return { abort: true }; /* MAX_TABS (toast shown by the shell) */
       var framePrefix = tabs.framePrefix(tab);
@@ -987,20 +1006,24 @@
     }
 
     /*
-     * The opener handle for the tab whose top document `win` is: the
-     * patch wraps it in a page-realm facade exposing postMessage and
-     * closed, which is the part of the opener relationship a popup
-     * reporting back needs. Only that top document may ask, and only
-     * while the opener tab it was opened from still exists; a tab
-     * opened with noopener, by the user, or whose opener has closed
-     * has no handle. Nothing of the opener tab - its location,
-     * document or name - is in the handle.
+     * The opener handle for the tab whose top document `win`
+     * is: the same window handle a window.open result stands
+     * on (window-handle.js), made for the opener tab with
+     * this tab as its holder and no requested address, so no
+     * new postMessage trust is named by asking. The patch
+     * wraps it in the page-realm facade window.opener stands
+     * as, in a browser's cross-origin WindowProxy shape. Only
+     * that top document may ask, and only while the opener
+     * tab it was opened from still exists; a tab opened with
+     * noopener, by the user, or whose opener has closed has
+     * no handle.
      *
-     * Delivery is the postMessage guard's, in the child-to-opener
-     * direction (postmessage-guard.js): an explicit targetOrigin must
-     * equal the site origin of the document actually in the opener
-     * tab now, and '*' or an omitted targetOrigin delivers only to a
-     * trusted origin for that tab, never to whatever site the opener
+     * Delivery is the postMessage guard's, in the
+     * child-to-opener direction (postmessage-guard.js): an
+     * explicit targetOrigin must equal the site origin of
+     * the document actually in the opener tab now, and '*'
+     * or an omitted targetOrigin delivers only to a trusted
+     * origin for that tab, never to whatever site the opener
      * tab has since been navigated to.
      */
     function openerHandle(win) {
@@ -1008,51 +1031,7 @@
       if (!tab || tab.closed || !tab.openerId) return null;
       var openerTab = tabs.find ? tabs.find(tab.openerId) : null;
       if (!openerTab || openerTab.closed || openerTab === tab) return null;
-      var handle = {
-        postMessage: function (message, targetOrigin, transfer) {
-          if (tab.closed || openerTab.closed) return;
-          if (targetOrigin && typeof targetOrigin === 'object') {
-            if (transfer === undefined) transfer = targetOrigin.transfer;
-          }
-          var target = Y.tabRegistry.frameWindow(openerTab);
-          if (!target) return;
-          /* Check and send in one synchronous step, as the window
-           * handle does (window-handle.js): the receiving document
-           * cannot change between them, and the browser-side
-           * targetOrigin is this app's own origin, the origin the
-           * tab's iframe lives on. */
-          var send = function () {
-            target.postMessage(message, Y.url.appOrigin(), transfer);
-          };
-          try {
-            guard.deliver(openerTab, tab, targetOrigin, send);
-          } catch (err) {
-            if (err && err.name === 'DataCloneError') throw err;
-            console.warn('[Yoroxy] postMessage to an opener handle failed: ' +
-              (err && err.name || 'Error'));
-          }
-        }
-      };
-      Object.defineProperty(handle, 'closed', {
-        get: function () {
-          return openerTab.closed ||
-            !!(tabs.find && tabs.find(openerTab.id) !== openerTab);
-        }
-      });
-      /* Internal, for the page-realm facade's closures alone, as
-       * on the window handle (window-handle.js): the opener tab's
-       * real window, its id and the origin of the document in it
-       * now. The handle itself never reaches the page. */
-      Object.defineProperty(handle, '__yoroxyWindow', {
-        get: function () { return Y.tabRegistry.frameWindow(openerTab); }
-      });
-      Object.defineProperty(handle, '__yoroxyTabId', {
-        get: function () { return openerTab.id; }
-      });
-      Object.defineProperty(handle, '__yoroxyReceiverOrigin', {
-        get: function () { return guard.receiverOrigin(openerTab); }
-      });
-      return handle;
+      return makeHandle(openerTab, tab, null, win);
     }
 
     var NOTICE_KINDS = Object.create(null);
@@ -1125,10 +1104,15 @@
         message = host + ' tried to open a tab or navigate the top ' +
           'level from an embedded frame, which was blocked.';
       } else if (req.kind === 'dialog-suppressed') {
-        var dialogType = ['alert', 'confirm', 'prompt'].indexOf(detail) !== -1
-          ? detail : 'dialog';
-        message = host + ' tried to show a ' + dialogType +
-          ' dialog from a background tab, which was suppressed.';
+        if (detail === 'print') {
+          message = host + ' tried to print from a background ' +
+            'tab, which was suppressed.';
+        } else {
+          var dialogType = ['alert', 'confirm', 'prompt']
+            .indexOf(detail) !== -1 ? detail : 'dialog';
+          message = host + ' tried to show a ' + dialogType +
+            ' dialog from a background tab, which was suppressed.';
+        }
       } else if (req.kind === 'plaintext-fragment') {
         message = 'The part of this address after # is readable in ' +
           'the proxied address (from ' + host + ').';
@@ -1307,15 +1291,22 @@
           (tab.pending === url.href || tab.url === url.href);
       };
       var fresh = freshTab();
-      var pendingAt = tab.pending;
-      var urlAt = tab.url;
+      /* The load this download belongs to, named by its
+       * generation - the navigation token and when it started -
+       * not by its address strings: a tab taken elsewhere and
+       * back to the same address inside the wait is a different
+       * load, and this timer must neither close nor stop it. */
+      var navTokenAt = tab.navToken;
+      var loadStartedAt = tab.loadStarted;
       setTimeout(function () {
-        if (tab.closed) return;
+        if (tab.closed || tab.navToken !== navTokenAt ||
+            tab.loadStarted !== loadStartedAt) return;
         if (freshTab()) {
           tabs.close(tab.id);
-        } else if (!fresh && tab.loadState === 'loading' &&
-            tab.pending === pendingAt && tab.url === urlAt) {
-          tabs.stop(tab);
+        } else if (!fresh && tab.loadState === 'loading') {
+          /* The standing page is loaded; the download took the
+           * navigation, nobody stopped it. */
+          tabs.stop(tab, 'loaded');
         }
       }, 1000);
       return true;

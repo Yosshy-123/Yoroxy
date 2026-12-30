@@ -45,8 +45,13 @@
       case 'blank':
         return { kind: 'blank', url: 'about:blank', title: 'Untitled' };
       default:
-        /* The displayed URL is capped; the full URL is what gets loaded. */
-        return { kind: 'web', url: Y.text.truncate(desc.url, C.MAX_BRIDGE_URL), title: 'Loading…' };
+        /* The displayed URL is capped; the full URL is what gets
+         * loaded. Whether the cap cut it is carried with the
+         * pending state: the capped form alone, exactly at the
+         * cap, cannot be told from a whole address of that
+         * length, and the view must mark only the cut one. */
+        return { kind: 'web', url: Y.text.truncate(desc.url, C.MAX_BRIDGE_URL),
+          truncated: desc.url.length > C.MAX_BRIDGE_URL, title: 'Loading…' };
     }
   }
 
@@ -138,6 +143,7 @@
     tab.loadState = 'loading';
     tab.loadStarted = performance.now();
     tab.pending = disp.url;
+    tab.pendingUrlTruncated = !!disp.truncated;
     tab.pendingKind = disp.kind;
     /* Leaving a document with a beforeunload handler, the page may
      * cancel this navigation and stay: a cancelled navigation and a

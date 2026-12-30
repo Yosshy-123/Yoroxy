@@ -16,12 +16,49 @@
  * entry and is. Because sw.js stays linted, the scramjet bundles are
  * ignored by enumeration below rather than by glob; the R-SUP-01
  * structure spec checks the enumeration names exactly the vendored
- * .js files besides sw.js and the ignores list as a whole is the
- * stated one, so adding a vendored bundle (or un-linting anything
- * else) means updating that check deliberately too.
+ * .js files besides sw.js, the ignores list as a whole is the
+ * stated one, the recommended rule set applies unscoped and
+ * unaltered, the only rule overrides are the no-unused-vars one
+ * and the browser-floor list below, and each element's
+ * languageOptions are exactly the stated ones for its sources,
+ * so adding a vendored bundle
+ * (or un-linting anything else) means updating that check deliberately too.
+ * That check imports this file in the test process, so this
+ * file must not branch on the execution context: it carries
+ * no route to the process object (no process, globalThis or
+ * environment read, no import beyond the two below), and
+ * R-SUP-01 refuses one standing here - the config the lint
+ * CLI resolves is the config the spec judges.
  */
 import js from '@eslint/js';
 import globals from 'globals';
+
+/* Representative APIs newer than the browser floor the build
+ * targets (Chrome 111, Firefox 121, Safari 16.2;
+ * scripts/build-assets.mjs). The esbuild target rewrites syntax
+ * and CSS for that floor but passes API names through, and CI
+ * runs current browsers, so without this list a casual
+ * Object.groupBy would lint, build and test clean and break
+ * only at the floor. The list is a casual-edit stop, not a
+ * catalogue of everything newer than the floor: it names the
+ * well-known statics and globals a shell edit would reach for,
+ * in their plain spelling only. A deliberate feature-detected
+ * use updates this list and the R-SUP-01 pin in the same
+ * change. */
+const browserFloorRules = {
+  'no-restricted-properties': ['error',
+    { object: 'Object', property: 'groupBy' },
+    { object: 'Map', property: 'groupBy' },
+    { object: 'Promise', property: 'withResolvers' },
+    { object: 'Promise', property: 'try' },
+    { object: 'Array', property: 'fromAsync' },
+    { object: 'RegExp', property: 'escape' },
+  ],
+  'no-restricted-globals': ['error',
+    { name: 'Float16Array' },
+    { name: 'DisposableStack' },
+  ],
+};
 
 export default [
   {
@@ -54,6 +91,7 @@ export default [
       sourceType: 'script',
       globals: { ...globals.browser },
     },
+    rules: browserFloorRules,
   },
   {
     files: ['public/scramjet/sw.js'],
@@ -62,6 +100,7 @@ export default [
       sourceType: 'script',
       globals: { ...globals.serviceworker, $scramjetController: 'readonly' },
     },
+    rules: browserFloorRules,
   },
   {
     files: ['index.js', 'src/**/*.js', 'scripts/**/*.mjs', 'eslint.config.js'],

@@ -41,6 +41,10 @@
  *     disableRateLimit   true: no per-client rate limit on /wisp/
  *     rateLimit          { capacity, refillPerSecond } replacing
  *                        DEFAULT_RATE_LIMIT
+ *     refusalRateLimit   { capacity, refillPerSecond } replacing
+ *                        REFUSAL_RATE_LIMIT
+ *     staticRateLimit    { capacity, refillPerSecond } replacing
+ *                        STATIC_RATE_LIMIT
  *     exposeTestHooks    mark the served pages data-yoroxy-test="1"
  *     headerDeadlineMs   the incomplete-request deadline below,
  *                        shortened so tests need not wait it out
@@ -70,8 +74,9 @@ import { createRateLimiter } from './rate-limit.js';
 import { isIgnorableNetworkError } from './network-errors.js';
 import { warnLimited, errorLimited } from './log-limit.js';
 import { WISP_PATH } from './wisp-path.js';
-import { clientKey, hasDuplicateHost, hasInvalidHost, hasRequestBody, hasUnknownExpect, hasUnsupportedHttpVersion, isMissingHost, parseRequestTarget } from './request-guard.js';
-import { resolveLimits } from './limits.js';
+import { clientKey, hasDuplicateHost, hasInvalidHost, hasRequestBody, hasUnknownExpect, hasUnsupportedHttpVersion, isAllowedOrigin, isMissingHost, isSameSiteRequest, isSecureRequest, parseRequestTarget, webSocketHandshakeRefusal } from './request-guard.js';
+import { effectiveCap, resolveLimits } from './limits.js';
+import { normalizeIp } from './ip-address.js';
 import { count } from './metrics.js';
 import {
   watchStreams,
@@ -102,10 +107,87 @@ const DEFAULT_RATE_LIMIT = Object.freeze({ capacity: 300, refillPerSecond: 60 })
  * of assets and a shared-NAT client key is many people
  * loading at once, so the bucket is deep; it exists to stop a
  * script hammering the static routes (each answer can be
- * megabytes of wasm) and to bound the work malformed requests
- * can cause, not to shape ordinary browsing.
+ * megabytes of wasm) and to bound the work an admitted or
+ * admission-refused request can cause, not to shape ordinary
+ * browsing. A request past it is answered 429 with
+ * Connection: close (static-routes.js admitRequest), in the
+ * plain shape as in the bare CONNECT shape: the 429 spends
+ * no token, so keep-alive would let a client past the bucket
+ * draw uncharged 429s at line rate. The answered refusals
+ * that never reach admission spend the refusal bucket below
+ * instead.
  */
 const STATIC_RATE_LIMIT = Object.freeze({ capacity: 1200, refillPerSecond: 200 });
+
+/*
+ * Answered refusals per socket address, for every refusal
+ * that never reaches admission and so spends no static token:
+ * an upgrade refusal this boundary or the gateway answers (a
+ * malformed upgrade, a cross-site one, one past a connection
+ * cap), a malformed request the parser refused (clientError,
+ * error-handlers.js), a plain request or CONNECT on an
+ * upgrade-only socket, and a complete plain request past the
+ * per-socket request cap that Node drops with its own bare
+ * 503 (the dropRequest listener below). Each spends one
+ * token, and a refusal past the bucket is answered 429 with
+ * Retry-After instead of its own status - the dropped request
+ * excepted: its bare 503 is Node's, queued before any listener
+ * could shape it, so past the bucket its socket is destroyed
+ * instead, which stops later chunks being parsed at all (the
+ * chunk already being parsed is finished either way) at the
+ * cost of any admitted responses still in flight ahead of the
+ * excess on that socket. Without it those refusals were
+ * entries with no rate at all: an admitted or
+ * admission-refused plain request or CONNECT spends a static
+ * token and an accepted upgrade a connection token (60 per
+ * second above), but a refused upgrade, a malformed request,
+ * an upgrade-only 503 and a dropped excess request spent
+ * nothing, so connections could be churned against the
+ * refusal paths as fast as they could be opened - each
+ * refusal closes its socket, which bounds how many stand at
+ * once, not how fast they are replaced. One bucket across all
+ * of them, so alternating refusal shapes does not multiply
+ * the rate. The numbers are the static bucket's, a design
+ * choice: a refusal costs about a malformed plain request's
+ * work, so it is priced the same, burst included - a
+ * shared-NAT address, or the proxy every visitor arrives
+ * through, can produce legitimate refusals in a bunch (a busy
+ * cap, cross-site pages), and the burst is what keeps those
+ * answering with their own status. The charge is the socket's
+ * own address, never a forwarded identity the request claims:
+ * a malformed or cross-site sender must not be able to spend
+ * a claimed victim's budget, and a malformed request's
+ * forwarded chain is inside unparsed bytes that cannot be
+ * believed at all. The cost of that key is the sharing
+ * itself: behind shared NAT or a trusted proxy one churner
+ * can empty the bucket for everyone sharing the socket
+ * address, whose refusals then answer 429 instead of their
+ * own status until it refills. Accepted traffic neither
+ * spends nor meets this bucket, so that sharing can mask a
+ * refusal but cannot refuse a well-formed request or upgrade;
+ * the one reach past that is a socket that pipelines complete
+ * requests past the per-socket cap while the shared bucket is
+ * empty, whose admitted responses the destroy above can cut -
+ * a sequential keep-alive client never presents a dropped
+ * request, however many requests it makes, because the cap's
+ * last answer says Connection: close and it reconnects.
+ * A refusal that is not answered - a socket destroyed with
+ * nothing written because a response is still in flight ahead
+ * of it or the FIN is already sent - spends nothing: no 429
+ * could be written for it either, and the request ahead of
+ * it on that socket already spent its token. A dropped
+ * request past a shutdown FIN is that shape - its bare 503
+ * cannot be written - and spends nothing either. The drain 503
+ * spends nothing either, in every shape it is answered - a
+ * plain request, a CONNECT, a well-formed /wisp/ upgrade
+ * refused 'closed' at this boundary or by the gateway: it
+ * exists only while shutdown drains the sockets admitted
+ * before it, a finite set no new connection joins, and
+ * charging one shape of it would let the bucket mask that
+ * shape as a 429 the others never answer. Off with the other
+ * token buckets (local mode, tests).
+ */
+const REFUSAL_RATE_LIMIT = Object.freeze({ capacity: 1200, refillPerSecond: 200 });
 
 /*
  * Keep-alive and header timeouts exceed the 60 s idle timeout common to load
@@ -216,12 +298,21 @@ const MAX_UNACCOUNTED_CHUNKS = 1024;
 // parsed at all. Excess already in the chunk being parsed is
 // beyond that: Node emits dropRequest for each complete plain
 // request past the cap in it and queues its own bare 503 for
-// each (no security headers, no JSON body - the one answer
-// this server does not shape, because Node writes it before
-// any listener could replace it; ending the socket at once
-// to stop it would cut the responses still in flight). Those
-// drops are counted (http_requests_dropped_cap), and once
-// every admitted response has finished the socket is ended,
+// each (no security headers, no JSON body - an answer this
+// server does not shape, because Node writes it before any
+// listener could replace it; the successful 101, written by
+// the ws library, is the other). Those drops are counted
+// (http_requests_dropped_cap) and each spends a refusal-bucket
+// token (REFUSAL_RATE_LIMIT above); past that bucket the
+// socket is destroyed, which stops later chunks being parsed
+// but not the rest of the chunk already being parsed - Node
+// finishes that chunk, drops and bare 503 queueing included,
+// however the listener ends the socket - and cuts any admitted
+// responses still in flight ahead of the excess. That cost
+// falls only on a socket pipelining past the cap at a rate the
+// bucket does not cover; a client that does not pipeline past
+// it presents no dropped request at all. Once every admitted
+// response has finished the socket is ended,
 // which may cut queued bare 503s: the last admitted response
 // already said Connection: close, so the excess is the
 // client's to retry on a new connection either way. It is
@@ -263,9 +354,12 @@ const PREWARM_DELAY_MS = 1_000;
 // for a slow client, truncating the download shutdown was meant
 // to let finish. Only a socket with nothing in flight and
 // nothing unflushed (writableLength 0) is ended here, and ending
-// is a FIN, not a destroy (closeIdleSockets below): bytes already
-// flushed into the kernel for a slow reader are still unread by
-// that reader, and a destroy can reset the connection over them.
+// here is a FIN, not a destroy (closeIdleSockets below): bytes
+// already flushed into the kernel for a slow reader are still
+// unread by that reader, and a destroy can reset the connection
+// over them. The destroy comes only once the whole drain is
+// judged done (close below), by which point reading after the
+// FIN has had its chance to reveal work still owed.
 const CLOSE_IDLE_SWEEP_MS = 100;
 
 export function createServer({
@@ -288,6 +382,8 @@ export function createServer({
     allowLocalTargets = false,
     disableRateLimit = false,
     rateLimit = DEFAULT_RATE_LIMIT,
+    refusalRateLimit = REFUSAL_RATE_LIMIT,
+    staticRateLimit = STATIC_RATE_LIMIT,
     exposeTestHooks = false,
     headerDeadlineMs = HEADER_DEADLINE_MS,
     responseFlushStallMs = RESPONSE_FLUSH_STALL_MS,
@@ -301,7 +397,7 @@ export function createServer({
 
   const root = path.resolve(publicDir);
   const pages = buildShellPages({ publicDir: root, exposeTestHooks });
-  // Both limiters hold a sweep interval from creation: if
+  // The limiters hold a sweep interval from creation: if
   // anything below throws while assembling the server (the
   // static routes refusing the tree, an invalid rate limit),
   // the intervals are disposed before the error propagates,
@@ -309,8 +405,9 @@ export function createServer({
   let staticLimiter = null;
   let handleRequest;
   let limiter = null;
+  let refusalLimiter = null;
   try {
-    staticLimiter = disableRateLimit || local ? null : createRateLimiter(STATIC_RATE_LIMIT);
+    staticLimiter = disableRateLimit || local ? null : createRateLimiter(staticRateLimit);
     handleRequest = createRequestHandler({
       publicDir: root,
       pages,
@@ -320,11 +417,34 @@ export function createServer({
       local,
     });
     limiter = disableRateLimit || local ? null : createRateLimiter(rateLimit);
+    refusalLimiter = disableRateLimit || local ? null : createRateLimiter(refusalRateLimit);
   } catch (err) {
     staticLimiter?.dispose();
     limiter?.dispose();
+    refusalLimiter?.dispose();
     throw err;
   }
+  // One answered refusal against the refusal bucket
+  // (REFUSAL_RATE_LIMIT above), shared by this boundary's
+  // refusals, the gateway's and the parser's (error-handlers.js),
+  // so alternating refusal shapes does not multiply the rate:
+  // null when the refusal may answer with its own status (a
+  // token spent, or the bucket off), else the Retry-After
+  // seconds for the 429 that answers instead. Keyed by the
+  // socket's own address, normalized as clientKey normalizes
+  // it, never a forwarded identity the request claims - a
+  // malformed request has no parsed identity to claim with.
+  function chargeRefusal(socket) {
+    if (!refusalLimiter) return null;
+    const socketKey = normalizeIp(socket.remoteAddress);
+    return refusalLimiter.take(socketKey)
+      ? null
+      : refusalLimiter.retryAfterSeconds(socketKey);
+  }
+  // The HTTPS judgement every refusal and error answered here
+  // carries for HSTS (security-headers.js), counted by trusted
+  // hops as the static routes count it.
+  const secureRequest = (req) => isSecureRequest(req, trustedProxy, trustedProxySources);
   // Wisp carries the proxied traffic over one WebSocket per shell. Who may
   // reach loopback / private destinations through it is decided per
   // connection in wisp-gateway.js. Local mode and the test-only switch
@@ -340,20 +460,44 @@ export function createServer({
     if (!gatewayLoading) {
       gatewayLoading = import('./wisp-gateway.js').then(
         ({ createWispGateway }) => {
-          gateway = createWispGateway({
-            limiter,
-            trustedProxy,
-            trustedProxySources,
-            allowLocalTargets,
-            localMode: local,
-            limits,
-            allowedOrigins,
-            destinationCidrs,
-            destinationAccess,
-            destinationPorts,
-            clientBytesPerSecond,
-          });
-          if (closed) gateway.close();
+          let created;
+          try {
+            created = createWispGateway({
+              limiter,
+              chargeRefusal,
+              trustedProxy,
+              trustedProxySources,
+              allowLocalTargets,
+              localMode: local,
+              limits,
+              allowedOrigins,
+              destinationCidrs,
+              destinationAccess,
+              destinationPorts,
+              clientBytesPerSecond,
+            });
+          } catch (err) {
+            // A gateway that fails to be created is a failed
+            // load like a failed import below: not cached, so
+            // the next upgrade retries from scratch instead of
+            // meeting this rejection forever.
+            gatewayLoading = null;
+            throw err;
+          }
+          gateway = created;
+          if (closed) {
+            // The load landed after close() gave up waiting for
+            // it, so nobody awaits this close: a failure is
+            // logged here rather than surfacing as an unhandled
+            // rejection in a process already shutting down.
+            const logCloseFailure = (err) =>
+              errorLimited('gateway-close', 'Wisp gateway close failed:', err.code || err.name);
+            try {
+              gateway.close().catch(logCloseFailure);
+            } catch (err) {
+              logCloseFailure(err);
+            }
+          }
           return gateway;
         },
         (err) => {
@@ -371,8 +515,10 @@ export function createServer({
    * Plain-HTTP socket counting, the HTTP half of the socket
    * budgets (the connection handler below assigns each socket;
    * maxConnections at the bottom is only the combined ceiling).
-   * A socket inside both the total and the per-client HTTP cap is
-   * counted here and may serve plain requests. A socket past
+   * A socket inside both the total and the per-client HTTP cap -
+   * the per-client cap stepping down as the total fills, like
+   * every per-client cap (limits.js effectiveCap) - is counted
+   * here and may serve plain requests. A socket past
    * either cap is not refused outright - it may be the Wisp
    * connection the other budget still has room for - but it is
    * upgrade-only: a plain request on it is a 503, and if it has
@@ -388,26 +534,99 @@ export function createServer({
    * upgrades cannot be mass-produced outside every budget.
    * Upgrade-only sockets are themselves bounded by the Wisp
    * caps they are waiting to enter - at most that many can be
-   * accepted at once, in total and per client - so one client
-   * cannot fill the combined ceiling with idle sockets that
-   * never upgrade, past the per-client HTTP cap that used to
-   * destroy them at connect. Counted HTTP sockets, upgrade-only
-   * sockets and accepted Wisp sockets are three disjoint
-   * categories, each bounded on its own; the combined ceiling
+   * accepted at once, in total and per client, the per-client
+   * bound stepping down with the Wisp total's fill exactly as
+   * admission there does (upgradeOnlyPerClientBound below) -
+   * so one client cannot fill the combined ceiling with idle
+   * sockets that never upgrade, past the per-client HTTP cap
+   * that used to destroy them at connect. Counted HTTP
+   * sockets, upgrade-only sockets and accepted Wisp sockets
+   * are three disjoint categories, each bounded on its own;
+   * the combined ceiling
    * below is their sum, so no category's sockets can make
    * another category's budget unreachable.
+   *
+   * Behind a trusted proxy the per-client half of this cannot
+   * be judged at connect: every visitor arrives from the
+   * proxy's address, and the forwarded identity is inside the
+   * first request's headers. Such a socket is therefore
+   * counted against the total alone (or held upgrade-only
+   * past it) with no client key, and assignForwardedClient
+   * below attaches it to its forwarded client at that first
+   * request, CONNECT or upgrade, applying the per-client cap
+   * and the upgrade-only per-client bound retroactively: a
+   * counted socket past its client's cap moves to
+   * upgrade-only, so its plain request meets the same 503 an
+   * over-cap socket meets without a proxy, and its upgrade
+   * is admitted from the Wisp budget the same way; a socket
+   * past the upgrade-only bound itself is refused at that
+   * presentation (503, as the plain and gateway refusals
+   * are) instead of destroyed at a connect that could not
+   * know its client. The identity is the first request's for
+   * the socket's life: a proxy that pools backend connections
+   * across clients has the socket counted to whoever used it
+   * first, which is the cost of judging a socket rather than
+   * each request on it. A socket that never presents a
+   * request has no forwarded identity to judge and stays in
+   * the total alone, bounded by that cap, the combined
+   * ceiling and the keep-alive and header timeouts - the
+   * proxy is the only place that can bound those per client.
    */
   const sockets = new Set(); // every admitted socket, for the close sweep
   const socketsByClient = new Map(); // client key -> counted plain-HTTP sockets
   let httpSocketCount = 0; // counted plain-HTTP sockets, all clients
   const upgradeOnlyByClient = new Map(); // client key -> upgrade-only sockets
   let upgradeOnlyCount = 0; // upgrade-only sockets, all clients
+  // The per-client upgrade-only bound at the Wisp budget's
+  // current fill: the same stepped cap (limits.js
+  // effectiveCap) the gateway would judge this client's next
+  // Wisp connection by, so a client cannot hold more waiting
+  // sockets than could be admitted as it fills. Judged only
+  // when a socket takes a waiting place (connect, and
+  // assignForwardedClient behind a trusted proxy): sockets
+  // already waiting past a bound that has since stepped down
+  // keep their places, as a client above the stepped Wisp
+  // cap keeps its connections. Before the gateway loads
+  // there are no Wisp connections to fill it, so the bound
+  // is the whole per-client cap.
+  function upgradeOnlyPerClientBound() {
+    return effectiveCap(
+      limits.maxWispConnectionsPerClient,
+      gateway ? gateway.gauges().wisp_connections_current : 0,
+      limits.maxWispConnectionsTotal,
+    );
+  }
+  // The per-client plain-HTTP bound at a given counted total:
+  // the same stepped cap every per-client budget is judged by
+  // (limits.js effectiveCap), so as the HTTP total fills the
+  // remaining sockets spread across clients instead of going
+  // to whoever already holds the most. The total judged is
+  // the one before the candidate socket, as at every other
+  // admission: at connect the candidate is not counted yet,
+  // and at forwarded-client assignment the socket is counted
+  // already, so its own place is left out there - the same
+  // socket meets the same bound on either path. Sockets
+  // already counted past a bound that has since stepped down
+  // keep their places, as above.
+  function httpPerClientBound(total) {
+    return effectiveCap(
+      limits.maxHttpConnectionsPerClient,
+      total,
+      limits.maxHttpConnections,
+    );
+  }
   const socketState = new WeakMap(); // socket -> counting + deadline accounting
   function releaseUpgradeOnly(state) {
     if (!state?.countedUpgradeOnly) return;
     state.countedUpgradeOnly = false;
     upgradeOnlyCount = Math.max(0, upgradeOnlyCount - 1);
-    if (state.clientKey !== null) {
+    // The per-client count is released only when it was taken:
+    // behind a trusted proxy a socket can hold an
+    // upgrade-only place in the total before it has a client
+    // key, and one refused at assignment for the per-client
+    // bound never took a per-client place to release.
+    if (state.countedUpgradeOnlyClient) {
+      state.countedUpgradeOnlyClient = false;
       const open = (upgradeOnlyByClient.get(state.clientKey) || 1) - 1;
       if (open <= 0) upgradeOnlyByClient.delete(state.clientKey);
       else upgradeOnlyByClient.set(state.clientKey, open);
@@ -426,16 +645,105 @@ export function createServer({
       else socketsByClient.set(state.clientKey, open);
     }
   }
+  /*
+   * Attaches a socket admitted behind a trusted proxy to the
+   * forwarded client its first request names, applying the
+   * per-client caps retroactively (the counting comment
+   * above). A no-op without a trusted proxy - the connection
+   * handler judged the connection address at connect - and
+   * on every later request: the first identity is the
+   * socket's for its life. Returns false only when the
+   * socket is past the upgrade-only bound itself, where the
+   * caller refuses the presentation; a socket merely moved
+   * to upgrade-only returns true and meets that category's
+   * ordinary disposition (a plain request's 503 in
+   * handlePlainRequest and the CONNECT listener, an upgrade
+   * admitted to the gateway). The forwarded key is judged
+   * exactly as every other per-client judgement judges it
+   * (clientKey: an untrusted source or a chain that does not
+   * match the hop count falls back to the connection
+   * address, and a forwarded entry that is not an address is
+   * never an identity), so assignment mints no bucket the
+   * rate limits would not.
+   */
+  function assignForwardedClient(req) {
+    const state = socketState.get(req.socket);
+    if (!state || trustedProxy === 0 || state.clientKey !== null) return true;
+    const key = clientKey(req, trustedProxy, trustedProxySources);
+    state.clientKey = key;
+    if (state.countedHttpSocket) {
+      const open = socketsByClient.get(key) || 0;
+      if (open < httpPerClientBound(httpSocketCount - 1)) {
+        state.countedClientSocket = true;
+        socketsByClient.set(key, open + 1);
+        return true;
+      }
+      // Past its client's cap: the socket is upgrade-only
+      // from here, as it would have been admitted at connect
+      // had its client been known there. It leaves the
+      // counted category only once its upgrade-only place is
+      // taken below: one refused for the upgrade-only bound
+      // keeps the counted place it was admitted with until
+      // it closes, as a refused upgrade does, so the refusal
+      // flushing is not outside every budget.
+      state.upgradeOnly = true;
+      state.upgradeOnlyReason = 'per_client';
+    }
+    // Upgrade-only, whether past the total at connect - its
+    // place in the total already taken, its client's not yet
+    // - or just judged above, still holding its counted
+    // place. The bound is the Wisp caps it is waiting to
+    // enter, per client (stepped down with the Wisp total's
+    // fill, upgradeOnlyPerClientBound) and in total, as at
+    // connect. The reason names the bound that refuses: a
+    // socket that was
+    // upgrade-only past the HTTP total at connect carries
+    // 'total' from there, but the per-client bound below is
+    // what refuses it now, and the refusal is counted as
+    // that bound's (the upgrade handler, and the plain and
+    // CONNECT refusals that read the same reason).
+    if ((upgradeOnlyByClient.get(key) || 0) >= upgradeOnlyPerClientBound()) {
+      state.upgradeOnlyReason = 'per_client';
+      return false;
+    }
+    if (!state.countedUpgradeOnly) {
+      if (upgradeOnlyCount >= limits.maxWispConnectionsTotal) {
+        state.upgradeOnlyReason = 'total';
+        return false;
+      }
+      releaseHttpSocket(state);
+      state.countedUpgradeOnly = true;
+      upgradeOnlyCount += 1;
+    }
+    state.countedUpgradeOnlyClient = true;
+    upgradeOnlyByClient.set(key, (upgradeOnlyByClient.get(key) || 0) + 1);
+    return true;
+  }
   // An upgrade refused at this boundary, before the gateway:
   // counted like a gateway refusal and answered with a bare
   // status line, destroyed once it has flushed (refuseSocket),
   // so the socket's budget count and ceiling slot are held for
-  // the flush, not for a fixed linger.
-  function rejectUpgradeSocket(socket, status, reason = null, req = null) {
+  // the flush, not for a fixed linger. Charged to the refusal
+  // bucket for the socket's own address, exactly as a gateway
+  // refusal is (wisp-gateway.js): one bucket across every
+  // answered refusal, so alternating refusal shapes does not
+  // multiply the rate, and past it the answer is a 429 counted
+  // as that cause instead of the refusal's own status. The one
+  // exception is the drain refusal ('closed'): like the plain and
+  // CONNECT drain 503s it spends nothing (REFUSAL_RATE_LIMIT
+  // above).
+  function rejectUpgradeSocket(socket, status, reason = null, req = null, headers = {}) {
+    const retryAfter = status === 503 && reason === 'closed' ? null : chargeRefusal(socket);
+    if (retryAfter !== null) {
+      status = 429;
+      reason = 'refusal_rate';
+      headers = { 'Retry-After': String(retryAfter) };
+    }
     count(`wisp_upgrade_rejected_${status}`);
     if (reason) count(`wisp_upgrade_rejected_${status}_${reason}`);
-    refuseSocket(socket, status, {}, {
+    refuseSocket(socket, status, headers, {
       stylesheet: req !== null && handleRequest.isStylesheetRequest(req),
+      secure: req !== null && secureRequest(req),
     });
   }
 
@@ -504,7 +812,13 @@ export function createServer({
     // reconnect after an answer that is a refusal or a redirect
     // in every ordinary case (a form submission to a proxied
     // address, a wrong method), and shell traffic, which sends
-    // no bodies, never pays it. A Content-Length of 0 carries
+    // no bodies, never pays it. The closing answer is owed even
+    // when the body's framing is itself malformed - the parser
+    // reports that only after the request was emitted, while
+    // the answer may still be building - so the clientError it
+    // raises does not cut the answer off (the
+    // installServerErrorHandlers call below). A
+    // Content-Length of 0 carries
     // no body and keeps the connection like any other request.
     const bodyState = socketState.get(req.socket);
     if (bodyState && (bodyState.closeAfterResponse || hasRequestBody(req))) {
@@ -520,43 +834,71 @@ export function createServer({
     // by close) may finish that work - its headers may only
     // complete, and be emitted, during the drain - but the
     // mark is consumed by the first request admitted after
-    // close, so each socket admits at most one new request
-    // during the drain. Without consuming it, a connection
-    // with a partial request at close could keep pipelining
-    // fresh requests and be served without bound for as long
-    // as the drain lasted. Requests the parser had already
-    // emitted before close began are not judged here at all:
-    // however many were pipelined, they are in flight and
-    // finish. The bound is that set plus the one request the
-    // mark admits after close; the next is refused 503.
-    if (closed) {
-      const drainState = socketState.get(req.socket);
-      if (drainState?.drainAdmitted) {
-        drainState.drainAdmitted = false;
-      } else {
-        count('http_drain_refused');
-        res.setHeader('Connection', 'close');
-        res.once('finish', () => req.socket.end());
-        sendJsonError(req, res, 503, 'service unavailable', {
-        stylesheet: handleRequest.isStylesheetRequest(req),
+    // close (servePlainRequest, once admission has passed it),
+    // so each socket admits at most one new request during
+    // the drain. A request admission refuses - malformed, past
+    // the static rate, a rebound name in local mode - does not
+    // consume it: it was never admitted, and the work the
+    // mark exists to let finish is still owed its one
+    // admission. Each such refusal is priced as it is outside
+    // the drain (a static token, or the closing 429 past the
+    // bucket), and a socket left idle between them is ended
+    // by the close sweep, so repeating them holds neither
+    // the mark's socket nor shutdown. Without consuming it
+    // at admission, a connection with a partial request at
+    // close could keep pipelining fresh requests and be
+    // served without bound for as long as the drain lasted.
+    // Requests the parser had already emitted before close
+    // began are not judged here at all: however many were
+    // pipelined, they are in flight and finish. The bound is
+    // that set plus the one request the mark admits after
+    // close; the next is refused 503.
+    if (closed && !socketState.get(req.socket)?.drainAdmitted) {
+      count('http_drain_refused');
+      res.setHeader('Connection', 'close');
+      res.once('finish', () => req.socket.end());
+      sendJsonError(req, res, 503, 'service unavailable', {
+        stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req),
       });
-        return;
-      }
+      return;
     }
+
+    // Behind a trusted proxy this first request is where the
+    // socket takes its forwarded client and the per-client
+    // cap is applied to it (assignForwardedClient): a socket
+    // that moves to upgrade-only here, or is past the
+    // upgrade-only bound itself, meets the refusal below
+    // exactly as an over-cap socket does without a proxy.
+    assignForwardedClient(req);
 
     // An upgrade-only socket (past the plain-HTTP caps above)
     // gets an explicit 503 for a plain request, and the
     // connection closes with it: it was admitted for the Wisp
     // budget, not as a way to queue plain requests past the cap
-    // and upgrade afterwards.
+    // and upgrade afterwards. The refusal never reaches
+    // admission, so it spends no static token; it spends a
+    // refusal-bucket token for the socket's own address
+    // instead (REFUSAL_RATE_LIMIT above), and past that bucket
+    // the answer is the 429 an admission rate refusal answers,
+    // counted as that cause and not as the upgrade-only
+    // refusal it masks, as a masked upgrade refusal is counted.
     const state = socketState.get(req.socket);
     if (state?.upgradeOnly) {
-      count(`http_connection_refused_${state.upgradeOnlyReason}`);
+      const retryAfter = chargeRefusal(req.socket);
       res.setHeader('Connection', 'close');
       res.once('finish', () => req.socket.end());
-      sendJsonError(req, res, 503, 'service unavailable', {
-        stylesheet: handleRequest.isStylesheetRequest(req),
-      });
+      if (retryAfter !== null) {
+        count('http_refusal_rate_refused');
+        res.setHeader('Retry-After', String(retryAfter));
+        sendJsonError(req, res, 429, 'too many requests', {
+          stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req),
+        });
+      } else {
+        count(`http_connection_refused_${state.upgradeOnlyReason}`);
+        sendJsonError(req, res, 503, 'service unavailable', {
+          stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req),
+        });
+      }
       return;
     }
     serve(req, res);
@@ -590,17 +932,37 @@ export function createServer({
       try {
         const parsed = handleRequest.admitRequest(request, response);
         if (parsed === null) return;
+        // Admission passed: this request is the one the drain
+        // mark admits, if shutdown has begun and the mark is
+        // still held (handlePlainRequest above). Consumed
+        // here, not when the request was first presented, so
+        // a request admission refused leaves the mark for the
+        // work it was set for; an unknown Expect below is
+        // still this admitted request's answer and spends it.
+        if (closed) {
+          const drainState = socketState.get(request.socket);
+          if (drainState) drainState.drainAdmitted = false;
+        }
         if (hasUnknownExpect(request)) {
           count('http_expectation_refused');
           sendJsonError(request, response, 417, 'expectation failed', {
-            stylesheet: handleRequest.isStylesheetRequest(request),
+            stylesheet: handleRequest.isStylesheetRequest(request), secure: secureRequest(request),
           });
           return;
         }
-        handleRequest.routeAdmittedRequest(request, response, parsed);
+        // Routing is async only where a precondition waits for
+        // a compressed variant to settle, or a page precondition
+        // waits for its body-write turn (static-routes.js);
+        // its failures take the same path as a synchronous
+        // routing throw.
+        handleRequest.routeAdmittedRequest(request, response, parsed).catch((err) => {
+          handleRoutingError(err, response, request, {
+            stylesheet: handleRequest.isStylesheetRequest(request), secure: secureRequest(request),
+          });
+        });
       } catch (err) {
         handleRoutingError(err, response, request, {
-          stylesheet: handleRequest.isStylesheetRequest(request),
+          stylesheet: handleRequest.isStylesheetRequest(request), secure: secureRequest(request),
         });
       }
     });
@@ -726,23 +1088,26 @@ export function createServer({
       }
     };
 
-    // The target, Host, version and path judgements come before the
-    // gateway's drain (closed), local-gate, origin, cap and
-    // rate judgements, so a malformed upgrade is a 400 and a
-    // non-Wisp upgrade a 404 even while draining or in local
-    // mode, where a well-formed /wisp/ upgrade is a 503 or a
-    // 403. That split is deliberate, not drift: only a
-    // well-formed upgrade to /wisp/ is Wisp traffic, and only
-    // Wisp traffic is subject to the gateway's admission - a
-    // malformed request is refused without spending any rate
-    // budget (charging the identity it claims would let a
-    // sender drain someone else's bucket), and an upgrade to
-    // another path is not charged to either bucket, not being
-    // a plain-HTTP request either. What bounds such bare-entry
-    // churn instead is the socket budgets above (the counts,
+    // The target, Host, version, path, method and handshake
+    // judgements come before the gateway's drain (closed),
+    // local-gate, origin, cap and rate judgements, so a
+    // malformed upgrade is refused as what it is (400, or the
+    // 405 / 426 / 417 / 505 its shape names) and a non-Wisp
+    // upgrade is a 404, even while draining or in local mode,
+    // where a well-formed /wisp/ upgrade is a 503 or a 403,
+    // and even past a connection cap or from a foreign origin:
+    // malformedness is a property of the request, not of the
+    // gateway's state. That split is deliberate, not drift:
+    // only a well-formed upgrade to /wisp/ is Wisp traffic, and
+    // only Wisp traffic is subject to the gateway's admission.
+    // A malformed request spends no connection-rate budget and
+    // no budget of an identity it claims; what it spends is a
+    // refusal-bucket token for the socket's own address
+    // (REFUSAL_RATE_LIMIT above), as every answered
+    // upgrade refusal does, so bare-entry churn is bounded in
+    // rate as well as by the socket budgets above (the counts,
     // the combined ceiling, the incomplete-request deadline)
-    // and each refusal destroying its socket once flushed, so
-    // holding one costs a fresh connection every time.
+    // and each refusal destroying its socket once flushed.
     //
     // A malformed absolute-form target is refused as the bad
     // request it is; a well-formed one routes on its raw path
@@ -766,9 +1131,9 @@ export function createServer({
     // the plain and CONNECT paths (request-guard.js), before
     // the path judgement: an HTTP/2.0 upgrade is not a
     // WebSocket handshake this server accepts, whatever path
-    // it names. An HTTP/1.0 upgrade keeps the gateway's 400 -
-    // 1.0 is a version this server speaks, just not one the
-    // handshake exists in (wisp-gateway.js).
+    // it names. An HTTP/1.0 upgrade keeps the handshake
+    // judgement's 400 - 1.0 is a version this server speaks,
+    // just not one the handshake exists in (request-guard.js).
     if (hasUnsupportedHttpVersion(req)) {
       rejectUpgradeSocket(socket, 505, null, req);
       return;
@@ -777,12 +1142,56 @@ export function createServer({
       rejectUpgradeSocket(socket, 404, null, req);
       return;
     }
-    if (gateway) {
-      handOver(gateway);
+    // Method and handshake malformedness, judged here before
+    // the socket's forwarded client and its cap are assigned
+    // below, so a malformed upgrade past that cap is still its
+    // own refusal and not the cap's 503; the gateway repeats
+    // the judgement at its door (wisp-gateway.js).
+    const handshakeRefusal = webSocketHandshakeRefusal(req);
+    if (handshakeRefusal) {
+      rejectUpgradeSocket(socket, handshakeRefusal.status, null, req, handshakeRefusal.headers);
       return;
     }
+    // Shutdown, and behind a trusted proxy origin too, judged
+    // here before the assignment below for the same reason:
+    // assigning the forwarded client can refuse past the
+    // upgrade-only bound, and that budget 503 must not mask
+    // the shutdown 503, which spends no refusal token, or the
+    // origin 403. Without a trusted proxy the assignment is a
+    // no-op and cannot mask anything, so the gateway's order
+    // - the local gate before the origin check - stands. The
+    // gateway repeats both judgements at its door
+    // (wisp-gateway.js), so judging them here admits nothing
+    // the gateway would refuse; a cross-site upgrade refused
+    // here does not reach the gateway's forwarded-chain
+    // diagnostic.
     if (closed) {
       rejectUpgradeSocket(socket, 503, 'closed', req);
+      return;
+    }
+    if (trustedProxy > 0 &&
+        !isSameSiteRequest(req, trustedProxy, trustedProxySources) &&
+        !isAllowedOrigin(req, allowedOrigins)) {
+      rejectUpgradeSocket(socket, 403, 'origin', req);
+      return;
+    }
+    // A well-formed Wisp upgrade behind a trusted proxy is
+    // where the socket takes its forwarded client
+    // (assignForwardedClient), after the judgements above -
+    // those refusals spend no per-client budget. A
+    // socket past its client's HTTP cap moves to upgrade-only
+    // and is admitted to the gateway from the Wisp budget,
+    // as without a proxy; one past the upgrade-only bound
+    // itself could not be accepted however it upgraded, and
+    // is refused here with the 503 the gateway's own cap
+    // refusals answer, counted by its cause, instead of the
+    // connect-time destroy a client known at connect meets.
+    if (!assignForwardedClient(req)) {
+      rejectUpgradeSocket(socket, 503, socketState.get(socket)?.upgradeOnlyReason, req);
+      return;
+    }
+    if (gateway) {
+      handOver(gateway);
       return;
     }
     // The first upgrade waits for the gateway import, but not
@@ -868,7 +1277,13 @@ export function createServer({
     flushSweep.unref();
     prewarmTimer = setTimeout(() => {
       prewarmTimer = null;
-      handleRequest.prewarmLargeVariants().catch(() => {});
+      handleRequest.prewarmLargeVariants().catch((err) => {
+        // Counted and logged like the gateway prewarm below:
+        // a silent failure here leaves every first visit
+        // paying compression with nothing naming why.
+        count('static_prewarm_failed');
+        errorLimited('static-prewarm', 'Static prewarm failed:', err.code || err.name, err.message);
+      });
       if (!closed && !gateway) {
         loadGateway().catch((err) => {
           count('wisp_gateway_import_failed');
@@ -887,11 +1302,13 @@ export function createServer({
    *     either is upgrade-only, so the Wisp budget stays
    *     reachable however many plain sockets are held, and a
    *     client's Wisp connections do not eat its HTTP allowance
-   *     or the other way round. The per-client cap is judged on
-   *     the connection address, so it applies only without a
-   *     trusted proxy: behind one, every visitor shares the
-   *     proxy's address and the proxy is the place that bounds
-   *     per-client sockets; the total cap applies either way.
+   *     or the other way round. Without a trusted proxy the
+   *     per-client cap is judged on the connection address,
+   *     here at connect; behind one, every visitor shares the
+   *     proxy's address, so only the total cap is judged here
+   *     and the per-client cap is applied retroactively at the
+   *     first request, when the forwarded identity is known
+   *     (assignForwardedClient, the counting comment above).
    *     Both apply in local mode too: the local gate refuses a
    *     rebound page's requests, but its sockets still arrive
    *     and must be bounded like anyone's.
@@ -1133,7 +1550,21 @@ export function createServer({
   }
   // Drops the first `bytes` retained bytes, accounted to a header
   // block or a body. The next header block starts at the new
-  // head, so the blank-line search restarts there.
+  // head, so the blank-line search restarts there. A partly
+  // consumed chunk's tail is a subarray, which keeps the chunk's
+  // whole backing buffer alive - a socket read's pool slice, or
+  // the coalesced buffer below - however few live bytes remain:
+  // a small pipelined remainder behind a large accounted header
+  // or body would pin the backing for as long as the socket
+  // holds it. When the tail is under a quarter of the backing
+  // (a design choice: retained backing then stays within a
+  // small multiple of the live bytes, and the copy is at most
+  // that quarter), the tail is copied into its own exact-size
+  // buffer instead - allocUnsafeSlow, because a pooled copy
+  // would pin a pool slice of its own. Each later partial
+  // consumption of the copy re-judges against its smaller
+  // backing, so the copies shrink geometrically and their total
+  // stays linear in the first tail.
   function consumeBuffered(state, bytes) {
     state.bufferLength -= bytes;
     let remaining = bytes;
@@ -1144,7 +1575,14 @@ export function createServer({
         state.chunks[state.chunkHead] = null;
         state.chunkHead += 1;
       } else {
-        state.chunks[state.chunkHead] = chunk.subarray(remaining);
+        const tail = chunk.subarray(remaining);
+        if (tail.length * 4 < chunk.buffer.byteLength) {
+          const copy = Buffer.allocUnsafeSlow(tail.length);
+          tail.copy(copy);
+          state.chunks[state.chunkHead] = copy;
+        } else {
+          state.chunks[state.chunkHead] = tail;
+        }
         remaining = 0;
       }
     }
@@ -1281,23 +1719,39 @@ export function createServer({
       socket.destroy();
       return;
     }
+    // Behind a trusted proxy the client is not known until
+    // the first request's forwarded headers are parsed: no
+    // key here, the total cap alone judged, and
+    // assignForwardedClient attaches the socket to its
+    // forwarded client then.
     const key = trustedProxy === 0 ? clientKey({ socket, headers: {} }, 0) : null;
     const perClientOpen = key === null ? 0 : socketsByClient.get(key) || 0;
     const overTotal = httpSocketCount >= limits.maxHttpConnections;
-    const overPerClient = key !== null && perClientOpen >= limits.maxHttpConnectionsPerClient;
+    const overPerClient = key !== null && perClientOpen >= httpPerClientBound(httpSocketCount);
     const counted = !overTotal && !overPerClient;
     if (!counted) {
       // Upgrade-only admission is bounded by the Wisp caps
-      // (above): past them the socket could not be accepted
-      // however it upgraded, so it is refused at connect like
-      // the per-client excess used to be.
+      // (above), the per-client bound stepped down with the
+      // Wisp total's fill: past them the socket could not be
+      // accepted however it upgraded, so it is refused at
+      // connect like the per-client excess used to be.
       const upgradeOnlyPerClient = key === null ? 0 : upgradeOnlyByClient.get(key) || 0;
       if (upgradeOnlyCount >= limits.maxWispConnectionsTotal ||
-          (key !== null && upgradeOnlyPerClient >= limits.maxWispConnectionsPerClient)) {
+          (key !== null && upgradeOnlyPerClient >= upgradeOnlyPerClientBound())) {
         // Destroyed at connect with no response: counted apart
-        // from http_connection_refused_*, the plain request on
-        // an admitted upgrade-only socket answered 503 above.
-        count(`http_socket_refused_${overTotal ? 'total' : 'per_client'}`);
+        // from http_connection_refused_*, the plain request or
+        // CONNECT refused as upgrade-only answered 503 (on an
+        // admitted upgrade-only socket, or at assignment past
+        // the bound itself; past the refusal bucket its 429
+        // counts in http_refusal_rate_refused instead).
+        // The reason is the upgrade-only bound that refused,
+        // not the HTTP cap that made the socket upgrade-only:
+        // past the HTTP total with the per-client bound full,
+        // the per-client bound is the refusal, and the other
+        // way round likewise.
+        count(`http_socket_refused_${
+          upgradeOnlyCount >= limits.maxWispConnectionsTotal ? 'total' : 'per_client'
+        }`);
         socket.destroy();
         return;
       }
@@ -1340,6 +1794,10 @@ export function createServer({
       // period below.
       upgradeOnly: !counted,
       countedUpgradeOnly: !counted,
+      // Its per-client upgrade-only place, taken at connect
+      // when the client is known there and at assignment
+      // behind a trusted proxy (assignForwardedClient).
+      countedUpgradeOnlyClient: !counted && key !== null,
       upgradeOnlyReason: overTotal ? 'total' : 'per_client',
       upgradeOnlyTimer: null,
       chunks: [], // received bytes not yet accounted, in arrival order
@@ -1468,8 +1926,11 @@ export function createServer({
    * anything the guards can end. Shutdown does not wait
    * for such a peer unless the reading reveals a plain
    * request being discarded (handlePlainRequest raises
-   * endingWait then): a peer that simply holds an idle
-   * socket open cannot hold shutdown either.
+   * endingWait then): once nothing else is owed, close
+   * destroys the ending instead of waiting for the peer,
+   * so a peer that simply holds an idle socket open -
+   * one that never presented a request included - cannot
+   * hold shutdown either.
    */
   function endSocketGracefully(socket, state, waitForPeer = true) {
     if (state.ending || socket.destroyed) return;
@@ -1597,23 +2058,39 @@ export function createServer({
    * so it counts in no http_response_* class - and this
    * listener is where it is recorded instead:
    * http_requests_dropped_cap, once per dropped request Node
-   * parsed. The socket is not destroyed here, however many
-   * drops arrive: admitted responses may still be in flight
-   * ahead of them, and destroying would cut those off. Their
-   * finish ends the socket (accountRequest); with nothing in
-   * flight, it is ended here. Either ending may cut bare
-   * 503s Node queued behind it - the last admitted response
-   * already said Connection: close, so the excess is retried
-   * on a new connection regardless. The same drop past the
-   * cap can arrive while plain requests parsed after a
-   * shutdown FIN are being discarded (handlePlainRequest):
-   * Node's cap still counts those emissions, its bare 503
-   * cannot be written past the FIN, and the drop is counted
-   * here the same way, with the ending already begun.
+   * parsed. Each drop also spends a refusal-bucket token for
+   * the socket's own address (REFUSAL_RATE_LIMIT above), as
+   * every other answered refusal that never reaches admission
+   * does, so a pipelined flood past the cap is priced like the
+   * refusal churn the bucket exists for instead of parsing and
+   * queueing a bare 503 per excess request at no rate. Past
+   * the bucket the socket is destroyed: that stops later
+   * chunks being parsed - the rest of the chunk already being
+   * parsed is still parsed and dropped, counted here as it
+   * arrives - and it cuts admitted responses still in flight
+   * ahead of the excess, the cost stated at
+   * MAX_REQUESTS_PER_SOCKET. Inside the bucket the socket is
+   * not destroyed: their finish ends it (accountRequest);
+   * with nothing in flight, it is ended here. Either ending
+   * may cut bare 503s Node queued behind it - the last
+   * admitted response already said Connection: close, so the
+   * excess is retried on a new connection regardless. The
+   * same drop past the cap can arrive while plain requests
+   * parsed after a shutdown FIN are being discarded
+   * (handlePlainRequest): Node's cap still counts those
+   * emissions, its bare 503 cannot be written past the FIN,
+   * and the drop is counted here the same way, with the
+   * ending already begun - but it spends no bucket token and
+   * destroys nothing, as an unanswered refusal past a FIN
+   * spends nothing (REFUSAL_RATE_LIMIT above).
    */
   server.on('dropRequest', (_req, socket) => {
     count('http_requests_dropped_cap');
     const state = socketState.get(socket);
+    if (!state?.ending && chargeRefusal(socket) !== null) {
+      socket.destroy();
+      return;
+    }
     if (state && state.responsesInFlight === 0) {
       endSocketGracefully(socket, state);
     }
@@ -1721,15 +2198,26 @@ export function createServer({
    * 400, with an unsupported version a 505, from a rebound
    * name in local mode a 403, and only an
    * admitted CONNECT with an understood Expect meets the 405.
-   * The CONNECT target is authority-form - the tunnel
-   * destination being asked for - and admission never reads
-   * it as the addressed host: the Host judgements and
-   * isLocalUser read the Host header (static-routes.js), so
-   * naming loopback as the destination does not make a
+   * The CONNECT target is ordinarily authority-form - the
+   * tunnel destination being asked for - and admission never
+   * reads that form as the addressed host: the Host judgements
+   * and isLocalUser read the Host header (static-routes.js),
+   * so naming loopback as the destination does not make a
    * rebound page the local user, and naming somewhere else
-   * does not make the local user a stranger. Each refusal is
+   * does not make the local user a stranger. An absolute-form
+   * CONNECT target is the exception admission makes for every
+   * absolute-form target: its authority replaces the Host
+   * header as the addressed host, so in local mode such a
+   * CONNECT naming a loopback authority from a loopback
+   * connection is admitted and meets the 405, not the local
+   * gate's 403 - no tunnel is opened either way. The
+   * upgrade-only refusal spends a refusal-bucket token for
+   * the socket's own address, as on the plain path, and past
+   * that bucket answers a bare 429 with Retry-After instead
+   * of its 503. Each refusal is
    * counted as it is on the plain path (http_drain_refused,
-   * http_connection_refused_*, http_rate_refused,
+   * http_connection_refused_*, http_refusal_rate_refused for
+   * that masked 429, http_rate_refused,
    * http_local_refused, http_expectation_refused; a target or
    * Host 400 has no reason counter there either) and under
    * http_connect_refused as well - that counter is every
@@ -1750,6 +2238,10 @@ export function createServer({
     const state = socketState.get(socket);
     count('http_connect_refused');
     if (state?.ending || state?.responsesInFlight > 0) {
+      // A CONNECT parsed after the shutdown FIN is a drain
+      // refusal, as metrics.js states; one refused only for a
+      // response still in flight is not.
+      if (state.ending) count('http_drain_refused');
       socket.destroy();
       return;
     }
@@ -1761,51 +2253,106 @@ export function createServer({
       state.upgradeOnlyTimer = null;
     }
     endHttpAccounting(socket);
-    if (closed) {
-      if (state?.drainAdmitted) {
-        state.drainAdmitted = false;
-      } else {
-        count('http_drain_refused');
-        refuseSocket(socket, 503, {}, { stylesheet: handleRequest.isStylesheetRequest(req) });
-        return;
-      }
+    // The drain mark is consumed only once admission passes
+    // this CONNECT (below), as on the plain path: a CONNECT
+    // admission refuses was never admitted and does not spend
+    // it. Every CONNECT answer ends the socket either way, so
+    // the mark has no later request to admit here; the
+    // consumption point is the plain path's, not a second
+    // rule for this listener.
+    if (closed && !state?.drainAdmitted) {
+      count('http_drain_refused');
+      refuseSocket(socket, 503, {}, { stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req) });
+      return;
     }
+    // As on the plain path: behind a trusted proxy a first
+    // CONNECT is where the socket takes its forwarded client,
+    // and one past its client's cap meets the upgrade-only
+    // refusal below instead of admission.
+    assignForwardedClient(req);
     if (state?.upgradeOnly) {
-      count(`http_connection_refused_${state.upgradeOnlyReason}`);
-      refuseSocket(socket, 503, {}, { stylesheet: handleRequest.isStylesheetRequest(req) });
+      // Charged to the refusal bucket, as the plain path's
+      // upgrade-only refusal is: admission and its static
+      // token are never reached here.
+      const retryAfter = chargeRefusal(socket);
+      if (retryAfter !== null) {
+        count('http_refusal_rate_refused');
+        refuseSocket(socket, 429, { 'Retry-After': String(retryAfter) }, {
+          stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req),
+        });
+      } else {
+        count(`http_connection_refused_${state.upgradeOnlyReason}`);
+        refuseSocket(socket, 503, {}, { stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req) });
+      }
       return;
     }
     try {
       if (!handleRequest.admitBareRequest(req, socket)) return;
     } catch (err) {
+      // Admission threw: nothing was admitted, so the drain
+      // mark is not consumed here either (above).
       if (!isIgnorableNetworkError(err)) {
         errorLimited('connect-admission', 'CONNECT admission error:', err);
       }
-      refuseSocket(socket, 500, {}, { stylesheet: handleRequest.isStylesheetRequest(req) });
+      refuseSocket(socket, 500, {}, { stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req) });
       return;
     }
+    // Admitted: the drain mark, if held, is consumed here
+    // (above), as an admitted plain request consumes it.
+    if (closed && state) state.drainAdmitted = false;
     if (hasUnknownExpect(req)) {
       count('http_expectation_refused');
-      refuseSocket(socket, 417, {}, { stylesheet: handleRequest.isStylesheetRequest(req) });
+      refuseSocket(socket, 417, {}, { stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req) });
       return;
     }
     refuseSocket(socket, 405, { Allow: 'GET, HEAD' }, {
-      stylesheet: handleRequest.isStylesheetRequest(req),
+      stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req),
     });
   });
 
-  // A malformed request parsed after the socket's ending
-  // began is destroyed with nothing written, like an
-  // upgrade or CONNECT there: the FIN is already sent, so
-  // the bare 400 cannot be written past it (error-handlers.js
-  // counts it as the client error it is either way).
+  // A clientError is answered with a bare status only when
+  // nothing is owed on the socket. Behind an answer that
+  // already said Connection: close - a request carrying a
+  // body nobody reads, whose framing may itself be the
+  // malformed part, and anything pipelined behind it - the
+  // admitted responses are left to finish: destroying the
+  // socket here would cut off an answer still building (a
+  // first compressed variant, a page precondition), and the
+  // client was promised that answer and then the close, not
+  // a bare 400 after it and not a cut connection instead of
+  // it. The last finish ends the socket (accountRequest);
+  // with nothing in flight and no ending begun, it is ended
+  // here, gracefully, so bytes already queued flush ahead of
+  // the FIN. A reader that stops draining that answer is
+  // bounded by the response-flush stall deadline, and a peer
+  // holding the ended socket by the ending's deadline, as
+  // for any closing answer. A malformed request pipelined
+  // behind a response still in flight that promised
+  // keep-alive, or parsed after the socket's ending began
+  // and the FIN is already sent, is destroyed with nothing
+  // written, like an upgrade or CONNECT there: a bare status
+  // would overtake that response or cannot be written past
+  // the FIN, and the client retries on a new connection
+  // (error-handlers.js counts it as the client error it is
+  // either way).
   installServerErrorHandlers(
     server,
     (socket) => {
       const state = socketState.get(socket);
-      return (state?.responsesInFlight ?? 0) > 0 ||
-        state?.closeAfterResponse === true || state?.ending === true;
+      if (!state) return false;
+      if (state.closeAfterResponse) {
+        if (!state.ending && state.responsesInFlight === 0) {
+          endSocketGracefully(socket, state);
+        }
+        return true;
+      }
+      if (state.responsesInFlight > 0 || state.ending) {
+        socket.destroy();
+        return true;
+      }
+      return false;
     },
+    chargeRefusal,
   );
   // A client that half-closes after sending its request (FIN
   // right behind the headers) still expects the response. By
@@ -1870,9 +2417,22 @@ export function createServer({
    * shutdown for a peer that simply holds its side open;
    * if reading after its FIN reveals a plain request being
    * discarded, it starts waiting for that peer then
-   * (handlePlainRequest), unless server.close() has already
-   * been called over it, in which case Node's own wait for
-   * the socket is the same wait.
+   * (handlePlainRequest). Once nothing else is owed, such
+   * an ending is destroyed here rather than left to
+   * server.close(): the idle sockets Node destroys there
+   * are the ones a response has finished on, so a socket
+   * that never presented a request - a preconnect, a pooled
+   * proxy backend connection - would otherwise hold the
+   * close callback until its peer closed or the ending's
+   * deadline destroyed it, past the process shutdown
+   * budget, over a connection that owed nothing. The cost
+   * is the one Node's own idle destroy already exacts on a
+   * served socket: work that crossed the FIN but had not
+   * been parsed when the drain completed is reset away
+   * instead of being read and refused by kind, and that
+   * work was never going to be answered either way, so its
+   * client retries on a new connection as it would after
+   * the FIN.
    * A download that never flushes holds
    * close() only until the response-flush stall deadline cuts
    * it (checkResponseFlush), or the process shutdown budget
@@ -1924,29 +2484,32 @@ export function createServer({
       // is ignored.
       const maybeCloseHttp = () => {
         if (httpCloseStarted || !gatewayDone) return;
+        const idleEndings = [];
         for (const socket of sockets) {
           const state = socketState.get(socket);
           // Gateway-tracked only (closeIdleSockets): a refused
           // upgrade waits here on its writableLength flush. An
           // ending socket that waits for its peer waits here
           // too, until the peer closes or the ending's
-          // deadline destroys it: calling server.close() over
-          // it would destroy it at once, over bytes the peer
-          // may not have read yet (closeIdleSockets above).
-          // An idle ending that waits for nobody is skipped:
-          // server.close() ending it is the FIN it already
-          // sent, and a peer holding its side open past that
-          // cannot hold shutdown.
+          // deadline destroys it: destroying it here would
+          // reset the connection over bytes the peer may not
+          // have read yet (closeIdleSockets above). An idle
+          // ending that waits for nobody, with nothing
+          // unflushed, is collected for the destroy below; a
+          // peer holding its side open past its FIN cannot
+          // hold shutdown.
           if (!state || state.gatewayTracked) continue;
           if (state.ending && state.endingWait) return;
-          if (state.ending) continue;
+          if (state.ending) {
+            if (socket.writableLength > 0) return;
+            idleEndings.push(socket);
+            continue;
+          }
           if (state.responsesInFlight > 0 || socket.writableLength > 0) return;
           // A request still arriving (a partial header, a body
           // outstanding, a complete header the parser has not
-          // emitted) is owed its drain admission too: Node
-          // judges such a socket idle - no request has been
-          // emitted on it - and server.close() would destroy
-          // it before the request could finish arriving. The
+          // emitted) is owed its drain admission too, so the
+          // drain is not done while it is still arriving. The
           // sweep re-judges every CLOSE_IDLE_SWEEP_MS, and the
           // incomplete-request deadline bounds the wait.
           if (state.bufferLength > 0 || state.headersAwaitingInfo) return;
@@ -1955,6 +2518,16 @@ export function createServer({
         }
         httpCloseStarted = true;
         server.close(() => resolveHttpClosed());
+        // The idle endings are destroyed, not left to
+        // server.close() (above): its callback would wait
+        // for a peer that never presented a request until
+        // that peer closed or the ending's deadline fired.
+        // Destroying only once this judgement has passed -
+        // not at the sweep's FIN - is what lets reading
+        // after that FIN reveal work first and raise
+        // endingWait for a discarded plain request while
+        // other work still drains.
+        for (const socket of idleEndings) socket.destroy();
       };
       closeIdleSockets();
       const sweep = setInterval(() => {
@@ -1993,15 +2566,35 @@ export function createServer({
         // disposal is still owed here. Its promise resolves once
         // every Wisp socket has answered the graceful close or
         // the grace has destroyed it.
-        const gatewayClosed = gateway ? gateway.close() : Promise.resolve();
+        // A gateway close that throws, synchronously or by
+        // rejecting, must not leave the HTTP server listening:
+        // the failure is carried as a rejection, the HTTP close
+        // is started on either outcome, and the error still
+        // reaches close()'s caller once both have settled -
+        // Promise.all would reject at the gateway's failure
+        // while the drain still owed the sweep below its
+        // re-judgements, and the finally would clear that sweep
+        // with the server still listening.
+        let gatewayClosed;
+        try {
+          gatewayClosed = gateway ? gateway.close() : Promise.resolve();
+        } catch (err) {
+          gatewayClosed = Promise.reject(err);
+        }
         if (!gateway && limiter) limiter.dispose();
         if (staticLimiter) staticLimiter.dispose();
-        gatewayClosed.then(() => {
+        // The refusal bucket is this server's, shared with the
+        // gateway but not owned by it: disposed here, not in
+        // the gateway's close.
+        if (refusalLimiter) refusalLimiter.dispose();
+        const gatewaySettled = () => {
           gatewayDone = true;
           maybeCloseHttp();
-        });
+        };
+        gatewayClosed.then(gatewaySettled, gatewaySettled);
         maybeCloseHttp();
-        await Promise.all([httpClosed, gatewayClosed]);
+        const [gatewayResult] = await Promise.allSettled([gatewayClosed, httpClosed]);
+        if (gatewayResult.status === 'rejected') throw gatewayResult.reason;
       } finally {
         clearInterval(sweep);
         if (flushSweep) clearInterval(flushSweep);

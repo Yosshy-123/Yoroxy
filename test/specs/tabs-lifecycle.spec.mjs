@@ -307,7 +307,11 @@ describe('tab lifecycle', () => {
   it('T-103: closing restored and later manual tabs releases their documents while one web tab stays', async () => {
     // Document counters come from CDP, which only Chromium
     // exposes here; the release itself is engine-neutral code.
-    if (browserEngineName() !== 'chromium') return;
+    // Named, not returned past: a run on another engine fails
+    // here instead of passing a test that measured nothing
+    // (this file stands outside test/firefox-subset.txt).
+    assert.equal(browserEngineName(), 'chromium',
+      'T-103 measures document release over CDP, Chromium only');
     const COUNT = 12;
     await withShellTest(
       {

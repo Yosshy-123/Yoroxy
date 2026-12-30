@@ -9,9 +9,11 @@
  * the count rides along on the next line that does go out, so the
  * volume stays visible without printing every occurrence.
  *
- * Every line that goes out carries a UTC timestamp and its level,
- * formatted here and nowhere else, so a warning from the Wisp
- * server and one from the HTTP server read the same way and the
+ * Every entry that goes out begins with a UTC timestamp and its
+ * level, formatted here and nowhere else (a stack trace in an
+ * entry continues on following lines without one), so a warning
+ * from the Wisp server and one from the HTTP server read the
+ * same way and the
  * level is in the line itself, not only in which stream it landed
  * on. The start-up, metrics, shutdown and start-up-warning lines
  * (start.js, lifecycle.js) and the entry points' usage error
@@ -69,7 +71,7 @@ const shared = createLogLimiter();
 
 // toJSON is UTC; the trailing Z says so, so the line is not
 // read as local time. Exported for the un-rate-limited lines
-// above, so every log line's timestamp is this one format.
+// above, so every log entry's timestamp is this one format.
 export function timestamp() {
   const [date, time] = new Date().toJSON().split('T');
   return `[${date.replaceAll('-', '/')} - ${time.split('.')[0]}Z]`;

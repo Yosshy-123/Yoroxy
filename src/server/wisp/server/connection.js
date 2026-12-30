@@ -25,7 +25,13 @@
 // CONNECT's credits, and a close announced for a stream that
 // never opened, rationed separately, so refusals
 // cannot mint the exemption without bound (grant_teardown_credits); past
-// the credits, and empty DATA anywhere, counts as invalid. A client
+// the credits, and empty DATA anywhere, counts as invalid. DATA
+// arriving during an upstream-EOF drain, before the close is
+// announced, is the same crossing traffic and is exempt against
+// one CONTINUE window of credits granted when that drain begins
+// (begin_drain); past them it counts as invalid too, so a drain
+// held open by its queued tail cannot discard DATA without bound
+// on byte-rate debt alone. A client
 // that stops answering pings is terminated, and a connection or stream
 // that moves no bytes for the idle timeout is closed - ping replies do
 // not count as activity. A client CLOSE and a clean upstream EOF do
@@ -44,7 +50,30 @@
 // Upstream bytes read after a client CLOSE are discarded, but they
 // are still charged to the client's byte rate and counted apart
 // from delivered bytes, so closing early does not make the pull
-// free or invisible.
+// free or invisible. Proxied DATA this server discards
+// undelivered - client DATA for a gone stream, during a drain,
+// past the send-queue limit, still queued toward the
+// destination or unrouted in the inbound queue when a stream
+// or the connection is torn down, consumed by a failed v2
+// handshake (setup_wisp_v2), an unfinished inbound
+// message, and upstream bytes still queued toward the client
+// or still unread in the destination socket's readable
+// buffer (the winner's remainder, or a losing, failed or
+// deadline-cut attempt's, net.js) - is charged to the
+// same rate (charge_discarded_bytes), as is a chunk a stream
+// task took and then could not deliver (counted in the same
+// discard counter without a second charge, count_discarded_bytes):
+// the teardown credits exempt
+// crossing packets from the invalid count, not from the rate,
+// and a packet-counted credit alone let a window of maximum-size
+// packets (or an upstream-EOF drain held open by its queued
+// tail) discard megabytes for nothing. The cost is that
+// legitimate crossing DATA is charged too, exactly as bytes
+// delivered would have been; it is not waited out, because the
+// bytes have already arrived and pausing routing for the wait
+// would block the connection's live streams behind them - the
+// debt instead delays the client's subsequent bytes in either
+// direction.
 
 import * as logging from "../logging.js";
 import * as filter from "./filter.js";
@@ -126,19 +155,29 @@ function credit_expiry(now) {
 // a specific reason the evidence does not support would be a
 // wronger answer than the coarse one. `phase` is where the
 // failure happened ('lookup' or 'connect'); a connect failure's
-// per-attempt codes ride on the error (net.js).
+// per-attempt codes ride on the error (net.js). The connect
+// deadline is judged before the per-attempt codes: a walk the
+// deadline cut short (net.js, behind a blocked connecting
+// budget) may hold addresses never attempted, or attempts the
+// deadline itself ended, so the codes of the attempts that did
+// fail - every one refused included - are not evidence about
+// the whole set, and the walk is NoResponse whatever they say.
+// A walk every address actually refused settles on its last
+// failure before any deadline can fire (the deadline timer is
+// cleared on settle, net.js), so it carries no connect_deadline
+// and stays ConnRefused.
 export function stream_failure_reason(error, phase) {
   if (error?.close_reason && close_reasons[error.close_reason]) {
     return close_reasons[error.close_reason];
   }
   if (phase === "lookup") return close_reasons.UnreachableHost;
   const codes = error?.attempt_codes ?? [];
-  if (codes.length > 0 && codes.every((code) => code === "ECONNREFUSED")) {
-    return close_reasons.ConnRefused;
-  }
   if (error?.connect_deadline ||
       (codes.length > 0 && codes.every((code) => code === "ETIMEDOUT"))) {
     return close_reasons.NoResponse;
+  }
+  if (codes.length > 0 && codes.every((code) => code === "ECONNREFUSED")) {
+    return close_reasons.ConnRefused;
   }
   if (codes.length > 0 &&
       codes.every((code) => code === "EHOSTUNREACH" || code === "ENETUNREACH")) {
@@ -175,20 +214,25 @@ function add_credits(state, expiry, amount) {
 // low configured rate it can exceed the largest delay a single
 // timer accepts (2^31-1 ms, past which Node fires almost at
 // once). Sleep in slices instead of waking early and moving
-// the bytes ahead of the rate. The wait ends early when the
-// stream closes: the chunk it holds stays counted in the byte
-// budget for the whole wait, so a stream closed during a long
-// debt wait (idle timeout, client CLOSE, connection cleanup)
-// must release its chunk then, not when the debt would have
-// been repaid - at a low rate that is hours, and the held bytes
-// would keep the client and global budgets paused for everyone.
-async function sleep(ms, stream) {
+// the bytes ahead of the rate. The wait ends early when its
+// owner closes - a stream, for a byte-rate wait; the socket,
+// for the CONNECT-refusal pacing wait (run) - through the
+// owner's close_waiters, which its close wakes: the chunk a
+// byte-rate wait holds stays counted in the byte budget for
+// the whole wait, so a stream closed during a long debt wait
+// (idle timeout, client CLOSE, connection cleanup) must
+// release its chunk then, not when the debt would have been
+// repaid - at a low rate that is hours, and the held bytes
+// would keep the client and global budgets paused for
+// everyone; a pacing wait slept through a close likewise
+// delays cleanup past the ending that already happened.
+async function sleep(ms, owner) {
   let remaining = ms;
-  while (remaining > 0 && !stream.closed) {
+  while (remaining > 0 && !owner.closed) {
     const slice = Math.min(remaining, 60_000);
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
-        stream.close_waiters.delete(wake);
+        owner.close_waiters.delete(wake);
         resolve();
       }, slice);
       timer.unref();
@@ -196,7 +240,7 @@ async function sleep(ms, stream) {
         clearTimeout(timer);
         resolve();
       };
-      stream.close_waiters.add(wake);
+      owner.close_waiters.add(wake);
     });
     remaining -= slice;
   }
@@ -254,6 +298,9 @@ export class ServerStream {
     // clean upstream EOF the client has not itself closed over).
     this.draining = false;
     this.client_closed = false;
+    // DATA packets still exempt during an upstream-EOF drain
+    // (begin_drain, route_packet); zero outside one.
+    this.drain_data_credits = 0;
     this.read_done = false;
     this.write_done = false;
     this.pending_close_reason = null;
@@ -269,13 +316,7 @@ export class ServerStream {
     this.socket.budget_headroom = () => conn.budget_headroom();
     this.socket.on_budget_waiting = () => conn.note_budget_waiting();
     this.socket.on_queue_bytes = (delta) => conn.adjust_queued_bytes(delta);
-    // An established upstream socket erroring is reported here
-    // as well as through the attempt's errored flag (net.js):
-    // during an EOF drain no task is left reading that flag
-    // until the drain finishes, and the pending announcement
-    // must not stay Voluntary over a reset that arrived
-    // while the tail was still draining (note_upstream_error).
-    this.socket.on_error = () => this.note_upstream_error();
+    this.socket.on_discarded_bytes = (bytes) => conn.charge_discarded_bytes(bytes);
     // Simultaneous connection attempts beyond the first spend
     // connecting-budget units (net.js); the stream's own unit,
     // acquired at CONNECT, covers the first.
@@ -300,13 +341,20 @@ export class ServerStream {
       return;
     }
     this.opened = true;
+    // A task that fails internally ends the stream as
+    // NetworkError, announced like an upstream reset: closing
+    // without a reason would leave the client holding a stream
+    // that simply vanishes, with nothing to tell it the stream
+    // is over. A stream the client already closed is announced
+    // nothing (close_stream), and one already torn down is a
+    // no-op there, so both tasks failing sends one CLOSE.
     this.tcp_to_ws().catch((error) => {
       logging.error(`(${this.conn.conn_id}) a tcp to ws task encountered an error - ${error.stack || error}`);
-      this.close();
+      this.close(close_reasons.NetworkError);
     });
     this.ws_to_tcp().catch((error) => {
       logging.error(`(${this.conn.conn_id}) a ws to tcp task encountered an error - ${error.stack || error}`);
-      this.close();
+      this.close(close_reasons.NetworkError);
     });
   }
 
@@ -316,14 +364,19 @@ export class ServerStream {
   // the byte budget until the task lets go of it. The queues
   // report their own bytes; without this, one held chunk per
   // stream (the upstream chunk size, times every stream) sat
-  // outside every budget. The serialized copy a send makes is
-  // counted separately by the send reservation, as both exist.
+  // outside every budget. The serialized copy a send makes
+  // after its reservation is granted (websocket.js) is counted
+  // separately by that reservation, as both exist from then on.
   hold_chunk(data) {
     this.conn.adjust_queued_bytes(data.byteLength);
     return () => this.conn.adjust_queued_bytes(-data.byteLength);
   }
 
   async tcp_to_ws() {
+    // Set when a DATA frame could not be handed to the client
+    // at all (below): that ending is judged after the loop,
+    // apart from the upstream EOF the loop otherwise ends on.
+    let send_failed = false;
     while (true) {
       const data = await this.socket.recv();
       if (data == null) break;
@@ -363,7 +416,15 @@ export class ServerStream {
         if (wait > 0) {
           count("byte_rate_pause");
           await sleep(wait, this);
-          if (this.closed) break;
+          if (this.closed) {
+            // Charged above and now discarded undelivered: it
+            // counts in the discard counter, without a second
+            // charge (count_discarded_bytes) - unless it was
+            // read after the client's CLOSE and already counted
+            // there, above.
+            if (!discarded) this.conn.count_discarded_bytes(data.byteLength);
+            break;
+          }
           if (!discarded) this.touch(data.byteLength);
         }
         if (discarded) continue;
@@ -385,10 +446,17 @@ export class ServerStream {
         // client - the same definition as bytes_from_client,
         // counted once a chunk flushes to the destination: a
         // frame dropped at handover, or one whose send fails,
-        // was not delivered and must not inflate the counter.
+        // was not delivered and must not inflate the counter. A
+        // frame handed over whose flush then fails asynchronously
+        // counts in the discard counter from that same callback
+        // (onFlushFailed, websocket.js), without a second charge:
+        // send resolved true, so the not-handed-over discard
+        // below never sees it, and without the pair it counted
+        // as neither delivered nor discarded.
         if (!(await this.conn.ws.send(packet, {
           stillWanted: () => !this.closed && !this.client_closed,
           onFlushed: () => count("bytes_to_client", data.byteLength),
+          onFlushFailed: () => this.conn.count_discarded_bytes(data.byteLength),
         }))) {
           if (this.client_closed && !this.closed) {
             // The CLOSE arrived while this chunk waited: it was
@@ -398,13 +466,36 @@ export class ServerStream {
             count("bytes_discarded_after_client_close", data.byteLength);
             continue;
           }
+          // Neither closed by us nor by the client, yet the
+          // frame was not handed over: the WebSocket itself is
+          // gone or closing (websocket.js send). That is not
+          // the destination ending the stream, and the loop
+          // must not fall through to the clean-EOF judgement
+          // below - no Voluntary announcement, and no draining
+          // queued DATA to the destination for a client that
+          // is no longer there. The chunk was charged above
+          // and is discarded undelivered, so it counts in the
+          // discard counter without a second charge
+          // (count_discarded_bytes).
+          this.conn.count_discarded_bytes(data.byteLength);
+          send_failed = true;
           break;
         }
+        // Handed over after the send-reservation wait: touch
+        // again, as after the byte-rate wait above - the
+        // chunk was moving, just slowly, and a reservation
+        // wait past the idle deadline must not leave the
+        // stream judged idle from when the chunk was taken.
+        this.touch(data.byteLength);
       } finally {
         release();
       }
     }
     if (this.closed) return;
+    if (send_failed) {
+      await this.close(close_reasons.NetworkError);
+      return;
+    }
     // The queue closes the same way on a normal EOF and on an
     // upstream error (a reset mid-stream); the attempt's errored
     // flag is the difference. An errored ending is announced as
@@ -419,8 +510,8 @@ export class ServerStream {
     // during that drain - the destination resetting after its
     // FIN, while the tail is still being written to it -
     // replaces the pending voluntary reason with NetworkError
-    // (note_upstream_error, and finish_drain_if_done re-judges
-    // the flag before announcing), so the client is told the
+    // (finish_drain_if_done re-judges the attempt's errored
+    // flag before announcing), so the client is told the
     // stream failed, not that it ended cleanly. When the
     // client already closed the stream there is nothing to
     // announce; this EOF is simply the read side finishing
@@ -449,13 +540,35 @@ export class ServerStream {
         if (wait > 0) {
           count("byte_rate_pause");
           await sleep(wait, this);
-          if (this.closed) break;
+          if (this.closed) {
+            // Charged above and now discarded undelivered: it
+            // counts in the discard counter, without a second
+            // charge (count_discarded_bytes).
+            this.conn.count_discarded_bytes(data.byteLength);
+            break;
+          }
           this.touch(data.byteLength);
         }
         // Counted only once flushed to the destination: a chunk
         // handed to a socket that is already gone (send resolves
-        // false, net.js) was not delivered.
-        if (await this.socket.send(data)) count("bytes_from_client", data.byteLength);
+        // false, net.js) was not delivered. Only a delivered
+        // chunk advances packets_sent toward the next CONTINUE:
+        // advancing it on a failed send reopened the client's
+        // window for a packet that never arrived, inviting more
+        // DATA into a stream whose destination is gone. The
+        // failed chunk was charged above and is discarded, so
+        // it counts in the discard counter instead, without a
+        // second charge (count_discarded_bytes).
+        if (!(await this.socket.send(data))) {
+          this.conn.count_discarded_bytes(data.byteLength);
+          continue;
+        }
+        // Delivered after the destination-write wait: touch
+        // again, as tcp_to_ws does after its reservation
+        // wait, so the idle deadline runs from the delivery,
+        // not from when the chunk was taken.
+        this.touch(data.byteLength);
+        count("bytes_from_client", data.byteLength);
         this.packets_sent += 1;
         if (this.packets_sent % (options.send_buffer_size / 2) !== 0) continue;
         const packet = new WispPacket({
@@ -510,9 +623,23 @@ export class ServerStream {
   // when no bytes move. A stream still connecting drains the
   // same way once setup starts its tasks; if the connect fails,
   // the failure close discards the queue as before.
+  // An upstream-EOF drain (the client has not closed) also
+  // grants one CONTINUE window of DATA credits
+  // (options.send_buffer_size packets, the same window an
+  // announced close credits, grant_teardown_credits): a client
+  // honouring the window has at most that many packets in
+  // flight toward this stream, and it cannot know the stream
+  // is ending until the announcement behind the queued tail,
+  // so those crossing packets are exempt (route_packet) and
+  // DATA past them counts as invalid. The cost is that a
+  // client not honouring the window is dropped at the invalid
+  // cap during the drain instead of discarding without bound
+  // on byte-rate debt alone. A client-CLOSE drain grants
+  // nothing: DATA after the client's own CLOSE already counts.
   begin_drain() {
     if (this.draining || this.closed) return;
     this.draining = true;
+    if (!this.client_closed) this.drain_data_credits = options.send_buffer_size;
     this.send_buffer.close();
   }
 
@@ -537,40 +664,16 @@ export class ServerStream {
     this.begin_drain();
   }
 
-  // The established upstream socket errored (net.js reports
-  // it here). While an EOF drain is still writing the queued
-  // tail to the destination, the pending announcement is the
-  // voluntary reason the clean EOF earned; a reset arriving
-  // in that window means the ending was not clean after all,
-  // so the reason is replaced before it can be announced.
-  // Outside that window this changes nothing: before the EOF
-  // the read task judges the errored flag itself when the
-  // queue closes (tcp_to_ws), a stream the client closed has
-  // no pending announcement to replace, and an error after
-  // the announcement has begun cannot retract a CLOSE packet
-  // already being sent - that last window, between the
-  // drain finishing and the packet flushing, is the cost
-  // that remains, and the client hears Voluntary for a
-  // stream whose destination reset only after both
-  // directions had finished.
-  note_upstream_error() {
-    if (this.pending_close_reason !== null) {
-      this.pending_close_reason = close_reasons.NetworkError;
-    }
-  }
-
   // Tears the stream down once both directions have finished a
   // drain: the queue drained and FIN sent, and the upstream EOF
   // seen. Announcing pending_close_reason here, and only here,
   // is what keeps a clean upstream EOF's CLOSE packet behind
   // the client DATA that was queued when the EOF arrived.
   // The errored flag is re-judged immediately before that
-  // announcement, not only when the error is reported
-  // (note_upstream_error): an error that landed during the
-  // drain by any path that did not report it still raises
-  // the reason to NetworkError here, and only an error after
-  // this point - the announcement already begun - is beyond
-  // recall, as note_upstream_error says.
+  // announcement: an error that landed during the drain
+  // raises the reason to NetworkError here, and only an
+  // error after this point - the announcement already
+  // begun - is beyond recall.
   async finish_drain_if_done() {
     if (this.closed || !this.read_done || !this.write_done) return;
     if (this.pending_close_reason !== null &&
@@ -589,9 +692,22 @@ export class ServerStream {
     for (const wake of [...this.close_waiters]) wake();
     this.close_waiters.clear();
     this.conn.ws.drop_unwanted_waiters();
+    // DATA still queued here is discarded undelivered, and was
+    // never charged: ws_to_tcp charges a chunk only once it
+    // takes it from the queue, so the queue's remainder is
+    // charged now (charge_discarded_bytes), whichever teardown
+    // this is - the ConnThrottled close at a full queue, an
+    // upstream reset, the idle timeout, connection cleanup. A
+    // drained queue holds nothing and charges nothing, and a
+    // second teardown charges nothing again. The upstream
+    // receive queue's remainder is charged the same way by
+    // socket.close() (net.js on_discarded_bytes): tcp_to_ws
+    // charges a chunk only once it takes it, so what is still
+    // queued toward the client was read from the destination
+    // and never delivered.
+    this.conn.charge_discarded_bytes(this.send_buffer.discard());
     // Discard, not close: nobody drains these queues after teardown,
     // and their bytes must leave the connection's budget total now.
-    this.send_buffer.discard();
     this.socket.close();
   }
 
@@ -602,8 +718,14 @@ export class ServerStream {
   put_data(data) {
     // Draining accepts no more DATA (route_packet judges the
     // packet; this only keeps a late chunk out of the closed
-    // queue and off the idle deadline).
-    if (this.closed || this.draining) return;
+    // queue and off the idle deadline). Discarded either way,
+    // so charged like every other discarded DATA
+    // (charge_discarded_bytes); route_packet charges the
+    // draining case itself and never reaches here with it.
+    if (this.closed || this.draining) {
+      this.conn.charge_discarded_bytes(data.byteLength);
+      return;
+    }
     if (
       this.send_buffer.bytes + data.byteLength > SEND_QUEUE_LIMIT_BYTES ||
       this.send_buffer.size >= options.send_buffer_size * 2 ||
@@ -620,6 +742,12 @@ export class ServerStream {
       // NetworkError, tcp_to_ws) and the task error is already
       // error-logged where it is caught (setup).
       count("stream_throttled_close");
+      // The chunk that crossed the limit is discarded with
+      // the stream, as the queue behind it is (close_buffers
+      // charges that remainder): both are charged, so filling
+      // the queue and tripping this close is not a way to move
+      // a queueful of bytes past the rate for nothing.
+      this.conn.charge_discarded_bytes(data.byteLength);
       this.close(close_reasons.ConnThrottled);
       return;
     }
@@ -698,6 +826,7 @@ export class ServerConnection {
     this.budget_paused = false;
     const adjust = (delta) => this.adjust_queued_bytes(delta);
     this.ws.data_queue.on_bytes_change = adjust;
+    this.ws.on_discarded_bytes = (bytes) => this.charge_discarded_bytes(bytes);
     this.ws.on_reserved_change = adjust;
     this.ws.on_unfinished_change = adjust;
     if (this.stream_budget) {
@@ -720,18 +849,35 @@ export class ServerConnection {
     this.update_budget_read_pause();
   }
 
-  // While a byte budget is paused, a connection holding more
-  // than a chunk of unfinished message stops reading, so the
-  // partial message cannot grow the counted total further
-  // past the budget (websocket.js set_budget_read_paused).
-  // The threshold is one socket chunk: a frame merely in
-  // transit is not paused, a held partial message is. Judged
-  // on every counted change, so the growth of the unfinished
-  // message itself is what trips it when another connection
-  // filled the aggregate budget.
+  // Inbound reading pauses while a byte budget is crossed,
+  // and while a budget latch is held and this connection is
+  // holding more than a chunk of unfinished message, so
+  // neither completed frames nor a partial message can grow
+  // the counted total further past the budget (websocket.js
+  // set_budget_read_paused). Completed frames are judged on
+  // the crossing itself, not the latch: the per-connection
+  // inbound pause alone (websocket.js INBOUND_PAUSE_BYTES)
+  // lets every connection queue that much at once, which at
+  // either profile's connection cap is twice the global
+  // budget, while a pause held through the whole hysteresis
+  // band would block this connection's pongs and CLOSE
+  // packets long after headroom returned. The unfinished
+  // threshold is one socket chunk: a frame merely in
+  // transit is not paused for the latch, a held partial
+  // message is, and it stays paused to the resume fraction
+  // because resuming it in the band lets the same message
+  // grow the total past the budget again chunk by chunk.
+  // Judged on every counted change, so the growth of the
+  // queue or the unfinished message itself is what trips it
+  // when another connection filled the aggregate budget; a
+  // connection whose own counted bytes do not move while
+  // others drain the total back under the budget learns of
+  // it at the latch clear (notify_budget_cleared), so its
+  // pause can outlast the crossing into the band.
   update_budget_read_pause() {
     this.ws.set_budget_read_paused(
-      this.budget_pause_active() && this.ws.unfinished_bytes > 64 * 1024,
+      this.over_byte_budget() ||
+      (this.budget_pause_active() && this.ws.unfinished_bytes > 64 * 1024),
     );
   }
 
@@ -768,14 +914,20 @@ export class ServerConnection {
   // the total is still above the resume fraction: without
   // it, the drain back under the fraction would be no
   // transition and nothing would tell the socket to read
-  // again. The gateway arms its client/global latches the
-  // same way.
+  // again. Only the level that bound the headroom arms its
+  // latch, here and in the gateway (wisp-gateway.js
+  // markBudgetWaiting): a level with remainder to spare
+  // pausing this connection - or, at the global level,
+  // every connection - until it drains to its fraction
+  // would stall reads its budget never bound.
   note_budget_waiting() {
-    if (this.queued_bytes_total >
-        options.connection_byte_budget * options.budget_resume_fraction) {
+    const headroom = this.budget_headroom();
+    if (options.connection_byte_budget - this.queued_bytes_total <= headroom &&
+        this.queued_bytes_total >
+          options.connection_byte_budget * options.budget_resume_fraction) {
       this.budget_paused = true;
     }
-    this.stream_budget?.markBudgetWaiting();
+    this.stream_budget?.markBudgetWaiting(headroom);
     this.update_budget_read_pause();
   }
 
@@ -891,6 +1043,12 @@ export class ServerConnection {
     // and fails the handshake.
     const onTextFrame = this.ws.on_text_frame;
     let textSeen = false;
+    // Set the moment a race failure is initiated (the text
+    // handler and the timer below, before either rejects), so
+    // the recv() handler under it can tell a frame it took
+    // after the handshake had already failed from the frame
+    // that won the race, whatever order their microtasks run.
+    let raceFailed = false;
     let rejectTextFrame;
     const textFrame = new Promise((_resolve, reject) => { rejectTextFrame = reject; });
     this.ws.on_text_frame = () => {
@@ -900,21 +1058,44 @@ export class ServerConnection {
       }
       if (textSeen) return;
       textSeen = true;
+      raceFailed = true;
       this.note_invalid("received a text frame during the handshake, the protocol is binary");
       rejectTextFrame(new HandshakeError("text frame during handshake"));
     };
+    // The recv() in the race keeps its claim on the inbound
+    // queue when it loses: a frame arriving behind the text
+    // frame (or the timeout) is still taken out of the queue
+    // by it, so the teardown discard (websocket.js
+    // discard_inbound) never sees it. DATA taken that way is
+    // discarded undelivered and is charged here, as queued
+    // DATA is there; a non-DATA or malformed frame charges
+    // nothing, as there (discarded_data_bytes). The frame
+    // that wins the race is not charged here - raceFailed is
+    // still false when this handler runs for it, the handler
+    // having been attached before the race - it is judged
+    // below, where a DATA winner is charged and an Info
+    // winner leaves the DATA behind it to the run loop.
+    const recv = this.ws.recv();
+    recv.then((frame) => {
+      if (raceFailed && frame != null) {
+        this.charge_discarded_bytes(this.ws.discarded_data_bytes(frame));
+      }
+    });
     try {
       data = await Promise.race([
-        this.ws.recv(),
+        recv,
         textFrame,
         new Promise((_resolve, reject) => {
-          timer = setTimeout(
-            () => reject(new HandshakeError("handshake timed out")),
-            HANDSHAKE_TIMEOUT_MS,
-          );
+          timer = setTimeout(() => {
+            raceFailed = true;
+            reject(new HandshakeError("handshake timed out"));
+          }, HANDSHAKE_TIMEOUT_MS);
           timer.unref();
         }),
       ]);
+    } catch (error) {
+      raceFailed = true;
+      throw error;
     } finally {
       clearTimeout(timer);
       this.ws.on_text_frame = onTextFrame;
@@ -927,6 +1108,13 @@ export class ServerConnection {
       throw new HandshakeError(`malformed handshake packet: ${error.message}`);
     }
     if (packet.type !== InfoPayload.type) {
+      // DATA consumed as the handshake packet is discarded
+      // undelivered, charged as gone-stream DATA is
+      // (route_packet); the DATA queued behind it is the
+      // teardown discard's, so neither is charged twice.
+      if (packet.type === DataPayload.type) {
+        this.charge_discarded_bytes(packet.payload.data.size);
+      }
       throw new HandshakeError(`unexpected packet of type ${packet.type}`);
     }
     // The Info packet is connection-level: stream 0, as the
@@ -1051,7 +1239,7 @@ export class ServerConnection {
     this.note_invalid("packet for a stream that is already gone, past the teardown credits");
   }
 
-  create_stream(stream_id, type, hostname, port) {
+  create_stream(stream_id, hostname, port) {
     const normalized = normalize_hostname(hostname);
     const limit_reason = filter.check_stream_limits(this, normalized);
     if (limit_reason) {
@@ -1070,8 +1258,21 @@ export class ServerConnection {
       this.send_close_packet(stream_id, close_reasons.ConnThrottled, true);
       return;
     }
-    const socket = new NodeTCPSocket(port);
-    const stream = new ServerStream(this, stream_id, normalized, socket);
+    let socket;
+    let stream;
+    try {
+      socket = new NodeTCPSocket(port);
+      stream = new ServerStream(this, stream_id, normalized, socket);
+    } catch (err) {
+      // No stream took ownership of the units above, so
+      // they go back here instead of standing until the
+      // gateway closes.
+      if (this.stream_budget) {
+        this.stream_budget.releaseConnecting();
+        this.stream_budget.release(normalized);
+      }
+      throw err;
+    }
     stream.budget_acquired = Boolean(this.stream_budget);
     stream.connecting_acquired = Boolean(this.stream_budget);
     this.streams.set(stream_id, stream);
@@ -1098,10 +1299,10 @@ export class ServerConnection {
         // The addresses handed to the connect walk: the allowed
         // subset, capped as connect() caps it. Only their
         // failure is evidence about the cached answer, and only
-        // when that set is the whole cached set (evict_dns_cache
-        // compares sets): a name whose other addresses were
-        // filtered out, or cut by the attempt cap, has not been
-        // shown stale.
+        // when that set is the whole cached set or the whole
+        // set a walk selects from it (evict_dns_cache compares
+        // sets, net.js): a name whose selected addresses were
+        // filtered out has not been shown stale.
         const attempted = select_addresses(allowed);
         try {
           await stream.setup(attempted);
@@ -1179,6 +1380,57 @@ export class ServerConnection {
     }
   }
 
+  // Proxied DATA this server discards undelivered, charged to
+  // the client's byte rate and counted apart from delivered
+  // bytes (header comment, metrics.js bytes_discarded):
+  // gone-stream and draining DATA in route_packet, the chunk
+  // that trips the send-queue limit and a late chunk in
+  // put_data, both queue remainders at stream teardown
+  // (close_buffers, and net.js for the upstream side),
+  // DATA a failed v2 handshake consumed (setup_wisp_v2), and
+  // unrouted inbound DATA with the unfinished-message estimate
+  // at connection teardown (websocket.js discard_inbound).
+  // Those are every discard of proxied DATA that no task took:
+  // a chunk a stream task took from its queue was charged
+  // there, delivered or not, and when it is then discarded -
+  // the stream closed during its byte-rate wait, the
+  // destination send failed, the frame could not be handed to
+  // the client or its flush failed after handover - it is
+  // counted in the same counter through count_discarded_bytes
+  // below, without a second charge. The
+  // upstream remainder - the
+  // queue's plus the destination socket's readable buffer,
+  // which the byte budget never counted while it waited - is
+  // what it never took of what this process pulled. Bytes
+  // still in the kernel's receive buffer were never pulled
+  // and are not charged; they cannot be counted from here.
+  // Upstream bytes read after a client
+  // CLOSE are the one discard not charged here: tcp_to_ws
+  // waits them out at the rate and counts them apart
+  // (bytes_discarded_after_client_close). The wait this charge
+  // returns is not slept out - the bytes have already arrived,
+  // and pausing routing for it would block the connection's
+  // live streams behind discarded bytes; the debt delays the
+  // client's subsequent bytes instead, in either direction,
+  // and reconnecting does not clear it (rate-limit.js). No
+  // byte_rate_pause is counted: no chunk waits.
+  charge_discarded_bytes(bytes) {
+    if (bytes <= 0) return;
+    count("bytes_discarded", bytes);
+    this.stream_budget?.waitBytes(bytes);
+  }
+
+  // The counter half alone, for a chunk a stream task already
+  // charged to the byte rate when it took it and then discarded
+  // undelivered (tcp_to_ws, ws_to_tcp): counting it here keeps
+  // bytes_discarded the whole discarded volume, and charging
+  // it again through charge_discarded_bytes would bill the
+  // same bytes twice.
+  count_discarded_bytes(bytes) {
+    if (bytes <= 0) return;
+    count("bytes_discarded", bytes);
+  }
+
   // One CONNECT against the per-client bucket (wisp-gateway.js);
   // true when it may proceed, and always true when rate limiting
   // is off (no budget, or a budget whose limiter is off).
@@ -1187,11 +1439,13 @@ export class ServerConnection {
   }
 
   // How long routing pauses after a CONNECT the bucket refused:
-  // one refill interval, so refusal replies leave at the rate
-  // tokens return. The gateway derives it from the bucket it
-  // configured; a budget without one (tests) paces nothing.
+  // this client's next shared pacing slot (wisp-gateway.js
+  // reserveConnectPace), so refusal replies leave at the rate
+  // tokens return in aggregate across the client's connections,
+  // not at that rate per connection. A budget without pacing
+  // (tests) paces nothing.
   connect_pace_ms() {
-    return this.stream_budget?.connectRefillMs ?? 0;
+    return this.stream_budget?.reserveConnectPace?.() ?? 0;
   }
 
   // Routes one packet. The return is a pacing delay in
@@ -1199,8 +1453,27 @@ export class ServerConnection {
   // rate bucket refused (below); every other packet returns
   // undefined and routing continues at once.
   route_packet(buffer) {
-    const packet = WispPacket.parse_all(buffer);
+    // A packet that does not parse is the client's invalid
+    // packet, counted here; an error routing a packet that
+    // parsed is this server's failure and propagates to the
+    // run loop, which counts and logs it apart
+    // (wisp_routing_error) instead of accumulating it toward
+    // the invalid-packet drop. The parse is the whole
+    // boundary: nothing past it is judged malformed by
+    // throwing.
+    let packet;
+    try {
+      packet = WispPacket.parse_all(buffer);
+    } catch (error) {
+      this.note_invalid(`routing a packet failed - ${error.message}`);
+      return;
+    }
     if (packet.stream_id === 0) {
+      // Discarded DATA is charged even here, as gone-stream
+      // DATA is below; the invalid count is separate.
+      if (packet.type === DataPayload.type) {
+        this.charge_discarded_bytes(packet.payload.data.size);
+      }
       this.note_invalid("received packet with stream ID 0 after handshake");
       return;
     }
@@ -1282,20 +1555,22 @@ export class ServerConnection {
         // Over the CONNECT rate: a throttled close, and nothing
         // else - for a blocked request as for one that would
         // have proceeded, so the reply does not say which. The
-        // return paces routing for one refill interval (run):
-        // the close packet itself is the work a refusal flood
-        // makes the server do, and answering each packet at
-        // once left that work unbounded however the CONNECTs
-        // were charged, while counting refusals as invalid
-        // would drop a shared-NAT connection for a burst that
-        // is a limit working, not a protocol violation
-        // (note_invalid). Pacing this connection's routing
-        // bounds its refusal replies to the refill rate; the
-        // cost is that packets queued behind a refused CONNECT
-        // on the same connection - DATA for its live streams
-        // included - wait one interval per refusal ahead of
-        // them, and a CONNECT routed after the wait may find a
-        // refilled token and proceed instead of being refused.
+        // return paces routing behind the client's shared
+        // pacing slot (run): the close packet itself is the
+        // work a refusal flood makes the server do, and
+        // answering each packet at once left that work
+        // unbounded however the CONNECTs were charged, while
+        // counting refusals as invalid would drop a shared-NAT
+        // connection for a burst that is a limit working, not
+        // a protocol violation (note_invalid). Pacing bounds
+        // the client's refusal replies to the refill rate in
+        // aggregate; the cost is that packets queued behind a
+        // refused CONNECT on the same connection - DATA for
+        // its live streams included - wait the shared queue
+        // behind every refusal the client's other connections
+        // reserved ahead of them, and a CONNECT routed after
+        // the wait may find a refilled token and proceed
+        // instead of being refused.
         count("connect_rate_refused");
         this.send_close_packet(packet.stream_id, close_reasons.ConnThrottled, true);
         return this.connect_pace_ms();
@@ -1305,7 +1580,7 @@ export class ServerConnection {
         this.send_close_packet(packet.stream_id, refusal, true);
         return;
       }
-      this.create_stream(packet.stream_id, stream_type, hostname, port);
+      this.create_stream(packet.stream_id, hostname, port);
     } else if (packet.type === DataPayload.type) {
       // Empty DATA moves no bytes and no real client sends it
       // (the transport only frames bytes a destination socket
@@ -1318,8 +1593,12 @@ export class ServerConnection {
       // DATA for a stream that is gone is teardown traffic
       // crossing the close, exempt against the credits that
       // close granted (note_gone_stream_packet) and dropped
-      // either way.
+      // either way. The credits exempt it from the invalid
+      // count only: discarded, it is still charged to the
+      // byte rate (charge_discarded_bytes), within the credits
+      // and past them alike.
       if (!stream) {
+        this.charge_discarded_bytes(packet.payload.data.size);
         this.note_gone_stream_packet();
         return;
       }
@@ -1332,10 +1611,23 @@ export class ServerConnection {
       // announcement is still behind the queued tail
       // (tcp_to_ws), so the client cannot know the stream is
       // ending and its DATA is teardown traffic crossing that
-      // close, dropped without counting.
+      // close, exempt against the one CONTINUE window of
+      // credits the drain granted (begin_drain), as gone-stream
+      // DATA is against its close's credits; past them it
+      // counts as invalid, so an EOF drain held open by a slow
+      // destination cannot discard DATA without bound on
+      // byte-rate debt alone, which routing never waits out.
+      // Either way it is discarded DATA and charged to the
+      // byte rate (charge_discarded_bytes), within the credits
+      // and past them alike.
       if (stream.draining) {
+        this.charge_discarded_bytes(packet.payload.data.size);
         if (stream.client_closed) {
           this.note_invalid("received a DATA packet after the client's CLOSE for the stream");
+        } else if (stream.drain_data_credits > 0) {
+          stream.drain_data_credits -= 1;
+        } else {
+          this.note_invalid("received a DATA packet during an upstream-EOF drain, past the teardown credits");
         }
         return;
       }
@@ -1390,17 +1682,34 @@ export class ServerConnection {
         // data is an ArrayBuffer; the Uint8Array constructor does not copy.
         pace_ms = this.route_packet(new WispBuffer(new Uint8Array(data))) || 0;
       } catch (error) {
-        if (!this.note_invalid(`routing a packet failed - ${error.message}`)) break;
+        // Not a parse failure - route_packet counts those
+        // invalid itself - so this is an internal routing
+        // error: counted and logged apart, the packet dropped
+        // and routing continued, as it was when this counted
+        // invalid, but without spending the client's
+        // invalid-packet allowance on this server's failure.
+        // The log is rate-limited under its own key, as a
+        // client that can trigger the error at will would
+        // otherwise write a line per packet.
+        count("wisp_routing_error");
+        logging.error_limited("routing-error", `(${this.conn_id}) routing a packet failed - ${error.stack || error}`);
       }
       if (pace_ms > 0) {
         // A CONNECT the rate bucket refused (route_packet):
-        // routing waits one refill interval before the next
-        // packet, so refusal replies are bounded by the refill
-        // rate instead of the sender's. The wait is a timer, so
-        // other connections, pings and timers run through it;
-        // this connection's queued packets wait behind it.
+        // routing waits its shared pacing slot out before the
+        // next packet, so the client's refusal replies are
+        // bounded by the refill rate instead of the sender's.
+        // The wait is a timer, so other connections, pings and
+        // timers run through it; this connection's queued
+        // packets wait behind it. It ends early when the
+        // socket closes (sleep, websocket.js close_waiters):
+        // the next recv() then resolves null and cleanup runs,
+        // instead of both waiting the slot out. Unref'd, as
+        // every other timer here: a pacing wait alone must not
+        // hold the process open once shutdown has closed
+        // everything else.
         routed = 0;
-        await new Promise((resolve) => setTimeout(resolve, pace_ms));
+        await sleep(pace_ms, this.ws);
         continue;
       }
       routed += 1;
@@ -1429,17 +1738,29 @@ export class ServerConnection {
     if (this.cleaned_up) return;
     this.cleaned_up = true;
     clearInterval(this.ping_task);
-    for (const stream of [...this.streams.values()]) {
-      await this.close_stream(stream);
+    try {
+      for (const stream of [...this.streams.values()]) {
+        try {
+          await this.close_stream(stream);
+        } catch (error) {
+          // One stream failing to close must not stop the
+          // rest, or the discard and close below. The failure
+          // is logged here rather than masking the ending that
+          // brought the connection to cleanup (a failed
+          // handshake's error is the caller's to throw).
+          logging.error(`(${this.conn_id}) closing a stream during cleanup failed - ${error.stack || error}`);
+        }
+      }
+    } finally {
+      // Inbound frames still queued - pipelined behind a failed
+      // handshake, or left when routing stopped at the invalid-packet
+      // limit - are discarded, not drained: nobody routes them now,
+      // and their bytes must leave the connection's budget total and
+      // the gateway's aggregate totals with the connection, instead
+      // of counting against every later connection.
+      this.ws.discard_inbound();
+      this.stream_budget?.dispose();
+      this.ws.close(close_code);
     }
-    // Inbound frames still queued - pipelined behind a failed
-    // handshake, or left when routing stopped at the invalid-packet
-    // limit - are discarded, not drained: nobody routes them now,
-    // and their bytes must leave the connection's budget total and
-    // the gateway's aggregate totals with the connection, instead
-    // of counting against every later connection.
-    this.ws.data_queue.discard();
-    this.stream_budget?.dispose();
-    this.ws.close(close_code);
   }
 }

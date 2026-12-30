@@ -118,21 +118,21 @@ import { clientKey, hasDuplicateHost, hasInvalidHost, hasUnsupportedHttpVersion,
 import { count } from './metrics.js';
 // Below this, compression costs more in headers and CPU than it saves.
 const COMPRESS_MIN_BYTES = 1024;
-// Bodies larger than this are written in slices of this size,
-// waiting for drain between them (writeBody below), instead of one
-// res.end(body): a single multi-megabyte chunk counts into the
-// socket's bytesWritten whole the moment it is handed over and
-// sits in writableLength at its full length until it has flushed
-// entire, so neither backpressure nor the response-flush stall
-// deadline (create-server.js, which judges progress by
-// bytesWritten advancing while bytes stay buffered) can see a slow
-// reader progressing through it - a reader draining steadily
-// would look exactly like one that stopped. Slices are views on
-// the cached body, not copies. The size is a design choice: large
-// enough that
-// a shell asset is a handful of writes, small enough that flushing
-// progress is visible well inside the stall window at any reader
-// speed worth keeping.
+// Bodies are written in slices of this size, waiting for drain
+// between them and for the last slice to flush (writeBody
+// below), instead of one res.end(body): a single multi-megabyte
+// chunk counts into the socket's bytesWritten whole the moment
+// it is handed over and sits in writableLength at its full
+// length until it has flushed entire, so neither backpressure
+// nor the response-flush stall deadline (create-server.js,
+// which judges progress by bytesWritten advancing while bytes
+// stay buffered) can see a slow reader progressing through it -
+// a reader draining steadily would look exactly like one that
+// stopped. Slices are views on the cached body, not copies.
+// The size is a design choice: large enough that a shell asset
+// is a handful of writes, small enough that flushing progress
+// is visible well inside the stall window at any reader speed
+// worth keeping.
 const BODY_WRITE_CHUNK_BYTES = 64 * 1024;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 /* The served directories hold exactly these kinds of file: the asset
@@ -221,29 +221,41 @@ function etagFor(entry, encoding) {
  * report a routing, method or negotiation outcome for a request
  * whose precondition already failed. If-Match is judged first,
  * strongly (a weak tag never matches, "*" matches only when a
- * current representation exists); If-None-Match is judged only
- * when If-Match is absent, weakly (the weak prefix is stripped
+ * current representation exists) and a failure answers 412 at
+ * once; a passing If-Match does not suppress If-None-Match,
+ * which is judged next, weakly (the weak prefix is stripped
  * only where it prefixes a quoted tag: W/* names no tag, the "*"
  * of the precondition being the bare element), and a match is a
  * 304 for GET/HEAD and a failure for any other method. The
  * outcome is 'pass', 'failed' (412), or { notModified: encoding }
  * naming the candidate a 304 repeats.
+ *
+ * An empty list element names no tag and is dropped from either
+ * header alike; a header of empty elements alone is no
+ * precondition at all (hasPrecondition reads the same list), so
+ * the same empty list does not fail as If-Match and pass as
+ * If-None-Match. A named tag that matches nothing still fails
+ * If-Match exactly as before.
  */
+function preconditionTags(value) {
+  if (typeof value !== 'string') return [];
+  return value.split(',').map((t) => t.trim()).filter((t) => t !== '');
+}
+
 function preconditionOutcome(req, candidates) {
-  const ifMatch = req.headers['if-match'];
-  if (typeof ifMatch === 'string') {
-    const tags = ifMatch.split(',').map((t) => t.trim());
-    const matches = tags.includes('*')
+  const ifMatch = preconditionTags(req.headers['if-match']);
+  if (ifMatch.length > 0) {
+    const matches = ifMatch.includes('*')
       ? candidates.length > 0
-      : candidates.some((candidate) => tags.includes(candidate.etag));
-    return matches ? 'pass' : 'failed';
+      : candidates.some((candidate) => ifMatch.includes(candidate.etag));
+    if (!matches) return 'failed';
   }
-  const ifNoneMatch = req.headers['if-none-match'];
-  if (typeof ifNoneMatch === 'string') {
-    const tags = ifNoneMatch.split(',').map((t) => t.trim().replace(/^W\/(?=")/, ''));
-    const matched = tags.includes('*')
+  const ifNoneMatch = preconditionTags(req.headers['if-none-match'])
+    .map((t) => t.replace(/^W\/(?=")/, ''));
+  if (ifNoneMatch.length > 0) {
+    const matched = ifNoneMatch.includes('*')
       ? candidates[0]
-      : candidates.find((candidate) => tags.includes(candidate.etag));
+      : candidates.find((candidate) => ifNoneMatch.includes(candidate.etag));
     if (matched) {
       return req.method === 'GET' || req.method === 'HEAD'
         ? { notModified: matched.encoding }
@@ -254,16 +266,37 @@ function preconditionOutcome(req, candidates) {
 }
 
 function hasPrecondition(req) {
-  return typeof req.headers['if-match'] === 'string' ||
-    typeof req.headers['if-none-match'] === 'string';
+  return preconditionTags(req.headers['if-match']).length > 0 ||
+    preconditionTags(req.headers['if-none-match']).length > 0;
+}
+
+/*
+ * One Sec-Fetch-* header judged as a token list, the way
+ * Sec-Fetch-Site is judged (request-guard.js isSameSiteRequest):
+ * Node joins a repeated header into a comma list and a proxy may
+ * re-case the value, so the elements are split, trimmed and
+ * lower-cased before comparison. Every element must name an
+ * allowed token - a list that also says cors or empty is not a
+ * document navigation however else it reads - and a missing or
+ * empty header names nothing.
+ */
+function fetchMetadataNames(value, tokens) {
+  return typeof value === 'string' &&
+    value.split(',').every((element) => tokens.includes(element.trim().toLowerCase()));
 }
 
 /*
  * Every variant of an entry that could be served, identity first:
- * a compressed variant not built yet counts (it would be built on
- * selection), one known not to beat identity does not (its ETag
- * is never issued). The candidate list for a precondition judged
- * with no encoding selected (above).
+ * a compressed variant known not to beat identity does not count
+ * (its ETag is never issued). The candidate list for a
+ * precondition judged with no encoding selected (above) - read
+ * only once the entry's variants are settled
+ * (settledVariantCandidates below), so an unbuilt variant is
+ * never counted on the guess that it would shrink the body:
+ * counted, the same precondition answered 304 or passed while
+ * the variant was unbuilt and 406 or 412 once a build had found
+ * it not smaller, the answer depending on which request happened
+ * to build it first.
  */
 function variantCandidates(entry) {
   const candidates = [{ encoding: 'identity', etag: etagFor(entry, 'identity') }];
@@ -273,6 +306,35 @@ function variantCandidates(entry) {
     }
   }
   return candidates;
+}
+
+/*
+ * The candidate list with every compressed variant's build
+ * settled first: each variant not yet known is built (once per
+ * entry - a built variant and a not-smaller verdict are both
+ * remembered), so the precondition is judged against the
+ * variants that can actually be served, the same judgement
+ * sendEntry makes on the final encoding when one is selected.
+ * The cost is that a precondition-bearing request that selects
+ * no encoding - or a method this server does not serve - pays
+ * for the builds a selecting request would have paid for, both
+ * codings in turn, once per entry; a page entry is per requested
+ * origin, so varying the Host header mints an entry whose
+ * variants such a request builds again, bounded by the
+ * compression gate like any other build. A build the gate
+ * refuses or zlib fails settles nothing: null, and the caller
+ * answers the transient 503 rather than judging against a
+ * candidate set that may still change.
+ */
+async function settledVariantCandidates(entry) {
+  if (entry.compressible) {
+    for (const encoding of ['br', 'gzip']) {
+      if (entry.variants[encoding] !== undefined) continue;
+      const built = await buildVariant(entry, encoding);
+      if (!built.body && built.unavailable !== 'not-smaller') return null;
+    }
+  }
+  return variantCandidates(entry);
 }
 
 function compress(fn, body, options) {
@@ -489,32 +551,163 @@ function pickEncoding(header, available) {
 }
 
 /*
- * Writes a body larger than BODY_WRITE_CHUNK_BYTES in slices,
- * waiting for drain whenever the response buffer is full, so the
+ * Body writes are serialized per socket, in request order: a
+ * pipelined response does not start writing its body until
+ * every earlier entry response on the socket has finished
+ * writing its own. Node emits pipelined requests as it parses
+ * them, however many responses are still unflushed, so without
+ * this each pipelined large body ran its own writeBody loop
+ * and queued its slices - buffer references into Node's
+ * outgoing queue - behind the responses ahead of it: up to
+ * the per-socket request cap (create-server.js) of queued
+ * bodies per socket, times the socket count, with no
+ * aggregate bound. Serialized, at most one response per
+ * socket is writing slices at a time, that writer waits for
+ * drain between slices, and its slot is released only once
+ * the last slice has flushed - a body handed over without
+ * waiting for that flush (one res.end(body) for a body of a
+ * slice or less) would release the slot while its copy still
+ * sits in Node's outgoing queue, and every pipelined response
+ * behind it would materialise and queue its own copy the
+ * same way, past the cache bound below. So the queued body
+ * bytes a socket holds are the socket buffer's own bound
+ * plus one slice. A static response
+ * behind it holds only a reference to its shared, preloaded
+ * entry; a page response behind it holds no entry at all - its
+ * entry is a per-origin copy of the page body (pageEntry), so
+ * routing hands sendEntry a factory for it and the entry is
+ * materialised only once this response's turn to write comes,
+ * encoding and precondition judgement included; the
+ * wrong-method precondition judgement in routing, which builds
+ * the same entry to judge against, likewise waits for the turn
+ * before building it. Materialised
+ * at routing instead, every pipelined page response kept its
+ * own origin's copy alive for as long as it waited, past the
+ * entry cache's bound: varying the Host header per pipelined
+ * request held a fresh copy per request, up to the per-socket
+ * request cap, on every socket. Deferred, the copies a socket
+ * holds are the one whose turn it is, plus the bounded cache
+ * they are shared through. The cost is that a page response's
+ * variant, when it needs building, builds after its turn
+ * comes instead of while it waited. The slot is reserved
+ * when sendEntry starts, not when the body is ready: a
+ * response whose variant builds first must not write ahead
+ * of an earlier response still building, or its slices queue
+ * behind that response in Node exactly as before. A static
+ * response that answers without an entry body (a HEAD, a
+ * 304, a 406, a precondition failure) releases its slot as it
+ * answers, but the next writer still waits for every slot
+ * ahead of it, so
+ * an early exit cannot let a later body overtake an earlier
+ * one; a page response answers those outcomes only at its
+ * turn, its entry not existing before then. The
+ * cost is that a pipelined response's headers also wait for
+ * the body ahead of it - they could not reach the client
+ * sooner in any case, HTTP/1.1 answering in request order -
+ * and a slow reader now delays the next response's first
+ * write as well as its arrival, which is the bound working.
+ * The tail is a WeakMap entry per live socket, dropped when
+ * the last writer settles; no new limit number is introduced.
+ */
+const bodyWriteTails = new WeakMap(); // socket -> Promise
+function reserveBodyWrite(socket) {
+  const previous = bodyWriteTails.get(socket) ?? Promise.resolve();
+  let release;
+  const own = new Promise((resolve) => { release = resolve; });
+  const tail = previous.then(() => own);
+  bodyWriteTails.set(socket, tail);
+  tail.then(() => {
+    if (bodyWriteTails.get(socket) === tail) bodyWriteTails.delete(socket);
+  });
+  return { previous, release };
+}
+
+/*
+ * Writes a body in slices of BODY_WRITE_CHUNK_BYTES, waiting
+ * for drain whenever the response buffer is full, so the
  * socket's bytesWritten advances slice by slice as the reader
- * drains (the constant above). A reader that goes away mid-body
- * ends the wait through close, and the loop stops instead of
- * writing into a destroyed response; the response's own close is
+ * drains (the constant above), and waiting for the last
+ * slice's flush before returning, so the caller's body-write
+ * slot is held until the body has actually left the outgoing
+ * queue (reserveBodyWrite above) - drain alone does not say
+ * that for a body of one slice, whose write can report room
+ * while the slice still sits queued behind the responses
+ * ahead of it. A reader that goes away mid-body ends either
+ * wait through close, and the loop stops instead of writing
+ * into a destroyed response; the response's own close is
  * what settles its accounting (create-server.js).
  */
+/*
+ * Page and static body bytes are not proxied bytes, so the
+ * per-client byte rate (MAX_CLIENT_BYTES_PER_SECOND) does not
+ * charge them; they are counted here instead, as each write
+ * flushes, so the volume that rate does not govern is still
+ * visible in the metrics snapshot (metrics.js
+ * http_static_bytes_sent). A slice whose write fails - the
+ * reader went away before it flushed - counts nothing, the
+ * same flushed-only rule bytes_to_client follows for proxied
+ * bytes (connection.js).
+ */
+function countStaticBytes(err, bytes) {
+  if (!err && bytes > 0) count('http_static_bytes_sent', bytes);
+}
+
 async function writeBody(res, body) {
   for (let offset = 0; offset < body.length; offset += BODY_WRITE_CHUNK_BYTES) {
     if (res.destroyed || res.writableEnded) return;
-    if (res.write(body.subarray(offset, offset + BODY_WRITE_CHUNK_BYTES))) continue;
+    const slice = body.subarray(offset, offset + BODY_WRITE_CHUNK_BYTES);
+    const last = offset + slice.length === body.length;
+    let wake;
+    const flushed = new Promise((resolve) => { wake = resolve; });
+    const buffered = !res.write(slice, (err) => {
+      countStaticBytes(err, slice.length);
+      wake();
+    });
+    if (!last && !buffered) continue;
     await new Promise((resolve) => {
       const done = () => {
         res.removeListener('drain', done);
         res.removeListener('close', done);
         resolve();
       };
-      res.once('drain', done);
+      // The last slice waits for its flush, not drain: drain
+      // says the buffer has room again, which a queued slice
+      // behind earlier responses can satisfy without having
+      // left the outgoing queue at all.
+      if (last) flushed.then(done);
+      else res.once('drain', done);
       res.once('close', done);
     });
   }
   if (!res.destroyed && !res.writableEnded) res.end();
 }
 
-async function sendEntry(req, res, entry, version, secure, varyHeaders) {
+async function sendEntry(req, res, entryOrFactory, version, secure, varyHeaders) {
+  // Reserve this response's body-write slot in request order
+  // (reserveBodyWrite above); released however this response
+  // answers, so a refusal or a throw cannot wedge the socket's
+  // later responses behind a slot nobody will write from.
+  const { previous, release } = reserveBodyWrite(req.socket);
+  try {
+    await sendEntryReserved(req, res, entryOrFactory, version, secure, varyHeaders, previous);
+  } finally {
+    release();
+  }
+}
+
+async function sendEntryReserved(req, res, entryOrFactory, version, secure, varyHeaders, previousBodyWrite) {
+  // A page entry arrives as a factory and is materialised
+  // only at this response's turn to write (reserveBodyWrite
+  // above), so a pipelined page response waiting behind an
+  // earlier body holds no per-origin copy of its page; a
+  // static entry is shared and preloaded, and is judged -
+  // encoding, precondition, variant build - while it waits,
+  // as before.
+  let entry = entryOrFactory;
+  if (typeof entry === 'function') {
+    await previousBodyWrite;
+    entry = entry();
+  }
   const acceptEncoding = req.headers['accept-encoding'];
   // Which compressed variants may still be selected. A variant
   // found not to beat identity is struck from this set and the
@@ -531,7 +724,14 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
   // response at all, and a 406/412/503 it cannot read is no
   // answer. Other entries keep the same-origin default.
   const sendEntryError = (status, error) =>
-    sendJsonError(req, res, status, error, { stylesheet: entry.stylesheet });
+    sendJsonError(req, res, status, error, { stylesheet: entry.stylesheet, secure });
+  // A variant build the gate refused or zlib failed may exist on
+  // a retry, so the answer is the transient 503, never a 406 or
+  // a precondition judgement against an unsettled candidate set.
+  const sendTransient503 = () => {
+    res.setHeader('Retry-After', '1');
+    sendEntryError(503, 'service unavailable');
+  };
 
   // Headers go on only once the response is known to be this entry:
   // a 406 carries the error body's headers and nothing of the page's
@@ -539,14 +739,17 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
   // anything already set, but not setting them is the clearer rule.
   //
   // A 304 carries only the header fields RFC 9110 15.4.5 names for
-  // it that this server sends (Cache-Control, ETag, Vary; Date is
-  // Node's) plus the security headers: representation metadata
-  // (Content-Type, Content-Encoding, Service-Worker-Allowed)
+  // it that this server sends (Cache-Control, ETag, Vary; Date and
+  // the connection headers - keep-alive, or close when the
+  // connection ends with the answer - are Node's and
+  // create-server.js's) plus the security headers: representation
+  // metadata (Content-Type, Content-Encoding,
+  // Service-Worker-Allowed)
   // describes a body the 304 does not carry, and a cache updating
   // its stored response from the 304 keeps the stored values.
   const applyHeaders = (forEncoding, { notModified = false } = {}) => {
     if (entry.page) applyPageHeaders(res, { container: entry.container, secure });
-    else applyAssetHeaders(res, { stylesheet: entry.stylesheet });
+    else applyAssetHeaders(res, { stylesheet: entry.stylesheet, secure });
     for (const [name, value] of entry.headers) {
       if (notModified && name !== 'Content-Security-Policy' && name !== 'X-Frame-Options') continue;
       res.setHeader(name, value);
@@ -566,8 +769,7 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
     // a client refusing identity (or everything) gets a 406
     // where another gets the 200 - so a cache keying only on
     // the URL could serve one client's answer to the other.
-    const vary = ['Accept-Encoding'];
-    if (entry.page) vary.push(...varyHeaders);
+    const vary = ['Accept-Encoding', ...varyHeaders];
     res.setHeader('Vary', vary.join(', '));
     if (!notModified && forEncoding !== 'identity') res.setHeader('Content-Encoding', forEncoding);
   };
@@ -613,8 +815,19 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
   // variant that could be served before the 406 answers
   // (preconditionOutcome above) - a matching If-None-Match is
   // a 304 and a failing If-Match a 412, not a 406 either way.
+  // The candidate builds settle first (settledVariantCandidates
+  // above), as the selected candidate's build does below: an
+  // unbuilt variant counted on guesswork made the answer depend
+  // on whether an earlier request had built it.
   if (encoding === null) {
-    if (preconditionPresent && answerPrecondition(variantCandidates(entry))) return;
+    if (preconditionPresent) {
+      const candidates = await settledVariantCandidates(entry);
+      if (candidates === null) {
+        sendTransient503();
+        return;
+      }
+      if (answerPrecondition(candidates)) return;
+    }
     sendEntryError(406, 'not acceptable');
     return;
   }
@@ -650,12 +863,21 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
     encoding = pickEncoding(acceptEncoding, available);
     if (encoding === null) {
       if (transientUnavailable) {
-        res.setHeader('Retry-After', '1');
-        sendEntryError(503, 'service unavailable');
+        sendTransient503();
       } else {
         // As when negotiation finds nothing at the outset:
-        // the precondition is judged before the 406.
-        if (preconditionPresent && answerPrecondition(variantCandidates(entry))) return;
+        // the precondition is judged before the 406, against
+        // candidates whose builds have settled - the coding
+        // the client never offered is built here too, since
+        // its ETag is one the precondition could name.
+        if (preconditionPresent) {
+          const candidates = await settledVariantCandidates(entry);
+          if (candidates === null) {
+            sendTransient503();
+            return;
+          }
+          if (answerPrecondition(candidates)) return;
+        }
         sendEntryError(406, 'not acceptable');
       }
       return;
@@ -667,10 +889,20 @@ async function sendEntry(req, res, entry, version, secure, varyHeaders) {
   // it is judged here, once.
   if (preconditionPresent && !candidateIsFinal && judgePreconditions(encoding)) return;
 
+  // This response's turn to write (reserveBodyWrite): every
+  // earlier entry response on the socket has finished writing
+  // its body, so these slices are the only ones this socket
+  // queues. A peer that went away while this waited is met by
+  // writeBody's destroyed check, or by the HEAD res.end on a
+  // destroyed response, either of which settles at once. A
+  // HEAD carries no body, so it releases the slot as it
+  // answers; every body, one slice or many, holds the slot
+  // until it has flushed (writeBody).
+  await previousBodyWrite;
   applyHeaders(encoding);
   res.setHeader('Content-Length', body.length);
-  if (req.method === 'HEAD' || body.length <= BODY_WRITE_CHUNK_BYTES) {
-    res.end(req.method === 'HEAD' ? undefined : body);
+  if (req.method === 'HEAD') {
+    res.end();
   } else {
     await writeBody(res, body);
   }
@@ -907,6 +1139,15 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
   const pageVaryHeaders = trustedProxy > 0
     ? ['Host', 'X-Forwarded-Host', 'X-Forwarded-Proto']
     : ['Host'];
+  // An asset body names no origin, but its HSTS header is present
+  // only when the trusted segment reports https, so behind a
+  // trusted proxy the response still depends on that header and
+  // Vary names it; without one the header is ignored and not
+  // named. The error, redirect and bare-refusal answers are
+  // no-store, so no cache can serve one scheme's answer to the
+  // other and they carry no Vary for it.
+  const assetVaryHeaders = trustedProxy > 0 ? ['X-Forwarded-Proto'] : [];
+  const secureRequest = (req) => isSecureRequest(req, trustedProxy, trustedProxySources);
 
   /*
    * Admission, before routing: the static rate charge, the
@@ -945,11 +1186,13 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
     }
     // A malformed absolute-form target is refused before
     // routing; a well-formed one routes on its raw path with
-    // its authority as the host (request-guard.js). A CONNECT
-    // target is authority-form, which parseRequestTarget
-    // returns as-is: it names the tunnel destination this
+    // its authority as the host (request-guard.js). An
+    // authority-form CONNECT target is returned as-is by
+    // parseRequestTarget: it names the tunnel destination this
     // server refuses to open, not the host being addressed,
-    // so it replaces nothing here.
+    // so it replaces nothing here. An absolute-form CONNECT
+    // target is judged as any absolute-form target is, its
+    // authority replacing the Host header below.
     const parsed = parseRequestTarget(req.url);
     if (parsed === null) {
       return { refusal: { status: 400, error: 'bad request', headers: {} } };
@@ -976,11 +1219,16 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
     // file): a rebound Host name is refused before routing, so
     // it cannot read the shell or assets either. isLocalUser
     // reads the addressed host - the Host header, or an
-    // absolute-form authority in its place - never a CONNECT
-    // target: a rebound page asking to tunnel to loopback is
-    // still a rebound page (403), and the local user asking to
-    // tunnel elsewhere is still the local user (admitted, then
-    // refused 405 like every CONNECT). Local mode and a
+    // absolute-form authority in its place - never an
+    // authority-form CONNECT target: a rebound page asking to
+    // tunnel to loopback in that form is still a rebound page
+    // (403), and the local user asking to tunnel elsewhere is
+    // still the local user (admitted, then refused 405 like
+    // every CONNECT). An absolute-form CONNECT target's
+    // authority is the addressed host, so one naming loopback
+    // from a loopback connection is admitted to that same 405
+    // whatever its Host header says; no tunnel opens either
+    // way. Local mode and a
     // trusted proxy cannot be combined (create-server.js), so
     // the judgement needs no hop count.
     if (local && !isLocalUser(req, 0)) {
@@ -996,7 +1244,8 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
   /*
    * Whether this request addresses a stylesheet entry, for the
    * errors that answer before (or without) routing: admission's
-   * 429/400/403, the Expect 417 and the drain/upgrade-only 503 in
+   * 429/400/403, the Expect 417, the drain 503 and the
+   * upgrade-only refusal in
    * create-server.js, a bare CONNECT or upgrade refusal. Every
    * error answering a request for a stylesheet carries that
    * entry's CORP exception (security-headers.js), exactly as an
@@ -1021,7 +1270,25 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
     const { parsed, refusal } = judgeAdmission(req);
     if (!refusal) return parsed;
     for (const [name, value] of Object.entries(refusal.headers)) res.setHeader(name, value);
-    sendJsonError(req, res, refusal.status, refusal.error, { stylesheet: isStylesheetRequest(req) });
+    // A rate refusal ends the connection, as the bare shape
+    // already does (admitBareRequest, refuseSocket): the 429
+    // itself spends no token, so on a keep-alive connection a
+    // client past the bucket could pipeline or repeat requests
+    // and draw 429s at line rate - measured at roughly ten
+    // thousand a second - where every other answered refusal
+    // closes its socket and is priced by reconnecting. Node
+    // closes the socket once this response has flushed, and
+    // requests pipelined behind it are not answered: the
+    // client was told the connection ends here and retries
+    // them on a new one. Their admission is still judged and
+    // counted as it is parsed, as a pipelined request behind
+    // any closing answer is. The other admission refusals
+    // (400, 403, 505) keep the connection: each spent a static
+    // token to be judged, so the bucket already prices them.
+    if (refusal.status === 429) res.setHeader('Connection', 'close');
+    sendJsonError(req, res, refusal.status, refusal.error, {
+      stylesheet: isStylesheetRequest(req), secure: secureRequest(req),
+    });
     return null;
   }
 
@@ -1031,7 +1298,9 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
   function admitBareRequest(req, socket) {
     const { refusal } = judgeAdmission(req);
     if (!refusal) return true;
-    refuseSocket(socket, refusal.status, refusal.headers, { stylesheet: isStylesheetRequest(req) });
+    refuseSocket(socket, refusal.status, refusal.headers, {
+      stylesheet: isStylesheetRequest(req), secure: secureRequest(req),
+    });
     return false;
   }
 
@@ -1055,7 +1324,8 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
    *
    * A document navigation is judged by the fetch metadata the
    * browser sends for one: Sec-Fetch-Mode navigate with a
-   * document or iframe destination. A download also navigates
+   * document or iframe destination, each judged as a token list
+   * (fetchMetadataNames above). A download also navigates
    * but names an empty destination, and keeps the 404 its
    * cancellation depends on; a fetch or subresource load is not
    * a navigation at all. A client sending no fetch metadata
@@ -1065,9 +1335,8 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
    */
   function redirectProxiedNavigation(req, res, pathname) {
     if (!pathname.startsWith('/sj/')) return false;
-    if (req.headers['sec-fetch-mode'] !== 'navigate') return false;
-    const dest = req.headers['sec-fetch-dest'];
-    if (dest !== 'document' && dest !== 'iframe') return false;
+    if (!fetchMetadataNames(req.headers['sec-fetch-mode'], ['navigate'])) return false;
+    if (!fetchMetadataNames(req.headers['sec-fetch-dest'], ['document', 'iframe'])) return false;
     const params = new URLSearchParams({ type: 'sw-failed' });
     const segment = pathname.split('/')[4] || '';
     // Codec form only: the '~.' marker and the base64url
@@ -1079,7 +1348,7 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       params.set('submitted', '1');
     }
-    applyAssetHeaders(res);
+    applyAssetHeaders(res, { secure: secureRequest(req) });
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Location', '/internal/error.html?' + params.toString());
     res.setHeader('Content-Length', 0);
@@ -1091,7 +1360,12 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
   function handleRequest(req, res) {
     const parsed = admitRequest(req, res);
     if (parsed === null) return;
-    routeAdmittedRequest(req, res, parsed);
+    routeAdmittedRequest(req, res, parsed).catch((err) => {
+      errorLimited('static-entry', 'Static entry error:', err);
+      sendJsonError(req, res, 500, 'internal error', {
+        stylesheet: isStylesheetRequest(req), secure: secureRequest(req),
+      });
+    });
   }
 
   // Routing for a request admission already admitted, on the
@@ -1100,10 +1374,15 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
   // unknown expectation is a 417; a 100-continue is never
   // answered with a 100), so routing must not admit - and
   // charge the rate bucket - a second time.
-  function routeAdmittedRequest(req, res, parsed) {
+  async function routeAdmittedRequest(req, res, parsed) {
     const { pathname, version } = parseTarget(parsed.target);
     const pageRel = pageRoutes.get(pathname);
-    const known = pageRel !== undefined || routes.has(pathname);
+    // The asterisk-form target (OPTIONS *, RFC 9110 9.3.7) asks
+    // about the server as a whole: a known resource, answered
+    // 405 below, with no representation and so no ETag a
+    // precondition could name.
+    const asterisk = req.method === 'OPTIONS' && pathname === '*';
+    const known = pageRel !== undefined || routes.has(pathname) || asterisk;
     // A precondition is judged before the method and before
     // existence (RFC 9110 13.2.2): an If-Match naming no current
     // representation - an unknown path, or a tag no variant of a
@@ -1118,63 +1397,115 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
     // Judging a page's precondition builds its entry, which the
     // method judgement below otherwise avoids; only a request
     // carrying a precondition spends that rendering, as a GET
-    // for the same page would.
-    if (hasPrecondition(req) &&
-        ((req.method !== 'GET' && req.method !== 'HEAD') || !known)) {
-      const entry = !known ? null
-        : pageRel !== undefined
-          ? pageEntry(pageRel, requestOrigin(req, trustedProxy, trustedProxySources))
-          : routes.get(pathname);
-      if (preconditionOutcome(req, entry ? variantCandidates(entry) : []) === 'failed') {
-        sendJsonError(req, res, 412, 'precondition failed', {
-          stylesheet: entry?.stylesheet === true,
-        });
+    // for the same page would, and it is spent at the response's
+    // body-write turn, as a GET's is (reserveBodyWrite above):
+    // built at routing, every pipelined wrong-method request
+    // carrying a precondition kept its own origin's copy - and
+    // its variant builds - alive behind the body ahead of it,
+    // past the entry cache's bound, the one page path the
+    // factory below did not defer. The slot is held through the
+    // answer the judgement leads to (the 412, the transient
+    // 503, or the 405 a passing precondition falls through to),
+    // so the next writer's entry cannot materialise ahead of
+    // it; the answer waits for the body ahead to flush, which
+    // HTTP/1.1 order already made it wait for on the wire. A
+    // static entry is shared and preloaded, so its precondition
+    // is judged while it waits, as in sendEntry, and an unknown
+    // path or the asterisk-form builds nothing. The entry's
+    // compressed variants settle before the judgement too
+    // (settledVariantCandidates above), so the answer does not
+    // depend on whether an earlier request built them; a build
+    // that cannot settle answers the transient 503 instead of a
+    // judgement against a candidate set that may still change.
+    let releaseTurn = null;
+    try {
+      if (hasPrecondition(req) &&
+          ((req.method !== 'GET' && req.method !== 'HEAD') || !known)) {
+        if (pageRel !== undefined) {
+          const turn = reserveBodyWrite(req.socket);
+          releaseTurn = turn.release;
+          await turn.previous;
+        }
+        const entry = !known ? null
+          : pageRel !== undefined
+            ? pageEntry(pageRel, requestOrigin(req, trustedProxy, trustedProxySources))
+            : routes.get(pathname) ?? null;
+        // The asterisk-form's one candidate carries no ETag: "*"
+        // matches the server that exists (If-Match passes to the
+        // 405, If-None-Match fails as a 412), a named tag matches
+        // nothing.
+        const candidates = entry ? await settledVariantCandidates(entry)
+          : asterisk ? [{ encoding: 'identity', etag: null }] : [];
+        if (candidates === null) {
+          res.setHeader('Retry-After', '1');
+          sendJsonError(req, res, 503, 'service unavailable', {
+            stylesheet: entry?.stylesheet === true, secure: secureRequest(req),
+          });
+          return;
+        }
+        if (preconditionOutcome(req, candidates) === 'failed') {
+          sendJsonError(req, res, 412, 'precondition failed', {
+            stylesheet: entry?.stylesheet === true, secure: secureRequest(req),
+          });
+          return;
+        }
+      }
+      // A proxied address navigated to without the service worker
+      // is redirected to the error page, whatever the method: a
+      // submitted form's POST is a navigation too. Judged after
+      // the precondition above, as the 404 it replaces was, and
+      // only for an unknown path - no route is named /sj/... .
+      if (!known && redirectProxiedNavigation(req, res, pathname)) return;
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        // A known resource with a wrong method is a 405 naming the
+        // methods it does take - the asterisk-form included, never
+        // a CORS grant; an unknown path is a 404 whatever the
+        // method. No CORS headers either way. The method is
+        // judged before any page entry is built (a precondition
+        // above aside): a refused method must not spend a rendering
+        // (or a slot in the bounded entry cache) on a body it will
+        // never receive.
+        if (known) {
+          res.setHeader('Allow', 'GET, HEAD');
+          sendJsonError(req, res, 405, 'method not allowed', {
+            stylesheet: routes.get(pathname)?.stylesheet === true, secure: secureRequest(req),
+          });
+        } else {
+          notFound(req, res, { secure: secureRequest(req) });
+        }
         return;
       }
+    } finally {
+      releaseTurn?.();
     }
-    // A proxied address navigated to without the service worker
-    // is redirected to the error page, whatever the method: a
-    // submitted form's POST is a navigation too. Judged after
-    // the precondition above, as the 404 it replaces was, and
-    // only for an unknown path - no route is named /sj/... .
-    if (!known && redirectProxiedNavigation(req, res, pathname)) return;
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      // A known resource with a wrong method is a 405 naming the
-      // methods it does take; an unknown path is a 404 whatever the
-      // method. The asterisk-form target (OPTIONS *, RFC 9110
-      // 9.3.7) asks about the server as a whole, so it is answered
-      // like a known resource: 405 with the methods served, never
-      // a CORS grant. No CORS headers either way. The method is
-      // judged before any page entry is built (a precondition
-      // above aside): a refused method must not spend a rendering
-      // (or a slot in the bounded entry cache) on a body it will
-      // never receive.
-      if (pageRel !== undefined || routes.has(pathname) ||
-          (req.method === 'OPTIONS' && pathname === '*')) {
-        res.setHeader('Allow', 'GET, HEAD');
-        sendJsonError(req, res, 405, 'method not allowed', {
-          stylesheet: routes.get(pathname)?.stylesheet === true,
-        });
-      } else {
-        notFound(req, res);
-      }
+    const entry = pageRel !== undefined ? null : routes.get(pathname);
+    if (pageRel === undefined && !entry) {
+      notFound(req, res, { secure: secureRequest(req) });
       return;
     }
-    const entry = pageRel !== undefined
-      ? pageEntry(pageRel, requestOrigin(req, trustedProxy, trustedProxySources))
-      : routes.get(pathname);
-    if (!entry) {
-      notFound(req, res);
-      return;
-    }
-    // HSTS rides only on a page the client reached over HTTPS,
-    // directly or through a trusted proxy reporting the scheme it
-    // terminated (request-guard.js counts the hops).
-    sendEntry(req, res, entry, version, isSecureRequest(req, trustedProxy, trustedProxySources), pageVaryHeaders).catch((err) => {
+    // HSTS rides on the answer when the client reached this
+    // server over HTTPS, directly or through a trusted proxy
+    // reporting the scheme it terminated (request-guard.js
+    // counts the hops) - on the entry, page or asset, and on
+    // the errors above alike. A page entry is handed over as a
+    // factory, materialised at the response's body-write turn
+    // rather than here (reserveBodyWrite above); a page is
+    // never a stylesheet, so the error below needs no entry to
+    // name its CORP.
+    sendEntry(
+      req, res,
+      pageRel !== undefined
+        ? () => pageEntry(pageRel, requestOrigin(req, trustedProxy, trustedProxySources))
+        : entry,
+      version, secureRequest(req),
+      pageRel !== undefined ? pageVaryHeaders : assetVaryHeaders,
+    ).catch((err) => {
       // Recorded, rate-limited like the routing error handler:
       // a 500 with nothing in the log is a bug nobody can find.
       errorLimited('static-entry', 'Static entry error:', err);
-      sendJsonError(req, res, 500, 'internal error', { stylesheet: entry.stylesheet });
+      sendJsonError(req, res, 500, 'internal error', {
+        stylesheet: entry?.stylesheet === true, secure: secureRequest(req),
+      });
     });
   }
 

@@ -13,7 +13,46 @@
  * `storage` event that reverts a setting the test or the app's UI has
  * just changed.
  */
-export async function withSettings(context, overrides = {}) {
+/*
+ * The keys an override may name: the settings schema's own
+ * (public/assets/js/common/settings/schema.js defaults(), its
+ * features list, and the search object's keys). An unknown key
+ * would be seeded as a setting the app's sanitize drops
+ * without a word, so the test would run in a shape its caller
+ * did not ask for - the same silent typo the option bags
+ * refuse. A non-object overrides (the return of a
+ * settingsOverrides function is judged here, where it lands)
+ * or a non-object features/search value is refused the same
+ * way: spreading or seeding it would silently seed defaults.
+ * Values under known keys are not judged; what the app makes
+ * of a value is the app's sanitize, which specs may exercise.
+ */
+const SETTINGS_KEYS = new Set([
+  'tabLayout', 'theme', 'maxTabs', 'features', 'search', 'permissions',
+]);
+const FEATURE_KEYS = new Set([
+  'bookmarks', 'closedTabs', 'sessionRestore', 'downloads',
+]);
+const SEARCH_KEYS = new Set(['defaultEngineId', 'customEngines']);
+
+function refuseUnknownKeys(value, known, what) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`withSettings ${what} must be an object`);
+  }
+  const unknown = Object.keys(value).filter((key) => !known.has(key));
+  if (unknown.length > 0) {
+    throw new Error(`unknown withSettings ${what} key(s): ${unknown.join(', ')}`);
+  }
+}
+
+export async function withSettings(context, overrides) {
+  refuseUnknownKeys(overrides, SETTINGS_KEYS, 'overrides');
+  if (overrides.features !== undefined) {
+    refuseUnknownKeys(overrides.features, FEATURE_KEYS, 'features');
+  }
+  if (overrides.search !== undefined) {
+    refuseUnknownKeys(overrides.search, SEARCH_KEYS, 'search');
+  }
   const value = JSON.stringify({
     tabLayout: 'horizontal',
     search: { defaultEngineId: 'startpage', customEngines: [] },

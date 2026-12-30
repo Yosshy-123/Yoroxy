@@ -17,7 +17,9 @@ const FORCE_EXIT_MS = 5000;
  * first so neither a second signal nor the forced exit below
  * can lose the totals, the second so the counters that moved
  * during the drain are in the log too. A forced exit runs
- * only the first.
+ * only the first. Either hook failing is logged and does not
+ * stop the drain or the exit: a metrics snapshot must not be
+ * what keeps the process from shutting down.
  *
  * Continuing after an uncaught exception is unsafe in general (Node's docs
  * recommend restarting), so it is allowed ONLY for a dropped-connection error:
@@ -34,6 +36,15 @@ const FORCE_EXIT_MS = 5000;
 export function installLifecycle(app, { proc = process, forceExitMs = FORCE_EXIT_MS, onShutdownStart = null, onShutdownEnd = null } = {}) {
   let shuttingDown = false;
 
+  function runShutdownHook(hook, name) {
+    if (!hook) return;
+    try {
+      hook();
+    } catch (err) {
+      console.error(`${timestamp()} error: ${name} failed:`, err);
+    }
+  }
+
   // `source` names what called shutdown again while a drain was
   // already running, for the forced-exit log line: a second
   // signal and an uncaught error during the drain both force
@@ -47,9 +58,16 @@ export function installLifecycle(app, { proc = process, forceExitMs = FORCE_EXIT
       return;
     }
     shuttingDown = true;
+    // The exit code is set now, not only passed to proc.exit
+    // when the drain settles: the forced-exit timer below is
+    // unref'd, so a drain that never settles and holds no
+    // referenced handle lets the process end on its own -
+    // and that natural end must carry this shutdown's code,
+    // not 0 after an uncaught error.
+    proc.exitCode = exitCode;
 
     console.log(`${timestamp()} Shutting down...`);
-    if (onShutdownStart) onShutdownStart();
+    runShutdownHook(onShutdownStart, 'onShutdownStart');
 
     const forceExitTimer = setTimeout(() => {
       console.error(`${timestamp()} error: Forced exit after shutdown timeout`);
@@ -60,13 +78,13 @@ export function installLifecycle(app, { proc = process, forceExitMs = FORCE_EXIT
     app.close().then(
       () => {
         clearTimeout(forceExitTimer);
-        if (onShutdownEnd) onShutdownEnd();
+        runShutdownHook(onShutdownEnd, 'onShutdownEnd');
         proc.exit(exitCode);
       },
       (err) => {
         console.error(`${timestamp()} error: shutdown error:`, err);
         clearTimeout(forceExitTimer);
-        if (onShutdownEnd) onShutdownEnd();
+        runShutdownHook(onShutdownEnd, 'onShutdownEnd');
         proc.exit(1);
       }
     );

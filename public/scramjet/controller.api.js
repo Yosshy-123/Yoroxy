@@ -13,6 +13,22 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
 					})
 				`,btoa(new TextEncoder().encode(d).reduce((e,t)=>(e.push(String.fromCharCode(t)),e),[]).join(""))))]}}(this.controller.config,this.controller.scramjetConfig,new URL(this.prefix,location.href),this.controller.cookieJar,this.controller.config.codec.encode,this.controller.config.codec.decode),getWorkerInjectScripts:(e,t,r)=>{var o;let s="";return s+=r(this.controller.config.scramjetPath),s+=r(this.prefix+this.controller.config.virtualWasmPath),s+=r("data:text/javascript;charset=utf-8;base64,"+(o=`
 					(()=>{
+						/* Yoroxy patch: an imported module is answered as a
+						 * worker script with this inject ahead of it, and
+						 * the inject text names the module's own origin,
+						 * so a cross-origin static import stands a second
+						 * inject module beside the entry's. The first
+						 * inject - the entry's - is the worker's; a later
+						 * one stands down instead of decoding a WASM
+						 * payload the first already consumed and hooking
+						 * the realm a second time under the imported
+						 * module's origin. See
+						 * vendor/scramjet/UPSTREAM.md. */
+						if (self.__yoroxyWorkerInjected) return;
+						try {
+							Object.defineProperty(self,
+								"__yoroxyWorkerInjected", { value: true });
+						} catch (err) { self.__yoroxyWorkerInjected = true; }
 						const { ScramjetClient, CookieJar, setWasm } = $scramjet;
 
 						/* Yoroxy patch: plain-loop wasm base64 decode, see vendor/scramjet/UPSTREAM.md */
@@ -177,31 +193,69 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
 // page patch holds with a prompt is held here without one.
 // permissions.query answers 'prompt' for a gated feature (never
 // a grant another site earned for the proxy origin) and
-// 'denied' for battery; the usb/hid/serial/bluetooth device
+// 'denied' for battery, nfc, the motion sensors, the
+// delegation-denied query names and the ceremonies and idle
+// detection the page refuses outright, as the page answers
+// them; background-fetch, pointer-lock, keyboard-lock and
+// clipboard-write stand gated with the rest, so a native
+// grant on the proxy origin is not readable through them; the usb/hid/serial/bluetooth device
 // lists are empty and their pickers refuse as a cancelled
-// picker does; navigator.mediaDevices is absent, as it is
+// picker does, and usb/serial/hid connect and disconnect
+// events are held back, as in the page, so a device another
+// site was granted is not handed to this worker;
+// navigator.mediaDevices is absent, as it is
 // in a browser worker, so enumerateDevices is not there to
 // call;
 // Notification is refused as a denied request is; getBattery
-// is refused in the policy-denied form. Everything else in the
-// worker is left as the browser and the Scramjet client set it.
+// is refused in the policy-denied form;
+// navigator.serviceWorker is the same facade the page patch
+// installs - no controller, a register() that rejects, no
+// registrations - so a worker cannot list or unregister the
+// shell's own worker where a browser exposes the container
+// in a worker scope, setAppBadge / clearAppBadge resolve
+// without badging the shell, as in the page, and
+// navigator.managed and FileSystemObserver stand absent, as
+// in the page, so no worker reads the enterprise managed
+// configuration for the shared proxy origin or watches
+// file-system changes unprompted. Everything else
+// in the worker is left as the browser and the Scramjet
+// client set it.
 (() => {
   'use strict';
+  /* An imported module carries this prelude ahead of it as the
+   * entry does; it installs once per worker. */
+  if (self.__yoroxyWorkerPrelude) return;
+  try {
+    Object.defineProperty(self, '__yoroxyWorkerPrelude',
+      { value: true });
+  } catch (err) { self.__yoroxyWorkerPrelude = true; }
   var GATED = {
     'camera': 1, 'microphone': 1, 'display-capture': 1,
     'geolocation': 1, 'clipboard-read': 1, 'payment': 1,
     'payment-handler': 1, 'notifications': 1, 'push': 1,
-    'publickey-credentials-get': 1,
-    'publickey-credentials-create': 1,
     'credential-management': 1, 'midi': 1, 'usb': 1, 'serial': 1,
-    'hid': 1, 'bluetooth': 1, 'idle-detection': 1,
+    'hid': 1, 'bluetooth': 1,
     'device-motion': 1, 'device-orientation': 1,
     'window-management': 1, 'local-fonts': 1,
     'storage-access': 1, 'screen-wake-lock': 1,
     'xr-spatial-tracking': 1, 'encrypted-media': 1,
     'speaker-selection': 1, 'persistent-storage': 1,
     'gamepad': 1, 'otp-credentials': 1,
-    'identity-credentials-get': 1, 'device-enumeration': 1
+    'device-enumeration': 1,
+    'background-sync': 1, 'periodic-background-sync': 1,
+    'top-level-storage-access': 1, 'background-fetch': 1,
+    'pointer-lock': 1, 'keyboard-lock': 1,
+    'clipboard-write': 1
+  };
+  var DENIED = {
+    'battery': 1, 'nfc': 1, 'ambient-light-sensor': 1,
+    'accelerometer': 1, 'gyroscope': 1, 'magnetometer': 1,
+    'captured-surface-control': 1, 'local-network': 1,
+    'local-network-access': 1, 'loopback-network': 1,
+    'web-app-installation': 1, 'idle-detection': 1,
+    'publickey-credentials-get': 1,
+    'publickey-credentials-create': 1,
+    'identity-credentials-get': 1
   };
   function install(obj, key, fn) {
     if (!obj || typeof obj[key] !== 'function') return;
@@ -265,6 +319,14 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
       configurable: true
     });
   }
+  function workerNavigatorProtos() {
+    var protos = [Object.getPrototypeOf(navigator)];
+    if (typeof WorkerNavigator === 'function' &&
+        protos.indexOf(WorkerNavigator.prototype) === -1) {
+      protos.push(WorkerNavigator.prototype);
+    }
+    return protos;
+  }
   each(function () {
     var protos = [Navigator.prototype,
       Object.getPrototypeOf(navigator)];
@@ -292,7 +354,7 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
       } catch (err) {
         name = undefined;
       }
-      if (name !== 'battery' && !GATED[name]) {
+      if (!GATED[name] && !DENIED[name]) {
         return nativeQuery.call(this, descriptor);
       }
       var parts = eventFacade(
@@ -301,7 +363,7 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
       Object.defineProperties(parts.facade, {
         name: { value: name, enumerable: true },
         state: {
-          value: name === 'battery' ? 'denied' : 'prompt',
+          value: DENIED[name] ? 'denied' : 'prompt',
           enumerable: true
         }
       });
@@ -338,6 +400,21 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
             'No device was selected.'));
         });
       }
+    });
+  });
+  ['usb', 'serial', 'hid'].forEach(function (name) {
+    each(function () {
+      var target = navigator[name];
+      if (!target) return;
+      ['connect', 'disconnect'].forEach(function (type) {
+        EventTarget.prototype.addEventListener.call(
+          target, type, function (ev) {
+            ev.stopPropagation();
+            if (typeof ev.stopImmediatePropagation === 'function') {
+              ev.stopImmediatePropagation();
+            }
+          }, true);
+      });
     });
   });
   each(function () {
@@ -420,6 +497,128 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
       Object.defineProperty(self, 'Notification', {
         value: Notification, writable: true, configurable: true
       });
+    }
+  });
+  each(function () {
+    var parts = eventFacade(
+      typeof ServiceWorkerContainer === 'function'
+        ? ServiceWorkerContainer.prototype : null);
+    var container = parts.facade;
+    Object.defineProperties(container, {
+      controller: { value: null, enumerable: true, configurable: true },
+      ready: {
+        value: new Promise(function () { /* never settles */ }),
+        enumerable: true, configurable: true
+      },
+      register: {
+        value: function () {
+          return Promise.reject(new TypeError(
+            "Failed to register a ServiceWorker: the site's " +
+            "service worker cannot run under the proxy origin."));
+        },
+        configurable: true
+      },
+      getRegistration: {
+        value: function () { return Promise.resolve(undefined); },
+        configurable: true
+      },
+      getRegistrations: {
+        value: function () { return Promise.resolve([]); },
+        configurable: true
+      },
+      startMessages: {
+        value: function () { /* no worker to start */ },
+        configurable: true
+      }
+    });
+    ['controllerchange', 'message', 'messageerror'].forEach(
+      function (type) {
+        defineHandler(parts, 'on' + type, type);
+      });
+    workerNavigatorProtos().forEach(function (proto) {
+      if (!proto) return;
+      try {
+        Object.defineProperty(proto, 'serviceWorker', {
+          get: function () {
+            if (typeof WorkerNavigator === 'function' &&
+                !(this instanceof WorkerNavigator)) {
+              throw new TypeError('Illegal invocation');
+            }
+            return container;
+          },
+          enumerable: true,
+          configurable: true
+        });
+      } catch (err) { /* the own property below still stands */ }
+    });
+    try {
+      Object.defineProperty(navigator, 'serviceWorker', {
+        value: container, enumerable: true, configurable: true
+      });
+    } catch (err) { /* the prototype getter still stands */ }
+  });
+  ['setAppBadge', 'clearAppBadge'].forEach(function (key) {
+    each(function () {
+      workerNavigatorProtos().forEach(function (proto) {
+        install(proto, key, function (contents) {
+          if (typeof WorkerNavigator === 'function' &&
+              !(this instanceof WorkerNavigator)) {
+            return Promise.reject(
+              new TypeError('Illegal invocation'));
+          }
+          if (key === 'setAppBadge' && contents !== undefined) {
+            if (typeof contents === 'bigint') {
+              return Promise.reject(new TypeError(
+                "The provided value is not of type " +
+                "'unsigned long long'."));
+            }
+            try {
+              Number(contents);
+            } catch (err) {
+              return Promise.reject(err);
+            }
+          }
+          return Promise.resolve();
+        });
+      });
+    });
+  });
+  each(function () {
+    workerNavigatorProtos().forEach(function (proto) {
+      if (!proto) return;
+      try { delete proto.managed; } catch (err) {
+        /* defined below */
+      }
+      if (typeof proto.managed !== 'undefined') {
+        try {
+          Object.defineProperty(proto, 'managed', {
+            value: undefined, writable: true, configurable: true
+          });
+        } catch (err) {
+          /* neither deletable nor definable */
+        }
+      }
+    });
+    if (typeof navigator.managed !== 'undefined') {
+      try {
+        Object.defineProperty(navigator, 'managed', {
+          value: undefined, writable: true, configurable: true
+        });
+      } catch (err) { /* the prototype form still stands */ }
+    }
+  });
+  each(function () {
+    try { delete self.FileSystemObserver; } catch (err) {
+      /* defined below */
+    }
+    if (typeof self.FileSystemObserver !== 'undefined') {
+      try {
+        Object.defineProperty(self, 'FileSystemObserver', {
+          value: undefined, writable: true, configurable: true
+        });
+      } catch (err) {
+        /* neither deletable nor definable */
+      }
     }
   });
 })();

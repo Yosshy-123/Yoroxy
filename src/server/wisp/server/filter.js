@@ -17,7 +17,7 @@
 // the metadata services answer with credentials. Every
 // other range ipaddr.js knows is refused for everyone, as is an
 // address that does not parse at all: reserved, multicast,
-// broadcast, 6to4, Teredo, NAT64/SIIT embeddings (rfc6052), the
+// broadcast, 6to4, Teredo, NAT64 embeddings (rfc6052), the
 // deprecated IPv4-compatible embeddings (::/96 except :: and ::1,
 // which ipaddr.js does not classify as their own range), discard,
 // benchmarking, documentation, segment routing, the deprecated
@@ -29,8 +29,14 @@
 // unicast: the guard follows the library's classification rather
 // than carrying its own range table beside it. Anything ipaddr.js
 // classifies in future is refused
-// until it is judged here. An operator-configured destination CIDR
-// allow-list narrows this further; it never widens it.
+// until it is judged here. IPv4-mapped and SIIT embeddings
+// (::ffff:0:0/96 and ::ffff:0:0:0/96) are not refused as ranges:
+// they are unwrapped to the embedded IPv4 address and judged as
+// that address - its class, the metadata list, the CIDR list -
+// exactly as a literal destination is normalized before lookup
+// (ip-address.js), so the arrival path cannot change the answer.
+// An operator-configured destination CIDR allow-list narrows
+// this further; it never widens it.
 
 import ipaddr from "ipaddr.js";
 import os from "node:os";
@@ -69,12 +75,13 @@ export const BLOCKED_PORTS = new Set([
 ]);
 
 /*
- * Cloud instance metadata services, and the Azure WireServer
- * platform endpoint, which is not metadata but answers the host
- * node a VM runs on. Several sit inside ranges a policy may
- * otherwise open (link-local, private, carrier-grade NAT), and
- * the WireServer address is ordinary unicast, so they are named
- * explicitly and refused first.
+ * Cloud instance metadata services, and platform endpoints that
+ * are not metadata: the Azure WireServer, which answers the host
+ * node a VM runs on, and Oracle's private DNS resolver endpoint.
+ * Several sit inside ranges a policy may otherwise open
+ * (link-local, private, carrier-grade NAT), and the WireServer
+ * address is ordinary unicast, so they are named explicitly and
+ * refused first.
  */
 const METADATA_ADDRESSES = new Set([
   "169.254.169.254", // EC2 / GCP / Azure / OpenStack metadata
@@ -90,15 +97,31 @@ const METADATA_ADDRESSES = new Set([
   "fd20:ce::254", // GCP metadata over IPv6
   "fd00:a9fe:a9fe::1", // Linode / OpenStack metadata over IPv6
   "fe80::a9fe:a9fe", // Linode / OpenStack metadata over IPv6
+  "fd00:baba::254", // Alibaba Cloud metadata over IPv6
+  "fd00:c1::a9fe:a9fe", // Oracle platform endpoint (private DNS resolver)
 ]);
 
+/*
+ * One address as judged everywhere in this file: an IPv4-mapped
+ * or SIIT embedding is its embedded IPv4 address (the last 32
+ * bits in both forms), as ip-address.js normalizes a literal
+ * destination. ipaddr.js converts only the mapped form, so the
+ * SIIT form (rfc6145) is built from its last two groups here.
+ * Null when the text is not an address at all.
+ */
 function normalized_ip(ip_str) {
   if (typeof ip_str !== "string" || !ipaddr.isValid(ip_str)) return null;
   let ip = ipaddr.parse(ip_str);
-  if (ip.range() === "ipv4Mapped") ip = ip.toIPv4Address();
+  const range = ip.range();
+  if (range === "ipv4Mapped" || range === "rfc6145") {
+    const [high, low] = ip.parts.slice(6);
+    ip = new ipaddr.IPv4([high >> 8, high & 0xff, low >> 8, low & 0xff]);
+  }
   return ip;
 }
 
+// Exported for tests alone; production judges metadata
+// addresses through is_candidate_blocked below.
 export function is_metadata_address(ip_str) {
   const ip = normalized_ip(ip_str);
   return ip !== null && METADATA_ADDRESSES.has(ip.toString().toLowerCase());
@@ -150,14 +173,18 @@ const RANGE_CLASS = {
  */
 function is_valid_hostname(hostname) {
   if (typeof hostname !== "string" || hostname.length === 0) return false;
-  // Length and percent are judged on the raw name, before any
-  // conversion: a CONNECT frame can carry a megabyte of hostname,
-  // and domainToASCII on it is work spent on a name that can never
-  // be valid (the encoded form is never shorter than the raw one).
+  // Length is judged on the raw name with a trailing dot set
+  // aside - the dot is not part of the 253 characters a name
+  // may hold, so a 253-character name spelled with one is the
+  // same name - and before any conversion: domainToASCII on an
+  // over-long name is work spent on a name that can never be
+  // valid (the encoded form is never shorter than the raw
+  // one). A CONNECT hostname too long to decode to a valid
+  // name at all never reaches here as a string (packet.js).
   // A percent is never part of a DNS name; in an address it would be
   // a zone id, which names a local interface, not a destination.
-  if (hostname.length > 253 || hostname.includes("%")) return false;
   let name = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+  if (name.length > 253 || hostname.includes("%")) return false;
   if (!/^[\x00-\x7f]*$/.test(name)) {
     name = domainToASCII(name);
     if (!name) return false;
@@ -205,8 +232,8 @@ function is_candidate_blocked(candidate, policy, destination_cidrs) {
     // global unicast range 2000::/3 (1fff::1, 4000::1,
     // 8000::1, ...). Those are not web destinations and are
     // refused for everyone, like the
-    // reserved ranges; IPv4-mapped candidates were unwrapped
-    // to IPv4 before this judgement.
+    // reserved ranges; IPv4-mapped and SIIT candidates were
+    // unwrapped to IPv4 before this judgement.
     return candidate.ip.kind() === "ipv6" && (candidate.ip.parts[0] & 0xe000) !== 0x2000;
   }
   const address_class = RANGE_CLASS[range];
@@ -214,6 +241,8 @@ function is_candidate_blocked(candidate, policy, destination_cidrs) {
   return true;
 }
 
+// Exported for tests alone; production judges candidates
+// through allowed_addresses below.
 export function is_ip_blocked(ip_str, policy = false, destination_cidrs = null) {
   return is_candidate_blocked(
     parse_candidate(ip_str),
@@ -366,7 +395,11 @@ export function check_stream_request(type, hostname, port, port_policy = null) {
   // (connection.js).
   if (type !== stream_types.TCP && type !== stream_types.UDP) return close_reasons.InvalidInfo;
   if (!Number.isInteger(port) || port < 1 || port > 65535) return close_reasons.InvalidInfo;
-  if (typeof hostname !== "string" || hostname.length > 253 || hostname.includes("%")) {
+  // The length bound is the name's 253 characters with a
+  // trailing dot set aside, as is_valid_hostname judges it:
+  // the dot alone does not make a name too long.
+  if (typeof hostname !== "string" || hostname.includes("%") ||
+      hostname.length - (hostname.endsWith(".") ? 1 : 0) > 253) {
     return close_reasons.InvalidInfo;
   }
   // Hostname shape first: most destinations are names, and
@@ -424,22 +457,17 @@ function ownAddressSet() {
       // in the canonical dotted-quad form a candidate's
       // canonical spelling takes, so it needs no parse to
       // compare equal; the family says which entries those are.
-      // An IPv6 entry is still parsed: its spelling is
-      // canonicalized (compression, case) and an IPv4-mapped
-      // entry unwraps to the IPv4 address a candidate would
-      // name. An entry that does not parse is kept as spelled,
-      // lowercased, as before.
+      // An IPv6 entry is still parsed (normalized_ip): its
+      // spelling is canonicalized (compression, case) and an
+      // IPv4-mapped or SIIT entry unwraps to the IPv4 address
+      // a candidate would name. An entry that does not parse
+      // is kept as spelled, lowercased, as before.
       if (entry.family === "IPv4") {
         found.add(entry.address.toLowerCase());
         continue;
       }
-      let ip = entry.address;
-      if (ipaddr.isValid(ip)) {
-        let parsed = ipaddr.parse(ip);
-        if (parsed.range() === "ipv4Mapped") parsed = parsed.toIPv4Address();
-        ip = parsed.toString();
-      }
-      found.add(ip.toLowerCase());
+      const parsed = normalized_ip(entry.address);
+      found.add((parsed ? parsed.toString() : entry.address).toLowerCase());
     }
   }
   return found;

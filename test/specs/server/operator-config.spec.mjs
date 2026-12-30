@@ -22,6 +22,9 @@ import { readConfig, unknownEnvWarnings } from '../../../src/server/config.js';
 import { createByteRateLimiter } from '../../../src/server/rate-limit.js';
 import { resolveLimits } from '../../../src/server/limits.js';
 import { count, metricsSnapshot, resetMetrics } from '../../../src/server/metrics.js';
+// is_ip_blocked and is_metadata_address are exported for
+// tests alone; production reaches the same judgement
+// through allowed_addresses and destination_cidrs_reachable.
 import {
   allowed_addresses,
   check_stream_request,
@@ -29,7 +32,8 @@ import {
   is_ip_blocked,
   is_metadata_address,
 } from '../../../src/server/wisp/server/filter.js';
-import { cidrsCoverAddressFamily, cidrsCoverAllAddresses, parseCidr } from '../../../src/server/ip-address.js';
+import { cidrsCoverAddressFamily, parseCidr } from '../../../src/server/ip-address.js';
+import { normalize_hostname } from '../../../src/server/wisp/server/net.js';
 
 describe('server: operator configuration', () => {
   it('SRV-T13: readConfig parses every variable and refuses invalid values', () => {
@@ -54,10 +58,10 @@ describe('server: operator configuration', () => {
     // A per-client cap above the total is accepted and never
     // binds: the total is the effective per-client ceiling.
     const capped = readConfig({
-      MAX_WISP_CONNECTIONS_PER_CLIENT: '4096',
+      MAX_WISP_CONNECTIONS_PER_CLIENT: '65536',
       MAX_WISP_CONNECTIONS_TOTAL: '512',
     });
-    assert.equal(capped.limits.maxWispConnectionsPerClient, 4096);
+    assert.equal(capped.limits.maxWispConnectionsPerClient, 65536);
     assert.equal(capped.limits.maxWispConnectionsTotal, 512);
     assert.equal(defaults.trustedProxySources, null);
     assert.equal(defaults.limits.maxWispConnectionsPerClient, 32);
@@ -113,6 +117,17 @@ describe('server: operator configuration', () => {
       { ALLOWED_ORIGINS: 'https://embed.example/path' },
       { ALLOWED_ORIGINS: 'ftp://embed.example' },
       { ALLOWED_ORIGINS: 'http://embed.example:0' }, // port 0 is no origin a browser spells
+      { ALLOWED_ORIGINS: 'https://embed..example' }, // an empty host label likewise
+      { ALLOWED_ORIGINS: 'https://.embed.example' },
+      // The raw spelling is judged as an Origin header is
+      // (serializedOrigin): a delimiter the URL parser erases
+      // is refused, not silently normalized away.
+      { ALLOWED_ORIGINS: 'https://embed.example/' }, // a lone slash is a path
+      { ALLOWED_ORIGINS: 'https://embed.example?' },
+      { ALLOWED_ORIGINS: 'https://embed.example#' },
+      { ALLOWED_ORIGINS: 'https://@embed.example' }, // empty userinfo
+      { ALLOWED_ORIGINS: 'https:\\\\embed.example' }, // backslashes for slashes
+      { ALLOWED_ORIGINS: 'https://em\tbed.example' }, // whitespace in the name
       { ALLOWED_DESTINATION_CIDRS: '203.0.113.0/33' },
       { ALLOWED_DESTINATION_CIDRS: 'fe80::1%eth0/64' }, // a zone id names an interface, not a range
       { ALLOWED_DESTINATION_CIDRS: '127.1/8' }, // IPv4 ranges are dotted quads only
@@ -122,7 +137,7 @@ describe('server: operator configuration', () => {
       { ALLOW_PRIVATE_DESTINATIONS: 'yes' },
       { ALLOWED_DESTINATION_PORTS: '80,,443' },
       { BLOCKED_DESTINATION_PORTS: '0' },
-      { METRICS_LOG_INTERVAL_SECONDS: '86401' },
+      { METRICS_LOG_INTERVAL_SECONDS: '2147484' }, // past the Node timer's millisecond range
     ]) {
       assert.throws(() => readConfig(env), JSON.stringify(env));
     }
@@ -133,13 +148,13 @@ describe('server: operator configuration', () => {
     // error is not prefixed LIMIT_PROFILE, and a profile error
     // is, with the resolveLimits error as its cause.
     assert.equal(
-      readConfig({ MAX_WISP_CONNECTIONS_PER_CLIENT: '4096' }).limits.maxWispConnectionsPerClient,
-      4096, 'the per-client cap boundary is accepted');
+      readConfig({ MAX_WISP_CONNECTIONS_PER_CLIENT: '65536' }).limits.maxWispConnectionsPerClient,
+      65536, 'the per-client cap boundary is accepted');
     assert.equal(
       readConfig({ MAX_WISP_CONNECTIONS_TOTAL: '65536' }).limits.maxWispConnectionsTotal,
       65536, 'the total cap boundary is accepted');
     assert.throws(
-      () => readConfig({ MAX_WISP_CONNECTIONS_PER_CLIENT: '4097' }),
+      () => readConfig({ MAX_WISP_CONNECTIONS_PER_CLIENT: '65537' }),
       (err) => /MAX_WISP_CONNECTIONS_PER_CLIENT/.test(err.message) &&
         !err.message.startsWith('LIMIT_PROFILE'),
       'a cap refusal names its own variable, not LIMIT_PROFILE',
@@ -150,6 +165,43 @@ describe('server: operator configuration', () => {
         err.cause instanceof Error,
       'a profile refusal is prefixed LIMIT_PROFILE and keeps its cause',
     );
+
+    // Bounds that bind something are the only bounds: the
+    // byte rate has no upper bound (0 already spells
+    // unlimited) and neither has the hop count, and the
+    // metrics interval is bounded only where its milliseconds
+    // leave the Node timer's 32-bit range and would run every
+    // millisecond instead. Exact representation is the one
+    // bound the unbounded variables still meet: a digit
+    // string past the safe integers would be read as a
+    // different number than the one spelled, or as Infinity,
+    // so it is refused instead of silently becoming either.
+    assert.equal(
+      readConfig({ MAX_CLIENT_BYTES_PER_SECOND: '1073741825' }).clientBytesPerSecond,
+      1073741825, 'a byte rate past 1 GiB/s is accepted');
+    assert.equal(
+      readConfig({ METRICS_LOG_INTERVAL_SECONDS: '2147483' }).metricsLogIntervalSeconds,
+      2147483, 'the timer-range boundary is accepted');
+    assert.equal(
+      readConfig({ TRUSTED_PROXY: String(Number.MAX_SAFE_INTEGER) }).trustedProxy,
+      Number.MAX_SAFE_INTEGER, 'the largest exactly-spelled hop count is accepted');
+    for (const env of [
+      { TRUSTED_PROXY: '9007199254740993' }, // read back as ...992, not what was spelled
+      { TRUSTED_PROXY: '9'.repeat(400) }, // read back as Infinity
+      { MAX_CLIENT_BYTES_PER_SECOND: '9007199254740993' },
+      { MAX_CLIENT_BYTES_PER_SECOND: '9'.repeat(400) },
+    ]) {
+      assert.throws(() => readConfig(env), JSON.stringify(env));
+    }
+    // HOST refuses every control character, the C1 range
+    // included: it is echoed in the listen-failure log line,
+    // where a CSI could repaint it, and no host name or
+    // address spells one.
+    for (const code of [0x1f, 0x7f, 0x80, 0x85, 0x9b, 0x9f]) {
+      assert.throws(
+        () => readConfig({ HOST: `a${String.fromCodePoint(code)}b.example` }),
+        /HOST/, `HOST carrying U+${code.toString(16).padStart(4, '0')} is refused`);
+    }
 
     // A refusal names the variable and the requirement, never
     // the value supplied: start.js logs the message, and a value
@@ -211,6 +263,17 @@ describe('server: operator configuration', () => {
       BLOCKED_DESTINATION_PORTS: '8080,8080',
     });
     assert.deepEqual(deduped.allowedOrigins, ['https://embed.example', 'http://localhost:3000']);
+    // A single trailing dot is a distinct origin a browser can
+    // spell, so it is kept as spelled, unlike the empty labels
+    // refused above.
+    assert.deepEqual(
+      readConfig({ ALLOWED_ORIGINS: 'https://embed.example.' }).allowedOrigins,
+      ['https://embed.example.']);
+    // Case and a Unicode IDN name still normalize, as they do
+    // on the Origin header side of the shared judgement.
+    assert.deepEqual(
+      readConfig({ ALLOWED_ORIGINS: 'HTTPS://EMBED.example' }).allowedOrigins,
+      ['https://embed.example']);
     assert.equal(deduped.destinationCidrs.length, 2, 'one 10/8 however spelled, plus 192.168/16');
     assert.deepEqual(deduped.destinationPorts, { allowed: [80, 443], blocked: [8080] });
     const emptied = readConfig({
@@ -254,13 +317,17 @@ describe('server: operator configuration', () => {
       trusted_proxy: '1',
       TRUSTEDPROXY: '1',
       LOCAL: '1',
+      local: '1',
+      Local: '1',
       MAX_CLIENT_BYTES_PER_SECONDS: '1',
     });
-    assert.equal(warnings.length, 6, 'every near miss warns once');
+    assert.equal(warnings.length, 8, 'every near miss warns once');
     assert.ok(warnings.some((w) => w.startsWith('TRUSTED_PROXYY ') && w.includes('TRUSTED_PROXY')),
       'the warning names the variable meant');
     assert.ok(warnings.some((w) => w.startsWith('LOCAL ') && w.includes('start:local')),
       'LOCAL names the entry point that selects local mode');
+    assert.ok(warnings.some((w) => w.startsWith('local ') && w.includes('start:local')),
+      'a lowercase local is the same mistyped selection, not silence');
     // The inherited environment is not warned about, and a
     // correctly spelled variable is not a near miss.
     assert.deepEqual(unknownEnvWarnings({
@@ -295,8 +362,10 @@ describe('server: operator configuration', () => {
       '100.100.100.200', '168.63.129.16', '169.254.0.23',
       '169.254.42.42', 'fd00:42::42', 'fd00:ec2::254',
       'fd00:ec2::23', 'fd20:ce::254', 'fd00:a9fe:a9fe::1',
-      'fe80::a9fe:a9fe', '::ffff:169.254.169.254',
-      '::ffff:168.63.129.16',
+      'fe80::a9fe:a9fe', 'fd00:baba::254', 'fd00:c1::a9fe:a9fe',
+      '::ffff:169.254.169.254',
+      '::ffff:168.63.129.16', '::ffff:0:169.254.169.254',
+      '::ffff:0:a83f:8110',
     ]) {
       assert.equal(is_metadata_address(address), true, address);
       assert.equal(is_ip_blocked(address, none), true, `${address} with every class closed`);
@@ -320,7 +389,7 @@ describe('server: operator configuration', () => {
     assert.equal(is_ip_blocked('169.254.1.1', true, metadataCidr), false);
 
     // IPv4-compatible embeddings (::/96): refused under every
-    // policy, like the NAT64/SIIT embeddings, whatever the
+    // policy, like the NAT64 embeddings, whatever the
     // embedded address is and however it is spelled - ipaddr.js
     // classifies the hex form as unicast and unwraps the dotted
     // form as IPv4-mapped, so neither spelling may slip through
@@ -348,6 +417,61 @@ describe('server: operator configuration', () => {
         `${address} under loopback permission`);
       assert.equal(is_ip_blocked(address, true), false, `${address} under allow-all`);
     }
+
+    // SIIT embeddings (::ffff:0:0:0/96): unwrapped to the
+    // embedded IPv4 address like the IPv4-mapped form, so the
+    // embedded address's class decides - a DNS answer in this
+    // form gets the same answer as the literal destination,
+    // which normalize_hostname (net.js) reduces to the IPv4
+    // address before lookup. Closed class: refused; that class
+    // opened (and no other): reachable; a public embedding
+    // needs no class. The metadata embeddings are in the
+    // metadata list above.
+    for (const [address, embedded, addressClass] of [
+      ['::ffff:0:7f00:1', '127.0.0.1', 'loopback'],
+      ['::ffff:0:127.0.0.1', '127.0.0.1', 'loopback'], // dotted spelling
+      ['::ffff:0:a00:1', '10.0.0.1', 'private'],
+      ['::ffff:0:a9fe:101', '169.254.1.1', 'linkLocal'],
+      ['::ffff:0:6440:101', '100.64.1.1', 'carrierGradeNat'],
+      ['::ffff:0:808:808', '8.8.8.8', null],
+    ]) {
+      assert.equal(normalize_hostname(address), embedded, `${address} as a literal`);
+      for (const policy of [none, true,
+        { ...none, loopback: true }, { ...none, private: true },
+        { ...none, linkLocal: true }, { ...none, carrierGradeNat: true }]) {
+        assert.equal(is_ip_blocked(address, policy), is_ip_blocked(embedded, policy),
+          `${address} judged as ${embedded}`);
+      }
+      assert.equal(is_ip_blocked(address, none), addressClass !== null,
+        `${address} with every class closed`);
+      if (addressClass) {
+        assert.equal(is_ip_blocked(address, { ...none, [addressClass]: true }), false,
+          `${address} with ${addressClass} opened`);
+      }
+    }
+    // The other embeddings are not unwrapped: NAT64 (both
+    // prefixes), 6to4 and Teredo stay refused for everyone,
+    // public embedded address included, on the literal path
+    // and as a DNS answer alike.
+    for (const address of [
+      '64:ff9b::808:808', '64:ff9b:1::808:808',
+      '2002:808:808::1', '2001:0:4136:e378:8000:63bf:3fff:fdd2',
+    ]) {
+      assert.equal(is_ip_blocked(address, none), true, address);
+      assert.equal(is_ip_blocked(address, true), true, `${address} under allow-all`);
+      assert.equal(is_ip_blocked(normalize_hostname(address), true), true,
+        `${address} as a literal under allow-all`);
+    }
+    // A SIIT CIDR is the embedded IPv4 range: the prefix counts
+    // the 96 embedding bits first, so /120 is the embedded /24,
+    // and the plain, mapped and SIIT spellings of an address in
+    // it are judged the same.
+    const siitCidr = [parseCidr('::ffff:0:10.0.0.0/120')];
+    assert.deepEqual(siitCidr, [parseCidr('10.0.0.0/24')]);
+    assert.equal(is_ip_blocked('::ffff:0:a00:1', { ...none, private: true }, siitCidr), false);
+    assert.equal(is_ip_blocked('10.0.0.1', { ...none, private: true }, siitCidr), false);
+    assert.equal(is_ip_blocked('::ffff:0:a00:101', { ...none, private: true }, siitCidr), true,
+      'outside the embedded /24');
 
     // A CIDR allow-list narrows public destinations too.
     const cidrs = [parseCidr('8.8.8.0/24')];
@@ -377,9 +501,9 @@ describe('server: operator configuration', () => {
     );
     // The same own-address judgement in the other spellings a
     // candidate can arrive in: the IPv6 loopback interface, and
-    // an IPv4-mapped candidate naming the IPv4 interface. The
-    // candidate is parsed once and compared in canonical form
-    // (filter.js), so neither spelling slips past as a
+    // IPv4-mapped and SIIT candidates naming the IPv4 interface.
+    // The candidate is parsed once and compared in canonical
+    // form (filter.js), so no spelling slips past as a
     // different address, and the answer keeps its own spelling
     // when the class is open.
     assert.deepEqual(
@@ -391,6 +515,11 @@ describe('server: operator configuration', () => {
       allowed_addresses({ destinationPolicy: loopbackOnly }, ['::ffff:127.0.0.1']),
       [],
       'a mapped candidate naming an own IPv4 interface address',
+    );
+    assert.deepEqual(
+      allowed_addresses({ destinationPolicy: loopbackOnly }, ['::ffff:0:7f00:1']),
+      [],
+      'a SIIT candidate naming an own IPv4 interface address',
     );
     assert.deepEqual(
       allowed_addresses(
@@ -432,6 +561,20 @@ describe('server: operator configuration', () => {
       '[8.8.8.8]', '[::1', '::1]', '[fe80::1%25eth0]']) {
       assert.notEqual(check_stream_request(tcp, destination, 443), 0, destination);
     }
+    // The 253-character bound is the name's, a trailing dot
+    // aside: the longest name spelled with its dot proceeds,
+    // and a name past the bound is InvalidInfo with or
+    // without the dot.
+    const label63 = 'a'.repeat(63);
+    const name253 = [label63, label63, label63, 'b'.repeat(61)].join('.');
+    assert.equal(name253.length, 253);
+    assert.equal(check_stream_request(tcp, name253, 443), 0, 'a 253-character name');
+    assert.equal(check_stream_request(tcp, `${name253}.`, 443), 0,
+      'a 253-character name with a trailing dot');
+    assert.notEqual(check_stream_request(tcp, `${name253}x`, 443), 0,
+      'a 254-character name');
+    assert.notEqual(check_stream_request(tcp, `${name253}x.`, 443), 0,
+      'a 254-character name with a trailing dot');
   });
 
   it('SRV-T8b: a CIDR list can hold no reachable address, and source ranges can cover everything', () => {
@@ -459,6 +602,10 @@ describe('server: operator configuration', () => {
       'the WireServer platform endpoint is unicast and still always refused');
     assert.equal(reachable(['fd00:ec2::254/128'], { ...none, private: true }), false,
       'IPv6 metadata inside an opened class');
+    assert.equal(reachable(['fd00:baba::254/128'], { ...none, private: true }), false,
+      'Alibaba Cloud IPv6 metadata inside an opened class');
+    assert.equal(reachable(['fd00:c1::a9fe:a9fe/128'], { ...none, private: true }), false,
+      'the Oracle platform endpoint inside an opened class');
     assert.equal(reachable(['224.0.0.0/3'], true), false,
       'multicast and reserved together, under allow-all');
     assert.equal(reachable(['2001:db8::/32'], true), false, 'documentation range');
@@ -473,12 +620,23 @@ describe('server: operator configuration', () => {
     assert.equal(reachable(['100.64.0.0/10'], { ...none, private: true }), false,
       'carrier-grade NAT is not opened by the private class at the filter');
     assert.equal(reachable(['100.64.0.0/10'], { ...none, carrierGradeNat: true }), true);
+    // A SIIT CIDR is judged as the embedded IPv4 range it
+    // parses to, like the candidate judgement (SRV-T8).
+    assert.equal(reachable(['::ffff:0:10.0.0.0/120'], none), false,
+      'SIIT-embedded private range, private not opened');
+    assert.equal(reachable(['::ffff:0:10.0.0.0/120'], { ...none, private: true }), true);
+    assert.equal(reachable(['::ffff:0:8.8.8.0/120'], none), true,
+      'SIIT-embedded public range');
 
     // Trusted-proxy sources covering every address restrict
     // nothing; covering one family restricts no source of
     // that family and still restricts the other, and halves
     // that meet cover what neither covers alone.
-    const coversAll = (cidrs) => cidrsCoverAllAddresses(cidrs.map(parseCidr));
+    const coversAll = (cidrs) => {
+      const parsed = cidrs.map(parseCidr);
+      return cidrsCoverAddressFamily(parsed, 4) &&
+        cidrsCoverAddressFamily(parsed, 6);
+    };
     const coversFamily = (cidrs, family) =>
       cidrsCoverAddressFamily(cidrs.map(parseCidr), family);
     assert.equal(coversFamily(['0.0.0.0/0'], 4), true);
@@ -682,6 +840,15 @@ describe('server: operator configuration', () => {
       });
       assert.equal(stranger.status, 403, 'another cross-site origin is refused');
       if (stranger.ws) await closeWs(stranger.ws);
+      // A longer URL that merely mentions the listed origin is
+      // not that origin: the list judges serialized origins,
+      // the same form the same-site check accepts.
+      const mentioned = await wispAttempt(port, {
+        host: 'proxy.example.com',
+        headers: { Origin: 'https://embed.example/foo', 'Sec-Fetch-Site': 'cross-site' },
+      });
+      assert.equal(mentioned.status, 403, 'a URL mentioning the allowed origin is not the origin');
+      if (mentioned.ws) await closeWs(mentioned.ws);
     } finally {
       await app.close();
     }

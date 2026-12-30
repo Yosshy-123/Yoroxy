@@ -354,6 +354,55 @@
     return true;
   }
 
+  /*
+   * The load that has committed in the frame but whose entry is
+   * not recorded yet, for a display that names where the tab
+   * stands (the History page, the Back / Forward list):
+   * { url, title, replace }, or null. Recording is not brought
+   * forward for a display - a document that replaces itself
+   * before its load event must not become an entry of its own
+   * (recordCommittedLoad) - so the display stands the committed
+   * address in itself: past the recorded position, or over the
+   * entry it replaces or steps to (replace). A reload records
+   * nothing new and its entry already stands, and a load whose
+   * document already recorded its entry (loadPushDoc) stands in
+   * the history as it is; neither is named here. The old
+   * document still standing is the recorded document and names
+   * nothing, as in refresh.
+   */
+  function committedLoad(tab) {
+    if (!tab || tab.closed || tab.loadState !== 'loading' ||
+        tab.reloadLoad) return null;
+    var win, doc, href;
+    try {
+      win = tab.iframe.contentWindow;
+      doc = win.document;
+      href = win.location.href;
+    } catch (err) { return null; }
+    if (!doc || doc === tab.recordedDoc || doc === tab.loadPushDoc ||
+        href === 'about:blank') return null;
+    var identity = identityUrl(href);
+    if (!identity) return null;
+    var loc = Y.url.fromLocation(href);
+    if (loc.kind === 'blank') return null;
+    if (tab.pending) {
+      if (!(truncate(identity, C.MAX_BRIDGE_URL) === tab.pending ||
+          (tab.recordedDoc && !tab.history.matchesCurrent(identity)) ||
+          (tab.pendingInternal && loc.kind === 'internal' &&
+            loc.name === tab.pendingInternal))) return null;
+    } else if (tab.history.matchesCurrent(identity)) {
+      return null;
+    }
+    var replace = tab.history.pendingIndex() !== -1 ||
+      (tab.replaceNavToken && tab.replaceNavToken === tab.navToken) ||
+      (tab.replaceNextAt &&
+        performance.now() - tab.replaceNextAt < C.LOADING_TIMEOUT_MS) ||
+      (!tab.pending && loadType(win) === 'replace') ||
+      (tab.restoreEntry && tab.pending &&
+        truncate(tab.restoreEntry.url, C.MAX_BRIDGE_URL) === tab.pending);
+    return { url: identity, title: titleOf(win), replace: !!replace };
+  }
+
   /* Recomputes the displayed fields from the iframe. Returns true if
    * changed. `onNameChanged(tab, name)`, when given, is told when the
    * page renamed its own window (window.name = ...): the frame's
@@ -404,6 +453,7 @@
     } catch (err) { /* ignore */ }
 
     var kind, url, title, internalName = null;
+    var urlTruncated;
 
     /* Unchanged href, nothing pending: kind / url / internalName cannot have
      * moved, so only the title and back / forward state are re-read. */
@@ -462,6 +512,7 @@
     if (tab.pending) {
       kind = tab.pendingKind;
       url = tab.pending;
+      urlTruncated = !!tab.pendingUrlTruncated;
       title = tab.pendingTitle;
       internalName = tab.pendingInternal;
       /* A load that committed on another address than the
@@ -486,17 +537,28 @@
               committedLoc.name === tab.pendingInternal)) {
           kind = committedLoc.kind;
           url = displayUrl(href);
+          urlTruncated = committedIdentity.length > C.MAX_BRIDGE_URL;
           internalName = committedLoc.kind === 'internal'
             ? committedLoc.name : null;
           title = kind === 'internal'
-            ? (INTERNAL_TITLES[internalName] || 'Untitled')
+            ? ((internalName === 'settings' && committedLoc.path &&
+                Y.tabModel.SETTINGS_TITLES[committedLoc.path]) ||
+              INTERNAL_TITLES[internalName] || 'Untitled')
             : (titleOf(win) || 'Loading…');
+        } else if (committedIdentity && kind === 'web') {
+          /* The load committed on the pending address itself:
+           * its document's title stands, not the pending
+           * 'Loading…' (or the page being left, when a
+           * beforeunload handler held the title back). */
+          title = titleOf(win) || title;
         }
       }
     } else {
       var loc = Y.url.fromLocation(href);
       kind = loc.kind;
       url = displayUrl(href);
+      var identity = identityUrl(href);
+      urlTruncated = !!identity && identity.length > C.MAX_BRIDGE_URL;
       if (kind === 'internal') {
         internalName = loc.name;
         title = (loc.name === 'settings' && loc.path &&
@@ -542,9 +604,11 @@
 
     var changed = nameChanged || loadingTimedOut || tab.kind !== kind || tab.url !== url || tab.title !== title ||
       tab.internalName !== internalName || tab.canGoBack !== canBack ||
-      tab.canGoForward !== canForward;
+      tab.canGoForward !== canForward ||
+      !!tab.urlTruncated !== urlTruncated;
     tab.kind = kind;
     tab.url = url;
+    tab.urlTruncated = urlTruncated;
     tab.title = title;
     if (kind === 'web' && !tab.pending) tab.history.setTitle(title);
     tab.internalName = internalName;
@@ -939,6 +1003,7 @@
     hrefKey: hrefKey,
     recordNavigation: recordNavigation,
     recordCommittedLoad: recordCommittedLoad,
+    committedLoad: committedLoad,
     noteHistory: noteHistory,
     startSyncPoller: startSyncPoller
   };

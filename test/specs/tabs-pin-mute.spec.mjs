@@ -270,15 +270,39 @@ describe('site mute', () => {
           { timeout: 15000, polling: 100 }
         );
 
-        // Unmute from the speaker: the elements sound again.
+        // The page mutes tone2 itself while the site mute
+        // already holds it muted: no observable change stands
+        // for the shell to learn from, but the intent is the
+        // page's and the site unmute must not undo it.
+        await frame.evaluate(() => {
+          document.getElementById('tone2').muted = true;
+        });
+
+        // Unmute from the speaker: tone sounds again, tone2
+        // stays muted as the page left it.
         await speaker.click();
         await frame.waitForFunction(
-          () => !document.getElementById('tone').muted &&
-            !document.getElementById('tone2').muted,
+          () => !document.getElementById('tone').muted,
           null,
           { timeout: 15000, polling: 100 }
         );
+        await frame.waitForTimeout(400);
+        assert.equal(
+          await frame.evaluate(
+            () => document.getElementById('tone2').muted),
+          true,
+          'media the page muted under the site mute stays muted'
+        );
         assert.ok(!(await tabsInfo(page))[0].muted);
+        // The page unmuting it itself stands.
+        await frame.evaluate(() => {
+          document.getElementById('tone2').muted = false;
+        });
+        await frame.waitForFunction(
+          () => !document.getElementById('tone2').muted,
+          null,
+          { timeout: 15000, polling: 100 }
+        );
       });
     });
   });

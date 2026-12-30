@@ -18,12 +18,17 @@
 // cap is logged and counted like the other server-initiated
 // drops (websocket.js). A frame past maxPayload is rejected by
 // the receiver with a 1009 close and an error event, which the
-// same wrapper logs and counts.
+// same wrapper logs and counts. closeTimeout is the wrapper's
+// close grace (websocket.js), not the ws default of 30 seconds:
+// a graceful close the peer never finishes - including the
+// direct ws.close calls below, which no wrapper sees - holds
+// its slot for that grace, whichever ending started it.
 
 import { WebSocketServer } from "ws";
 import * as logging from "../logging.js";
 import { options } from "./options.js";
 import { ServerConnection, HandshakeError } from "./connection.js";
+import { SOCKET_CLOSE_GRACE_MS } from "../websocket.js";
 import { parseRequestTarget } from "../../request-guard.js";
 import { WISP_PATH } from "../../wisp-path.js";
 
@@ -52,6 +57,7 @@ const ws_server = new WebSocketServer({
   maxFragments: MAX_FRAGMENTS,
   perMessageDeflate: false,
   autoPong: false,
+  closeTimeout: SOCKET_CLOSE_GRACE_MS,
 });
 
 export function routeRequest(request, socket, head, conn_options = {}) {
@@ -84,6 +90,7 @@ async function create_connection(ws, path, conn_options) {
     const parsed = parseRequestTarget(path);
     const pathname = parsed === null ? null : parsed.target.split("?")[0];
     if (pathname !== WISP_PATH) {
+      conn_options.streamBudget?.dispose();
       ws.close();
       return;
     }
@@ -95,6 +102,11 @@ async function create_connection(ws, path, conn_options) {
     await wisp_conn.setup();
     await wisp_conn.run();
   } catch (error) {
+    // Dispose is idempotent: a connection that got far
+    // enough to clean up already handed its budget back,
+    // and one whose constructor or registration threw
+    // never had an owner to do it.
+    conn_options.streamBudget?.dispose();
     // A failed handshake closes 1002 protocol error, as
     // connection.js cleanup already asked; anything else is
     // the normal closure. A close already in flight (shutdown's

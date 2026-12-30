@@ -21,11 +21,11 @@ import net from 'node:net';
 import { WISP, PacketCollector, connectPacket, wispAttempt, wispFetch, wispPacket, closeWs } from '../../support/wisp-client.mjs';
 import { listenLoopback } from '../../support/in-process-server.mjs';
 import { createServer } from '../../../src/server/create-server.js';
-import { normalize_hostname } from '../../../src/server/wisp/server/net.js';
+import { NodeTCPSocket, normalize_hostname } from '../../../src/server/wisp/server/net.js';
 import { isIpAddress, normalizeIpExact } from '../../../src/server/ip-address.js';
 import { ServerConnection, ServerStream, HandshakeError, stream_failure_reason } from '../../../src/server/wisp/server/connection.js';
-import { WispBuffer } from '../../../src/server/wisp/packet.js';
-import { AsyncWebSocket } from '../../../src/server/wisp/websocket.js';
+import { WispBuffer, WispPacket } from '../../../src/server/wisp/packet.js';
+import { AsyncQueue, AsyncWebSocket } from '../../../src/server/wisp/websocket.js';
 import { options as wispOptions } from '../../../src/server/wisp/server/options.js';
 import { metricsSnapshot, resetMetrics } from '../../../src/server/metrics.js';
 import { EventEmitter } from 'node:events';
@@ -65,6 +65,8 @@ describe('server: Wisp destination guard', () => {
       ['2001:db8::1', 'IPv6 documentation'],
       ['::ffff:127.0.0.1', 'IPv4-mapped loopback'],
       ['::ffff:10.0.0.1', 'IPv4-mapped private'],
+      ['::ffff:0:7f00:1', 'SIIT-embedded loopback'],
+      ['::ffff:0:a00:1', 'SIIT-embedded private'],
       ['64:ff9b::7f00:1', 'NAT64-embedded loopback'],
       ['64:ff9b::a00:1', 'NAT64-embedded private'],
       ['2002:7f00:1::1', '6to4-embedded loopback'],
@@ -327,6 +329,18 @@ describe('server: Wisp stream limits', () => {
       0x43, 'no answer is NoResponse');
     assert.equal(stream_failure_reason(
       withCodes([], { connect_deadline: true }), 'connect'), 0x43);
+    // A walk the deadline cut short may hold addresses never
+    // attempted, so the failures seen so far - every one
+    // refused, or every one unreachable - are not evidence
+    // about the whole set: the deadline is NoResponse either
+    // way, not ConnRefused for one and NoResponse for the
+    // other.
+    assert.equal(stream_failure_reason(
+      withCodes(['ECONNREFUSED'], { connect_deadline: true }), 'connect'),
+    0x43, 'a deadline-cut walk is NoResponse, not ConnRefused');
+    assert.equal(stream_failure_reason(
+      withCodes(['EHOSTUNREACH'], { connect_deadline: true }), 'connect'),
+    0x43, 'the same deadline over unreachable attempts is NoResponse');
     assert.equal(stream_failure_reason(withCodes(['EHOSTUNREACH']), 'connect'),
       0x42);
     assert.equal(stream_failure_reason(withCodes([null]), 'connect'), 0x03);
@@ -550,7 +564,7 @@ describe('server: CONNECT charging and stream counters', () => {
     let tokens = 2;
     const streamBudget = {
       takeConnect: () => { charges += 1; if (tokens === 0) return false; tokens -= 1; return true; },
-      connectRefillMs: 10,
+      reserveConnectPace: () => 10,
       adjustBytes: () => {},
       overBytes: () => false,
       budgetPauseActive: () => false,
@@ -587,6 +601,50 @@ describe('server: CONNECT charging and stream counters', () => {
     } finally {
       resetMetrics();
       await conn.cleanup();
+    }
+  });
+
+  it('SEC-T6n2e: a CONNECT-refusal pacing wait ends when the socket closes', async () => {
+    // A rate-refused CONNECT paces routing behind its shared
+    // slot (SEC-T6n2), and the slot queue can be many
+    // intervals deep. The wait ends when the socket closes -
+    // the peer's close, or this side's shutdown close alike -
+    // so the run loop reaches cleanup (streams closed,
+    // budgets disposed) at the ending instead of holding
+    // them for the rest of the slot.
+    for (const ending of ['peer close', 'shutdown']) {
+      let disposed = false;
+      const streamBudget = {
+        takeConnect: () => false,
+        reserveConnectPace: () => 30_000,
+        adjustBytes: () => {},
+        overBytes: () => false,
+        budgetPauseActive: () => false,
+        waitBytes: () => 0,
+        setBudgetClearedNotify: () => {},
+        dispose: () => { disposed = true; },
+      };
+      const fake = new FakeWs();
+      const conn = new ServerConnection(fake, { wisp_version: 1, streamBudget });
+      const run = conn.run();
+      const packet = connectPacket(1, '203.0.113.1', 80);
+      fake.emit(
+        'message',
+        packet.buffer.slice(packet.byteOffset, packet.byteOffset + packet.byteLength),
+        true,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(fake.sent.length, 1, `${ending}: the refusal was answered`);
+      assert.equal(disposed, false, `${ending}: routing is parked in the pacing wait`);
+      if (ending === 'peer close') fake.close();
+      else conn.shutdown();
+      const outcome = await Promise.race([
+        run.then(() => 'finished'),
+        new Promise((resolve) => setTimeout(() => resolve('still pacing'), 1000)),
+      ]);
+      assert.equal(outcome, 'finished', `${ending} wakes the pacing wait`);
+      assert.equal(disposed, true,
+        `${ending}: cleanup ran without waiting the slot out`);
     }
   });
 
@@ -666,6 +724,54 @@ describe('server: CONNECT charging and stream counters', () => {
       assert.equal(fake2.readyState, 1, 'the connection survives them');
       assert.equal(charges, 62, 'each of them spends CONNECT budget instead');
       await conn2.cleanup();
+    } finally {
+      resetMetrics();
+    }
+  });
+
+  it('SEC-T6n2d: a CONNECT hostname too long to be valid is refused without decoding it', async () => {
+    // A hostname over 253 characters is InvalidInfo
+    // (filter.js), and UTF-8 spends at most 3 bytes per
+    // UTF-16 code unit, so over 759 bytes it cannot decode
+    // to a valid name: the parse leaves it null instead of
+    // decoding what can be a megabyte of name, and the
+    // request meets the ordinary InvalidInfo disposition -
+    // the CLOSE reply, the invalid-packet count, no CONNECT
+    // charge (SEC-T6n2b) - not a silent parse failure.
+    const parse = (hostname) =>
+      WispPacket.parse_all(new WispBuffer(new Uint8Array(connectPacket(1, hostname, 80)))).payload;
+    // The boundary itself still decodes: 253 three-byte
+    // characters are 759 bytes and 253 characters.
+    assert.equal(parse('あ'.repeat(253)).hostname, 'あ'.repeat(253),
+      '759 hostname bytes decode');
+    assert.equal(parse('a'.repeat(760)).hostname, null,
+      '760 hostname bytes are not decoded');
+    assert.equal(parse('a'.repeat(1024 * 1024)).hostname, null,
+      'a megabyte of hostname is not decoded');
+
+    let charges = 0;
+    const streamBudget = {
+      takeConnect: () => { charges += 1; return true; },
+      adjustBytes: () => {},
+      overBytes: () => false,
+      budgetPauseActive: () => false,
+      waitBytes: () => 0,
+      setBudgetClearedNotify: () => {},
+      dispose: () => {},
+    };
+    try {
+      resetMetrics();
+      const fake = new FakeWs();
+      const conn = new ServerConnection(fake, { wisp_version: 1, streamBudget });
+      route(conn, connectPacket(1, 'a'.repeat(1024 * 1024), 80));
+      assert.equal(fake.sent.at(-1)[5], 0x41,
+        'the over-long hostname still draws the InvalidInfo CLOSE');
+      assert.equal(metricsSnapshot().invalid_packet, 1,
+        'and counts as an invalid packet');
+      assert.equal(metricsSnapshot().stream_refused_request, 1,
+        'and as a refused request');
+      assert.equal(charges, 0, 'and spends no CONNECT budget');
+      await conn.cleanup();
     } finally {
       resetMetrics();
     }
@@ -1369,11 +1475,11 @@ describe('server: Wisp packet accounting', () => {
 
   it('SEC-T6m3b: refused CONNECTs cannot mint teardown credits without bound', async () => {
     // A blocked destination counts as nothing invalid
-    // (SEC-T6n2b), but each refusal used to grant a
-    // full CONTINUE window of teardown credits: a few hundred
-    // blocked CONNECTs filled the credit cap, and thousands of
-    // gone-stream packets then counted as nothing, replenished
-    // the same way. Refused CONNECTs now mint credits only up
+    // (SEC-T6n2b). Granting each refusal a full CONTINUE
+    // window of teardown credits would let a few hundred
+    // blocked CONNECTs fill the credit cap, and thousands of
+    // gone-stream packets then count as nothing, replenished
+    // the same way. Refused CONNECTs mint credits only up
     // to a separate ration per window (eight windows), counted
     // by total granted, so consuming them does not reopen it.
     const conn = new ServerConnection(new FakeWs(), { wisp_version: 1 });
@@ -1422,10 +1528,10 @@ describe('server: Wisp packet accounting', () => {
     // connection with no destination policy passes validation
     // (443 is no blocked port), is looked up, and is then
     // refused HostBlocked; a connect that fails is closed
-    // ConnRefused. Each such close used to grant a full
-    // CONTINUE window outside the ration, so a few hundred of
-    // them filled the credit cap exactly as blocked CONNECTs
-    // did. Only an opened stream's close is unrationed.
+    // ConnRefused. Granting each such close a full CONTINUE
+    // window outside the ration would let a few hundred of
+    // them fill the credit cap exactly as blocked CONNECTs
+    // could. Only an opened stream's close is unrationed.
     const ration = 8 * wispOptions.send_buffer_size;
     // Batches stay inside the per-host stream limit (32), so
     // every stream is admitted and reaches the lookup/connect
@@ -1507,9 +1613,10 @@ describe('server: Wisp packet accounting', () => {
     // The client closed stream 1 with DATA still queued, so the
     // stream stays registered while the queue drains to the
     // destination - a hold the client cannot see. A CONNECT
-    // reusing the id used to be a silent invalid packet: the id
-    // blackholed, and repeating the cycle dropped the connection
-    // at the invalid cap. It is now refused with a ConnThrottled
+    // reusing the id must not be a silent invalid packet: the
+    // id would blackhole, and repeating the cycle would drop
+    // the connection at the invalid cap. It is refused with a
+    // ConnThrottled
     // CLOSE the client can act on, counts nothing invalid however
     // often it repeats, and leaves the draining stream untouched.
     // A duplicate CONNECT for a stream the client has not closed
@@ -1636,6 +1743,468 @@ describe('server: Wisp packet accounting', () => {
       resetMetrics();
       await conn2.cleanup();
     }
+  });
+
+  it('SEC-T6m6: discarded client DATA is charged to the byte rate', async () => {
+    // Every discard of client DATA charges the client's byte
+    // rate, as upstream bytes discarded after a client CLOSE
+    // already did (SEC-T6q2): gone-stream DATA inside its
+    // teardown credits (the credits exempt the invalid count,
+    // not the rate - a window of maximum-size packets was
+    // 128 MiB for nothing), DATA during an upstream-EOF drain
+    // (uncharged and uncounted, it was discardable without
+    // bound while the drain held), DATA after the client's
+    // own CLOSE, the chunk that trips the send-queue limit
+    // with the queue remainder behind it, and a queue
+    // remainder discarded at any other teardown. DATA merely
+    // queued charges nothing yet: ws_to_tcp charges it when
+    // it takes it, so the remainder charged at teardown is
+    // exactly what was never taken, charged once.
+    const charges = [];
+    const streamBudget = {
+      waitBytes: (bytes) => { charges.push(bytes); return 0; },
+      adjustBytes: () => {},
+      overBytes: () => false,
+      budgetPauseActive: () => false,
+      setBudgetClearedNotify: () => {},
+      dispose: () => {},
+      tryAcquireConnecting: () => true,
+      releaseConnecting: () => {},
+    };
+    const socket = () => ({
+      budget_pause_active: null,
+      on_queue_bytes: null,
+      close() {},
+      has_budget_paused: () => false,
+      budget_cleared: () => {},
+    });
+    resetMetrics();
+    const conn = new ServerConnection(new FakeWs(), { wisp_version: 1, streamBudget });
+    try {
+      await conn.send_close_packet(999, 0x02);
+      route(conn, wispPacket(WISP.DATA, 999, Buffer.alloc(1000)));
+      route(conn, wispPacket(WISP.DATA, 999, Buffer.alloc(2000)));
+      assert.deepEqual(charges, [1000, 2000],
+        'gone-stream DATA inside the credits is charged');
+      assert.equal(metricsSnapshot().invalid_packet, undefined,
+        'and still exempt from the invalid count');
+
+      const eofDrain = new ServerStream(conn, 1, 'example.com', socket());
+      eofDrain.begin_drain();
+      conn.streams.set(1, eofDrain);
+      route(conn, wispPacket(WISP.DATA, 1, Buffer.alloc(3000)));
+      assert.deepEqual(charges, [1000, 2000, 3000],
+        'DATA during an upstream-EOF drain is charged');
+      assert.equal(metricsSnapshot().invalid_packet, undefined,
+        'and still not counted invalid');
+
+      const clientDrain = new ServerStream(conn, 2, 'example.com', socket());
+      clientDrain.client_closed = true;
+      clientDrain.begin_drain();
+      conn.streams.set(2, clientDrain);
+      route(conn, wispPacket(WISP.DATA, 2, Buffer.alloc(4000)));
+      assert.deepEqual(charges, [1000, 2000, 3000, 4000],
+        'DATA after the client CLOSE is charged');
+      assert.equal(metricsSnapshot().invalid_packet, 1,
+        'and still counted invalid');
+
+      const throttled = new ServerStream(conn, 3, 'example.com', socket());
+      conn.streams.set(3, throttled);
+      const packet1m = Buffer.alloc(1024 * 1024, 0x62);
+      for (let i = 0; i < 8; i++) throttled.put_data(packet1m);
+      assert.deepEqual(charges, [1000, 2000, 3000, 4000],
+        'queued DATA charges nothing until taken or discarded');
+      throttled.put_data(packet1m);
+      assert.equal(throttled.closed, true, 'the ninth packet throttles the stream');
+      assert.deepEqual(charges, [1000, 2000, 3000, 4000, 1024 * 1024, 8 * 1024 * 1024],
+        'the tripping chunk and the discarded queue behind it are both charged');
+
+      const tornDown = new ServerStream(conn, 4, 'example.com', socket());
+      conn.streams.set(4, tornDown);
+      tornDown.put_data(Buffer.alloc(5000));
+      await tornDown.close();
+      await tornDown.close();
+      assert.deepEqual(charges, [1000, 2000, 3000, 4000, 1024 * 1024, 8 * 1024 * 1024, 5000],
+        'a queue remainder discarded at teardown is charged once');
+    } finally {
+      resetMetrics();
+      await conn.cleanup();
+    }
+    assert.deepEqual(charges, [1000, 2000, 3000, 4000, 1024 * 1024, 8 * 1024 * 1024, 5000],
+      'cleanup of drained, empty queues charges nothing more');
+  });
+
+  it('SEC-T6m9: DATA during an upstream-EOF drain is exempt for one CONTINUE window, then invalid', async () => {
+    // The close announcement waits behind the queued tail, so
+    // DATA crossing it is teardown traffic - but only as much
+    // as a client honouring the CONTINUE window can have in
+    // flight: one window of packets, the same credit an
+    // announced close grants a gone stream. Past it the DATA
+    // counts as invalid, as gone-stream DATA past its credits
+    // does; charged to the byte rate alone, which routing
+    // never waits out, a drain held open by its tail discarded
+    // DATA without bound and never accumulated toward a drop.
+    // A client-CLOSE drain grants no credit: DATA after the
+    // client's own CLOSE counts from the first packet.
+    const charges = [];
+    const streamBudget = {
+      waitBytes: (bytes) => { charges.push(bytes); return 0; },
+      adjustBytes: () => {},
+      overBytes: () => false,
+      budgetPauseActive: () => false,
+      setBudgetClearedNotify: () => {},
+      dispose: () => {},
+      tryAcquireConnecting: () => true,
+      releaseConnecting: () => {},
+    };
+    const socket = () => ({
+      close() {},
+      has_budget_paused: () => false,
+      budget_cleared: () => {},
+    });
+    resetMetrics();
+    const fake = new FakeWs();
+    const conn = new ServerConnection(fake, { wisp_version: 1, streamBudget });
+    try {
+      const eofDrain = new ServerStream(conn, 1, 'example.com', socket());
+      eofDrain.begin_drain();
+      conn.streams.set(1, eofDrain);
+      const window = wispOptions.send_buffer_size;
+      for (let i = 0; i < window; i++) {
+        route(conn, wispPacket(WISP.DATA, 1, Buffer.alloc(1024)));
+      }
+      assert.equal(metricsSnapshot().invalid_packet, undefined,
+        'a full window of crossing DATA counts nothing invalid');
+      assert.equal(charges.length, window,
+        'and every packet is still charged to the byte rate');
+      for (let i = 0; i < 50; i++) {
+        route(conn, wispPacket(WISP.DATA, 1, Buffer.alloc(1024)));
+      }
+      assert.equal(metricsSnapshot().invalid_packet, 50,
+        'DATA past the window counts as invalid, packet for packet');
+      assert.equal(charges.length, window + 50,
+        'and is charged past the credits too');
+      assert.equal(fake.readyState, 3,
+        'so flooding a held-open drain drops the connection at the invalid cap');
+
+      const clientDrain = new ServerStream(conn, 2, 'example.com', socket());
+      clientDrain.client_closed = true;
+      clientDrain.begin_drain();
+      conn.streams.set(2, clientDrain);
+      route(conn, wispPacket(WISP.DATA, 2, Buffer.alloc(1024)));
+      assert.equal(metricsSnapshot().invalid_packet, 51,
+        'a client-CLOSE drain grants no credit');
+    } finally {
+      resetMetrics();
+      await conn.cleanup();
+    }
+  });
+
+  it('SEC-T6m10: a held chunk discarded undelivered counts in bytes_discarded, charged once', async () => {
+    // A chunk a stream task took was charged to the byte rate
+    // there; when it is then discarded - the stream closed
+    // during its wait, the destination send failed, the frame
+    // could not be handed to the client - it must still appear
+    // in bytes_discarded, without a second charge. A failed
+    // destination send also must not advance packets_sent: the
+    // CONTINUE it would draw reopens the client's window for a
+    // packet that never arrived.
+    const charges = [];
+    let waitMs = 0;
+    const streamBudget = {
+      waitBytes: (bytes) => { charges.push(bytes); return waitMs; },
+      adjustBytes: () => {},
+      overBytes: () => false,
+      budgetPauseActive: () => false,
+      setBudgetClearedNotify: () => {},
+      dispose: () => {},
+      tryAcquireConnecting: () => true,
+      releaseConnecting: () => {},
+    };
+    const socket = (extra = {}) => ({
+      close() {},
+      has_budget_paused: () => false,
+      budget_cleared: () => {},
+      ...extra,
+    });
+    class CapturingWs extends FakeWs {
+      constructor() { super(); this.sent = []; }
+      send(data, cb) { this.sent.push(Buffer.from(data)); if (cb) cb(); }
+    }
+    resetMetrics();
+    const fake = new CapturingWs();
+    const conn = new ServerConnection(fake, { wisp_version: 1, streamBudget });
+    try {
+      // Destination send fails, then succeeds, one packet short
+      // of the CONTINUE boundary.
+      const sendResults = [false, true];
+      const toTcp = new ServerStream(conn, 1, 'example.com', socket({
+        send: async () => sendResults.shift(),
+        end: async () => {},
+      }));
+      conn.streams.set(1, toTcp);
+      toTcp.packets_sent = wispOptions.send_buffer_size / 2 - 1;
+      toTcp.send_buffer.put(Buffer.alloc(3000));
+      toTcp.send_buffer.put(Buffer.alloc(4000));
+      toTcp.send_buffer.close();
+      await toTcp.ws_to_tcp();
+      assert.equal(metricsSnapshot().bytes_discarded, 3000,
+        'the failed chunk counts as discarded');
+      assert.equal(metricsSnapshot().bytes_from_client, 4000,
+        'only the delivered chunk counts as delivered');
+      assert.deepEqual(charges, [3000, 4000],
+        'each chunk was charged once, at the take');
+      assert.equal(toTcp.packets_sent, wispOptions.send_buffer_size / 2,
+        'only the delivered chunk advanced packets_sent');
+      assert.equal(fake.sent.filter((b) => b[0] === WISP.CONTINUE).length, 1,
+        'and drew the one CONTINUE at the boundary');
+
+      // Closed during the byte-rate wait, toward the destination.
+      waitMs = 60_000;
+      const waitToTcp = new ServerStream(conn, 2, 'example.com', socket({
+        send: async () => true,
+        end: async () => {},
+      }));
+      conn.streams.set(2, waitToTcp);
+      waitToTcp.send_buffer.put(Buffer.alloc(5000));
+      const toTcpTask = waitToTcp.ws_to_tcp();
+      await new Promise((resolve) => setImmediate(resolve));
+      waitToTcp.close_buffers();
+      await toTcpTask;
+      assert.equal(metricsSnapshot().bytes_discarded, 3000 + 5000,
+        'a chunk held through a wait the close cut counts as discarded');
+      assert.deepEqual(charges, [3000, 4000, 5000], 'charged once');
+
+      // Closed during the byte-rate wait, toward the client.
+      const waitToWs = new ServerStream(conn, 3, 'example.com', socket({
+        recv: async () => Buffer.alloc(6000),
+      }));
+      conn.streams.set(3, waitToWs);
+      const toWsTask = waitToWs.tcp_to_ws();
+      await new Promise((resolve) => setImmediate(resolve));
+      waitToWs.close_buffers();
+      await toWsTask;
+      assert.equal(metricsSnapshot().bytes_discarded, 3000 + 5000 + 6000,
+        'the upstream chunk held the same way counts too');
+      assert.deepEqual(charges, [3000, 4000, 5000, 6000], 'charged once');
+      assert.equal(metricsSnapshot().bytes_to_client, undefined,
+        'and nothing counted as delivered to the client');
+
+      // The frame cannot be handed to the client at all.
+      waitMs = 0;
+      fake.readyState = 3;
+      const sendFailed = new ServerStream(conn, 4, 'example.com', socket({
+        recv: async () => Buffer.alloc(7000),
+      }));
+      conn.streams.set(4, sendFailed);
+      await sendFailed.tcp_to_ws();
+      assert.equal(metricsSnapshot().bytes_discarded, 3000 + 5000 + 6000 + 7000,
+        'a chunk whose send failed counts as discarded');
+      assert.deepEqual(charges, [3000, 4000, 5000, 6000, 7000], 'charged once');
+    } finally {
+      resetMetrics();
+      await conn.cleanup();
+    }
+  });
+
+  it('SEC-T6m8: teardown discards of upstream and inbound DATA are charged and counted once', async () => {
+    // The same rule as SEC-T6m6 for the queues it did not
+    // cover: upstream bytes still queued toward the client at
+    // stream teardown, a losing or failed connect attempt's
+    // queue, unrouted inbound DATA, and an unfinished inbound
+    // message were discarded with no byte-rate charge and no
+    // counter, so closing with full queues pulled those bytes
+    // for nothing. Each is charged and counted in
+    // bytes_discarded exactly once, however many teardown
+    // paths overlap, and non-DATA or malformed inbound frames
+    // charge nothing.
+    const charges = [];
+    const streamBudget = {
+      waitBytes: (bytes) => { charges.push(bytes); return 0; },
+      adjustBytes: () => {},
+      overBytes: () => false,
+      budgetPauseActive: () => false,
+      setBudgetClearedNotify: () => {},
+      dispose: () => {},
+      tryAcquireConnecting: () => true,
+      releaseConnecting: () => {},
+    };
+    resetMetrics();
+    const conn = new ServerConnection(new FakeWs(), { wisp_version: 1, streamBudget });
+    try {
+      // Winner queue remainder plus send queue remainder.
+      const upstream = new NodeTCPSocket(80);
+      const stream = new ServerStream(conn, 1, 'example.com', upstream);
+      conn.streams.set(1, stream);
+      stream.put_data(Buffer.alloc(5000));
+      upstream.data_queue.put(Buffer.alloc(100_000));
+      stream.close_buffers();
+      stream.close_buffers();
+      assert.deepEqual(charges, [5000, 100_000],
+        'send and upstream queue remainders are both charged, once');
+
+      // A failed attempt's queue, then a losing attempt's: the
+      // winner's queue is kept until its own teardown, and no
+      // queue is charged twice when close() follows.
+      const attempts = [];
+      const racing = new NodeTCPSocket(80);
+      racing.on_discarded_bytes = (bytes) => conn.charge_discarded_bytes(bytes);
+      racing.connect_one = () => {
+        const attempt = {
+          socket: { destroy() {} },
+          data_queue: new AsyncQueue(),
+          budget_acquired: false,
+          budget_paused: false,
+          errored: false,
+        };
+        attempt.promise = new Promise((resolve, reject) => {
+          attempt.resolve = resolve;
+          attempt.reject = reject;
+        });
+        attempts.push(attempt);
+        return attempt;
+      };
+      const failedWalk = racing.connect(['192.0.2.1', '192.0.2.2']);
+      attempts[0].data_queue.put(Buffer.alloc(7000));
+      const refused = new Error('refused');
+      refused.code = 'ECONNREFUSED';
+      attempts[0].reject(refused);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(attempts.length, 2, 'the walk advanced after the failure');
+      attempts[1].data_queue.put(Buffer.alloc(9000));
+      attempts[1].resolve();
+      await failedWalk;
+      assert.deepEqual(charges, [5000, 100_000, 7000],
+        'the failed attempt queue is charged; the winner queue is not yet');
+      racing.close();
+      racing.close();
+      assert.deepEqual(charges, [5000, 100_000, 7000, 9000],
+        'the winner remainder is charged at teardown, once');
+
+      const loserWalkSocket = new NodeTCPSocket(80);
+      loserWalkSocket.on_discarded_bytes = (bytes) => conn.charge_discarded_bytes(bytes);
+      const loserAttempts = [];
+      loserWalkSocket.connect_one = () => {
+        const attempt = {
+          socket: { destroy() {} },
+          data_queue: new AsyncQueue(),
+          budget_acquired: false,
+          budget_paused: false,
+          errored: false,
+        };
+        attempt.promise = new Promise((resolve) => { attempt.resolve = resolve; });
+        loserAttempts.push(attempt);
+        return attempt;
+      };
+      const loserWalk = loserWalkSocket.connect(['192.0.2.1', '192.0.2.2']);
+      loserAttempts[0].data_queue.put(Buffer.alloc(11_000));
+      // The second attempt starts one stagger interval later.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(loserAttempts.length, 2, 'the staggered attempt started');
+      loserAttempts[1].data_queue.put(Buffer.alloc(13_000));
+      loserAttempts[1].resolve();
+      await loserWalk;
+      assert.deepEqual(charges, [5000, 100_000, 7000, 9000, 11_000],
+        'the losing attempt queue is charged at the win');
+      loserWalkSocket.close();
+      assert.deepEqual(charges, [5000, 100_000, 7000, 9000, 11_000, 13_000],
+        'and the winner remainder at teardown, with no double charge');
+
+      // A deadline-cut attempt's queue: the connecting budget
+      // blocks the second address, so the walk ends at its
+      // deadline with the first attempt still running.
+      const deadlineSocket = new NodeTCPSocket(80);
+      deadlineSocket.on_discarded_bytes = (bytes) => conn.charge_discarded_bytes(bytes);
+      deadlineSocket.acquire_attempt = () => false;
+      deadlineSocket.connect_one = () => {
+        const attempt = {
+          socket: { destroy() {} },
+          data_queue: new AsyncQueue(),
+          budget_acquired: false,
+          budget_paused: false,
+          errored: false,
+        };
+        attempt.data_queue.put(Buffer.alloc(17_000));
+        attempt.promise = new Promise(() => {});
+        return attempt;
+      };
+      mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        const deadlineWalk = assert.rejects(
+          deadlineSocket.connect(['192.0.2.1', '192.0.2.2']));
+        for (let i = 0; i < 100; i++) mock.timers.tick(250);
+        await deadlineWalk;
+      } finally {
+        mock.timers.reset();
+      }
+      assert.deepEqual(charges, [5000, 100_000, 7000, 9000, 11_000, 13_000, 17_000],
+        'the deadline-cut attempt queue is charged');
+
+      // Unrouted inbound DATA plus the unfinished estimate;
+      // a CONNECT frame and a malformed frame charge nothing.
+      conn.ws.data_queue.put(wispPacket(WISP.DATA, 1, Buffer.alloc(3000)));
+      conn.ws.data_queue.put(connectPacket(2, 'example.com', 80));
+      conn.ws.data_queue.put(Buffer.from([0x7f, 1, 0, 0, 0, 9]));
+      conn.ws.set_unfinished(2000);
+      await conn.cleanup();
+      await conn.cleanup();
+      assert.deepEqual(charges,
+        [5000, 100_000, 7000, 9000, 11_000, 13_000, 17_000, 5000],
+        'inbound DATA payload and the unfinished estimate are charged once');
+      assert.equal(metricsSnapshot().bytes_discarded,
+        5000 + 100_000 + 7000 + 9000 + 11_000 + 13_000 + 17_000 + 5000,
+        'every discarded byte is counted');
+
+      // DATA naming stream 0 is discarded and charged too,
+      // and so is the frame that crosses the inbound queue
+      // limit, with the queue behind it.
+      const fake2 = new FakeWs();
+      const conn2 = new ServerConnection(fake2, { wisp_version: 1, streamBudget });
+      try {
+        route(conn2, wispPacket(WISP.DATA, 0, Buffer.alloc(1000)));
+        fake2.emit('message',
+          wispPacket(WISP.DATA, 1, Buffer.alloc(wispOptions.inbound_queue_limit_bytes)),
+          true);
+        assert.deepEqual(charges.slice(-2),
+          [1000, wispOptions.inbound_queue_limit_bytes],
+          'stream-0 DATA and the inbound-limit frame are charged');
+      } finally {
+        await conn2.cleanup();
+      }
+    } finally {
+      resetMetrics();
+      await conn.cleanup();
+    }
+  });
+
+  it('SEC-T6m7: one stream failing to close does not stop cleanup', async () => {
+    // Cleanup closes every stream, discards the inbound queue
+    // and closes the socket. A stream whose close throws must
+    // not stop the streams behind it or that teardown: their
+    // budgets and queued bytes would otherwise stay counted
+    // against every later connection.
+    const socket = (close) => ({
+      budget_pause_active: null,
+      on_queue_bytes: null,
+      close,
+      has_budget_paused: () => false,
+      budget_cleared: () => {},
+    });
+    const fake = new FakeWs();
+    const conn = new ServerConnection(fake, { wisp_version: 1 });
+    const failing = new ServerStream(conn, 1, 'example.com',
+      socket(() => { throw new Error('socket close failed'); }));
+    let secondClosed = false;
+    const second = new ServerStream(conn, 2, 'example.com',
+      socket(() => { secondClosed = true; }));
+    conn.streams.set(1, failing);
+    conn.streams.set(2, second);
+    conn.ws.data_queue.put(Buffer.alloc(100));
+    await conn.cleanup();
+    assert.equal(secondClosed, true, 'the stream behind the failure still closes');
+    assert.equal(second.closed, true);
+    assert.equal(conn.ws.data_queue.bytes, 0, 'the inbound queue is discarded');
+    assert.equal(fake.readyState, 3, 'and the socket is closed');
   });
 
   it('SEC-T6t: the v2 handshake requires an Info packet naming major version 2', async () => {
@@ -1791,6 +2360,123 @@ describe('server: Wisp packet accounting', () => {
       resetMetrics();
       await conn3.cleanup();
     }
+  });
+
+  it('SEC-T6t3: DATA consumed by a failed v2 handshake is charged once', async () => {
+    // DATA the handshake itself consumes - as the unexpected
+    // first packet, or through the recv() that loses the race
+    // to a text frame and still takes the next frame out of
+    // the inbound queue - is discarded undelivered like DATA
+    // left queued at teardown (SEC-T6m8), so it is charged to
+    // the byte rate and counted in bytes_discarded. DATA left
+    // queued behind it is charged by the teardown discard,
+    // and no frame is charged by both.
+    const infoPacket = Buffer.from([0x05, 0, 0, 0, 0, 2, 0]);
+    const runCase = async (emit) => {
+      resetMetrics();
+      const charges = [];
+      const streamBudget = {
+        waitBytes: (bytes) => { charges.push(bytes); return 0; },
+        adjustBytes: () => {},
+        overBytes: () => false,
+        budgetPauseActive: () => false,
+        setBudgetClearedNotify: () => {},
+        dispose: () => {},
+      };
+      const fake = new FakeWs();
+      const conn = new ServerConnection(fake, { wisp_version: 2, streamBudget });
+      const setup = conn.setup();
+      emit(fake);
+      await assert.rejects(setup, HandshakeError);
+      await new Promise((resolve) => setImmediate(resolve));
+      const result = {
+        charges: [...charges],
+        discarded: metricsSnapshot().bytes_discarded,
+        closeCodes: [...fake.closeCodes],
+      };
+      await conn.cleanup();
+      assert.deepEqual(charges, result.charges, 'cleanup charges nothing twice');
+      return result;
+    };
+    assert.deepEqual(
+      await runCase((fake) => fake.emit('message', wispPacket(WISP.DATA, 1, Buffer.alloc(1000)), true)),
+      { charges: [1000], discarded: 1000, closeCodes: [1002] },
+      'DATA as the first packet is charged by the handshake that consumed it');
+    assert.deepEqual(
+      await runCase((fake) => {
+        fake.emit('message', wispPacket(WISP.DATA, 1, Buffer.alloc(1000)), true);
+        fake.emit('message', wispPacket(WISP.DATA, 1, Buffer.alloc(2000)), true);
+      }),
+      { charges: [1000, 2000], discarded: 3000, closeCodes: [1002] },
+      'the consumed DATA and the queued DATA behind it are each charged once');
+    assert.deepEqual(
+      await runCase((fake) => {
+        fake.emit('message', Buffer.from('hello'), false);
+        fake.emit('message', wispPacket(WISP.DATA, 1, Buffer.alloc(1000)), true);
+      }),
+      { charges: [1000], discarded: 1000, closeCodes: [1002] },
+      'DATA taken by the race-losing recv() after a text frame is charged');
+    assert.deepEqual(
+      await runCase((fake) => {
+        fake.emit('message', Buffer.from('hello'), false);
+        fake.emit('message', infoPacket, true);
+        fake.emit('message', wispPacket(WISP.DATA, 1, Buffer.alloc(1000)), true);
+      }),
+      { charges: [1000], discarded: 1000, closeCodes: [1002] },
+      'DATA queued behind the Info the losing recv() took is charged once, at teardown');
+    // A completed handshake charges nothing: DATA behind the
+    // Info packet is the run loop's to route, and only the
+    // teardown discard charges it when nobody routed it.
+    resetMetrics();
+    const charges = [];
+    const streamBudget = {
+      waitBytes: (bytes) => { charges.push(bytes); return 0; },
+      adjustBytes: () => {},
+      overBytes: () => false,
+      budgetPauseActive: () => false,
+      setBudgetClearedNotify: () => {},
+      dispose: () => {},
+    };
+    const fake = new FakeWs();
+    const conn = new ServerConnection(fake, { wisp_version: 2, streamBudget });
+    try {
+      const setup = conn.setup();
+      fake.emit('message', infoPacket, true);
+      fake.emit('message', wispPacket(WISP.DATA, 1, Buffer.alloc(1000)), true);
+      await setup;
+      assert.deepEqual(charges, [], 'DATA behind a completed handshake is not charged by it');
+    } finally {
+      await conn.cleanup();
+    }
+    assert.deepEqual(charges, [1000], 'the teardown discard charges the unrouted DATA');
+    resetMetrics();
+  });
+
+  it('SEC-T6t4: a routing internal error is not an invalid packet; a parse failure is', async () => {
+    // Only a packet that does not parse is the client's
+    // invalid packet. An error routing a packet that parsed -
+    // staged here by a create_stream that throws, which no
+    // client input is known to reach - is this server's
+    // failure: counted apart (wisp_routing_error), logged as
+    // an error, and routing continues with the next packet
+    // instead of accumulating toward the invalid-packet drop.
+    resetMetrics();
+    const fake = new FakeWs();
+    const conn = new ServerConnection(fake, { wisp_version: 1 });
+    conn.create_stream = () => { throw new Error('synthetic routing failure'); };
+    await conn.setup();
+    const running = conn.run();
+    fake.emit('message', Buffer.from([0x7f, 1, 0, 0, 0, 9]), true);
+    fake.emit('message', connectPacket(1, 'example.com', 80), true);
+    fake.emit('message', wispPacket(WISP.DATA, 1, Buffer.alloc(0)), true);
+    await new Promise((resolve) => setImmediate(resolve));
+    fake.close();
+    await running;
+    assert.equal(metricsSnapshot().invalid_packet, 2,
+      'the malformed packet and the empty DATA count invalid; the internal error does not');
+    assert.equal(metricsSnapshot().wisp_routing_error, 1,
+      'the internal routing error is counted apart');
+    resetMetrics();
   });
 
   it('SEC-T6v: a server-initiated close terminates a peer that never answers it', async () => {

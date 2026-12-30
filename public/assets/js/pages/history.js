@@ -31,6 +31,7 @@
   /* ----------------------------------------------------------- history */
 
   var historyFetchAt = -Infinity;
+  var historyFetchTimer = null;
   var historyLoaded = false;
   var historyTabs = null;
   var historyFetchSeq = 0; // only the newest fetch may render
@@ -137,7 +138,23 @@
 
   function renderHistory(force) {
     var now = performance.now();
-    if (!force && now - historyFetchAt < 1000) return;
+    if (!force && now - historyFetchAt < 1000) {
+      /* Throttled, not dropped: the re-read is owed when the
+       * second runs out, however the request arrived (the tab
+       * brought forward, a settings change). One timer stands
+       * for every request in the window. */
+      if (historyFetchTimer === null) {
+        historyFetchTimer = setTimeout(function () {
+          historyFetchTimer = null;
+          renderHistory(false);
+        }, 1000 - (now - historyFetchAt));
+      }
+      return;
+    }
+    if (historyFetchTimer !== null) {
+      clearTimeout(historyFetchTimer);
+      historyFetchTimer = null;
+    }
     historyFetchAt = now;
     var list = $('history-list');
     var status = $('history-status');
@@ -444,6 +461,10 @@
   }
 
   S.onChange(render);
+  /* Brought forward after other tabs have moved, or another
+   * tab landed or closed while this page stands: the open-tabs
+   * list is re-read, as it was when the page loaded. */
+  Y.shellClient.onReRead(function () { renderHistory(false); });
   global.addEventListener('hashchange', scrollToHash);
   render();
   scrollToHash();

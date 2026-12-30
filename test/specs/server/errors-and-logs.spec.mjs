@@ -247,8 +247,10 @@ describe('server errors, logs and configuration', () => {
   it('R-ERR-01d: an unknown Expect is admitted like a routed request before its 417', async () => {
 
     // The static rate bucket is charged: pipelined unknown-Expect
-    // requests past the 1,200 burst meet the 429, not a 417 each,
-    // and each answer is counted as what it was. Ten sockets of
+    // requests past the 1,200 burst meet the 429, not a 417 each.
+    // The 429 ends its socket (HTTP-T20), so each socket answers
+    // at most one of them and the requests pipelined behind it
+    // are judged and counted but not answered. Ten sockets of
     // 256 (the per-socket request cap) spend the burst with room
     // to spare for the 200/s refill while they are answered.
     const limited = createServer({});
@@ -264,9 +266,15 @@ describe('server errors, logs and configuration', () => {
       const refused429 = answers.split('HTTP/1.1 429 ').length - 1;
       assert.ok(refused417 >= 1000, `the burst is answered 417 (got ${refused417})`);
       assert.ok(refused429 > 0, 'past the burst the rate refusal answers, not the 417');
+      assert.ok(refused429 <= 10,
+        `at most one answered 429 per socket, the close cutting the rest (got ${refused429})`);
       const snapshot = metricsSnapshot();
-      assert.equal(snapshot.http_expectation_refused, refused417, 'only answered 417s are counted as such');
-      assert.equal(snapshot.http_rate_refused, refused429, 'the 429s are counted as rate refusals');
+      assert.ok(snapshot.http_expectation_refused >= refused417,
+        'answered 417s are counted as such; one admitted behind a closing 429 on refill is counted though unanswered');
+      assert.ok(snapshot.http_rate_refused > refused429,
+        'requests pipelined behind a closing 429 are counted as rate refusals though unanswered');
+      assert.equal(snapshot.http_rate_refused + snapshot.http_expectation_refused, 2560,
+        'every pipelined request is counted as exactly one of the two');
     } finally {
       resetMetrics();
       await limited.close();
@@ -353,10 +361,31 @@ describe('server errors, logs and configuration', () => {
         'GET http://a.example/container.html HTTP/1.1\r\nConnection: close\r\n\r\n');
       assert.match(absolute, /^HTTP\/1\.1 400 /, 'absolute-form without Host is a 400');
       assert.match(absolute, /\{"error":"bad request"\}/, 'the ordinary error body');
+      // A Host that cannot be a host at all is the same 400,
+      // not a 200 with a truncated CSP origin: an empty
+      // hostname, brackets around a name, and '\', '?' or '#'
+      // in the value (request-guard.js splitHost, SEC-T6e).
+      for (const host of [
+        '[]', ':8080', '[example.com]',
+        'example.com\\evil.com', 'example.com#evil.com', 'example.com?evil.com',
+      ]) {
+        const answer = await exchangeRaw(port,
+          `GET /container.html HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+        assert.match(answer, /^HTTP\/1\.1 400 /, `Host: ${host} is a 400`);
+        assert.doesNotMatch(answer, /http:\/\/example\.com/,
+          `Host: ${host} spells no truncated origin`);
+      }
+      // Routable spellings a browser would not put in an
+      // origin are still served, origin-less.
+      for (const host of ['a_b.example', '%65xample.com']) {
+        const answer = await exchangeRaw(port,
+          `GET /container.html HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+        assert.match(answer, /^HTTP\/1\.1 200 /, `Host: ${host} is served`);
+      }
       // HTTP/1.0 predates Host and is still served.
       const http10 = await exchangeRaw(port, 'GET /container.html HTTP/1.0\r\n\r\n');
       assert.match(http10, /^HTTP\/1\.1 200 /, 'HTTP/1.0 without Host is served');
-      assert.equal(metricsSnapshot().http_response_2xx, 1, 'and counted as served');
+      assert.equal(metricsSnapshot().http_response_2xx, 3, 'and counted as served');
     } finally {
       resetMetrics();
       await app.close();
@@ -636,6 +665,37 @@ describe('server errors, logs and configuration', () => {
         assert.match(answer, /\r\nConnection: close\r\n/i, `${label}: the answer says close`);
         assert.doesNotMatch(answer, /keep-alive/i, `${label}: keep-alive is not promised`);
       }
+      // The same malformed framing on a known resource, under
+      // GET and HEAD: the answer is still building when the
+      // parser reports the body, and it is owed whole - the
+      // one 200 that said close, its body complete under GET
+      // and its headers alone under HEAD, never a connection
+      // cut instead of it and no bare 400 after it.
+      for (const method of ['GET', 'HEAD']) {
+        for (const [label, framing] of [
+          ['non-chunked Transfer-Encoding', `Transfer-Encoding: gzip\r\n\r\nabcd${pipe}`],
+          ['invalid chunk size',
+            `Transfer-Encoding: chunked\r\n\r\nzz\r\nabcd\r\n0\r\n\r\n${pipe}`],
+          ['chunk extension with bad whitespace',
+            `Transfer-Encoding: chunked\r\n\r\n4; e=v\r\nabcd\r\n0\r\n\r\n${pipe}`],
+          ['trailer naming Content-Length',
+            `Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\nContent-Length: 4\r\n\r\n${pipe}`],
+        ]) {
+          const answer = await exchangeRaw(port,
+            `${method} /container.html HTTP/1.1\r\nHost: a.example\r\n${framing}`);
+          const split = answer.indexOf('\r\n\r\n');
+          const head = answer.slice(0, split);
+          const body = answer.slice(split + 4);
+          assert.match(head, /^HTTP\/1\.1 200 /, `${method} ${label}: the known resource answers`);
+          assert.equal([...answer.matchAll(/HTTP\/1\.1 (\d+)/g)].length, 1,
+            `${method} ${label}: one answer, no bare refusal after it`);
+          assert.match(head, /\r\nConnection: close\r\n/i,
+            `${method} ${label}: the answer says close`);
+          const length = Number(/\r\nContent-Length: (\d+)\r\n/i.exec(head)[1]);
+          assert.equal(body.length, method === 'HEAD' ? 0 : length,
+            `${method} ${label}: the body the headers promised arrives whole`);
+        }
+      }
       // A Content-Length of 0 carries no body and keeps the
       // connection; a body held for a 100 is not invited, the
       // final answer closing the connection instead.
@@ -691,16 +751,28 @@ describe('server errors, logs and configuration', () => {
       // Wait until the clientError line has actually been logged (the
       // socket closing alone does not order it), bounded so a server
       // that never logs fails the assertions below instead of hanging.
+      // The line is rate-limited (log-limit.js) and earlier tests in
+      // this file spend from the same burst, so one malformed
+      // request may be the suppressed one: resend until a line
+      // goes out, which a refill guarantees inside the deadline.
       const logDeadline = Date.now() + 10000;
       await new Promise((resolve) => {
-        const socket = net.connect(port, '127.0.0.1', () => {
-          socket.write('BAD / HTTP/1.1\r\nCookie: s3cr3t-cookie\r\nAuthorization: Bearer s3cr3t-token\r\n\r\n');
-        });
-        socket.on('data', () => {});
-        socket.on('error', () => {});
+        const sockets = new Set();
+        const send = () => {
+          const socket = net.connect(port, '127.0.0.1', () => {
+            socket.write('BAD / HTTP/1.1\r\nCookie: s3cr3t-cookie\r\nAuthorization: Bearer s3cr3t-token\r\n\r\n');
+          });
+          sockets.add(socket);
+          socket.on('data', () => {});
+          socket.on('error', () => {});
+          socket.once('close', () => sockets.delete(socket));
+        };
+        send();
+        const resend = setInterval(send, 500);
         const check = () => {
           if (logged.some((line) => line.includes('clientError')) || Date.now() >= logDeadline) {
-            socket.destroy();
+            clearInterval(resend);
+            for (const socket of sockets) socket.destroy();
             resolve();
           } else {
             setTimeout(check, 25);
@@ -820,7 +892,9 @@ describe('server errors, logs and configuration', () => {
     assert.equal(readConfig({ PORT: '65535' }).port, 65535);
     for (const bad of ['-1', '65536', '1.5', 'abc', '', ' 80']) assert.throws(() => readConfig({ PORT: bad }), /PORT/, `PORT=${JSON.stringify(bad)}`);
     assert.equal(readConfig({ TRUSTED_PROXY: '10' }).trustedProxy, 10);
-    assert.throws(() => readConfig({ TRUSTED_PROXY: '11' }), /TRUSTED_PROXY/);
+    assert.equal(readConfig({ TRUSTED_PROXY: '11' }).trustedProxy, 11,
+      'no upper bound on the hop count (config.js integerIn)');
+    assert.throws(() => readConfig({ TRUSTED_PROXY: '-1' }), /TRUSTED_PROXY/);
     assert.equal(readConfig({}).host, undefined, 'without HOST the server listens on every interface');
     assert.equal(readConfig({ HOST: '127.0.0.1' }).host, '127.0.0.1');
     assert.equal(readConfig({ HOST: '::1' }).host, '::1');
