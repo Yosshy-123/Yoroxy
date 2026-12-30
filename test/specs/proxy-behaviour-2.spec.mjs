@@ -257,7 +257,7 @@ describe('proxied-page behaviour', () => {
                 if (value) {
                   assert.ok(value.includes('/sj/'),
                     `${id} ${name} stands proxied: ${value}`);
-                  assert.ok(!value.startsWith(fixtureBase),
+                  assert.ok(!value.includes(fixtureBase),
                     `${id} ${name} is not the real address: ${value}`);
                 }
               }
@@ -688,7 +688,7 @@ describe('proxied-page behaviour', () => {
             for (const value of destinations) {
               assert.ok(value.includes('/sj/'),
                 `an editor destination stands proxied: ${value}`);
-              assert.ok(!value.startsWith(fixtureBase),
+              assert.ok(!value.includes(fixtureBase),
                 `no editor destination is the real address: ${value}`);
             }
           }

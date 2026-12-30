@@ -71,11 +71,15 @@
  *           only is refused as the stated form all the same,
  *           so it cannot start shrinking a
  *           run the day a runner gains that flag. A name built
- *           by concatenation (it['on' + 'ly']), through a member
+ *           by concatenation (it['on' + 'ly']) or through a member
  *           alias (const t = it; t(...), a bound declaration,
- *           Reflect.apply, a sequence or conditional callee),
- *           or in a variable
- *           options object, is not read here; run-all still
+ *           Reflect.apply, a sequence or conditional callee)
+ *           is not read here; an options argument this reader
+ *           cannot see into - held in a variable, spread from
+ *           one, or keyed by a computed name - is refused
+ *           rather than passed unseen, as is a declaration
+ *           with a title and no callback, which node:test
+ *           counts as todo. Run-all still
  *           fails a skipped, todo, or expectFailure test
  *           however it was declared, because node:test carries
  *           the mark on the pass event itself and the tally
@@ -87,10 +91,11 @@
  *           or expectFailure declaration in one of those
  *           unread forms passes it unseen - node:test counts
  *           the expected failure as a pass there. That is the
- *           stated cost of not following aliases, variable
- *           options, or obfuscated names in this reader;
- *           refusing variable options in general would refuse
- *           legitimate declarations with them.
+ *           stated cost of not following aliases or
+ *           obfuscated names in this reader. No spec passes
+ *           variable options, so refusing them refuses no
+ *           standing declaration; the callback a declaration
+ *           is handed stands inline, as every spec writes it.
  *           The declaration names are read as written, so a
  *           node:test import or re-export binding
  *           it/test/describe/suite to another name (it as spec,
@@ -121,10 +126,15 @@
  *           tests claiming one name (failure artifacts land
  *           under the name, so same-named calls overwrite
  *           each other's). One file may split a requirement
- *           over several tests under its ID, but two tests in
- *           one file under the exact same title are refused:
- *           the title is how a failure is named, and the
- *           second stands indistinguishable from the first.
+ *           over several tests under its ID only where the
+ *           split is pinned below, file by file: a second
+ *           test under an ID already standing in its file
+ *           otherwise fails here, so a distinct check cannot
+ *           quietly reuse a standing ID instead of taking its
+ *           own. Two tests in one file under the exact same
+ *           title are refused the same way: the title is how
+ *           a failure is named, and the second stands
+ *           indistinguishable from the first.
  *           A combined title
  *           (SEC-T1 / SEC-T10) registers each of its IDs: where
  *           no plain title owns an ID, the combined title's
@@ -211,7 +221,11 @@
  *           exactly the pinned inventory: a spec file deleted,
  *           added or renamed fails here until the pin is
  *           updated in the same change, so the executed set
- *           cannot shrink (or grow) unseen. A single test
+ *           cannot shrink (or grow) unseen. The Firefox
+ *           subset's lines, expanded as run-all expands them,
+ *           are exactly the pinned file set the same way: a
+ *           line deleted or narrowed shrinks the Firefox run
+ *           while every other check stayed green. A single test
  *           deleted inside a file that stands is not pinned
  *           the same way: pinning every title would make each
  *           title rename update a several-hundred-line list,
@@ -293,8 +307,7 @@
  *           read the same way) is refused whole on any
  *           receiver, as a removeAttribute of a judged name
  *           is; a source object held in a variable is not
- *           read, as a variable options object is not in
- *           R-STR-04. A
+ *           read here. A
  *           non-literal type assignment on such a receiver is
  *           not read: type is a data property on the message
  *           objects standing beside the fields (message.type =
@@ -325,8 +338,8 @@ import { Linter } from 'eslint';
  * reader judged both. What this does not follow is R-STR-04's
  * stated residual: an alias (const t = it; t.skip(...), a bound
  * declaration, Reflect.apply, a sequence or conditional
- * callee), an escaped or concatenated name, and a variable
- * options object. Each file is parsed once for both checks;
+ * callee) and an escaped or concatenated name. Each file
+ * is parsed once for both checks;
  * the files do not change during a run.
  */
 const declarationLinter = new Linter();
@@ -397,8 +410,10 @@ function specDeclarations(file) {
   };
   // The banned options keys an options object literal carries,
   // a directly spread object literal read the same way,
-  // spread inside spread likewise; a spread of anything else
-  // is not read, as a variable options object is not.
+  // spread inside spread likewise. An options literal this
+  // reader cannot see into whole - a spread of anything but
+  // an object literal, a key computed from a non-literal -
+  // is marked unreadable for R-STR-04 to refuse.
   const bannedOptionsKeys = (args) => {
     const keysOf = (object) => {
       const keys = [];
@@ -428,6 +443,15 @@ function specDeclarations(file) {
       if (arg?.type === 'ObjectExpression') keys.push(...keysOf(arg));
     }
     return keys;
+  };
+  const unreadableOptions = (args) => {
+    const objectUnreadable = (object) => object.properties.some(
+      (property) => property.type === 'SpreadElement'
+        ? property.argument.type !== 'ObjectExpression' ||
+          objectUnreadable(property.argument)
+        : property.computed && exactString(property.key) === null);
+    return args.slice(0, 2).some((arg) =>
+      arg?.type === 'ObjectExpression' && objectUnreadable(arg));
   };
   const calls = [];
   // A binding's verb is its node type's first word, derived
@@ -503,7 +527,7 @@ function specDeclarations(file) {
       // test: unwrap it, the this-argument dropped and an
       // apply argument array read as the argument list. An
       // apply array held in a variable leaves the arguments
-      // unread, as a variable options object is unread.
+      // unread, as an alias does.
       let callee = node.callee;
       let args = node.arguments;
       for (;;) {
@@ -525,11 +549,13 @@ function specDeclarations(file) {
         calls.push(callee.type === 'Identifier'
           ? { form: 'plain', name, args,
             title: titleString(args[0]), conditional,
-            optionsKeys: bannedOptionsKeys(args) }
+            optionsKeys: bannedOptionsKeys(args),
+            optionsUnreadable: unreadableOptions(args) }
           : { form: 'member', name,
             receiver: receiverLabel(callee.object), args,
             title: titleString(args[0]), conditional,
-            optionsKeys: bannedOptionsKeys(args) });
+            optionsKeys: bannedOptionsKeys(args),
+            optionsUnreadable: unreadableOptions(args) });
         declared = ['it', 'test', 'describe', 'suite',
           'expectFailure'].includes(name);
       }
@@ -1900,9 +1926,11 @@ describe('structure rules', () => {
     // list registering one test per entry stands, so an
     // emptied list, an early return, and a conditionally
     // called registering helper are the stated residuals.
-    // A local alias (const t = it; t.skip(...)), a name built
-    // by concatenation (it['on' + 'ly'](...)), and a mark in a
-    // variable options object are not read here; the full run
+    // A local alias (const t = it; t.skip(...)) and a name built
+    // by concatenation (it['on' + 'ly'](...)) are not read
+    // here; an options argument held in a variable, spread
+    // from one, or keyed by a computed name is refused below
+    // instead of passing unseen. The full run
     // (run-all) fails on any skipped, todo, or expectFailure
     // test however it was declared, because the mark stands on
     // the pass event the tally reads, so none of them can
@@ -2010,11 +2038,15 @@ describe('structure rules', () => {
         // a hook's options and are not judged there. A
         // directly spread object literal
         // ({ ...{ skip: true } }) carries its keys into the
-        // options, so its top level is read the same way; a
-        // spread of anything else (a variable, a call) is not
-        // read, as an options object held in a variable is
-        // not: no spec passes either, and adding one means
-        // extending this reader.
+        // options, so its top level is read the same way. An
+        // options argument this reader cannot see into - the
+        // object held in a variable, a spread of anything but
+        // an object literal, a computed key - is refused
+        // whole below: a skip, todo, or timeout standing
+        // there would shrink a test:node-only run unseen, and
+        // no spec passes one. A declaration handed a title
+        // and no callback is node:test's todo form and is
+        // refused with them.
         const judgedKeys = declarationNames.includes(call.name)
           ? call.optionsKeys
           : ['before', 'after', 'beforeEach', 'afterEach']
@@ -2026,6 +2058,34 @@ describe('structure rules', () => {
             ? `${call.name}(..., { ${key}: ... }, ...)`
             : `${call.receiver}.${call.name}(..., ` +
               `{ ${key}: ... }, ...)`);
+        }
+        // The unreadable options form (comment above): judged
+        // on a declaration (plain, or a subtest declaration
+        // under a literal title) and on a hook, whose second
+        // argument is its options where one stands. A second
+        // argument that is neither an object literal nor the
+        // inline callback stands in the options place the
+        // same way.
+        const hook = ['before', 'after', 'beforeEach', 'afterEach']
+          .includes(call.name) && call.form === 'plain';
+        const declaration =
+          [...declarationNames, 'expectFailure'].includes(call.name) &&
+          (call.form === 'plain' || call.title !== null);
+        if (declaration || hook) {
+          const second = call.args[1];
+          const variableOptions = second !== undefined &&
+            !['ObjectExpression', 'ArrowFunctionExpression',
+              'FunctionExpression'].includes(second.type) &&
+            (hook || call.title !== null || call.args.length >= 3);
+          if (call.optionsUnreadable || variableOptions) {
+            refuse(`${call.name}(...) with options this reader ` +
+              'cannot see into');
+          }
+          if (declaration && call.title !== null &&
+              call.args.length === 1) {
+            refuse(`${call.name}('${call.title}') declared with ` +
+              'no callback');
+          }
         }
         // A declaration in a conditional branch registers
         // only when the branch is taken. The plain names are
@@ -2047,7 +2107,8 @@ describe('structure rules', () => {
     assert.deepEqual(violations, [],
       'no skipped, only, todo, or expectFailure test or suite, ' +
       'no declared timeout, no conditionally declared test or ' +
-      'suite, and no aliased ' +
+      'suite, no options this reader cannot see into, no ' +
+      'declaration with a title and no callback, and no aliased ' +
       'or banned node:test import or re-export and no dynamic ' +
       'node:test import, stands in the specs');
   });
@@ -2077,6 +2138,7 @@ describe('structure rules', () => {
     // one of those is not caught here.
     const plainOwners = new Map();
     const combinedClaims = new Map();
+    const splitByFile = {};
     const artifactNames = new Map();
     const violations = [];
     const claim = (map, id, file) => {
@@ -2091,13 +2153,14 @@ describe('structure rules', () => {
       let titles = 0;
       // The exact titles this file declares: a second test
       // under the identical title is refused (header
-      // comment), where the same ID under differing titles -
-      // a requirement split over several tests - stands. A
+      // comment), and the plain IDs this file declares more
+      // than once are collected for the split pin below. A
       // template title is read with its interpolations as
       // placeholders (specDeclarations), so two declarations
       // of one template are the identical title here even
       // where the values they close over would differ.
       const seenTitles = new Set();
+      const plainCounts = new Map();
       const noteTitle = (title) => {
         titles += 1;
         if (seenTitles.has(title)) {
@@ -2116,6 +2179,9 @@ describe('structure rules', () => {
         // an ID depends on both.
         for (const id of parts) {
           claim(parts.length > 1 ? combinedClaims : plainOwners, id, file);
+        }
+        if (parts.length === 1) {
+          plainCounts.set(parts[0], (plainCounts.get(parts[0]) ?? 0) + 1);
         }
       };
       // A describe title is a group label and is not read
@@ -2169,6 +2235,9 @@ describe('structure rules', () => {
           }
         }
       }
+      const split = [...plainCounts]
+        .filter(([, count]) => count > 1).map(([id]) => id).sort();
+      if (split.length > 0) splitByFile[file] = split;
       // A non-spec module declares no title of its own; one
       // standing there is claimed above like a spec's.
       if (titles === 0 && file.endsWith('.spec.mjs')) {
@@ -2200,6 +2269,23 @@ describe('structure rules', () => {
     assert.ok(plainOwners.size > 0 && combinedClaims.size > 0 &&
       artifactNames.size > 0,
       'test IDs and artifact names were read');
+    // The pinned splits (header comment): the requirements
+    // standing split over several tests in one file, by file.
+    // A split added, removed, or moved updates this pin in the
+    // same change, which is the review visibility it exists
+    // for; an unpinned second test under a standing ID - a
+    // distinct check reusing the ID - fails here.
+    assert.deepEqual(splitByFile, {
+      'test/specs/favicon-and-title.spec.mjs': ['SEC-T8'],
+      'test/specs/security/csp.spec.mjs': ['SEC-T7'],
+      'test/specs/security/exposure.spec.mjs': ['SEC-T11', 'SEC-T4'],
+      'test/specs/security/sri.spec.mjs': ['SEC-T5'],
+      'test/specs/security/ui-isolation.spec.mjs': ['SEC-T10'],
+      'test/specs/server/server.spec.mjs': ['SRV-T3', 'SRV-T6'],
+      'test/specs/server/static-allowlist.spec.mjs': ['R-SEC-01'],
+      'test/specs/unit/tab-registry-traversal.spec.mjs':
+        ['R-UNIT-06', 'R-UNIT-07'],
+    }, 'the split test IDs are exactly the pinned ones');
     assert.deepEqual(violations, [],
       'every spec file declares a test title, no file declares ' +
       'one title twice, no test ID is owned by two files, and ' +
@@ -2291,6 +2377,7 @@ describe('structure rules', () => {
       'test/specs/security/constructor-identity.spec.mjs',
       'test/specs/security/csp.spec.mjs',
       'test/specs/security/exposure.spec.mjs',
+      'test/specs/security/message-envelope.spec.mjs',
       'test/specs/security/permissions-2.spec.mjs',
       'test/specs/security/permissions-3.spec.mjs',
       'test/specs/security/permissions-4.spec.mjs',
@@ -2342,6 +2429,52 @@ describe('structure rules', () => {
       'test/specs/urlbar-resolution.spec.mjs',
       'test/visual/layout.visual.spec.mjs',
     ], 'the spec files are exactly the pinned inventory');
+    // The Firefox subset, expanded as run-all expands it (a
+    // line keeps every spec file whose path contains it), is
+    // exactly the pinned set: a line deleted, narrowed, or
+    // broadened changes the expanded set and fails here,
+    // where the subset file alone shrinking would otherwise
+    // pass every check while the Firefox job ran less. A
+    // line matching no spec file is refused by run-all at
+    // startup and named here as well.
+    const subsetLines = read('test/firefox-subset.txt')
+      .split('\n').map((line) => line.trim()).filter(Boolean);
+    assert.deepEqual(
+      subsetLines.filter((line) =>
+        !specFiles.some((file) => file.includes(line))),
+      [], 'every Firefox subset line matches a spec file');
+    assert.deepEqual(
+      specFiles.filter((file) =>
+        subsetLines.some((line) => file.includes(line))),
+      [
+        'test/specs/browser-chrome.spec.mjs',
+        'test/specs/discord-cta.spec.mjs',
+        'test/specs/i18n-english-ui.spec.mjs',
+        'test/specs/internal-pages.spec.mjs',
+        'test/specs/launcher.spec.mjs',
+        'test/specs/newwindow-handle-modes.spec.mjs',
+        'test/specs/newwindow-standalone-fallback.spec.mjs',
+        'test/specs/security/csp.spec.mjs',
+        'test/specs/security/exposure.spec.mjs',
+        'test/specs/security/permissions-2.spec.mjs',
+        'test/specs/security/permissions-3.spec.mjs',
+        'test/specs/security/permissions-4.spec.mjs',
+        'test/specs/security/permissions.spec.mjs',
+        'test/specs/security/reach-paths.spec.mjs',
+        'test/specs/security/sri.spec.mjs',
+        'test/specs/security/top-isolation.spec.mjs',
+        'test/specs/security/ui-isolation.spec.mjs',
+        'test/specs/settings-appearance.spec.mjs',
+        'test/specs/settings-pages.spec.mjs',
+        'test/specs/settings-search-engines.spec.mjs',
+        'test/specs/settings-storage-fallback.spec.mjs',
+        'test/specs/tab-history-e2e-2.spec.mjs',
+        'test/specs/tab-history-e2e-3.spec.mjs',
+        'test/specs/tab-history-e2e.spec.mjs',
+        'test/specs/tabs-find.spec.mjs',
+        'test/specs/tabs-zoom.spec.mjs',
+        'test/specs/urlbar-resolution.spec.mjs',
+      ], 'the Firefox subset expands to exactly the pinned set');
     // Every support and fixture module is reachable from a
     // spec file or run-all.mjs by the literal import edges
     // specDeclarations reads (header comment), so a helper

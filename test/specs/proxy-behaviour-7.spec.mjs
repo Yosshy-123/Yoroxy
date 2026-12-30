@@ -2835,10 +2835,16 @@ describe('proxied-page behaviour', () => {
           const raw = await rawAttrEntries(page, context);
           if (raw) {
             for (const entry of raw) {
-              for (const value of Object.values(entry.attrs)) {
-                assert.ok(!value.startsWith(fixtureBase),
+              for (const [name, value] of Object.entries(entry.attrs)) {
+                // The title attribute is display text (the tab
+                // tooltip names the page's real address, as a
+                // bookmark or history entry does); every other
+                // attribute is judged whole, a real address
+                // standing in a query included.
+                if (name === 'title') continue;
+                assert.ok(!value.includes(fixtureBase),
                   'no raw attribute names the real address: ' +
-                    value);
+                    name + '=' + value);
               }
             }
           }

@@ -22,17 +22,24 @@
  *          restated in the documents, so they are not pinned here;
  *          their one home is the code.
  * CONS-T7  The app version, Discord invite, and Corresponding
- *          Source repository stated in more than one place agree.
+ *          Source repository stated in more than one place agree,
+ *          README.md's Discord statements included.
  * CONS-T8  The configuration table in README.md lists exactly the
  *          environment variables config.js reads, with the defaults
  *          readConfig({}) produces and the ranges it enforces, and
  *          start.js is the only production file that touches
  *          process.env (passing it whole to readConfig).
- * CONS-T9  The CI gate's core: the workflow token is read-only, no
- *          step is made non-failing, the gate commands are present,
- *          and the required-check names match README.md. Step-level
- *          details live in ci.yml's own comments and are not
- *          restated in README.md, so they are not pinned here.
+ * CONS-T9  The CI gate cannot be made green without running: the
+ *          triggers, the read-only workflow token, each job's
+ *          steps in order with no condition, shell, or working
+ *          directory on a gate step, the SHA-pinned actions, the
+ *          package.json scripts those steps invoke, and the
+ *          Dependabot ecosystems and interval are the stated
+ *          ones, judged on the parsed workflow so a meaning-same
+ *          spelling (a trailing comment, flow style, quoting, a
+ *          block run) stands. Step-level details that cannot
+ *          weaken a gate (cache keys, artifact retention) live
+ *          in ci.yml's own comments and are not pinned here.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -94,6 +101,204 @@ function numericConstant(text, name) {
 
 /** A count as the documents spell it: thousands grouped with commas. */
 const grouped = (n) => n.toLocaleString('en-US');
+
+/*
+ * The YAML subset ci.yml and dependabot.yml stand in, read as
+ * values rather than spellings: block and flow mappings and
+ * sequences, quoted and plain scalars, block scalars, and
+ * comments (trailing ones included) all read as the value they
+ * state, so CONS-T9 judges what the workflow does, not how a
+ * line is spelled. A form outside the subset (an anchor, an
+ * alias, a merge key, a duplicate key, a plain scalar wrapped
+ * onto the next line) fails the parse instead of passing
+ * unread: no such form stands in either file.
+ */
+function parseYaml(text, what) {
+  const rawLines = text.split('\n');
+  const stripComment = (line) => {
+    let quote = null;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (quote === "'") {
+        if (ch === "'") quote = line[i + 1] === "'" ? (i += 1, "'") : null;
+      } else if (quote === '"') {
+        if (ch === '\\') i += 1;
+        else if (ch === '"') quote = null;
+      } else if (ch === "'" || ch === '"') quote = ch;
+      else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+        return line.slice(0, i);
+      }
+    }
+    return line;
+  };
+  const lines = [];
+  rawLines.forEach((raw, index) => {
+    const stripped = stripComment(raw).replace(/\s+$/, '');
+    if (!stripped.trim()) return;
+    lines.push({
+      index,
+      indent: stripped.length - stripped.trimStart().length,
+      content: stripped.trimStart(),
+    });
+  });
+  let pos = 0;
+  const fail = (message) => assert.fail(`${what}: ${message}`);
+  const scalar = (value) => {
+    const v = value.trim();
+    if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) {
+      return v.slice(1, -1).replaceAll("''", "'");
+    }
+    if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
+      try { return JSON.parse(v); } catch { fail(`unreadable quoted scalar: ${v}`); }
+    }
+    if (v === 'true') return true;
+    if (v === 'false') return false;
+    if (v === 'null' || v === '~' || v === '') return null;
+    if (/^-?\d+$/.test(v)) return Number(v);
+    if (/^[&*][\w-]+(\s|$)/.test(v) || /^[!|>@`]/.test(v)) {
+      fail(`form outside the read subset: ${v}`);
+    }
+    return v;
+  };
+  const flow = (value) => {
+    let i = 0;
+    const skip = () => { while (/\s/.test(value[i] ?? '')) i += 1; };
+    const parse = () => {
+      skip();
+      if (value[i] === '[' || value[i] === '{') {
+        const close = value[i] === '[' ? ']' : '}';
+        const isMap = close === '}';
+        i += 1;
+        const out = isMap ? {} : [];
+        skip();
+        if (value[i] === close) { i += 1; return out; }
+        for (;;) {
+          if (isMap) {
+            const key = parse();
+            skip();
+            if (value[i] !== ':') fail(`flow mapping without a colon: ${value}`);
+            i += 1;
+            if (Object.hasOwn(out, key)) fail(`duplicate key: ${key}`);
+            out[key] = parse();
+          } else out.push(parse());
+          skip();
+          if (value[i] === ',') { i += 1; continue; }
+          if (value[i] === close) { i += 1; return out; }
+          fail(`unreadable flow value: ${value}`);
+        }
+      }
+      if (value[i] === "'" || value[i] === '"') {
+        const quote = value[i];
+        let j = i + 1;
+        while (j < value.length) {
+          if (quote === '"' && value[j] === '\\') j += 1;
+          else if (value[j] === quote) {
+            if (quote === "'" && value[j + 1] === "'") j += 1;
+            else break;
+          }
+          j += 1;
+        }
+        const token = value.slice(i, j + 1);
+        i = j + 1;
+        return scalar(token);
+      }
+      let j = i;
+      while (j < value.length && !',]}:'.includes(value[j])) j += 1;
+      // A colon inside a plain flow scalar (a time, a URL) is
+      // part of it where no space follows; a colon the mapping
+      // reader needs stands before a space or the closing brace.
+      while (value[j] === ':' && !/[\s,}\]]/.test(value[j + 1] ?? ' ')) {
+        j += 1;
+        while (j < value.length && !',]}:'.includes(value[j])) j += 1;
+      }
+      const token = value.slice(i, j);
+      i = j;
+      return scalar(token);
+    };
+    const out = parse();
+    skip();
+    if (i !== value.length) fail(`trailing text after a flow value: ${value}`);
+    return out;
+  };
+  const inlineValue = (value, keyIndent) => {
+    const v = value.trim();
+    if (/^[|>][+-]?\d*$/.test(v)) {
+      // A block scalar: the lines indented past its key,
+      // dedented by the first of them.
+      const body = [];
+      let blockIndent = null;
+      while (pos < lines.length && lines[pos].indent > keyIndent) {
+        if (blockIndent === null) blockIndent = lines[pos].indent;
+        body.push(rawLines[lines[pos].index].slice(blockIndent));
+        pos += 1;
+      }
+      return (v.startsWith('>') ? body.join(' ') : body.join('\n')).trim();
+    }
+    if (v.startsWith('[') || v.startsWith('{')) return flow(v);
+    return scalar(v);
+  };
+  const splitKey = (content) => {
+    let quote = null;
+    let depth = 0;
+    for (let i = 0; i < content.length; i += 1) {
+      const ch = content[i];
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === "'" || ch === '"') quote = ch;
+      else if (ch === '[' || ch === '{') depth += 1;
+      else if (ch === ']' || ch === '}') depth -= 1;
+      else if (ch === ':' && depth === 0 &&
+          (i === content.length - 1 || content[i + 1] === ' ')) {
+        return [scalar(content.slice(0, i)), content.slice(i + 1).trim()];
+      }
+    }
+    return null;
+  };
+  function parseBlock(indent) {
+    if (pos >= lines.length || lines[pos].indent < indent) return null;
+    if (lines[pos].content === '-' || lines[pos].content.startsWith('- ')) {
+      const out = [];
+      while (pos < lines.length && lines[pos].indent === indent &&
+          (lines[pos].content === '-' || lines[pos].content.startsWith('- '))) {
+        const rest = lines[pos].content.slice(1).trimStart();
+        const itemIndent = indent + (lines[pos].content.length - rest.length);
+        if (!rest) {
+          pos += 1;
+          out.push(parseBlock(lines[pos]?.indent ?? indent + 1));
+        } else if (splitKey(rest)) {
+          // A mapping whose first entry stands on the dash line:
+          // read it at the column that entry starts in.
+          lines[pos] = { ...lines[pos], indent: itemIndent, content: rest };
+          out.push(parseBlock(itemIndent));
+        } else {
+          pos += 1;
+          out.push(inlineValue(rest, indent));
+        }
+      }
+      return out;
+    }
+    const out = {};
+    while (pos < lines.length && lines[pos].indent === indent) {
+      const split = splitKey(lines[pos].content);
+      if (!split) fail(`unreadable line: ${lines[pos].content}`);
+      const [key, rest] = split;
+      if (key === '<<') fail('a merge key stands outside the read subset');
+      if (Object.hasOwn(out, key)) fail(`duplicate key: ${key}`);
+      pos += 1;
+      if (rest) out[key] = inlineValue(rest, indent);
+      else if (pos < lines.length && lines[pos].indent > indent) {
+        out[key] = parseBlock(lines[pos].indent);
+      } else if (pos < lines.length && lines[pos].indent === indent &&
+          (lines[pos].content === '-' || lines[pos].content.startsWith('- '))) {
+        out[key] = parseBlock(indent);
+      } else out[key] = null;
+    }
+    return out;
+  }
+  const out = parseBlock(lines[0]?.indent ?? 0);
+  if (pos !== lines.length) fail(`unreadable line: ${lines[pos].content}`);
+  return out;
+}
 
 describe('consistency', () => {
   it('CONS-T2: the permission feature list is identical in config, SECURITY.md, delegation, patch, and wording', () => {
@@ -399,6 +604,19 @@ describe('consistency', () => {
         `${page} links the Discord invite in its markup`,
       );
     }
+    // README.md states the invite's two homes and the Discord
+    // spec's place in the Firefox subset; deleting either
+    // statement fails here, as deleting a link above does.
+    const readme = read('README.md');
+    assert.ok(
+      readme.includes(
+        'the Discord invite is linked there and on the New Tab page'),
+      'README.md states where the Discord invite is linked',
+    );
+    assert.ok(
+      readme.includes('the Discord call to action spec is in it'),
+      'README.md states the Discord spec stands in the Firefox subset',
+    );
     // The Version page's Corresponding Source link names the
     // repository package.json states, in a real browser tab like
     // the Discord link beside it - never a proxied navigation.
@@ -523,53 +741,275 @@ describe('consistency', () => {
     }
   });
 
-  it('CONS-T9: the CI gate is read-only, non-optional, and named as README.md states', () => {
+  it('CONS-T9: the CI gate runs as stated and cannot be made green without running', () => {
     const readme = read('README.md');
-    const ci = read('.github/workflows/ci.yml');
-    // Judged on non-comment lines: a gate named only in a comment
-    // runs nothing. (A trailing comment cannot hide a key at the
-    // start of its line, which is where every claim below reads.)
-    const code = ci.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n');
+    const ci = parseYaml(read('.github/workflows/ci.yml'), 'ci.yml');
 
-    // The workflow token is read-only, stated once at the top
-    // level: no job-level permissions block widens it for one job.
-    assert.match(code, /^permissions:\n {2}contents: read$/m,
-      'the workflow permissions are contents: read');
-    assert.equal((code.match(/^\s*permissions:/gm) || []).length, 1,
-      'no job-level permissions block');
-    // No step or job is made non-failing.
-    assert.doesNotMatch(code, /^\s*continue-on-error:\s*(?!false\s*$)/m,
-      'no continue-on-error weakens a gate step');
-    // The gate commands are present as run steps.
-    for (const run of [
-      'run: npm run lint',
-      'run: npm run verify:vendor',
-      'run: npm run test:node',
-      'run: npm test',
-      'run: node test/run-all.mjs $(cat test/firefox-subset.txt)',
-      'run: npm run audit',
-    ]) {
-      assert.ok(code.split('\n').some((line) => line.trim().replace(/^- /, '') === run),
-        `ci.yml runs: ${run}`);
+    // The top level is exactly the stated keys: a top-level env
+    // or defaults block (a shell or a baseline-updating variable
+    // handed to every step) has nowhere to stand.
+    assert.deepEqual(Object.keys(ci).sort(),
+      ['concurrency', 'jobs', 'name', 'on', 'permissions'],
+      'ci.yml top-level keys');
+    assert.equal(ci.name, 'CI', 'the workflow name');
+    // The triggers are the stated set with the stated reach:
+    // dropping the pull-request trigger, narrowing it to named
+    // branches, or stretching the weekly schedule fails here.
+    assert.deepEqual(ci.on, {
+      push: { branches: ['main'] },
+      pull_request: null,
+      schedule: [{ cron: '17 3 * * 1' }],
+    }, 'the workflow triggers');
+    assert.deepEqual(ci.permissions, { contents: 'read' },
+      'the workflow token is read-only');
+    assert.deepEqual(ci.concurrency, {
+      group: 'ci-${{ github.event_name == \'pull_request\' && github.ref || github.run_id }}',
+      'cancel-in-progress': '${{ github.event_name == \'pull_request\' }}',
+    }, 'a main or scheduled run is never cancelled by a newer one');
+
+    // No value anywhere in the workflow names a secret, the
+    // baseline-recapture switch, or a Node options override:
+    // each would let a step send credentials out, rewrite the
+    // visual baselines instead of judging them, or alter the
+    // test runner the gate commands start.
+    const strings = [];
+    const collect = (value) => {
+      if (typeof value === 'string') strings.push(value);
+      else if (Array.isArray(value)) value.forEach(collect);
+      else if (value && typeof value === 'object') {
+        Object.values(value).forEach(collect);
+      }
+    };
+    collect(ci);
+    for (const banned of ['secrets.', 'YOROXY_UPDATE_BASELINES', 'NODE_OPTIONS']) {
+      assert.ok(!strings.some((s) => s.includes(banned)),
+        `no ci.yml value names ${banned}`);
     }
-    // The required-check names README.md lists are the job names
-    // the workflow produces, the lint matrix lines included:
-    // renaming a job or a matrix line without updating README.md
-    // (and branch protection) fails here.
-    assert.ok(code.includes('name: Lint and Node tests (Node ${{ matrix.node }})'),
-      'the lint job name template');
-    assert.ok(code.includes('node: [22, 26]'), 'the lint matrix Node lines');
+
+    // Each job's steps in order, named by the action they use
+    // or the command they run. The sequence is the gate: a step
+    // added (a secrets-sending one included), dropped, or
+    // replaced (npm ci by npm install) fails here. The failure
+    // summary's script stands under its own name; its run is
+    // checked for the summary it reads below.
+    // Split so STRUCT-T1's edge scan does not read the quoted
+    // command as a module edge of this spec.
+    const versionRun =
+      'echo "version=$(node -p "requ' +
+      'ire(\'./node_modules/playwright/package.json\').version")" >> "$GITHUB_OUTPUT"';
+    const expectedJobs = {
+      'lint-node': {
+        name: 'Lint and Node tests (Node ${{ matrix.node }})',
+        timeout: 15,
+        steps: [
+          'actions/checkout', 'actions/setup-node', 'npm ci',
+          'npm run lint', 'npm run verify:vendor', 'npm run test:node',
+        ],
+      },
+      e2e: {
+        name: 'E2E (Chromium, incl. visual)',
+        timeout: 30,
+        steps: [
+          'actions/checkout', 'actions/setup-node', 'npm ci',
+          versionRun, 'actions/cache/restore',
+          'npx --no-install playwright install --with-deps chromium',
+          'npx --no-install playwright install-deps chromium',
+          'actions/cache/save', 'npm test', 'failure-summary',
+          'actions/upload-artifact',
+        ],
+      },
+      firefox: {
+        name: 'Firefox subset',
+        timeout: 20,
+        steps: [
+          'actions/checkout', 'actions/setup-node', 'npm ci',
+          'npm run verify:vendor', versionRun,
+          'actions/cache/restore',
+          'npx --no-install playwright install --with-deps firefox',
+          'npx --no-install playwright install-deps firefox',
+          'actions/cache/save',
+          'node test/run-all.mjs $(cat test/firefox-subset.txt)',
+          'failure-summary', 'actions/upload-artifact',
+        ],
+      },
+      audit: {
+        name: 'Dependency audit',
+        timeout: 10,
+        steps: ['actions/checkout', 'actions/setup-node', 'npm run audit'],
+      },
+    };
+    assert.deepEqual(Object.keys(ci.jobs), Object.keys(expectedJobs),
+      'the workflow jobs');
+    // The only conditional steps are the browser install, its
+    // system-libraries alternative, the cache save, and the two
+    // failure-reporting steps, each on its stated condition. A
+    // gate step carries no condition at all, so none can be
+    // skipped into a green check; the ${{ }} wrapper and its
+    // spacing are spelling, judged away.
+    const expectedIf = (kind) => {
+      if (kind.includes('playwright install --with-deps') ||
+          kind === 'actions/cache/save') {
+        return "steps.playwright-cache.outputs.cache-hit != 'true'";
+      }
+      if (kind.includes('playwright install-deps')) {
+        return "steps.playwright-cache.outputs.cache-hit == 'true'";
+      }
+      if (kind === 'failure-summary' || kind === 'actions/upload-artifact') {
+        return 'failure() || cancelled()';
+      }
+      return undefined;
+    };
+    const normalizeIf = (value) => value === undefined ? undefined
+      : String(value).trim()
+        .replace(/^\$\{\{/, '').replace(/\}\}$/, '').trim()
+        .replace(/\s+/g, ' ');
+    // The only environment a step carries is the stated test
+    // parallelism and, in the Firefox job, the engine choice.
+    const expectedEnv = (jobId, kind) => {
+      if (kind === 'npm test') return { YOROXY_TEST_JOBS: '4' };
+      if (jobId === 'firefox' && kind.startsWith('node test/run-all.mjs')) {
+        return { YOROXY_TEST_BROWSER: 'firefox', YOROXY_TEST_JOBS: '4' };
+      }
+      return undefined;
+    };
+    const stepKind = (step) => {
+      if (step.uses) return String(step.uses).split('@')[0];
+      const run = String(step.run ?? '').trim();
+      return run.startsWith('if [ -f test/reports/summary.json ]')
+        ? 'failure-summary' : run;
+    };
+    for (const [jobId, expected] of Object.entries(expectedJobs)) {
+      const job = ci.jobs[jobId];
+      // A job-level if, env, defaults, permissions, secrets, or
+      // continue-on-error has nowhere to stand: the keys are
+      // exactly the stated ones (strategy in the lint job).
+      assert.deepEqual(Object.keys(job).sort(),
+        jobId === 'lint-node'
+          ? ['name', 'runs-on', 'steps', 'strategy', 'timeout-minutes']
+          : ['name', 'runs-on', 'steps', 'timeout-minutes'],
+        `${jobId} job keys`);
+      assert.equal(job.name, expected.name, `${jobId} job name`);
+      assert.equal(job['runs-on'], 'ubuntu-latest', `${jobId} runner`);
+      assert.equal(job['timeout-minutes'], expected.timeout,
+        `${jobId} timeout`);
+      if (jobId === 'lint-node') {
+        assert.deepEqual(job.strategy,
+          { 'fail-fast': false, matrix: { node: [22, 26] } },
+          'the lint matrix runs both Node lines to completion');
+      }
+      assert.deepEqual(job.steps.map(stepKind), expected.steps,
+        `${jobId} steps in order`);
+      for (const step of job.steps) {
+        const kind = stepKind(step);
+        // No shell, working directory, or continue-on-error on
+        // any step: each is a way to run a gate command as
+        // something else, or not at all, and still pass.
+        assert.deepEqual(
+          Object.keys(step).filter((key) =>
+            !['name', 'id', 'if', 'uses', 'with', 'run', 'env']
+              .includes(key)),
+          [], `${jobId} ${kind}: step keys`);
+        assert.equal(normalizeIf(step.if), expectedIf(kind),
+          `${jobId} ${kind}: condition`);
+        const env = step.env && Object.fromEntries(
+          Object.entries(step.env).map(([k, v]) => [k, String(v)]));
+        assert.deepEqual(env, expectedEnv(jobId, kind),
+          `${jobId} ${kind}: environment`);
+        if (step.uses) {
+          assert.match(String(step.uses),
+            /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/,
+            `${jobId} ${kind}: pinned by commit SHA`);
+        }
+        if (kind === 'actions/checkout') {
+          assert.deepEqual(Object.keys(step.with ?? {}),
+            ['persist-credentials'],
+            `${jobId} checkout inputs`);
+          assert.ok(step.with['persist-credentials'] === false ||
+            step.with['persist-credentials'] === 'false',
+            `${jobId} checkout keeps no credentials`);
+        }
+        if (kind === 'actions/setup-node') {
+          assert.deepEqual(
+            Object.keys(step.with ?? {}).filter((key) =>
+              !['node-version', 'cache', 'cache-dependency-path']
+                .includes(key)),
+            [], `${jobId} setup-node inputs`);
+          assert.equal(String(step.with?.['node-version']),
+            jobId === 'lint-node' ? '${{ matrix.node }}' : '22',
+            `${jobId} Node version`);
+          if (step.with?.cache !== undefined) {
+            assert.equal(step.with.cache, 'npm', `${jobId} cache`);
+            assert.equal(step.with['cache-dependency-path'],
+              'package-lock.json', `${jobId} cache key file`);
+          }
+        }
+        if (kind === 'failure-summary') {
+          assert.ok(String(step.run).includes('GITHUB_STEP_SUMMARY'),
+            `${jobId} failure summary writes the run summary`);
+        }
+      }
+    }
+    // The required-check names README.md lists are the job
+    // names the workflow produces, the lint matrix lines
+    // included: renaming a job or a matrix line without
+    // updating README.md (and branch protection) fails here.
     for (const name of [
       'Lint and Node tests (Node 22)',
       'Lint and Node tests (Node 26)',
-      'E2E (Chromium, incl. visual)',
-      'Firefox subset',
-      'Dependency audit',
+      ...Object.values(expectedJobs).slice(1).map((job) => job.name),
     ]) {
-      assert.ok(readme.includes(`\`${name}\``), `README.md lists the required check ${name}`);
-      if (!name.startsWith('Lint and Node tests')) {
-        assert.ok(code.split('\n').includes(`    name: ${name}`), `ci.yml job name: ${name}`);
-      }
+      assert.ok(readme.includes(`\`${name}\``),
+        `README.md lists the required check ${name}`);
     }
+
+    // The commands the gate steps invoke are the stated
+    // scripts: a script replaced by a no-op, a pretest dropped
+    // (npm test would no longer verify the vendored files), or
+    // a weakened audit level fails here, as does a start script
+    // that no longer starts the server.
+    assert.deepEqual(JSON.parse(read('package.json')).scripts, {
+      start: 'node index.js',
+      'start:local': 'node scripts/start-local.mjs',
+      pretest: 'npm run verify:vendor',
+      test: 'node test/run-all.mjs',
+      lint: 'eslint .',
+      'test:node': 'node scripts/test-node.mjs',
+      build: 'node scripts/build-assets.mjs',
+      'verify:vendor': 'node scripts/verify-vendor.mjs',
+      check: 'npm run lint && npm run verify:vendor && npm run test:node',
+      audit: 'npm audit --audit-level=moderate',
+    }, 'the package.json scripts');
+
+    // Dependabot proposes the stated ecosystems on the stated
+    // weekly interval, with no ignore list standing between an
+    // update and its pull request: stretching the interval or
+    // swapping an ecosystem away fails here.
+    const dependabot = parseYaml(
+      read('.github/dependabot.yml'), 'dependabot.yml');
+    assert.deepEqual(Object.keys(dependabot).sort(),
+      ['updates', 'version'], 'dependabot.yml top-level keys');
+    assert.equal(dependabot.version, 2, 'the Dependabot version');
+    assert.deepEqual(
+      dependabot.updates.map((update) => update['package-ecosystem']),
+      ['npm', 'github-actions'], 'the Dependabot ecosystems');
+    for (const update of dependabot.updates) {
+      assert.deepEqual(Object.keys(update).sort(),
+        update['package-ecosystem'] === 'npm'
+          ? ['directory', 'groups', 'open-pull-requests-limit',
+            'package-ecosystem', 'schedule']
+          : ['directory', 'open-pull-requests-limit',
+            'package-ecosystem', 'schedule'],
+        `${update['package-ecosystem']} update keys`);
+      assert.equal(update.directory, '/',
+        `${update['package-ecosystem']} directory`);
+      assert.deepEqual(update.schedule,
+        { interval: 'weekly', day: 'monday' },
+        `${update['package-ecosystem']} schedule`);
+      assert.equal(update['open-pull-requests-limit'], 5,
+        `${update['package-ecosystem']} open pull request limit`);
+    }
+    assert.deepEqual(dependabot.updates[0].groups,
+      { eslint: { patterns: ['eslint', '@eslint/js'] } },
+      'the grouped eslint updates');
   });
 });

@@ -90,6 +90,13 @@ export const rawAttrEntries = async (page, context) => {
     const { root } = await cdp.send('DOM.getDocument',
       { depth: -1, pierce: true });
     const entries = [];
+    // A template's contents stand in its templateContent
+    // fragment, not among its children, and getDocument
+    // leaves that fragment's children unexpanded: an address
+    // left raw there is one clone away from the document, so
+    // each fragment is expanded with requestChildNodes below
+    // (a template inside a template likewise).
+    const templates = [];
     const walk = (node, ancestors) => {
       const list = node.attributes || [];
       const attrs = {};
@@ -103,9 +110,32 @@ export const rawAttrEntries = async (page, context) => {
       const next = attrs.id ? [...ancestors, attrs.id] : ancestors;
       for (const child of node.children || []) walk(child, next);
       if (node.contentDocument) walk(node.contentDocument, next);
+      if (node.templateContent) {
+        templates.push({ node: node.templateContent, ancestors: next });
+      }
       for (const shadow of node.shadowRoots || []) walk(shadow, next);
     };
     walk(root, []);
+    while (templates.length > 0) {
+      const { node, ancestors } = templates.shift();
+      walk(node, ancestors);
+      if (!node.childNodeCount) continue;
+      const children = await new Promise((resolve) => {
+        const onChildNodes = (event) => {
+          if (event.parentId !== node.nodeId) return;
+          cdp.off('DOM.setChildNodes', onChildNodes);
+          resolve(event.nodes);
+        };
+        cdp.on('DOM.setChildNodes', onChildNodes);
+        cdp.send('DOM.requestChildNodes',
+          { nodeId: node.nodeId, depth: -1, pierce: true })
+          .catch(() => {
+            cdp.off('DOM.setChildNodes', onChildNodes);
+            resolve([]);
+          });
+      });
+      for (const child of children) walk(child, ancestors);
+    }
     return entries;
   } finally {
     await cdp.detach().catch(() => {});

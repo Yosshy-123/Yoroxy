@@ -3,9 +3,7 @@
  *
  * STRUCT-T1    No import cycle among the ES modules, and every
  *              src/ module reachable from the entry points
- *              (index.js and scripts/) by literal imports; no
- *              cycle among the browser scripts' use of the
- *              shared Yoroxy namespace.
+ *              (index.js and scripts/) by literal imports.
  *              The runtime tree (index.js, src/, scripts/start-local.mjs)
  *              imports only Node builtins and runtime dependencies, so
  *              an --omit=dev install starts; build scripts and tests
@@ -118,6 +116,8 @@
  *              cannot be re-recorded away unseen; recording
  *              refuses a baseline under a symlinked parent
  *              directory.
+ * STRUCT-T9    No cycle among the browser scripts' use of the
+ *              shared Yoroxy namespace.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -285,7 +285,7 @@ describe('structure', () => {
       'every src/ module is reachable from index.js or a script');
   });
 
-  it('STRUCT-T1: the browser scripts have no cycle in their use of the Yoroxy namespace', () => {
+  it('STRUCT-T9: the browser scripts have no cycle in their use of the Yoroxy namespace', () => {
     const { files, usesOf } = scanBrowserScripts();
     const graph = new Map(files.map((f) => [f, [...usesOf(f)]]));
     const state = new Map();

@@ -180,7 +180,7 @@
    *     nativeSetNodeData, nativeGetNodeData, nativeAppendChild,
    *     getLocation,
    *     getParent, judgeWindow, registerWindowFacade,
-   *     registerFacadeOrigin, tabIdOfWindow,
+   *     registerFacadeOrigin, hasMessageSource, tabIdOfWindow,
    *     isSandboxOpaque, getFrames,
    *     nativePostMessage, handlePostMessage,
    *     nativeAssign,
@@ -768,6 +768,27 @@
           [facade, readOrigin]);
       } catch (err) { /* an exact targetOrigin fails closed */ }
     }
+    /* Whether a message stands as the vendor's envelope: its
+     * shape alone proves nothing - a page can hand the shape
+     * itself to a facade, naming any origin it likes - so the
+     * envelope stands only where its one-time source token is
+     * registered in the shared box, asked through boot. A
+     * shape with no registered token is the page's data, and
+     * is enveloped and judged like any other message. */
+    function isRegisteredEnvelope(message) {
+      if (!message || typeof message !== 'object' ||
+          message.$scramjet$messagetype !== 'window' ||
+          typeof message.$scramjet$source !== 'string' ||
+          !boot.hasMessageSource) {
+        return false;
+      }
+      try {
+        return !!callHost(boot.hasMessageSource, null,
+          [message.$scramjet$source]);
+      } catch (err) {
+        return false;
+      }
+    }
     /* The shell tab a tab-frame window stands in now, or null
      * when it stands in none (a pooled frame between tabs): a
      * handle facade registered for a window is that tab's only
@@ -1134,6 +1155,103 @@
     var nativeParentElement = shapeGetter(
       'Node.prototype.parentElement', o.Node.prototype,
       'parentElement');
+    /* The same shape reads for the judgements below that walk
+     * a live tree or name an element: an own parentNode /
+     * parentElement / ownerDocument / tagName / content a page
+     * defines on an element it holds must not answer for the
+     * element a scan, a chain walk or a serialisation is
+     * judging, any more than an own localName may. */
+    function parentNodeOf(node) {
+      try { return callFn(nativeParentNode, node); }
+      catch (err) { return null; }
+    }
+    function parentElementOf(node) {
+      try { return callFn(nativeParentElement, node); }
+      catch (err) { return null; }
+    }
+    function ownerDocumentOf(node) {
+      try { return callFn(nativeOwnerDocument, node); }
+      catch (err) { return null; }
+    }
+    var nativeTagName = shapeGetter(
+      'Element.prototype.tagName', o.Element.prototype, 'tagName');
+    function tagNameOf(node) {
+      try { return callFn(nativeTagName, node); }
+      catch (err) { return undefined; }
+    }
+    var nativeTemplateContent = o.HTMLTemplateElement
+      ? shapeGetter('HTMLTemplateElement.prototype.content',
+          o.HTMLTemplateElement.prototype, 'content')
+      : null;
+    function templateContentOf(node) {
+      try {
+        return nativeTemplateContent
+          ? callFn(nativeTemplateContent, node) : null;
+      } catch (err) { return null; }
+    }
+    var nativeDocumentContentType = shapeGetter(
+      'Document.prototype.contentType', o.Document.prototype,
+      'contentType');
+    function contentTypeOf(doc) {
+      try { return callFn(nativeDocumentContentType, doc); }
+      catch (err) { return undefined; }
+    }
+    function nodeDataOf(node) {
+      if (nativeGetNodeData) {
+        try { return nativeGetNodeData(node); }
+        catch (err) { return undefined; }
+      }
+      return node && node.data;
+    }
+    /* The point a closed-tree walk locates a click by, and
+     * the focused element it falls back to, read through
+     * captures: a handler running first could otherwise
+     * shadow clientX / clientY on the event, or
+     * elementFromPoint / activeElement on the root, and
+     * steer the walk off the element the click came from. */
+    var nativeClientX = o.MouseEvent
+      ? shapeGetter('MouseEvent.prototype.clientX',
+          o.MouseEvent.prototype, 'clientX')
+      : null;
+    var nativeClientY = o.MouseEvent
+      ? shapeGetter('MouseEvent.prototype.clientY',
+          o.MouseEvent.prototype, 'clientY')
+      : null;
+    function clientXOf(ev) {
+      try {
+        return nativeClientX ? callFn(nativeClientX, ev) : ev.clientX;
+      } catch (err) { return 0; }
+    }
+    function clientYOf(ev) {
+      try {
+        return nativeClientY ? callFn(nativeClientY, ev) : ev.clientY;
+      } catch (err) { return 0; }
+    }
+    var nativeElementFromPoint = {
+      document: o.Document.prototype.elementFromPoint || null,
+      shadow: o.ShadowRoot && o.ShadowRoot.prototype.elementFromPoint
+        ? o.ShadowRoot.prototype.elementFromPoint : null
+    };
+    function elementFromPointOf(root, x, y) {
+      var fn = nodeTypeOf(root) === 9
+        ? nativeElementFromPoint.document
+        : nativeElementFromPoint.shadow;
+      return fn ? callFn(fn, root, x, y) : null;
+    }
+    var nativeActiveElement = {
+      document: shapeGetter('Document.prototype.activeElement',
+        o.Document.prototype, 'activeElement'),
+      shadow: o.ShadowRoot
+        ? shapeGetter('ShadowRoot.prototype.activeElement',
+            o.ShadowRoot.prototype, 'activeElement')
+        : null
+    };
+    function activeElementOf(root) {
+      var get = nodeTypeOf(root) === 9
+        ? nativeActiveElement.document : nativeActiveElement.shadow;
+      try { return get ? callFn(get, root) : null; }
+      catch (err) { return null; }
+    }
     var nativeContentWindowGetters = {
       iframe: o.HTMLIFrameElement
         ? shapeGetter('HTMLIFrameElement.prototype.contentWindow',
@@ -1159,6 +1277,27 @@
       ? shapeGetter('Attr.prototype.ownerElement',
           o.Attr.prototype, 'ownerElement')
       : null;
+    var nativeAttrLocalName = o.Attr
+      ? shapeGetter('Attr.prototype.localName',
+          o.Attr.prototype, 'localName')
+      : null;
+    function attrNameOf(attr) {
+      try {
+        return nativeAttrName ? callFn(nativeAttrName, attr) : undefined;
+      } catch (err) { return undefined; }
+    }
+    function attrLocalNameOf(attr) {
+      try {
+        return nativeAttrLocalName
+          ? callFn(nativeAttrLocalName, attr) : undefined;
+      } catch (err) { return undefined; }
+    }
+    function ownerElementOf(attr) {
+      try {
+        return nativeOwnerElement
+          ? callFn(nativeOwnerElement, attr) : null;
+      } catch (err) { return null; }
+    }
     /* An Attr's namespace stands on Attr.prototype: the
      * Element.prototype getter namespaceOf reads refuses an
      * Attr receiver, so an attribute is judged through this
@@ -1347,6 +1486,7 @@
     var nativeGetElementById = patchDocument.getElementById;
     var nativeCreateTextNode = patchDocument.createTextNode;
     var nativeAppendChildFn = o.Node && o.Node.prototype.appendChild;
+    var nativeInsertBefore = o.Node && o.Node.prototype.insertBefore;
     var nativeImplementation = null;
     try {
       var implementationGetter = nativeGetter(
@@ -2256,11 +2396,12 @@
       if (!root || depth > 16) return null;
       var candidate;
       try {
-        if (ev && (ev.clientX || ev.clientY) &&
-            typeof root.elementFromPoint === 'function') {
-          candidate = root.elementFromPoint(ev.clientX, ev.clientY);
+        var pointX = ev ? clientXOf(ev) : 0;
+        var pointY = ev ? clientYOf(ev) : 0;
+        if (ev && (pointX || pointY)) {
+          candidate = elementFromPointOf(root, pointX, pointY);
         } else {
-          candidate = root.activeElement || null;
+          candidate = activeElementOf(root);
         }
       } catch (err) {
         return null;
@@ -2276,7 +2417,7 @@
       var node = candidate;
       while (node && node !== root) {
         pushItem(chain, node);
-        node = node.parentNode;
+        node = parentNodeOf(node);
       }
       return chain.length ? chain : null;
     }
@@ -2566,7 +2707,7 @@
       /* Only the middle button is a link activation; right click and the
        * back / forward buttons must not produce a plan. */
       if (isAux && ev.button !== 1) return null;
-      var eventPath = path || ev.composedPath();
+      var eventPath = path || callFn(nativeEventComposedPath, ev);
       var link = findLink(eventPath);
       if (!link) {
         var closedChain = closedShadowChain(ev, eventPath);
@@ -3208,7 +3349,7 @@
       var plan;
       var path;
       try {
-        path = ev.composedPath();
+        path = callFn(nativeEventComposedPath, ev);
         var link = findLink(path);
         if (!link) {
           var chain = closedShadowChain(ev, path);
@@ -3554,7 +3695,7 @@
       return coords;
     }
     callFn(nativeAddEventListener, o, 'click', function (ev) {
-      var path = ev.composedPath();
+      var path = callFn(nativeEventComposedPath, ev);
       for (var i = 0; i < path.length; i++) {
         var n = path[i];
         if (n && (localNameOf(n) === 'button' ||
@@ -3576,8 +3717,8 @@
             stringToLowerCase(NativeString(callFn(getAttr, n, 'type') || '')) === 'image') {
           var rect = n.getBoundingClientRect();
           var coords = {
-            x: mathMax(0, mathRound(ev.clientX - rect.left)),
-            y: mathMax(0, mathRound(ev.clientY - rect.top))
+            x: mathMax(0, mathRound(clientXOf(ev) - rect.left)),
+            y: mathMax(0, mathRound(clientYOf(ev) - rect.top))
           };
           stateSet(imageCoords, n, coords);
           callFn(nativeSetTimeout, o, function () {
@@ -3781,7 +3922,7 @@
         pushItem(entries, [key, typeof value === 'string' ? value : value.name]);
       });
       /* An image submitter contributes name.x / name.y (or x / y). */
-      if (submitter && submitter.localName === 'input' &&
+      if (submitter && localNameOf(submitter) === 'input' &&
           stringToLowerCase(NativeString(callFn(getAttr, submitter, 'type') || '')) === 'image') {
         var coords = takeImageCoords(submitter);
         var base = callFn(getAttr, submitter, 'name');
@@ -4146,7 +4287,7 @@
      * after the proxied action, and the allow-forms sandbox token
      * is not judged for it, as no planning reaches it. */
     function submitParts(ev) {
-      var path = ev.composedPath();
+      var path = callFn(nativeEventComposedPath, ev);
       var form = null;
       var submitter = ev.submitter || null;
       var chain = closedShadowChain(ev, path);
@@ -5081,9 +5222,7 @@
         } catch (err) { /* the named target stands */ }
         return target;
       }
-      if (message && typeof message === 'object' &&
-          message.$scramjet$messagetype === 'window' &&
-          '$scramjet$origin' in message) {
+      if (isRegisteredEnvelope(message)) {
         if (transfer === undefined && targetOrigin &&
             typeof targetOrigin === 'object') {
           transfer = targetOrigin.transfer;
@@ -5294,9 +5433,7 @@
          * the same vendor route, so the recipient's event.source
          * names this document, judged, and a reply through it
          * reaches this document. */
-        if (message && typeof message === 'object' &&
-            message.$scramjet$messagetype === 'window' &&
-            '$scramjet$origin' in message) {
+        if (isRegisteredEnvelope(message)) {
           try { nativePostMessage(w, message, '*', transfer); }
           catch (err) { throw pageError(err); }
           return;
@@ -6196,12 +6333,17 @@
      * back to the page. */
     var wrappedHandles = new NativeWeakMap();
     /* `asOpener` stands the facade as window.opener rather
-     * than a window.open result: its own opener is null (the
-     * opener's opener is not this document), and a blank
-     * opener document names no origin of this document's. The
-     * shape is otherwise the handle's whole shape, as a
-     * browser's WindowProxy stands for opener and open
-     * result alike, so the two are one object. */
+     * than a window.open result: a blank opener document
+     * names no origin of this document's. The shape is
+     * otherwise the handle's whole shape, as a browser's
+     * WindowProxy stands for opener and open result alike,
+     * so the two are one object. Its own opener is the tab's
+     * opener, asked of the shell at read time: which route
+     * first wrapped the tab must not decide it - a popup's
+     * opener read from the tab the popup opened names the
+     * first tab, and an open result for a tab another tab
+     * opened names that tab, never this document by
+     * default. */
     function wrapHandle(handle, asOpener) {
       var existing = stateGet(wrappedHandles, handle);
       if (existing) return existing;
@@ -6268,11 +6410,44 @@
         },
         function () { return canReadUrl(shellHref()); }
       );
+      function openerOfTab() {
+        if (!info || !info.win || !shell ||
+            typeof shell.openerHandle !== 'function') {
+          return asOpener ? null : o;
+        }
+        var openerHandle;
+        try {
+          openerHandle = callShell('openerHandle', [info.win]);
+        } catch (err) {
+          return asOpener ? null : o;
+        }
+        if (!openerHandle ||
+            typeof openerHandle.postMessage !== 'function') {
+          return null;
+        }
+        var openerInfo = handleWindowOf(openerHandle);
+        if (openerInfo && openerInfo.win === o) return o;
+        if (openerInfo && openerInfo.win) {
+          /* An opener standing as an ancestor of this
+           * document is the window parent/top already answer,
+           * in that route's one object. */
+          try {
+            var ancestor = o;
+            while (ancestor.parent && ancestor.parent !== ancestor) {
+              ancestor = ancestor.parent;
+              if (ancestor === openerInfo.win) {
+                return judgeDirect(ancestor);
+              }
+            }
+          } catch (err) { /* the handle facade stands below */ }
+        }
+        return wrapHandle(openerHandle, true);
+      }
       defineFacade(facade, loc, assign,
         function () { return !!callHost(function () { return handle.closed; }, null, []); },
         { get: function () { return callHost(function () { return handle.name; }, null, []) || ''; },
           set: function (value) { callHost(function () { handle.name = sliceOf(NativeString(value), 0, 200); }, null, []); } },
-        asOpener ? null : function () { return o; });
+        openerOfTab);
       var documentDesc =
         objectGetOwnPropertyDescriptor(facade, 'document');
       if (documentDesc) {
@@ -6332,7 +6507,7 @@
     }
 
     install(function () {
-      o.open = function (url, name, features) {
+      installWrapper(o, 'open', function (url, name, features) {
         var flags = parseFeatures(features);
         var urlText = url === undefined || url === null ? '' : NativeString(url);
         var isBlank = urlText === '' || isAboutBlank(urlText);
@@ -6389,12 +6564,12 @@
         var res = openInShell(abs, true, t.kind === 'named' ? t.name : null, 'script', flags);
         if (flags.noopener) return null;
         return res && res.window ? wrapHandle(res.window) : null;
-      };
+      });
     });
 
     var nativeClose = o.close;
     install(function () {
-      o.close = function () {
+      installWrapper(o, 'close', function () {
         if (this === undefined || this === null || this === o) {
           /* Only the tab's top document may close the tab; a nested frame
            * closing itself does nothing. */
@@ -6404,7 +6579,7 @@
           return undefined;
         }
         return applyFn(nativeClose, this, arguments);
-      };
+      });
     });
 
     /* ---- history.back / forward / go ----------------------------------- */
@@ -6694,6 +6869,9 @@
         o.WebSocket.prototype, 'binaryType');
       var nativeWorkerTerminate = o.Worker
         ? o.Worker.prototype.terminate : null;
+      var nativePortProto = o.MessagePort &&
+        o.MessagePort.prototype;
+      var nativeWorkerProto = o.Worker && o.Worker.prototype;
       function portPost(port, message, transfer) {
         return boot.nativePortPostMessage
           ? callHost(boot.nativePortPostMessage, null,
@@ -7113,7 +7291,7 @@
                 var sharedPort = callFn(nativeSharedPort, worker);
                 portPost(sharedPort, message, [port2]);
                 registerRelay(sharedPort, closeRelay,
-                  o.MessagePort && o.MessagePort.prototype, 'close');
+                  nativePortProto, 'close');
               } else {
                 if (boot.nativeWorkerPostMessage) {
                   callHost(boot.nativeWorkerPostMessage, null,
@@ -7123,7 +7301,7 @@
                     [port2]);
                 }
                 registerRelay(worker, closeRelay,
-                  o.Worker && o.Worker.prototype, 'terminate');
+                  nativeWorkerProto, 'terminate');
               }
             } catch (err) { /* the worker runs without the relay */ }
             /* A worker error's filename is the address the
@@ -7658,8 +7836,7 @@
         stateSet(memo, value, copy);
         return copy;
       }
-      if (typeof o.ArrayBuffer !== 'undefined' && o.ArrayBuffer.isView &&
-          o.ArrayBuffer.isView(value)) {
+      if (arrayBufferIsView(value)) {
         if (isInstanceOf(value, NativeDataView)) {
           copy = new NativeDataView(sliceOf(value.buffer, value.byteOffset, value.byteOffset + value.byteLength));
         } else {
@@ -8255,7 +8432,7 @@
     var facadeProtos = new NativeWeakMap();
     function eventFacade(proto) {
       var facade = new NativeEventTarget();
-      var intermediate = objectCreate(proto || o.EventTarget.prototype);
+      var intermediate = objectCreate(proto || NativeEventTarget.prototype);
       try {
         objectSetPrototypeOf(facade, intermediate);
         stateSet(facadeProtos, facade, intermediate);
@@ -9155,6 +9332,8 @@
      * shell has allowed it, and cancels a watch still waiting. */
     install(function () {
       var geoProto = o.Geolocation && o.Geolocation.prototype;
+      var geoErrorProto = o.GeolocationPositionError &&
+        o.GeolocationPositionError.prototype;
       if (geoProto) {
         var nativeGetPosition = geoProto.getCurrentPosition;
         var nativeWatch = geoProto.watchPosition;
@@ -9168,8 +9347,8 @@
             TIMEOUT: 3
           };
           try {
-            if (o.GeolocationPositionError) {
-              objectSetPrototypeOf(e, o.GeolocationPositionError.prototype);
+            if (geoErrorProto) {
+              objectSetPrototypeOf(e, geoErrorProto);
             }
           } catch (err) { /* a plain object still carries the shape */ }
           return e;
@@ -9534,7 +9713,7 @@
           ? stateGet(paymentDetails, request) : undefined;
       }
       function PaymentRequest(_methodData, _details, _options) {
-        if (!(isInstanceOf(this, NativePaymentRequest))) {
+        if (!new.target) {
           throw new NativeTypeError(
             "Failed to construct 'PaymentRequest': Please use the 'new' operator.");
         }
@@ -9549,8 +9728,14 @@
           });
         }
         var snapshot = snapshotArgs(args);
-        var request = new NativePaymentRequest(
-          snapshot[0], snapshot[1], snapshot[2]);
+        /* Constructed under the caller's new.target, so a
+         * subclass instance stands on the subclass prototype
+         * with the native brand slots, as a browser's does;
+         * the wrapper itself names the native constructor. */
+        var request = reflectConstruct(NativePaymentRequest,
+          [snapshot[0], snapshot[1], snapshot[2]],
+          new.target === PaymentRequest
+            ? NativePaymentRequest : new.target);
         var methods = arrayIsArray(snapshot[0])
           ? listMap(snapshot[0], function (entry) {
               return entry && typeof entry === 'object'
@@ -10696,9 +10881,12 @@
      * the native call was handed it - the data: form
      * resolveNotificationOptions made of the page's address -
      * not as the address the page wrote. */
+    var nativeNotificationProto = o.Notification &&
+      o.Notification.prototype;
+    var notificationFacadeProto = null;
     function siteNotification(real, tag) {
       var facade = eventFacade(
-        o.Notification && o.Notification.prototype);
+        notificationFacadeProto || nativeNotificationProto);
       var fields = {
         title: real.title || '',
         dir: real.dir || 'auto',
@@ -11404,6 +11592,13 @@
       var proto = o.Permissions && o.Permissions.prototype;
       if (!proto || typeof proto.query !== 'function') return;
       var nativeQuery = proto.query;
+      /* Captured as the patch installs: a page deleting or
+       * replacing IdleDetector / PermissionStatus afterwards
+       * must not move the idle-detection answer or the facade
+       * a query is handed. */
+      var hasIdleDetector = !!o.IdleDetector;
+      var permissionStatusProto = o.PermissionStatus &&
+        o.PermissionStatus.prototype;
       /* The feature names are the shell's one definition
        * (common/config.js PERMISSION_FEATURES), handed over in boot:
        * this function runs in the page realm and cannot read the
@@ -11507,7 +11702,7 @@
          * or cannot complete answers denied, as its request does:
          * idle detection is not exposed in a frame, and the
          * passkey and federated ceremonies are refused above. */
-        if (feature === 'idle-detection' && !o.IdleDetector) {
+        if (feature === 'idle-detection' && !hasIdleDetector) {
           return promiseResolve('denied');
         }
         if ((feature === 'publickey-credentials-get' ||
@@ -11549,8 +11744,7 @@
           return existing.facade;
         }
         var current = state;
-        var facade = eventFacade(
-          o.PermissionStatus && o.PermissionStatus.prototype);
+        var facade = eventFacade(permissionStatusProto);
         objectDefineProperties(facade, {
           name: { value: name, enumerable: true },
           state: {
@@ -11848,7 +12042,7 @@
           }
         };
         function Notification(title, options) {
-          if (!(isInstanceOf(this, NativeNotification))) {
+          if (!new.target) {
             throw new NativeTypeError(
               "Failed to construct 'Notification': Please use the 'new' operator.");
           }
@@ -11893,7 +12087,15 @@
            * name it as target, currentTarget and this, and its
            * on* handlers run in registration order with its
            * listeners, as natively. */
-          var facade = eventFacade(Notification.prototype);
+          /* A subclass instance stands on the subclass
+           * prototype, as a browser's does; the facade's
+           * intermediate carries the handlers either way. */
+          var facade = eventFacade(
+            new.target !== Notification &&
+            new.target.prototype &&
+            (typeof new.target.prototype === 'object' ||
+             typeof new.target.prototype === 'function')
+              ? new.target.prototype : Notification.prototype);
           var real = null;
           var closed = false;
           /* Own data properties, as the native attributes are
@@ -11984,6 +12186,7 @@
           return facade;
         }
         Notification.prototype = objectCreate(NativeNotification.prototype);
+        notificationFacadeProto = Notification.prototype;
         objectDefineProperty(Notification.prototype, 'constructor',
           { value: Notification, writable: true, configurable: true });
         objectDefineProperty(Notification, 'permission', {
@@ -11998,6 +12201,10 @@
           configurable: true
         });
         Notification.maxActions = NativeNotification.maxActions || 0;
+        try {
+          objectDefineProperty(Notification, 'length',
+            { value: NativeNotification.length, configurable: true });
+        } catch (err) { /* the shape is cosmetic */ }
         Notification.requestPermission = function (callback) {
           return new NativePromise(function (resolve) {
             confirmAll(['notifications'], function (allowed) {
@@ -12909,7 +13116,7 @@
     function scrubClone(root, held) {
       var changed = false;
       var els = [root];
-      var found = root.querySelectorAll ? root.querySelectorAll('*') : [];
+      var found = nodeTypeOf(root) === 1 ? queryAll(root, '*') : [];
       for (var i = 0; i < found.length; i++) pushItem(els, found[i]);
       listForEach(els, function (el) {
         /* The raw attributes, through the natives: the page-visible
@@ -12941,8 +13148,8 @@
               : realUrlInText(value, true);
             if (real !== value) {
               var loadable = LOADABLE_ATTRS[name] ||
-                (name === 'href' && el.localName !== 'a' &&
-                 el.localName !== 'area');
+                (name === 'href' && localNameOf(el) !== 'a' &&
+                 localNameOf(el) !== 'area');
               if (loadable && held) {
                 var token = 'yoroxy-held-' + held.length + '-' +
                   numberToString(dateNow(), 36);
@@ -13206,8 +13413,10 @@
           continue;
         }
         pushItem(out, node);
-        var kids = node.localName === 'template' && node.content
-          ? node.content.childNodes : node.childNodes;
+        var tplContent = localNameOf(node) === 'template'
+          ? templateContentOf(node) : null;
+        var kids = (tplContent
+          ? childNodesOf(tplContent) : childNodesOf(node)) || [];
         for (var j = kids.length - 1; j >= 0; j--) pushItem(stack, kids[j]);
       }
       return out;
@@ -13334,7 +13543,7 @@
      * own addresses and stays readable as the rewriting
      * leaves it. Unparseable JSON loads nothing. */
     function insertJsonScriptType(el) {
-      if (el.localName !== 'script') return null;
+      if (localNameOf(el) !== 'script') return null;
       var type = stringToLowerCase(stringReplace((callFn(getAttr, el, 'type') || ''), /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ''));
       return type === 'importmap' || type === 'speculationrules'
         ? type : null;
@@ -13425,7 +13634,7 @@
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
         if (isPermissionElement(el)) return true;
-        if (el.localName === 'style' &&
+        if (localNameOf(el) === 'style' &&
             insertCssHas(el.textContent || '', includeRelative)) {
           return true;
         }
@@ -13466,7 +13675,7 @@
             }
           }
           if (typeof value !== 'string') continue;
-          if (name === 'content' && el.localName === 'meta') {
+          if (name === 'content' && localNameOf(el) === 'meta') {
             if (metaUrlKey(el) && insertKindMatters(
                 insertUrlKind(value), includeRelative)) {
               return true;
@@ -13482,8 +13691,8 @@
               }
             }
           } else if (INSERT_SMIL_ATTRS[name]) {
-            if ((el.localName === 'animate' ||
-                 el.localName === 'set') &&
+            if ((localNameOf(el) === 'animate' ||
+                 localNameOf(el) === 'set') &&
                 insertSmilHas(el, name, value, includeRelative)) {
               return true;
             }
@@ -13526,16 +13735,19 @@
         listForEach(comments, function (node) { removeNode(node); });
       }
       listForEach(els, function (el) {
-        var local = el.localName;
+        var local = localNameOf(el);
         if (sanitize && local === 'plaintext') {
           el.replaceWith(callFn(nativeCreateTextNode, patchDocument,
             el.textContent || ''));
           return;
         }
         if (sanitize && local === 'noscript') {
-          var parent = el.parentNode;
+          var parent = parentNodeOf(el);
           if (parent) {
-            while (el.firstChild) parent.insertBefore(el.firstChild, el);
+            var firstChild;
+            while ((firstChild = (childNodesOf(el) || [])[0])) {
+              callFn(nativeInsertBefore, parent, firstChild, el);
+            }
             removeNode(el);
           }
           return;
@@ -13715,12 +13927,14 @@
      * serialisation hands the real addresses back, and inserting
      * that is the hole being closed. */
     function insertSerialize(node) {
-      if (node.nodeType === 3) return insertEscapeText(node.data);
-      if (node.nodeType === 8) return '<!--' + node.data + '-->';
-      if (node.nodeType !== 1) return '';
+      var type = nodeTypeOf(node);
+      if (type === 3) return insertEscapeText(nodeDataOf(node));
+      if (type === 8) return '<!--' + nodeDataOf(node) + '-->';
+      if (type !== 1) return '';
       var el = node;
-      var tag = el.namespaceURI === 'http://www.w3.org/1999/xhtml'
-        ? el.localName : el.tagName;
+      var local = localNameOf(el);
+      var tag = namespaceOf(el) === 'http://www.w3.org/1999/xhtml'
+        ? local : tagNameOf(el);
       var out = '<' + tag;
       listForEach(insertAttrNames(el), function (name) {
         var value = nativeGetAttr
@@ -13729,11 +13943,11 @@
           insertEscapeAttr(value == null ? '' : NativeString(value)) + '"';
       });
       out += '>';
-      if (INSERT_VOID[el.localName] &&
-          el.namespaceURI === 'http://www.w3.org/1999/xhtml') {
+      if (INSERT_VOID[local] &&
+          namespaceOf(el) === 'http://www.w3.org/1999/xhtml') {
         return out;
       }
-      if (INSERT_RAW_TEXT[el.localName]) {
+      if (INSERT_RAW_TEXT[local]) {
         /* The text as the page reads it can hand the original
          * back (a JSON script's stash, a style's unrewritten
          * form), so a judged text is put in proxied form at
@@ -13741,18 +13955,20 @@
         var rawText = el.textContent || '';
         if (insertJsonScriptType(el)) {
           rawText = insertJsonRewrite(rawText) || rawText;
-        } else if (el.localName === 'style' &&
+        } else if (local === 'style' &&
             insertCssHas(rawText, false)) {
           rawText = rewriteCssText(rawText);
         }
         return out + rawText + '</' + tag + '>';
       }
-      var kids = el.localName === 'template' && el.content
-        ? el.content.childNodes : el.childNodes;
-      if (el.localName === 'title' || el.localName === 'textarea') {
+      var tplContent = local === 'template'
+        ? templateContentOf(el) : null;
+      var kids = (tplContent
+        ? childNodesOf(tplContent) : childNodesOf(el)) || [];
+      if (local === 'title' || local === 'textarea') {
         var text = '';
         for (var i = 0; i < kids.length; i++) {
-          text += kids[i].nodeType === 3 ? kids[i].data : '';
+          text += nodeTypeOf(kids[i]) === 3 ? nodeDataOf(kids[i]) : '';
         }
         return out + stringReplace(insertEscape(text), /</g, '&lt;') +
           '</' + tag + '>';
@@ -13764,7 +13980,7 @@
     }
     function insertSerializeChildren(root) {
       var out = '';
-      var kids = root.childNodes || [];
+      var kids = childNodesOf(root) || [];
       for (var i = 0; i < kids.length; i++) out += insertSerialize(kids[i]);
       return out;
     }
@@ -14031,8 +14247,7 @@
           var types = dataTransferTypes(dt);
           if (types && indexOfOf(types, 'Files') !== -1) return;
           var path = nativeEventComposedPath
-            ? callFn(nativeEventComposedPath, ev)
-            : (ev.composedPath ? ev.composedPath() : null);
+            ? callFn(nativeEventComposedPath, ev) : null;
           target = path && path[0] ? path[0]
             : (nativeEventTarget
               ? callFn(nativeEventTarget, ev) : ev.target);
@@ -14424,17 +14639,19 @@
       };
       function scrubInert(el) {
         try {
-          if (INERT_SRC_ELEMENTS[el.localName] &&
+          var local = localNameOf(el);
+          if (INERT_SRC_ELEMENTS[local] &&
               callFn(hasAttr, el, 'src')) {
             scrubAttr(el, 'src');
           }
-          if (el.localName === 'webview' &&
+          if (local === 'webview' &&
               callFn(hasAttr, el, 'preload')) {
             scrubAttr(el, 'preload');
           }
-          if (el.localName === 'param' && el.parentElement &&
-              (el.parentElement.localName === 'applet' ||
-               el.parentElement.localName === 'object')) {
+          var parent = local === 'param' ? parentElementOf(el) : null;
+          if (parent &&
+              (localNameOf(parent) === 'applet' ||
+               localNameOf(parent) === 'object')) {
             var paramName = callFn(getAttr, el, 'name');
             var valueType = callFn(getAttr, el, 'valuetype');
             if (((paramName &&
@@ -14462,31 +14679,31 @@
         } catch (err) { /* the scan stands */ }
       }
       function scrubTree(root) {
-        if (!root || root.nodeType !== 1) return;
+        if (!root || nodeTypeOf(root) !== 1) return;
         listForEach(ATTRS, function (name) {
           if (callFn(hasAttr, root, name)) scrubAttr(root, name);
         });
-        if (root.localName === 'meta') scrubMeta(root);
+        if (localNameOf(root) === 'meta') scrubMeta(root);
         scrubInert(root);
         var rootShadow = getShadowRoot(root);
         if (rootShadow) {
           watch(rootShadow);
           scrubChildren(rootShadow);
         }
-        if (!root.firstElementChild || !root.querySelectorAll) return;
+        if (!firstElementChildOf(root)) return;
         /* One scan for every element: a bulk insertion is reported
          * node by node, and each added node pays this scan. Every
          * element is visited, not only attribute carriers, so an
          * open shadow host is found and its tree scrubbed. A node
          * with no element children has no descendant to visit; it
          * was judged above itself. */
-        var els = root.querySelectorAll('*');
+        var els = queryAll(root, '*');
         for (var i = 0; i < els.length; i++) {
           var el = els[i];
           listForEach(ATTRS, function (name) {
             if (callFn(hasAttr, el, name)) scrubAttr(el, name);
           });
-          if (el.localName === 'meta') scrubMeta(el);
+          if (localNameOf(el) === 'meta') scrubMeta(el);
           scrubInert(el);
           var elShadow = getShadowRoot(el);
           if (elShadow) {
@@ -14496,8 +14713,9 @@
         }
       }
       function scrubChildren(root) {
-        for (var i = 0; i < root.childNodes.length; i++) {
-          scrubTree(root.childNodes[i]);
+        var kids = childNodesOf(root) || [];
+        for (var i = 0; i < kids.length; i++) {
+          scrubTree(kids[i]);
         }
       }
       try {
@@ -14513,7 +14731,7 @@
                  * only on a meta element, where they name the media
                  * address; the same attributes on any other element
                  * are the page's own data and stand. */
-                if (record.target.localName === 'meta' &&
+                if (localNameOf(record.target) === 'meta' &&
                     indexOfOf(['content', 'property', 'name', 'itemprop'], record.attributeName) !== -1) {
                   scrubMeta(record.target);
                 } else if (indexOfOf(ATTRS, record.attributeName) !== -1) {
@@ -14813,18 +15031,16 @@
       var element = o.Element && o.Element.prototype;
       if (!element) return;
       function isMeta(el) {
-        try {
-          return !!el && el.nodeType === 1 &&
-            el.localName === 'meta' &&
-            el.namespaceURI === 'http://www.w3.org/1999/xhtml';
-        } catch (err) { return false; }
+        return !!el && nodeTypeOf(el) === 1 &&
+          localNameOf(el) === 'meta' &&
+          namespaceOf(el) === 'http://www.w3.org/1999/xhtml';
       }
       /* The name as the element's document stores it: an HTML
        * document lower-cases an attribute name, an XML one
        * keeps it, and only the stored http-equiv is read. */
       function isEquivName(el, name) {
-        var doc = el.ownerDocument;
-        if (doc && doc.contentType === 'text/html') {
+        var doc = ownerDocumentOf(el);
+        if (doc && contentTypeOf(doc) === 'text/html') {
           return stringToLowerCase(name) === 'http-equiv';
         }
         return name === 'http-equiv';
@@ -15019,7 +15235,7 @@
         if (desc && desc.set) nativeSetters[key] = desc.set;
       });
       function MediaMetadata(init) {
-        if (!(isInstanceOf(this, NativeMediaMetadata))) {
+        if (!new.target) {
           throw new NativeTypeError(
             "Failed to construct 'MediaMetadata': Please use the 'new' operator.");
         }
@@ -15045,7 +15261,10 @@
           nativeInit.chapterInfo = parts.build(
             listMap(parts.perChapter, immediateSrcs));
         }
-        var real = new NativeMediaMetadata(nativeInit);
+        var real = reflectConstruct(NativeMediaMetadata,
+          [nativeInit],
+          new.target === MediaMetadata
+            ? NativeMediaMetadata : new.target);
         var nativeSet = function (key, value) {
           try {
             if (nativeSetters[key]) {
@@ -15199,6 +15418,10 @@
         return real;
       }
       MediaMetadata.prototype = NativeMediaMetadata.prototype;
+      try {
+        objectDefineProperty(MediaMetadata, 'length',
+          { value: NativeMediaMetadata.length, configurable: true });
+      } catch (err) { /* the shape is cosmetic */ }
       try {
         o.MediaMetadata = MediaMetadata;
       } catch (err) { /* the native constructor stands */ }
@@ -15788,7 +16011,7 @@
         return promiseReject(notAllowed('autoplay'));
       });
       function AudioContext(options) {
-        if (!(isInstanceOf(this, NativeAudioContext))) {
+        if (!new.target) {
           throw new NativeTypeError(
             "Failed to construct 'AudioContext': Please use the 'new' operator.");
         }
@@ -15832,8 +16055,10 @@
             }
           }
         }
-        var context = options === undefined
-          ? new NativeAudioContext() : new NativeAudioContext(options);
+        var context = reflectConstruct(NativeAudioContext,
+          options === undefined ? [] : [options],
+          new.target === AudioContext
+            ? NativeAudioContext : new.target);
         if (!audibleAutoplayAllowed() && context.state === 'running' &&
             typeof context.suspend === 'function') {
           try {
@@ -15872,7 +16097,9 @@
      * interaction lands keeps the flushed utterances paused,
      * as the native queue would. */
     install(function () {
-      var proto = o.SpeechSynthesis && o.SpeechSynthesis.prototype;
+      var NativeSpeechSynthesis = o.SpeechSynthesis;
+      var proto = NativeSpeechSynthesis &&
+        NativeSpeechSynthesis.prototype;
       if (!proto || typeof proto.speak !== 'function') return;
       var nativeSpeak = proto.speak;
       var nativeCancel = proto.cancel;
@@ -15894,7 +16121,7 @@
         });
       }
       installWrapper(proto, 'speak', function (utterance) {
-        if (!isInstance(this, o.SpeechSynthesis)) {
+        if (!isInstance(this, NativeSpeechSynthesis)) {
           throw new NativeTypeError('Illegal invocation');
         }
         if (audibleAutoplayAllowed()) {
@@ -15912,7 +16139,7 @@
       }, function () { return undefined; });
       if (typeof nativeCancel === 'function') {
         installWrapper(proto, 'cancel', function () {
-          if (!isInstance(this, o.SpeechSynthesis)) {
+          if (!isInstance(this, NativeSpeechSynthesis)) {
             throw new NativeTypeError('Illegal invocation');
           }
           var queue = held;
@@ -15944,7 +16171,7 @@
             configurable: true,
             enumerable: pendingDesc.enumerable,
             get: function () {
-              if (!isInstance(this, o.SpeechSynthesis)) {
+              if (!isInstance(this, NativeSpeechSynthesis)) {
                 throw new NativeTypeError('Illegal invocation');
               }
               var self = this;
@@ -17186,20 +17413,21 @@
     }
     function xmlRawText(el) {
       var text = '';
-      var kids = el.childNodes;
+      var kids = childNodesOf(el) || [];
       for (var i = 0; i < kids.length; i++) {
-        if (kids[i].nodeType === 3 || kids[i].nodeType === 4) {
-          text += nativeGetNodeData
-            ? nativeGetNodeData(kids[i]) || '' : kids[i].data || '';
+        var type = nodeTypeOf(kids[i]);
+        if (type === 3 || type === 4) {
+          text += nodeDataOf(kids[i]) || '';
         }
       }
       return text;
     }
     function xmlSetText(el, text) {
-      var kids = el.childNodes;
+      var kids = childNodesOf(el) || [];
       var first = null;
       for (var i = 0; i < kids.length; i++) {
-        if (kids[i].nodeType === 3 || kids[i].nodeType === 4) {
+        var type = nodeTypeOf(kids[i]);
+        if (type === 3 || type === 4) {
           if (!first) first = kids[i];
           else if (nativeSetNodeData) {
             nativeSetNodeData(kids[i], '');
@@ -17208,10 +17436,12 @@
       }
       if (first && nativeSetNodeData) {
         nativeSetNodeData(first, text);
-      } else if (!first && text && nativeAppendChild &&
-          el.ownerDocument) {
-        nativeAppendChild(el,
-          el.ownerDocument.createTextNode(text));
+      } else if (!first && text && nativeAppendChild) {
+        var owner = ownerDocumentOf(el);
+        if (owner) {
+          nativeAppendChild(el,
+            callFn(nativeCreateTextNode, owner, text));
+        }
       }
     }
     function xmlScrubElement(el) {
@@ -17277,13 +17507,13 @@
       listForEach(objectKeys(stash), function (name) {
         set(name, stash[name]);
       });
-      if (el.localName === 'script') {
+      if (localNameOf(el) === 'script') {
         if (scriptSource !== null) {
           xmlSetText(el, scriptSource);
         } else if (indexOfOf(xmlRawText(el), '/sj/') !== -1) {
           xmlSetText(el, realUrlInText(xmlRawText(el), true));
         }
-      } else if (el.localName === 'style' &&
+      } else if (localNameOf(el) === 'style' &&
           indexOfOf(xmlRawText(el), '/sj/') !== -1) {
         xmlSetText(el, unrewriteCssText(xmlRawText(el)));
       }
@@ -17293,18 +17523,23 @@
       while (stack.length) {
         var node = listPop(stack);
         if (!node) continue;
-        if (node.nodeType === 1) xmlScrubElement(node);
-        else if (node.nodeType === 7 && nativeSetNodeData &&
-            typeof node.data === 'string' &&
-            indexOfOf(node.data, '/sj/') !== -1) {
-          nativeSetNodeData(node, realUrlInText(node.data, true));
+        var type = nodeTypeOf(node);
+        if (type === 1) xmlScrubElement(node);
+        else if (type === 7 && nativeSetNodeData &&
+            typeof nodeDataOf(node) === 'string' &&
+            indexOfOf(nodeDataOf(node), '/sj/') !== -1) {
+          nativeSetNodeData(node,
+            realUrlInText(nodeDataOf(node), true));
         }
-        var kids = node.childNodes || [];
+        var kids = childNodesOf(node) || [];
         for (var i = kids.length - 1; i >= 0; i--) {
           pushItem(stack, kids[i]);
         }
-        if (node.localName === 'template' && node.content) {
-          var tplKids = node.content.childNodes || [];
+        var tplContent = type === 1 &&
+            localNameOf(node) === 'template'
+          ? templateContentOf(node) : null;
+        if (tplContent) {
+          var tplKids = childNodesOf(tplContent) || [];
           for (var j = tplKids.length - 1; j >= 0; j--) {
             pushItem(stack, tplKids[j]);
           }
@@ -17317,38 +17552,52 @@
       if (!proto ||
           typeof proto.serializeToString !== 'function') return;
       var nativeSerialize = proto.serializeToString;
+      var nativeXmlVersion = shapeGetter(
+        'Document.prototype.xmlVersion', o.Document.prototype,
+        'xmlVersion');
+      var nativeXmlEncoding = shapeGetter(
+        'Document.prototype.xmlEncoding', o.Document.prototype,
+        'xmlEncoding');
+      var nativeXmlStandalone = shapeGetter(
+        'Document.prototype.xmlStandalone', o.Document.prototype,
+        'xmlStandalone');
       installWrapper(proto, 'serializeToString', function (node) {
         if (!node || typeof node !== 'object' ||
-            typeof node.nodeType !== 'number') {
+            typeof nodeTypeOf(node) !== 'number') {
           return callFn(nativeSerialize, this, node);
         }
-        if (node.nodeType === 2) {
+        var type = nodeTypeOf(node);
+        if (type === 2) {
           var attrValue = callFn(nativeSerialize, this, node);
-          if (typeof node.name === 'string' &&
-              indexOfOf(node.name, 'scramjet-attr-') === 0) {
+          var attrName = attrNameOf(node);
+          if (typeof attrName === 'string' &&
+              indexOfOf(attrName, 'scramjet-attr-') === 0) {
             return stashDecode(attrValue);
           }
-          if (node.ownerElement && nativeGetAttr &&
-              typeof node.name === 'string') {
-            var stashValue = nativeGetAttr(node.ownerElement,
-              'scramjet-attr-' + node.name);
+          var ownerElement = ownerElementOf(node);
+          if (ownerElement && nativeGetAttr &&
+              typeof attrName === 'string') {
+            var stashValue = nativeGetAttr(ownerElement,
+              'scramjet-attr-' + attrName);
             if (stashValue !== null) return stashDecode(stashValue);
           }
           return typeof attrValue === 'string' &&
               indexOfOf(attrValue, '/sj/') !== -1
             ? xmlScrubAttrValue(
-                stringToLowerCase(NativeString(node.localName || '')),
+                stringToLowerCase(
+                  NativeString(attrLocalNameOf(node) || '')),
                 attrValue)
             : attrValue;
         }
-        if (node.nodeType === 7) {
+        if (type === 7) {
           return realUrlInText(
             callFn(nativeSerialize, this, node), true);
         }
-        if ((node.nodeType === 3 || node.nodeType === 4) &&
-            node.parentElement &&
-            (node.parentElement.localName === 'script' ||
-             node.parentElement.localName === 'style')) {
+        var parentElement = (type === 3 || type === 4)
+          ? parentElementOf(node) : null;
+        if (parentElement &&
+            (localNameOf(parentElement) === 'script' ||
+             localNameOf(parentElement) === 'style')) {
           /* A script or style text node serialised alone
            * stands as its element's scrubbed text stands. */
           if (!xmlInertDocument) {
@@ -17356,30 +17605,37 @@
               nativeImplementation, '');
           }
           var parentClone = callFn(nativeImportNode, xmlInertDocument,
-            node.parentElement, true);
+            parentElement, true);
           xmlScrubTree(parentClone);
-          var index = callFn(arrayIndexOf, node.parentElement.childNodes, node);
-          var childClone = parentClone.childNodes[index];
-          if (childClone &&
-              (childClone.nodeType === 3 ||
-               childClone.nodeType === 4)) {
+          var index = callFn(arrayIndexOf,
+            childNodesOf(parentElement), node);
+          var childClone = (childNodesOf(parentClone) || [])[index];
+          var childType = childClone && nodeTypeOf(childClone);
+          if (childType === 3 || childType === 4) {
             return callFn(nativeSerialize, this, childClone);
           }
           return callFn(nativeSerialize, this, node);
         }
-        if (node.nodeType !== 1 && node.nodeType !== 9 &&
-            node.nodeType !== 11) {
+        if (type !== 1 && type !== 9 && type !== 11) {
           return callFn(nativeSerialize, this, node);
         }
         var clone;
         var declaration = '';
-        if (node.nodeType === 9) {
+        if (type === 9) {
           clone = callFn(nativeCloneNode, node, true);
-          if (node.xmlVersion) {
-            declaration = '<?xml version="' + node.xmlVersion + '"' +
-              (node.xmlEncoding
-                ? ' encoding="' + node.xmlEncoding + '"' : '') +
-              (node.xmlStandalone ? ' standalone="yes"' : '') +
+          var xmlVersion = null;
+          var xmlEncoding = null;
+          var xmlStandalone = false;
+          try {
+            xmlVersion = callFn(nativeXmlVersion, node);
+            xmlEncoding = callFn(nativeXmlEncoding, node);
+            xmlStandalone = callFn(nativeXmlStandalone, node);
+          } catch (err) { /* no declaration stands */ }
+          if (xmlVersion) {
+            declaration = '<?xml version="' + xmlVersion + '"' +
+              (xmlEncoding
+                ? ' encoding="' + xmlEncoding + '"' : '') +
+              (xmlStandalone ? ' standalone="yes"' : '') +
               '?>';
           }
         } else {
@@ -17387,19 +17643,21 @@
             xmlInertDocument = callFn(nativeCreateHTMLDocument,
               nativeImplementation, '');
           }
-          if (node.nodeType === 11) {
+          if (type === 11) {
             clone = callFn(nativeCreateDocumentFragment, xmlInertDocument);
-            for (var i = 0; i < node.childNodes.length; i++) {
+            var nodeKids = childNodesOf(node) || [];
+            for (var i = 0; i < nodeKids.length; i++) {
               var imported = callFn(nativeImportNode,
-                xmlInertDocument, node.childNodes[i], true);
+                xmlInertDocument, nodeKids[i], true);
               if (nativeAppendChild) {
                 nativeAppendChild(clone, imported);
               } else {
-                clone.appendChild(imported);
+                callFn(nativeAppendChildFn, clone, imported);
               }
             }
           } else {
-            clone = xmlInertDocument.importNode(node, true);
+            clone = callFn(nativeImportNode, xmlInertDocument,
+              node, true);
           }
         }
         xmlScrubTree(clone);
@@ -17847,6 +18105,8 @@
      * declaration, as a captured native stands elsewhere in
      * the patch. A function the page stored on the
      * declaration itself stands as stored. */
+    var nativeStyleDeclProto = o.CSSStyleDeclaration &&
+      o.CSSStyleDeclaration.prototype;
     var styleMethods = new NativeWeakMap();
     var styleSharedMethods = new NativeWeakMap();
     function styleMethodWrapper(value, prop) {
@@ -17868,8 +18128,8 @@
            * stored CSS value is a string, so a non-string own
            * value is the page's own. */
           if (typeof prop === 'string' &&
-              !(o.CSSStyleDeclaration &&
-                prop in o.CSSStyleDeclaration.prototype)) {
+              !(nativeStyleDeclProto &&
+                prop in nativeStyleDeclProto)) {
             var own = objectGetOwnPropertyDescriptor(target, prop);
             if (own && 'value' in own &&
                 typeof own.value !== 'string') return own.value;
@@ -20152,6 +20412,20 @@
               var origins = client.box.__yoroxyFacadeOrigins ||
                 (client.box.__yoroxyFacadeOrigins = new WeakMap());
               origins.set(facade, readOrigin);
+            },
+            /* Whether a message envelope's source token stands
+             * registered in the shared box (the vendor
+             * postMessage module registers it as it envelopes):
+             * the facade postMessage routes pass an envelope
+             * through only where this stands, so a forged
+             * envelope shape is enveloped as the page's data
+             * instead of naming its own origin. The token is
+             * not consumed here; the recipient's message event
+             * resolves and drops it. */
+            hasMessageSource: function (token) {
+              var sources = client && client.box &&
+                client.box.__yoroxyMessageSources;
+              return !!(sources && sources.has(token));
             },
             tabIdOfWindow: function (w) {
               var el = frameElementOf(w);
