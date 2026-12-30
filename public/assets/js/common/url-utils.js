@@ -70,19 +70,44 @@
    * (with subdomains), each with an optional port and path/query/fragment.
    * The URL constructor has the final say, so a shape that merely looks like
    * a host but is not one falls through to search.
+   *
+   * A dot is any of the spellings the URL parser reads as one
+   * (U+3002, U+FF0E and U+FF61 beside '.'), so "evil。example"
+   * is the host it parses as, not a search, with a port or
+   * without. An IPv4 address is the dotted numeric form the
+   * parser reads: two to four parts, each decimal, octal or
+   * hex, so "127.1", "0177.0.0.1" and "0x7f.1" are the
+   * address they parse as too. A single numeric label has no
+   * dot and stays a search, as a bare name does ("2130706433"
+   * is a number typed, and "12:30" a time, not a host and
+   * port); a hex label with a port is a single-label host
+   * with a port, as "nas:5000" is, and the parser reads it
+   * as the address it names.
    */
   var LABEL = '[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?';
+  var DOT = '[.\\u3002\\uFF0E\\uFF61]';
+  var IPV4_PART = '(?:0[xX][0-9a-fA-F]+|\\d+)';
   /* The authority shapes HOST_RE and CREDENTIALS_RE share. */
   var HOST_SOURCE =
-    '(?:\\d{1,3}\\.){3}\\d{1,3}' +
+    IPV4_PART + '(?:' + DOT + IPV4_PART + '){1,3}' + DOT + '?' +
     '|\\[[0-9a-fA-F:]+\\]' +
-    '|(?:' + LABEL + '\\.)*localhost\\.?' +
+    '|(?:' + LABEL + DOT + ')*localhost' + DOT + '?' +
     /* A dotted domain's last label is letters, or a punycode label
      * (xn--...), which is how an internationalised TLD is written. */
-    '|(?:' + LABEL + '\\.)+(?:[\\p{L}]{2,}|xn--[a-z0-9-]+)\\.?';
+    '|(?:' + LABEL + DOT + ')+(?:[\\p{L}]{2,}|xn--[a-z0-9-]+)' + DOT + '?';
   var HOST_RE = new RegExp('^(?:' + HOST_SOURCE + ')(:\\d+)?([/?#].*)?$', 'iu');
-  /* Loopback hosts are served over plain http in practice. */
-  var LOOPBACK_RE = /^(?:localhost\.?|(?:[\p{L}\p{N}-]+\.)+localhost\.?|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/iu;
+  /*
+   * Loopback hosts are served over plain http in practice.
+   * The judgement is on the parsed host name, so every
+   * spelling of the same address ("127.1", "0x7f.1",
+   * "[0:0:0:0:0:0:0:1]", "sub。localhost") is read the same
+   * way; a spelling list here would drift from the parser's.
+   */
+  function isLoopbackHostname(hostname) {
+    return hostname === '[::1]' ||
+      /^127\./.test(hostname) ||
+      /(?:^|\.)localhost\.?$/.test(hostname);
+  }
   /*
    * Credential-shaped input without a scheme: user:password@host. It must
    * never fall through to search, which would send the password to the
@@ -259,9 +284,9 @@
      * way; it opens over https (loopback over http), or is invalid. */
     if (!/\s/.test(text) && /^\/\//.test(text)) {
       try {
-        var relScheme = LOOPBACK_RE.test(text.slice(2)) ? 'http:' : 'https:';
-        var relUrl = new URL(relScheme + text);
+        var relUrl = new URL('https:' + text);
         if (relUrl.hostname) {
+          if (isLoopbackHostname(relUrl.hostname)) relUrl.protocol = 'http:';
           return { kind: 'web', url: relUrl.href, via: 'url' };
         }
       } catch (err) { /* the error below */ }
@@ -301,10 +326,11 @@
        * a search, so the password cannot leak to the search engine. */
       if (!/\s/.test(text) && CREDENTIALS_RE.test(text)) {
         try {
-          var hostPart = text.slice(text.indexOf('@') + 1);
-          var credScheme = LOOPBACK_RE.test(hostPart) ? 'http://' : 'https://';
-          var credUrl = new URL(credScheme + text);
+          var credUrl = new URL('https://' + text);
           if (credUrl.username && credUrl.hostname) {
+            if (isLoopbackHostname(credUrl.hostname)) {
+              credUrl.protocol = 'http:';
+            }
             return { kind: 'web', url: credUrl.href, via: 'host' };
           }
         } catch (err) { /* fall through to the error below */ }
@@ -353,8 +379,11 @@
       /* 8. host-like input */
       if (!/\s/.test(text) && HOST_RE.test(text)) {
         try {
-          var scheme = LOOPBACK_RE.test(text) ? 'http://' : 'https://';
-          return { kind: 'web', url: new URL(scheme + text).href, via: 'host' };
+          var hostUrl = new URL('https://' + text);
+          if (isLoopbackHostname(hostUrl.hostname)) {
+            hostUrl.protocol = 'http:';
+          }
+          return { kind: 'web', url: hostUrl.href, via: 'host' };
         } catch (err) { /* fall through to search */ }
       }
 

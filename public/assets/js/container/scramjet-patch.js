@@ -3079,16 +3079,26 @@
           var next = i + 1 < text.length
             ? stringCharCodeAt(text, i + 1) : 0;
           if (next >= 0xdc00 && next <= 0xdfff) {
-            kept += sliceOf(text, i, i + 2);
+            /* A tag character (U+E0001, U+E0020-U+E007F) goes,
+             * as in common/text.js stripControlBidi, whose set
+             * this is; any other pair stands. */
+            if (!(code === 0xdb40 &&
+                (next === 0xdc01 ||
+                 (next >= 0xdc20 && next <= 0xdc7f)))) {
+              kept += sliceOf(text, i, i + 2);
+            }
             i++;
           }
           continue;
         }
         if (code >= 0xdc00 && code <= 0xdfff) continue;
         if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
+            code === 0x00ad || code === 0x061c || code === 0x180e ||
             code === 0x200b || code === 0x200e || code === 0x200f ||
-            (code >= 0x202a && code <= 0x202e) || code === 0x2060 ||
-            (code >= 0x2066 && code <= 0x2069) || code === 0xfeff) {
+            (code >= 0x202a && code <= 0x202e) ||
+            (code >= 0x2060 && code <= 0x2064) ||
+            (code >= 0x2066 && code <= 0x206f) ||
+            (code >= 0xfff9 && code <= 0xfffb) || code === 0xfeff) {
           continue;
         }
         kept += stringCharAt(text, i);
@@ -8051,18 +8061,30 @@
     var DETAIL_MAX_STRING = 512; // config MAX_PERMISSION_ORIGIN
     var DETAIL_MAX_LIST = 32; // config MAX_PERMISSION_DETAIL_LIST
     var DETAIL_MAX_ITEM = 100; // config MAX_PERMISSION_DETAIL_ITEM
+    /* The refused set is common/text.js stripControlBidi's,
+     * restated here as the caps are: the zero-width joiner
+     * and non-joiner stand, as they stand there, and every
+     * invisible or reordering character beside them is
+     * refused, tag characters included. */
     function detailItemOk(text) {
       if (!text || text.length > DETAIL_MAX_ITEM) return false;
       for (var i = 0; i < text.length; i++) {
         var code = stringCharCodeAt(text, i);
         if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
-            (code >= 0x200b && code <= 0x200f) ||
+            code === 0x00ad || code === 0x061c || code === 0x180e ||
+            code === 0x200b || code === 0x200e || code === 0x200f ||
             (code >= 0x202a && code <= 0x202e) ||
-            code === 0x2060 || (code >= 0x2066 && code <= 0x2069) ||
-            code === 0xfeff) return false;
+            (code >= 0x2060 && code <= 0x2064) ||
+            (code >= 0x2066 && code <= 0x206f) ||
+            (code >= 0xfff9 && code <= 0xfffb) || code === 0xfeff) {
+          return false;
+        }
         if (code >= 0xd800 && code <= 0xdbff) {
           var next = i + 1 < text.length ? stringCharCodeAt(text, i + 1) : 0;
           if (next < 0xdc00 || next > 0xdfff) return false;
+          if (code === 0xdb40 &&
+              (next === 0xdc01 ||
+               (next >= 0xdc20 && next <= 0xdc7f))) return false;
           i++;
         } else if (code >= 0xdc00 && code <= 0xdfff) {
           return false;

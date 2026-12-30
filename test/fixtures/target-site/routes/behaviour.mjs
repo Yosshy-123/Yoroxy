@@ -306,6 +306,8 @@ export function handleKeywordUrls(res, origin) {
     '<head><meta charset="utf-8"><title>Keyword URLs</title>' +
     `<link rel="icon" href="${kw('/icon.png', 'icon')}">` +
     `<link id="kw-css" rel="stylesheet" href="${kw('/probe.css', 'css')}">` +
+    `<link id="kw-imagesrcset" rel="preload" as="image" ` +
+    `imagesrcset="${kw('/icon.png', 'imagesrcset')}">` +
     `<script id="kw-script" src="${kw('/probe-script.js', 'script')}"></script>` +
     `<meta property="og:image" content="${kw('/icon.png', 'og')}">` +
     '<script type="importmap" id="kw-importmap">' +
@@ -324,6 +326,10 @@ export function handleKeywordUrls(res, origin) {
         `<a id="kw-link" href="${kw('/p2', 'link')}">link</a><br>` +
         `<a id="kw-ping" href="/p2" ping="${kw('/ping-target', 'ping')}">ping</a><br>` +
         `<img id="kw-img" src="${kw('/icon.png', 'img')}" alt="">` +
+        `<img id="kw-dynsrc" src="${kw('/icon.png', 'dynsrc-src')}" ` +
+        `dynsrc="${kw('/icon.png', 'dynsrc')}" alt="">` +
+        `<img id="kw-lowsrc" src="${kw('/icon.png', 'lowsrc-src')}" ` +
+        `lowsrc="${kw('/icon.png', 'lowsrc')}" alt="">` +
         `<picture><source id="kw-picture-source" srcset="${kw('/icon.png', 'picture-source')}">` +
         `<img id="kw-picture-img" src="${kw('/icon.png', 'picture-img')}" alt=""></picture>` +
         `<iframe id="kw-frame" src="${kw('/inner', 'frame')}" style="width:200px;height:60px"></iframe>` +
@@ -358,19 +364,38 @@ export function handleKeywordUrls(res, origin) {
         `csp="default-src 'none'" credentialless nonce="kw-nonce" ` +
         `integrity="sha384-AAAA" onload="window.__kwEmbedLoad=1" ` +
         `data-next="${kw('/p2', 'embed-data')}">` +
+        // An object naming no data stands as an object, so
+        // its codebase / archive / classid destinations stand
+        // in the DOM to be judged as attributes.
+        `<object id="kw-object-attrs" ` +
+        `codebase="${kw('/inner', 'object-codebase')}" ` +
+        `archive="${kw('/p2', 'object-archive')}" ` +
+        `classid="${kw('/p2', 'object-classid')}"></object>` +
         '<form id="kw-form" method="get" action="' + origin + '/search">' +
         '<input name="blockedkeyword" value="youtube">' +
         '<input id="kw-image-input" type="image" src="' + kw('/icon.png', 'image-input') + '" alt="go">' +
+        `<button id="kw-button-formaction" type="submit" ` +
+        `formaction="${kw('/search', 'button-formaction')}">alt</button>` +
+        `<input id="kw-input-formaction" type="submit" ` +
+        `formaction="${kw('/search', 'input-formaction')}" value="alt">` +
         '<button id="kw-form-btn" type="submit">search</button></form>' +
-        `<table id="kw-table" background="${kw('/icon.png', 'table')}"><tr><td>cell</td></tr></table>` +
+        `<table id="kw-table" background="${kw('/icon.png', 'table')}"><tr>` +
+        `<td id="kw-td" background="${kw('/icon.png', 'td')}">cell</td></tr></table>` +
         `<blockquote id="kw-blockquote" cite="${kw('/p2', 'blockquote')}">quoted</blockquote>` +
         `<q id="kw-q" cite="${kw('/p2', 'q')}">quoted</q>` +
+        `<del id="kw-del" cite="${kw('/p2', 'del')}">deleted</del>` +
+        `<ins id="kw-ins" cite="${kw('/p2', 'ins')}">inserted</ins>` +
         `<img id="kw-longdesc" src="${kw('/icon.png', 'longdesc-src')}" longdesc="${kw('/p2', 'longdesc')}" alt="">` +
         `<img id="kw-usemap" src="${kw('/icon.png', 'usemap-src')}" usemap="${kw('/p2', 'usemap')}#kwmap" alt="">` +
         `<map name="kwmap"><area id="kw-area" href="${kw('/p2', 'area')}" alt="area"></map>` +
         '<svg width="120" height="30" xmlns:xlink="http://www.w3.org/1999/xlink">' +
         `<a id="kw-svg-a" xlink:href="${kw('/p2', 'svg-a')}"><text x="0" y="15">svg</text></a>` +
-        `<image id="kw-svg-image" xlink:href="${kw('/icon.png', 'svg-image')}" width="10" height="10"></image></svg>` +
+        `<image id="kw-svg-image" xlink:href="${kw('/icon.png', 'svg-image')}" width="10" height="10"></image>` +
+        // The same destinations in the non-xlink href form.
+        `<a id="kw-svg-a-href" href="${kw('/p2', 'svg-a-href')}"><text x="0" y="15">svg</text></a>` +
+        `<image id="kw-svg-image-href" href="${kw('/icon.png', 'svg-image-href')}" width="10" height="10"></image>` +
+        `<use id="kw-svg-use" href="${kw('/icon.png', 'svg-use')}"></use>` +
+        `<script id="kw-svg-script" href="${kw('/probe-script.js', 'svg-script')}"></script></svg>` +
         // A frame element created by script: in body markup the
         // parser drops it outside a frameset, so this is the form
         // a page can actually put in a document.

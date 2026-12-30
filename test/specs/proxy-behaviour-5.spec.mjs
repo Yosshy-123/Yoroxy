@@ -38,7 +38,9 @@
  *            XML document, a DOMParser tree and a malformed
  *            document alike, the CSS instruction beside it
  *            standing rewritten; EyeDropper and ariaNotify
- *            stand removed.
+ *            stand removed, while mediaCapabilities and
+ *            WebGPU answer natively, fingerprint surface not
+ *            being spoofed.
  *   NEW-T70  a WAAPI getKeyframes readback, a worklet
  *            addModule failure and a ReportingObserver report
  *            name the real address, never the proxied form
@@ -908,6 +910,34 @@ describe('proxied-page behaviour', () => {
             ariaNotifyElement: typeof Element.prototype.ariaNotify,
             ariaNotifyDocument: typeof Document.prototype.ariaNotify,
           };
+          // Fingerprint surface is not spoofed (SECURITY.md):
+          // mediaCapabilities answers as the browser answers,
+          // and WebGPU stands where the browser has it - an
+          // adapter or none, never a refusal of ours.
+          try {
+            const info = await navigator.mediaCapabilities
+              .decodingInfo({
+                type: 'file',
+                video: {
+                  contentType: 'video/mp4; codecs="avc1.640028"',
+                  width: 1920, height: 1080,
+                  bitrate: 5000000, framerate: 30,
+                },
+              });
+            res.decodingInfo = [info.supported, info.smooth,
+              info.powerEfficient].map((v) => typeof v).join(',');
+          } catch (err) {
+            res.decodingInfo = 'err:' + err.name;
+          }
+          res.gpu = typeof navigator.gpu;
+          if (navigator.gpu) {
+            try {
+              const adapter = await navigator.gpu.requestAdapter();
+              res.gpuAdapter = adapter === null ? 'null' : 'adapter';
+            } catch (err) {
+              res.gpuAdapter = 'err:' + err.name;
+            }
+          }
           const wait = (ms) => new Promise((r) => setTimeout(r, ms));
           const mk = () => {
             const el = document.createElement('div');
@@ -1031,6 +1061,13 @@ describe('proxied-page behaviour', () => {
           'Element ariaNotify stands removed in a proxied page');
         assert.equal(out.ariaNotifyDocument, 'undefined',
           'Document ariaNotify stands removed in a proxied page');
+        assert.equal(out.decodingInfo, 'boolean,boolean,boolean',
+          'mediaCapabilities answers natively: ' + out.decodingInfo);
+        if (out.gpu !== 'undefined') {
+          assert.ok(out.gpuAdapter === 'null' ||
+            out.gpuAdapter === 'adapter',
+            'requestAdapter answers natively: ' + out.gpuAdapter);
+        }
         if (out.splitImageSet !== undefined) {
           for (const name of ['splitImageSet', 'splitUrl',
             'splitCustom', 'fallbackString', 'loneStringCustom']) {

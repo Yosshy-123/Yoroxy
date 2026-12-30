@@ -536,6 +536,45 @@ describe('browser units', () => {
       assert.equal(out.kind, 'web', JSON.stringify(input));
       assert.equal(out.via, 'search', JSON.stringify(input));
     }
+
+    // A host the URL parser reads is read as that host in every
+    // spelling of it, with a port or without: the short, octal
+    // and hex IPv4 forms and a domain written with an IDN dot
+    // are addresses, not searches, and loopback in any spelling
+    // opens over http. A single numeric label has no dot and
+    // stays a search, as a bare name and a time do.
+    for (const [input, url] of [
+      ['127.1', 'http://127.0.0.1/'],
+      ['127.1:8080', 'http://127.0.0.1:8080/'],
+      ['0x7f.1', 'http://127.0.0.1/'],
+      ['0177.0.0.1', 'http://127.0.0.1/'],
+      ['127。0。0。1', 'http://127.0.0.1/'],
+      ['192.168.1', 'https://192.168.0.1/'],
+      ['evil。example', 'https://evil.example/'],
+      ['evil．example:8080', 'https://evil.example:8080/'],
+      ['evil｡example/path', 'https://evil.example/path'],
+      ['sub。localhost', 'http://sub.localhost/'],
+      ['[0:0:0:0:0:0:0:1]', 'http://[::1]/'],
+      ['//127.1/x', 'http://127.0.0.1/x'],
+      ['alice:s3cret@127.1', 'http://alice:s3cret@127.0.0.1/'],
+      ['alice:s3cret@evil。example',
+        'https://alice:s3cret@evil.example/'],
+    ]) {
+      assert.deepEqual(resolve(input),
+        { kind: 'web', url, via: input.startsWith('//') ? 'url' : 'host' },
+        JSON.stringify(input));
+    }
+    for (const input of ['127.1:99999', 'evil。example:99999']) {
+      assert.deepEqual(resolve(input),
+        { kind: 'error', type: 'invalid-address' },
+        JSON.stringify(input) + ': a host shape with a bad port ' +
+        'is not a search either');
+    }
+    for (const input of ['2130706433', '2130706433:8080', '12:30',
+      '256.1', '999.999.999.999']) {
+      const out = resolve(input);
+      assert.equal(out.via, 'search', JSON.stringify(input));
+    }
   });
 
   it('R-UNIT-09: the proxied-URL codec round-trips and leaves no readable text', () => {
@@ -5071,6 +5110,27 @@ describe('browser units', () => {
     assert.equal(recordedName('con..txt'), 'con_.txt');
     assert.equal(recordedName('file\u200bname.txt'), 'filename.txt');
     assert.equal(recordedName('a\ud800b.txt'), 'ab.txt');
+    /* Every invisible or reordering character goes, not only
+     * the bidi overrides: the Arabic letter mark, the soft
+     * hyphen, the Mongolian vowel separator, the invisible
+     * operators, the deprecated format characters, the
+     * interlinear annotation anchors and the tag characters
+     * that carry a hidden copy of ASCII text. The joiner and
+     * non-joiner stand, as they shape the name around them. */
+    assert.equal(
+      recordedName('report\u061c\u206a\u{E0067}\u{E0069}\u{E0066}.pdf'),
+      'report.pdf', 'no hidden tag text stands in the name');
+    for (const ch of ['\u00ad', '\u180e', '\u2061', '\u2064',
+      '\u206f', '\ufff9', '\ufffb', '\u{E0001}', '\u{E0020}',
+      '\u{E007f}']) {
+      assert.equal(recordedName('a' + ch + 'b.txt'), 'ab.txt',
+        'U+' + ch.codePointAt(0).toString(16).toUpperCase() +
+        ' does not stand in the name');
+    }
+    assert.equal(recordedName('a\u200db.txt'), 'a\u200db.txt',
+      'the zero-width joiner stands');
+    assert.equal(recordedName('a\u200cb.txt'), 'a\u200cb.txt',
+      'the zero-width non-joiner stands');
     const long = recordedName('a'.repeat(300) + '.txt');
     assert.equal(long.length, 255);
     assert.ok(long.endsWith('.txt'),
@@ -5201,6 +5261,13 @@ describe('browser units', () => {
      * specs' to judge. */
     const patch = fs.readFileSync(
       new URL('container/scramjet-patch.js', JS), 'utf8');
+    /* The page-realm copies of the invisible-character set -
+     * the download name above and the permission detail -
+     * carry the same set the store judges by. */
+    assert.equal(patch.split('code === 0x061c').length - 1, 2,
+      'both patch copies refuse the Arabic letter mark');
+    assert.equal(patch.split('code === 0xdb40').length - 1, 2,
+      'both patch copies refuse tag characters');
     for (const marker of [
       'function cleanDownloadFilename',
       'filenameSegmenter.segment(sliceOf(stem, 0, cut + 2))',

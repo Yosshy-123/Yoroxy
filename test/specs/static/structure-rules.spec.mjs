@@ -307,15 +307,21 @@
  *           same setting through Object.assign,
  *           Object.defineProperty / defineProperties, or
  *           Reflect.set carrying a spellcheck, autocomplete,
- *           or readonly key (a directly spread object literal
- *           read the same way) is refused whole on any
- *           receiver, as a removeAttribute of a judged name
- *           is; a source object held in a variable is not
- *           read here. A
- *           non-literal type assignment on such a receiver is
- *           not read: type is a data property on the message
- *           objects standing beside the fields (message.type =
- *           type), and refusing it would refuse those.
+ *           or readonly key, or a free-text type value (a
+ *           descriptor's value included; a directly spread
+ *           object literal read the same way), is refused
+ *           whole on any receiver, as a removeAttribute of a
+ *           judged name is; a source object held in a
+ *           variable is not read here, and no other type
+ *           value through those calls is refused, type being
+ *           a data property on the message objects beside
+ *           the fields. A
+ *           non-literal type assignment on such a receiver,
+ *           and a non-literal type value through those
+ *           calls, is not read: type is a data property on
+ *           the message objects standing beside the fields
+ *           (message.type = type), and refusing it would
+ *           refuse those.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1655,26 +1661,58 @@ describe('structure rules', () => {
                 // 'button' on a button this check does not
                 // judge), so only a free-text type value
                 // standing there is refused.
+                const freeTextTypes = ['text', 'search',
+                  'email', 'url', 'tel', 'password'];
                 const straySetting = (at, key, value) => {
-                  if (key !== 'type' || ['text', 'search',
-                    'email', 'url', 'tel', 'password']
-                    .includes(lower(value))) {
+                  if (key !== 'type' ||
+                      freeTextTypes.includes(lower(value))) {
                     violations.push(
                       `${at}: ${key} set on a receiver that is not ` +
                       'the variable a judged field is kept in');
                   }
                 };
+                // A descriptor's stated value, a directly
+                // spread object literal read the same way; a
+                // getter or a non-literal value is not read,
+                // as a non-literal type assignment is not
+                // (header comment).
+                const descriptorValue = (object) => {
+                  if (object?.type !== 'ObjectExpression') {
+                    return undefined;
+                  }
+                  for (const prop of object.properties) {
+                    if (prop.type === 'SpreadElement') {
+                      const spread = descriptorValue(prop.argument);
+                      if (spread !== undefined) return spread;
+                      continue;
+                    }
+                    if (lower(prop.key.name ??
+                        literal(prop.key)) === 'value') {
+                      return literal(prop.value);
+                    }
+                  }
+                  return undefined;
+                };
                 // The judged keys an object literal carries, a
                 // directly spread object literal read the same
                 // way, spread inside spread likewise; a spread
                 // of anything else is not read, as a variable
-                // source object is not (header comment).
-                const judgedKeysOf = (object) => {
+                // source object is not (header comment). The
+                // type key is judged by its value alone, as a
+                // stray type setting is above: only a
+                // free-text type value is a judged key, so an
+                // ordinary { type: 'button' } or
+                // { type: 'ui:toast' } stands. In a
+                // defineProperties object each property's
+                // value is a descriptor, so the type value
+                // judged there is the descriptor's.
+                const judgedKeysOf = (object, descriptors = false) => {
                   const keys = [];
                   for (const prop of object.properties) {
                     if (prop.type === 'SpreadElement') {
                       if (prop.argument.type === 'ObjectExpression') {
-                        keys.push(...judgedKeysOf(prop.argument));
+                        keys.push(...judgedKeysOf(
+                          prop.argument, descriptors));
                       }
                       continue;
                     }
@@ -1682,6 +1720,11 @@ describe('structure rules', () => {
                       prop.key.name ?? literal(prop.key));
                     if (['spellcheck', 'autocomplete', 'readonly']
                       .includes(key)) {
+                      keys.push(key);
+                    } else if (key === 'type' &&
+                        freeTextTypes.includes(lower(descriptors
+                          ? descriptorValue(prop.value)
+                          : literal(prop.value)))) {
                       keys.push(key);
                     }
                   }
@@ -1720,7 +1763,11 @@ describe('structure rules', () => {
                     // judged key is refused whole rather than
                     // reconciled with the creation, as a
                     // removeAttribute of a judged name is
-                    // below. No current call carries one.
+                    // below. The type key is judged there by
+                    // its value alone, as a stray type setting
+                    // is above - a free-text type value, a
+                    // descriptor's value included, and no other
+                    // type value. No current call carries one.
                     if (callee.type === 'MemberExpression' &&
                         callee.object.type === 'Identifier' &&
                         ((callee.object.name === 'Object' &&
@@ -1737,12 +1784,18 @@ describe('structure rules', () => {
                           : [];
                       const keys = sources.flatMap((arg) =>
                         arg?.type === 'ObjectExpression'
-                          ? judgedKeysOf(arg) : []);
+                          ? judgedKeysOf(arg,
+                            method === 'defineProperties') : []);
                       if (sources.length === 0) {
                         const key = lower(
                           literal(node.arguments[1]));
+                        const value = method === 'set'
+                          ? literal(node.arguments[2])
+                          : descriptorValue(node.arguments[2]);
                         if (['spellcheck', 'autocomplete',
-                          'readonly'].includes(key)) {
+                          'readonly'].includes(key) ||
+                            (key === 'type' &&
+                              freeTextTypes.includes(lower(value)))) {
                           keys.push(key);
                         }
                       }
@@ -1927,7 +1980,11 @@ describe('structure rules', () => {
     // (spellcheck, autocomplete, readOnly - set on an alias
     // or member receiver, the setting names the attribute
     // even where the file names no field), a setAttribute
-    // call (whose judged name is its argument), or a
+    // call (whose judged name is its argument), an
+    // Object.assign / defineProperty / defineProperties or
+    // Reflect.set call (whose judged key or free-text type
+    // value stands in its arguments, naming no judged
+    // attribute the spellings above catch), or a
     // free-text type assignment, can carry one in a form the
     // rule above reads - a computed tag names neither input
     // nor textarea, so the creation calls are named here too
@@ -1944,6 +2001,7 @@ describe('structure rules', () => {
       refuseContenteditable(file, text);
       if (!/input|textarea|spellcheck|autocomplete|readOnly/i.test(text) &&
           !/createElement|\bel(?:WithAttrs|WithId)?\s*\(|(?:remove|toggle|set)Attribute/.test(text) &&
+          !/\bObject\s*(?:\.\s*(?:assign|definePropert(?:y|ies))\b|\[\s*['"](?:assign|definePropert(?:y|ies))['"]\s*\])|\bReflect\s*(?:\.\s*set\b|\[\s*['"]set['"]\s*\])/.test(text) &&
           !/(?:\.type|\[\s*['"]type['"]\s*\])\s*=\s*['"](?:text|search|email|url|tel|password)['"]/i.test(text)) continue;
       currentFile = file;
       const messages = linter.verify(text, config, { filename: file });

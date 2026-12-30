@@ -23,7 +23,9 @@
  *      one run at a time holds reports/.run-all.lock (its pid) from
  *      the start: a second run refuses at once instead of emptying
  *      the first run's reports under it. A lock whose pid is dead
- *      (a killed run) is dropped and the run proceeds; a lock that
+ *      (a killed run) is claimed by rename and dropped, so two
+ *      runs recovering the same dead lock cannot both proceed
+ *      (the claim is judged where it stands below); a lock that
  *      names no pid is left for a person to remove, since nothing
  *      here can tell a starting run from a leftover. A lock path
  *      that is not a regular file (a dangling symlink, a FIFO) is
@@ -174,9 +176,43 @@ for (;;) {
     );
     process.exit(1);
   }
-  // The holder is dead: drop its lock and retry the wx create,
-  // which arbitrates if another run drops and retakes it first.
-  fs.rmSync(lockPath, { force: true });
+  // The holder is dead: claim its lock by renaming it to a
+  // name unique to this run, then retry the wx create. An
+  // unconditional delete would remove whatever stands at
+  // the lock path when it runs - a second run that read the
+  // same dead pid and was delayed past the first run's
+  // retake would delete the first run's live lock and both
+  // would proceed. The rename alone does not tell the dead
+  // lock from that live one either, so what was renamed is
+  // read back: the dead pid this run judged is dropped,
+  // and anything else is a newer run's lock, linked back
+  // to the lock path (the link fails rather than replacing
+  // a lock a third run took in the gap, and the loop then
+  // judges that one) before the loop retries and refuses
+  // on the live holder. A rename that finds no lock means
+  // another run claimed or released it meanwhile.
+  const stalePath = `${lockPath}.dead-${process.pid}`;
+  try {
+    fs.renameSync(lockPath, stalePath);
+  } catch (err) {
+    if (err.code === 'ENOENT') continue;
+    throw err;
+  }
+  let renamed;
+  try {
+    renamed = fs.readFileSync(stalePath, 'utf8').trim();
+  } catch (err) {
+    if (err.code === 'ENOENT') continue;
+    throw err;
+  }
+  if (renamed !== holder) {
+    try {
+      fs.linkSync(stalePath, lockPath);
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+  }
+  fs.rmSync(stalePath, { force: true });
 }
 process.on('exit', () => {
   try {

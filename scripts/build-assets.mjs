@@ -958,8 +958,14 @@ export function assertKnownTags(html, page, expected) {
   // ?next=https%3A%2F%2Fhost and ?next=%2F%2Fhost fail as
   // their plain spellings do (a doubly-encoded value
   // decodes to an encoded one, not an address, and stands).
-  // A malformed percent escape decodes to nothing here and
-  // the value is judged as written.
+  // A special scheme's colon form is a real address the
+  // same way: the URL parser normalizes https:host,
+  // https:/host and https:\host alike to https://host/, so
+  // those spellings in a query or fragment fail too, plain
+  // or once percent-decoded. The schemes are the special
+  // ones alone, so an ordinary colon value (?t=12:30)
+  // stands. A malformed percent escape decodes to nothing
+  // here and the value is judged as written.
   const judgeHref = (tag, attr, href) => {
     if (typeof href !== 'string' || href === '') return;
     let decoded = href;
@@ -967,7 +973,8 @@ export function assertKnownTags(html, page, expected) {
       decoded = decodeURIComponent(href);
     } catch { /* judged as written below */ }
     const carriesRealAddress = (value) =>
-      /:[\\/]{2}/.test(value) || /[?#=&][\\/]{2}/.test(value);
+      /:[\\/]{2}/.test(value) || /[?#=&][\\/]{2}/.test(value) ||
+      /\b(?:https?|wss?|ftp|file):[\\/]?[^\s/?#\\]/i.test(value);
     if (href.startsWith('#')) {
       if (carriesRealAddress(href) || carriesRealAddress(decoded)) {
         throw new Error(

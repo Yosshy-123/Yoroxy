@@ -85,20 +85,33 @@
 
   /* Control, bidi and zero-width characters and unpaired surrogates
    * have no place in a string the prompt displays or a grant stores:
-   * they are invisible or reorder what is shown. The same set is
-   * refused in a search engine's name and template
-   * (settings/schema.js), so the set is stated once, here. */
+   * they are invisible or reorder what is shown. The set is the one
+   * a page title is filtered by (common/text.js stripControlBidi,
+   * which states it in full), the zero-width joiner and non-joiner
+   * standing as they stand there: they shape the text around them,
+   * and a detail naming a joined-script or emoji-sequence feature
+   * is the request it looks like. The same set is refused in a
+   * search engine's name and template (settings/schema.js), so the
+   * set is stated once, here. */
   function hasForbiddenChars(text) {
     for (var i = 0; i < text.length; i++) {
       var code = text.charCodeAt(i);
       if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
-          (code >= 0x200b && code <= 0x200f) ||
+          code === 0x00ad || code === 0x061c || code === 0x180e ||
+          code === 0x200b || code === 0x200e || code === 0x200f ||
           (code >= 0x202a && code <= 0x202e) ||
-          code === 0x2060 || (code >= 0x2066 && code <= 0x2069) ||
-          code === 0xfeff) return true;
+          (code >= 0x2060 && code <= 0x2064) ||
+          (code >= 0x2066 && code <= 0x206f) ||
+          (code >= 0xfff9 && code <= 0xfffb) || code === 0xfeff) {
+        return true;
+      }
       if (code >= 0xd800 && code <= 0xdbff) {
         var next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
         if (next < 0xdc00 || next > 0xdfff) return true;
+        /* A tag character (U+E0001, U+E0020-U+E007F). */
+        if (code === 0xdb40 &&
+            (next === 0xdc01 ||
+             (next >= 0xdc20 && next <= 0xdc7f))) return true;
         i++;
       } else if (code >= 0xdc00 && code <= 0xdfff) {
         return true;

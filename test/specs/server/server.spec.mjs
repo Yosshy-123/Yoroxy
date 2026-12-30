@@ -3062,7 +3062,9 @@ describe('server: /wisp/ guard', () => {
     // Every visitor arrives from the proxy's address, so the
     // per-client cap cannot be judged at connect: the socket
     // takes its forwarded client at its first request and the
-    // cap is applied retroactively. Before this, key=null at
+    // cap is applied retroactively, and again when a pooled
+    // backend connection later names a different client.
+    // Before this, key=null at
     // connect meant one forwarded client could hold plain
     // sockets up to the total cap and no per-client bound
     // applied at all.
@@ -3115,31 +3117,6 @@ describe('server: /wisp/ guard', () => {
       // bucket, although both arrive from the proxy's address.
       const other = await plain('203.0.113.2', { keepAlive: true });
       assert.equal(other.status, 200, 'a different forwarded client has its own allowance');
-      // The first identity is the socket's for its life: a
-      // later request on the held socket naming the second
-      // client - a proxy pooling backend connections across
-      // clients - is still counted to the first and served,
-      // although the second client's allowance is full. That
-      // misattribution is the stated cost of judging the
-      // socket rather than each request on it.
-      const pooled = await new Promise((resolve, reject) => {
-        let data = '';
-        const onData = (chunk) => {
-          data += chunk.toString();
-          if (!data.includes('\r\n\r\n')) return;
-          first.socket.removeListener('data', onData);
-          resolve(Number(data.split(' ')[1]));
-        };
-        first.socket.on('data', onData);
-        first.socket.once('error', reject);
-        first.socket.write(
-          'GET /container.html HTTP/1.1\r\n' +
-          `Host: 127.0.0.1:${port}\r\n` +
-          'X-Forwarded-For: 203.0.113.2\r\n' +
-          'Connection: keep-alive\r\n\r\n',
-        );
-      });
-      assert.equal(pooled, 200, 'the held socket keeps its first forwarded client');
       // Past the HTTP cap is upgrade-only, not refused
       // outright: the same forwarded client's upgrade is
       // admitted from the Wisp budget.
@@ -3163,6 +3140,31 @@ describe('server: /wisp/ guard', () => {
       });
       assert.match(connect, /^HTTP\/1\.1 503 /, 'a CONNECT past the forwarded cap is refused');
       assert.equal(metricsSnapshot().http_connection_refused_per_client, 2);
+      // A later request on the held socket naming the second
+      // client - a proxy pooling backend connections across
+      // clients - is judged under that client, whose allowance
+      // is full: the socket moves to upgrade-only and the plain
+      // request meets the same counted 503, instead of being
+      // served under the first client's allowance.
+      const pooled = await new Promise((resolve, reject) => {
+        let data = '';
+        const onData = (chunk) => {
+          data += chunk.toString();
+          if (!data.includes('\r\n\r\n')) return;
+          first.socket.removeListener('data', onData);
+          resolve(Number(data.split(' ')[1]));
+        };
+        first.socket.on('data', onData);
+        first.socket.once('error', reject);
+        first.socket.write(
+          'GET /container.html HTTP/1.1\r\n' +
+          `Host: 127.0.0.1:${port}\r\n` +
+          'X-Forwarded-For: 203.0.113.2\r\n' +
+          'Connection: keep-alive\r\n\r\n',
+        );
+      });
+      assert.equal(pooled, 503, 'the pooled socket is judged under the client it now names');
+      assert.equal(metricsSnapshot().http_connection_refused_per_client, 3);
       // Releasing everything returns both socket categories to
       // zero: the retroactive counts are released with their
       // sockets, not leaked into the next client's allowance.
@@ -3183,6 +3185,100 @@ describe('server: /wisp/ guard', () => {
     } finally {
       resetMetrics();
       if (ws) await closeWs(ws);
+      for (const socket of held) socket.destroy();
+      await app.close();
+    }
+  });
+
+  it('SEC-T6f15: a pooled backend socket moves its per-client place to the client it now names', async () => {
+    // Behind a trusted proxy a presentation naming a different
+    // forwarded client than the socket stands under - a proxy
+    // pooling backend connections across clients - moves the
+    // socket's per-client place to the new client under the
+    // same cap (SEC-T6f9 stages the move past a full cap):
+    // with room under the new client the request is served,
+    // the new client's allowance is the one the socket then
+    // holds, and the old client's is freed, in both directions.
+    const limits = resolveLimits('standard', {
+      maxHttpConnections: 10,
+      maxHttpConnectionsPerClient: 1,
+      maxWispConnectionsPerClient: 2,
+      maxWispConnectionsTotal: 3,
+    });
+    const app = createServer({ trustedProxy: 1, limits, testOnly: { disableRateLimit: true } });
+    const port = await listenLoopback(app.server);
+    const held = [];
+    // HEAD, so a response is its headers alone and the next
+    // request on a held socket reads no body left from the last.
+    const requestOn = (socket, forwardedFor) => new Promise((resolve, reject) => {
+      let data = '';
+      const onData = (chunk) => {
+        data += chunk.toString();
+        if (!data.includes('\r\n\r\n')) return;
+        socket.removeListener('data', onData);
+        resolve(Number(data.split(' ')[1]));
+      };
+      socket.on('data', onData);
+      socket.once('error', reject);
+      socket.write(
+        'HEAD /container.html HTTP/1.1\r\n' +
+        `Host: 127.0.0.1:${port}\r\n` +
+        `X-Forwarded-For: ${forwardedFor}\r\n` +
+        'Connection: keep-alive\r\n\r\n',
+      );
+    });
+    const plain = async (forwardedFor, { keepAlive = false } = {}) => {
+      const socket = net.connect(port, '127.0.0.1');
+      await new Promise((resolve, reject) => {
+        socket.once('connect', resolve);
+        socket.once('error', reject);
+      });
+      const status = await requestOn(socket, forwardedFor);
+      if (keepAlive) held.push(socket);
+      else socket.destroy();
+      return { status, socket };
+    };
+    try {
+      resetMetrics();
+      const first = await plain('203.0.113.1', { keepAlive: true });
+      assert.equal(first.status, 200);
+      // The pooled socket now names the second client, who has
+      // room: served, and the socket holds that client's one
+      // place, so a second socket for them is past the cap.
+      assert.equal(await requestOn(first.socket, '203.0.113.2'), 200,
+        'the pooled socket is served under the client it now names');
+      assert.equal((await plain('203.0.113.2')).status, 503,
+        'the moved place is the new client\'s allowance');
+      assert.equal(metricsSnapshot().http_connection_refused_per_client, 1);
+      // Naming the first client again moves the place back:
+      // that client's allowance is held by this socket again,
+      // and the second client's is freed for a socket of its own.
+      assert.equal(await requestOn(first.socket, '203.0.113.1'), 200,
+        'the place moves back with the identity');
+      assert.equal((await plain('203.0.113.1')).status, 503,
+        'the first client\'s allowance is held again');
+      assert.equal(metricsSnapshot().http_connection_refused_per_client, 2);
+      assert.equal((await plain('203.0.113.2', { keepAlive: true })).status, 200,
+        'the second client\'s allowance was freed by the move back');
+      // No count is leaked by either move: the two held sockets
+      // are the whole counted total, and releasing them returns
+      // both categories to zero.
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline &&
+          (app.gauges().http_sockets_current !== 2 ||
+           app.gauges().http_upgrade_only_sockets_current !== 0)) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(app.gauges().http_sockets_current, 2);
+      assert.equal(app.gauges().http_upgrade_only_sockets_current, 0);
+      for (const socket of held) socket.destroy();
+      held.length = 0;
+      while (Date.now() < deadline && app.gauges().http_sockets_current !== 0) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(app.gauges().http_sockets_current, 0);
+    } finally {
+      resetMetrics();
       for (const socket of held) socket.destroy();
       await app.close();
     }

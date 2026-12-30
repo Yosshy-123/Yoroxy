@@ -564,11 +564,19 @@ export function createServer({
    * past the upgrade-only bound itself is refused at that
    * presentation (503, as the plain and gateway refusals
    * are) instead of destroyed at a connect that could not
-   * know its client. The identity is the first request's for
-   * the socket's life: a proxy that pools backend connections
-   * across clients has the socket counted to whoever used it
-   * first, which is the cost of judging a socket rather than
-   * each request on it. A socket that never presents a
+   * know its client. A later presentation naming a different
+   * forwarded client - a proxy pooling backend connections
+   * across clients - is judged the same way under the new
+   * client: the socket's per-client place moves to that
+   * client, a counted socket past the new client's cap moves
+   * to upgrade-only or is refused past the upgrade-only
+   * bound, and an upgrade-only socket stays upgrade-only
+   * with only its per-client waiting place moved, never
+   * promoted to a counted socket the total did not admit.
+   * A presentation naming the client the socket already
+   * stands under is not re-judged, so a socket counted past
+   * a bound that has since stepped down keeps its place, as
+   * above. A socket that never presents a
    * request has no forwarded identity to judge and stays in
    * the total alone, bounded by that cap, the combined
    * ceiling and the keep-alive and header timeouts - the
@@ -618,21 +626,33 @@ export function createServer({
     );
   }
   const socketState = new WeakMap(); // socket -> counting + deadline accounting
+  // The per-client places alone, released apart from their
+  // totals when a socket's forwarded client changes
+  // (assignForwardedClient below): each is released only when
+  // it was taken - behind a trusted proxy a socket can hold a
+  // place in a total before it has a client key, and one
+  // refused at assignment for a per-client bound never took a
+  // per-client place to release. At most one of the two is
+  // held, under state.clientKey.
+  function releaseUpgradeOnlyClient(state) {
+    if (!state.countedUpgradeOnlyClient) return;
+    state.countedUpgradeOnlyClient = false;
+    const open = (upgradeOnlyByClient.get(state.clientKey) || 1) - 1;
+    if (open <= 0) upgradeOnlyByClient.delete(state.clientKey);
+    else upgradeOnlyByClient.set(state.clientKey, open);
+  }
+  function releaseCountedClient(state) {
+    if (!state.countedClientSocket) return;
+    state.countedClientSocket = false;
+    const open = (socketsByClient.get(state.clientKey) || 1) - 1;
+    if (open <= 0) socketsByClient.delete(state.clientKey);
+    else socketsByClient.set(state.clientKey, open);
+  }
   function releaseUpgradeOnly(state) {
     if (!state?.countedUpgradeOnly) return;
     state.countedUpgradeOnly = false;
     upgradeOnlyCount = Math.max(0, upgradeOnlyCount - 1);
-    // The per-client count is released only when it was taken:
-    // behind a trusted proxy a socket can hold an
-    // upgrade-only place in the total before it has a client
-    // key, and one refused at assignment for the per-client
-    // bound never took a per-client place to release.
-    if (state.countedUpgradeOnlyClient) {
-      state.countedUpgradeOnlyClient = false;
-      const open = (upgradeOnlyByClient.get(state.clientKey) || 1) - 1;
-      if (open <= 0) upgradeOnlyByClient.delete(state.clientKey);
-      else upgradeOnlyByClient.set(state.clientKey, open);
-    }
+    releaseUpgradeOnlyClient(state);
   }
   function releaseHttpSocket(state) {
     if (!state) return;
@@ -640,44 +660,63 @@ export function createServer({
       state.countedHttpSocket = false;
       httpSocketCount = Math.max(0, httpSocketCount - 1);
     }
-    if (state.countedClientSocket) {
-      state.countedClientSocket = false;
-      const open = (socketsByClient.get(state.clientKey) || 1) - 1;
-      if (open <= 0) socketsByClient.delete(state.clientKey);
-      else socketsByClient.set(state.clientKey, open);
-    }
+    releaseCountedClient(state);
   }
   /*
    * Attaches a socket admitted behind a trusted proxy to the
-   * forwarded client its first request names, applying the
+   * forwarded client its presentation names, applying the
    * per-client caps retroactively (the counting comment
-   * above). A no-op without a trusted proxy - the connection
-   * handler judged the connection address at connect - and
-   * on every later request: the first identity is the
-   * socket's for its life. Returns false only when the
-   * socket is past the upgrade-only bound itself, where the
-   * caller refuses the presentation; a socket merely moved
-   * to upgrade-only returns true and meets that category's
-   * ordinary disposition (a plain request's 503 in
-   * handlePlainRequest and the CONNECT listener, an upgrade
-   * admitted to the gateway). The forwarded key is judged
-   * exactly as every other per-client judgement judges it
-   * (clientKey: an untrusted source or a chain that does not
-   * match the hop count falls back to the connection
-   * address, and a forwarded entry that is not an address is
-   * never an identity), so assignment mints no bucket the
-   * rate limits would not.
+   * above): at its first request, CONNECT or upgrade, and
+   * again whenever a later presentation names a different
+   * forwarded client, as a proxy pooling backend connections
+   * across clients presents. A no-op without a trusted proxy
+   * - the connection handler judged the connection address
+   * at connect - and on a presentation naming the client the
+   * socket already stands under. The old per-client place
+   * is released and the new one judged in this one
+   * synchronous judgement, so the socket is never counted to
+   * two clients at once and a refused presentation leaves it
+   * holding only its place in a total, counted to neither
+   * client, until it closes - the shape a first presentation
+   * refused past a bound already leaves. Returns false only
+   * when the socket is past the upgrade-only bound itself,
+   * where the caller refuses the presentation; a socket
+   * merely moved to upgrade-only returns true and meets that
+   * category's ordinary disposition (a plain request's 503
+   * in handlePlainRequest and the CONNECT listener, an
+   * upgrade admitted to the gateway). The forwarded key is
+   * judged exactly as every other per-client judgement
+   * judges it (clientKey: an untrusted source or a chain
+   * that does not match the hop count falls back to the
+   * connection address, and a forwarded entry that is not an
+   * address is never an identity), so assignment mints no
+   * bucket the rate limits would not.
    */
   function assignForwardedClient(req) {
     const state = socketState.get(req.socket);
-    if (!state || trustedProxy === 0 || state.clientKey !== null) return true;
+    if (!state || trustedProxy === 0) return true;
     const key = clientKey(req, trustedProxy, trustedProxySources);
+    if (key === state.clientKey) return true;
+    // The client changed (or is first known): its old
+    // per-client place, if any, is released under the old key
+    // before the new key stands, and the judgement below
+    // takes a place under the new client or none. The place
+    // in a total is kept throughout: a counted socket stays
+    // counted unless it moves to upgrade-only below, and an
+    // upgrade-only socket is never promoted.
+    releaseCountedClient(state);
+    releaseUpgradeOnlyClient(state);
     state.clientKey = key;
     if (state.countedHttpSocket) {
       const open = socketsByClient.get(key) || 0;
       if (open < httpPerClientBound(httpSocketCount - 1)) {
         state.countedClientSocket = true;
         socketsByClient.set(key, open + 1);
+        // A socket an earlier presentation left upgrade-only
+        // in the counted total - refused past the upgrade-only
+        // bound under that client - stands counted again under
+        // a client with room for it.
+        state.upgradeOnly = false;
         return true;
       }
       // Past its client's cap: the socket is upgrade-only
@@ -690,10 +729,16 @@ export function createServer({
       // flushing is not outside every budget.
       state.upgradeOnly = true;
       state.upgradeOnlyReason = 'per_client';
+    } else if (!state.countedUpgradeOnly) {
+      // No place in either total: the gateway has accepted
+      // this socket, or its counts were released at its close,
+      // so there is no per-client place to move.
+      return true;
     }
-    // Upgrade-only, whether past the total at connect - its
-    // place in the total already taken, its client's not yet
-    // - or just judged above, still holding its counted
+    // Upgrade-only, whether past the total at connect or
+    // under an earlier client - its place in the total
+    // already taken, its client's released above or not yet
+    // taken - or just judged above, still holding its counted
     // place. The bound is the Wisp caps it is waiting to
     // enter, per client (stepped down with the Wisp total's
     // fill, upgradeOnlyPerClientBound) and in total, as at
@@ -865,8 +910,9 @@ export function createServer({
       return;
     }
 
-    // Behind a trusted proxy this first request is where the
-    // socket takes its forwarded client and the per-client
+    // Behind a trusted proxy this request is where the
+    // socket takes its forwarded client - first, or again
+    // when it names a different one - and the per-client
     // cap is applied to it (assignForwardedClient): a socket
     // that moves to upgrade-only here, or is past the
     // upgrade-only bound itself, meets the refusal below
@@ -2267,10 +2313,11 @@ export function createServer({
       refuseSocket(socket, 503, {}, { stylesheet: handleRequest.isStylesheetRequest(req), secure: secureRequest(req) });
       return;
     }
-    // As on the plain path: behind a trusted proxy a first
-    // CONNECT is where the socket takes its forwarded client,
-    // and one past its client's cap meets the upgrade-only
-    // refusal below instead of admission.
+    // As on the plain path: behind a trusted proxy a CONNECT
+    // is where the socket takes its forwarded client, first
+    // or again on a change, and one past its client's cap
+    // meets the upgrade-only refusal below instead of
+    // admission.
     assignForwardedClient(req);
     if (state?.upgradeOnly) {
       // Charged to the refusal bucket, as the plain path's

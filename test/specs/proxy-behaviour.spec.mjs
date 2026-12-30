@@ -771,6 +771,11 @@ describe('proxied-page behaviour', () => {
             'makeAbs("img", "dyn-img").src =' +
             '  origin + "/icon.png?blockedkeyword=youtube-dynimg";' +
             'makeAbs("form", "dyn-form").action = withQuery;' +
+            'makeAbs("button", "dyn-button-formaction").formAction =' +
+            '  origin + "/search?blockedkeyword=youtube-dynformaction";' +
+            'makeAbs("input", "dyn-input-formaction",' +
+            '  { type: "submit" }).setAttribute("formaction",' +
+            '  origin + "/search?blockedkeyword=youtube-dynformaction-attr");' +
             'makeAbs("iframe", "dyn-iframe").src =' +
             '  origin + "/inner?blockedkeyword=youtube-dynframe";' +
             'var dynVideo = makeAbs("video", "dyn-video");' +
@@ -790,7 +795,9 @@ describe('proxied-page behaviour', () => {
             'dynHtml.innerHTML =' +
             '  \'<a id="dyn-html-a" href="\' + withQuery + \'">x</a>\' +' +
             '  \'<img id="dyn-html-img" alt="" src="\' + origin +' +
-            '  \'/icon.png?blockedkeyword=youtube-htmlimg">\';' +
+            '  \'/icon.png?blockedkeyword=youtube-htmlimg">\' +' +
+            '  \'<svg><a id="dyn-svg-a" href="\' + origin +' +
+            '  \'/p2?blockedkeyword=youtube-dynsvg">x</a></svg>\';' +
             'dynAbs.appendChild(dynHtml);';
           document.body.appendChild(dynAbsScript);
         }, fixtureBase);
@@ -838,7 +845,10 @@ describe('proxied-page behaviour', () => {
             const destinations = {
               'kw-link': ['href'],
               'kw-ping': ['href'],
+              'kw-imagesrcset': ['imagesrcset'],
               'kw-img': ['src'],
+              'kw-dynsrc': ['src', 'dynsrc'],
+              'kw-lowsrc': ['src', 'lowsrc'],
               'kw-picture-source': ['srcset'],
               'kw-picture-img': ['src'],
               'kw-frame': ['src'],
@@ -857,11 +867,17 @@ describe('proxied-page behaviour', () => {
               // bypasses the service worker).
               'kw-object': ['src'],
               'kw-embed': ['src'],
+              'kw-object-attrs': ['codebase', 'archive', 'classid'],
               'kw-form': ['action'],
               'kw-image-input': ['src'],
+              'kw-button-formaction': ['formaction'],
+              'kw-input-formaction': ['formaction'],
               'kw-table': ['background'],
+              'kw-td': ['background'],
               'kw-blockquote': ['cite'],
               'kw-q': ['cite'],
+              'kw-del': ['cite'],
+              'kw-ins': ['cite'],
               'kw-longdesc': ['src', 'longdesc'],
               'kw-css': ['href'],
               'kw-script': ['src'],
@@ -869,6 +885,10 @@ describe('proxied-page behaviour', () => {
               'kw-area': ['href'],
               'kw-svg-a': ['xlink:href'],
               'kw-svg-image': ['xlink:href'],
+              'kw-svg-a-href': ['href'],
+              'kw-svg-image-href': ['href'],
+              'kw-svg-use': ['href'],
+              'kw-svg-script': ['href'],
               'kw-frame-el': ['src'],
               // Slash-separated attributes in innerHTML markup,
               // the relative image under the slash base included.
@@ -888,6 +908,8 @@ describe('proxied-page behaviour', () => {
               'dyn-a-attr': ['href'],
               'dyn-img': ['src'],
               'dyn-form': ['action'],
+              'dyn-button-formaction': ['formaction'],
+              'dyn-input-formaction': ['formaction'],
               'dyn-iframe': ['src'],
               'dyn-video': ['poster', 'src'],
               'dyn-object': ['src'],
@@ -896,6 +918,7 @@ describe('proxied-page behaviour', () => {
               'dyn-audio': ['src'],
               'dyn-html-a': ['href'],
               'dyn-html-img': ['src'],
+              'dyn-svg-a': ['href'],
             };
             for (const [id, names] of Object.entries(destinations)) {
               const found = nodes.filter((n) => attrsOf(n).id === id);

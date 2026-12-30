@@ -55,9 +55,27 @@
    * its tooltip, history, suggestions, bookmarks), and a
    * download file name and its source with it, so a title
    * carrying a direction override cannot show as a different
-   * title from the one recorded. The zero-width joiner and
-   * non-joiner stay: they shape the text around them (an emoji
-   * sequence, a joined script). */
+   * title from the one recorded. The set is every character
+   * whose only work is invisible or reordering: the controls,
+   * the soft hyphen, the Arabic letter mark, the Mongolian
+   * vowel separator, the zero-width space and the bidi marks,
+   * embeddings, overrides and isolates, the word joiner and
+   * the invisible operators beside it, the deprecated format
+   * characters, the interlinear annotation anchors, the
+   * zero-width no-break space, and the tag characters
+   * (U+E0001 and U+E0020-U+E007F, a surrogate pair each),
+   * which carry a hidden copy of ASCII text. The zero-width
+   * joiner and non-joiner stay: they shape the text around
+   * them (an emoji sequence, a joined script), as variation
+   * selectors and the combining grapheme joiner do. The same
+   * set is refused in a permission detail
+   * (common/permission-detail.js) and removed in the page
+   * realm's download file name (container/scramjet-patch.js);
+   * the three stay in step. It is spelled out rather than
+   * read from a Unicode property: Default_Ignorable also
+   * names the shaping characters above and thousands of
+   * unassigned code points, and a property's membership
+   * moves with the browser's Unicode version. */
   function stripControlBidi(text) {
     var out = '';
     for (var i = 0; i < text.length; i++) {
@@ -65,16 +83,25 @@
       if (code >= 0xd800 && code <= 0xdbff) {
         var next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
         if (next >= 0xdc00 && next <= 0xdfff) {
-          out += text[i] + text[i + 1];
+          /* A tag character (U+E0001, U+E0020-U+E007F) goes;
+           * any other pair stands. */
+          if (!(code === 0xdb40 &&
+              (next === 0xdc01 ||
+               (next >= 0xdc20 && next <= 0xdc7f)))) {
+            out += text[i] + text[i + 1];
+          }
           i++;
         }
         continue; // an unpaired surrogate goes
       }
       if (code >= 0xdc00 && code <= 0xdfff) continue;
       if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
+          code === 0x00ad || code === 0x061c || code === 0x180e ||
           code === 0x200b || code === 0x200e || code === 0x200f ||
-          (code >= 0x202a && code <= 0x202e) || code === 0x2060 ||
-          (code >= 0x2066 && code <= 0x2069) || code === 0xfeff) {
+          (code >= 0x202a && code <= 0x202e) ||
+          (code >= 0x2060 && code <= 0x2064) ||
+          (code >= 0x2066 && code <= 0x206f) ||
+          (code >= 0xfff9 && code <= 0xfffb) || code === 0xfeff) {
         continue;
       }
       out += text[i];

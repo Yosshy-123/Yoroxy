@@ -36,7 +36,7 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
 
 describe('permission detail and denied policy features', () => {
   it('R-UNIT-56: payment-method and identity-provider origins are a request detail, and deferred fetch is denied everywhere', () => {
-    const { normalize, key } = loadPermissionDetail();
+    const { normalize, key, hasForbiddenChars } = loadPermissionDetail();
 
     // The origins are deduplicated and sorted into the canonical
     // detail a prompt shows and a grant is stored at, so one grant
@@ -82,6 +82,35 @@ describe('permission detail and denied policy features', () => {
         ['xr-spatial-tracking'])),
       { xrMode: 'inline', xrRequiredFeatures: [],
         xrOptionalFeatures: ['camera-access'] });
+    // A detail item is judged by the set a page title is
+    // filtered by: the joiner and non-joiner stand, as they
+    // shape the text, and every invisible or reordering
+    // character beside them is refused whole.
+    assert.deepEqual(
+      plain(normalize(
+        { xrMode: 'inline',
+          xrRequiredFeatures: ['a\u200db', 'c\u200cd'] },
+        ['xr-spatial-tracking'])),
+      { xrMode: 'inline',
+        xrRequiredFeatures: ['a\u200db', 'c\u200cd'],
+        xrOptionalFeatures: [] });
+    for (const ch of ['\u00ad', '\u061c', '\u180e', '\u200b',
+      '\u200e', '\u202e', '\u2061', '\u2066', '\u206a', '\ufeff',
+      '\ufff9', '\u{E0001}', '\u{E0061}', '\u{E007f}']) {
+      assert.equal(hasForbiddenChars('a' + ch + 'b'), true,
+        'U+' + ch.codePointAt(0).toString(16).toUpperCase() +
+        ' is refused in a detail');
+      assert.equal(
+        normalize(
+          { xrMode: 'inline', xrRequiredFeatures: ['a' + ch + 'b'] },
+          ['xr-spatial-tracking']),
+        undefined,
+        'a detail carrying U+' +
+        ch.codePointAt(0).toString(16).toUpperCase() +
+        ' is refused whole');
+    }
+    assert.equal(hasForbiddenChars('a\u200db'), false);
+    assert.equal(hasForbiddenChars('a\u200cb'), false);
 
     // Every Permissions-Policy list denies the six features by name:
     // a feature left unnamed keeps its default 'self' delegation,

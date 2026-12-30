@@ -1481,6 +1481,27 @@ describe('structure', () => {
         '%2F%2Fevil.example%2F">x</a>',
       '<a href="/internal/history.html#https%3A%2F%2Fevil.example%2F">x</a>',
       '<a href="#https://evil.example/">x</a>',
+      // A special scheme's colon form in the query or
+      // fragment - no slash, one slash, or a backslash -
+      // normalizes to the two-slash address in the URL
+      // parser, plain or once percent-decoded, in either
+      // case and for each special scheme.
+      '<a href="/internal/history.html?next=https:/evil.example/">x</a>',
+      '<a href="/internal/history.html?next=https:evil.example/">x</a>',
+      '<a href="/internal/history.html?next=https:\\evil.example/">x</a>',
+      '<a href="/internal/history.html?next=' +
+        'https%3A%2Fevil.example%2F">x</a>',
+      '<a href="/internal/history.html?next=' +
+        'https%3Aevil.example%2F">x</a>',
+      '<a href="#https:/evil.example/">x</a>',
+      '<a href="#https:evil.example/">x</a>',
+      '<a href="#https:\\evil.example/">x</a>',
+      '<a href="/internal/history.html?next=HTTPS:evil.example/">x</a>',
+      '<a href="/internal/history.html?next=http:evil.example/">x</a>',
+      '<a href="/internal/history.html?next=ws:evil.example/">x</a>',
+      '<a href="/internal/history.html?next=wss:/evil.example/">x</a>',
+      '<a href="/internal/history.html?next=ftp:evil.example/">x</a>',
+      '<a href="/internal/history.html?next=file:evil.example/">x</a>',
     ];
     for (const html of refused) {
       assert.throws(() => assertKnownTags(html, page, expected), /x\.html:/, html);
@@ -1538,6 +1559,11 @@ describe('structure', () => {
       '<svg><circle r="1">' +
         '<animate attributeName="opacity" values="0;1" /></circle></svg>',
       '<a href="/internal/history.html?next=%252F%252Fevil.example">x</a>',
+      // An ordinary colon value is no address: only a
+      // special scheme's colon form is refused above.
+      '<a href="/internal/history.html?t=12:30">x</a>',
+      '<a href="#12:30">x</a>',
+      '<a href="/internal/history.html?q=https">x</a>',
     ];
     for (const html of allowed) {
       assert.doesNotThrow(() => assertKnownTags(html, page, expected), html);
