@@ -191,6 +191,58 @@ async function isFixtureHealth(res) {
 }
 
 /*
+ * Every operator configuration variable (KNOWN_ENV_VARS in
+ * src/server/config.js), plus LOCAL, which no entry point
+ * reads but whose ambient presence a spec may be judging the
+ * ignoring of. An entry point spawned by a spec must not
+ * inherit any of them from the caller's environment: an
+ * ambient LIMIT_PROFILE=bogus or ALLOWED_DESTINATION_PORTS
+ * otherwise changes - or refuses - the child the spec
+ * believes it started with defaults, and the failure names
+ * the spec, not the environment. The list is restated here
+ * because config.js does not export its own; CONS-T8 pins
+ * this list against the variables config.js reads, so a
+ * variable added there fails there until it stands here.
+ */
+export const OPERATOR_ENV_VARS = Object.freeze([
+  'PORT',
+  'HOST',
+  'TRUSTED_PROXY',
+  'TRUSTED_PROXY_SOURCES',
+  'LIMIT_PROFILE',
+  'MAX_WISP_CONNECTIONS_PER_CLIENT',
+  'MAX_WISP_CONNECTIONS_TOTAL',
+  'MAX_CLIENT_BYTES_PER_SECOND',
+  'ALLOWED_ORIGINS',
+  'ALLOWED_DESTINATION_CIDRS',
+  'ALLOW_PRIVATE_DESTINATIONS',
+  'ALLOW_LINK_LOCAL_DESTINATIONS',
+  'ALLOW_LOOPBACK_DESTINATIONS',
+  'ALLOWED_DESTINATION_PORTS',
+  'BLOCKED_DESTINATION_PORTS',
+  'METRICS_LOG_INTERVAL_SECONDS',
+  'LOCAL',
+]);
+
+/**
+ * This process's environment with every operator variable
+ * above removed, then `overrides` applied (an override of
+ * undefined removes the name). The one shape every entry
+ * spawn in the suite takes its environment from, so a
+ * variable a spec sets on purpose is the only operator
+ * setting its child sees.
+ */
+export function operatorFreeEnv(overrides = {}) {
+  const env = { ...process.env };
+  for (const name of OPERATOR_ENV_VARS) delete env[name];
+  for (const [name, value] of Object.entries(overrides)) {
+    if (value === undefined) delete env[name];
+    else env[name] = value;
+  }
+  return env;
+}
+
+/*
  * How much of a child's output is kept for the failure message.
  * The tail is the diagnostic part (the last lines before a crash
  * or a bind failure); keeping everything would let a server that
@@ -338,18 +390,16 @@ async function startServersOnce() {
   const appBase = `http://127.0.0.1:${appPort}`;
   const fixtureBase = `http://127.0.0.1:${fixturePort}`;
 
-  // HOST / TRUSTED_PROXY describe a production deployment; the test
-  // servers bind loopback on the ports chosen here and must not inherit
-  // either setting from the caller's environment.
-  const childEnv = { ...process.env };
-  delete childEnv.HOST;
-  delete childEnv.TRUSTED_PROXY;
+  // Operator variables describe a production deployment; the
+  // test servers bind loopback on the ports chosen here and
+  // must not inherit any of them from the caller's
+  // environment (operatorFreeEnv above).
   const app = spawnServer(process.execPath, ['--import', parentDeath, appEntry], {
     cwd: repoRoot,
-    env: { ...childEnv, PORT: String(appPort) },
+    env: operatorFreeEnv({ PORT: String(appPort) }),
   });
   const fixture = spawnServer(process.execPath, ['--import', parentDeath, fixtureEntry], {
-    env: { ...childEnv, PORT: String(fixturePort) },
+    env: operatorFreeEnv({ PORT: String(fixturePort) }),
   });
 
   let stopped = false;

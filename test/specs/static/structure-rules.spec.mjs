@@ -54,15 +54,15 @@
  *           there for the whole suite.
  *           An only is
  *           inert in the current runners - neither run-all nor
- *           test:node passes --test-only, and run-all refuses a
+ *           test:node passes --test-only, and both refuse a
  *           run-altering flag (--test-only, --test-name-pattern,
  *           --test-skip-pattern, --test-shard, --test-force-exit,
- *           --test-isolation, a preload) carried in
- *           NODE_OPTIONS or its own arguments before any worker
- *           starts (test/support/run-report.mjs), so node:test
- *           runs every test regardless there; a test:node run
- *           under such a NODE_OPTIONS is outside this claim, as
- *           no guard in a spec can see its own skipping. An
+ *           --test-isolation, a preload, a loader) carried in
+ *           NODE_OPTIONS or their own arguments before any
+ *           worker starts (test/support/run-report.mjs, which
+ *           scripts/test-node.mjs puts in front of its
+ *           node --test child the same way), so node:test
+ *           runs every test regardless there. An
  *           only is refused as the stated form all the same,
  *           so it cannot start shrinking a
  *           run the day a runner gains that flag. A name built
@@ -2197,8 +2197,9 @@ describe('structure rules', () => {
     // run-all discovers *.spec.mjs recursively under specs/,
     // visual/ and a11y/, and R-STR-04/05 scan the same trees;
     // test:node's globs take only the top level of the
-    // directories they name (read from package.json, so a glob
-    // added there moves the depth bound with it). A spec file
+    // directories they name (read from scripts/test-node.mjs,
+    // the gate behind the npm command, so a glob added there
+    // moves the depth bound with it). A spec file
     // outside those trees (test/orphan.spec.mjs), under another
     // extension (test/specs/zzz.spec.js), or nested under a
     // test:node directory runs in no run that counts on it -
@@ -2213,8 +2214,7 @@ describe('structure rules', () => {
     // never enters it (test/support/repo-files.mjs), so a spec
     // file placed there is outside this claim, as the header
     // states; it is run output, not a tree specs stand in.
-    const nodeDirs = [...JSON.parse(read('package.json'))
-      .scripts['test:node']
+    const nodeDirs = [...withoutComments(read('scripts/test-node.mjs'))
       .matchAll(/'(test\/[^']+)\/\*\.spec\.mjs'/g)]
       .map((m) => m[1]);
     assert.ok(nodeDirs.length > 0, 'test:node spec directories were read');

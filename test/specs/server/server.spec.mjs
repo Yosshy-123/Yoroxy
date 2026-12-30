@@ -23,6 +23,7 @@ import { exchangeRaw, listenLoopback, rawGetText as rawGet } from '../../support
 import { createServer } from '../../../src/server/create-server.js';
 import { ServerStream } from '../../../src/server/wisp/server/connection.js';
 import { createWispGateway } from '../../../src/server/wisp-gateway.js';
+import { routeRequest } from '../../../src/server/wisp/server/http.js';
 import { readConfig } from '../../../src/server/config.js';
 import { resolveLimits } from '../../../src/server/limits.js';
 import { buildShellPages } from '../../../src/server/pages/page-registry.js';
@@ -392,6 +393,18 @@ describe('server: createServer', () => {
 
     const slowDownload = async (app) => {
       const port = await listenLoopback(app.server);
+      // The flushed state this test stands on, observed rather
+      // than slept towards: the response has finished and the
+      // server socket holds nothing unflushed
+      // (writableLength 0), while this reader sits paused on
+      // its first chunk. A fixed sleep only presumed the
+      // kernel had taken the whole body by then.
+      let serverSocket = null;
+      let responseFinished = false;
+      app.server.once('connection', (socket) => { serverSocket = socket; });
+      app.server.once('request', (_req, res) => {
+        res.once('finish', () => { responseFinished = true; });
+      });
       const socket = net.connect(port, '127.0.0.1');
       socket.on('error', () => {});
       const chunks = [];
@@ -402,9 +415,15 @@ describe('server: createServer', () => {
       });
       await new Promise((resolve) => socket.once('connect', resolve));
       socket.write(`GET /assets/dist/big.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`);
-      // Time for the response to finish and flush into the
-      // kernel while this reader sits paused.
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await pollUntil(
+        () => ({
+          finished: responseFinished,
+          writableLength: serverSocket?.writableLength ?? null,
+          paused,
+        }),
+        (v) => v.finished && v.writableLength === 0 && v.paused,
+        { timeoutMs: 10000, message: 'the response finishes and flushes into the kernel while the reader sits paused' },
+      );
       return { socket, chunks };
     };
 
@@ -416,7 +435,17 @@ describe('server: createServer', () => {
     try {
       let closeResolved = false;
       const closing = app.close().then(() => { closeResolved = true; });
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      // Completion itself, raced against a deadline, not a
+      // fixed sleep after which resolution is presumed.
+      let closeTimer = null;
+      await Promise.race([
+        closing,
+        new Promise((resolve, reject) => {
+          closeTimer = setTimeout(
+            () => reject(new Error(
+              'close waited for an idle peer holding its side open')), 10000);
+        }),
+      ]).finally(() => clearTimeout(closeTimer));
       assert.equal(closeResolved, true,
         'close does not wait for an idle peer holding its side open');
       const received = await new Promise((resolve, reject) => {
@@ -2112,6 +2141,8 @@ describe('server: /wisp/ guard', () => {
       });
       const unsupported = await rawHandshake('1.1', '8');
       assert.match(unsupported, /^HTTP\/1\.1 426 /, 'a presented unsupported version is a 426');
+      assert.match(unsupported, /\r\nConnection: upgrade, close\r\n/,
+        '426 names upgrade in Connection beside close');
       assert.match(unsupported, /\r\nUpgrade: websocket\r\n/, '426 names the upgrade');
       assert.match(unsupported, /\r\nSec-WebSocket-Version: 13\r\n/, '426 names the supported version');
       assert.match(await rawHandshake('1.1', null), /^HTTP\/1\.1 400 /,
@@ -2129,6 +2160,33 @@ describe('server: /wisp/ guard', () => {
     } finally {
       resetMetrics();
       await app.close();
+    }
+  });
+
+  it('SEC-T6c8: an internal error registering a Wisp connection closes 1011, not a normal closure', async () => {
+    // Staged directly on routeRequest: through the gateway no
+    // client input makes registration throw. The throw is this
+    // server's own failure after the 101, so the client is told
+    // 1011 internal error, not the normal closure a finished
+    // connection gets (a failed handshake's 1002 is SEC-T6t's).
+    const server = http.createServer((_req, res) => res.end());
+    server.on('upgrade', (req, socket, head) => routeRequest(req, socket, head, {
+      onConnection: () => { throw new Error('synthetic registration failure'); },
+    }));
+    const port = await listenLoopback(server);
+    try {
+      const code = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/wisp/`);
+        const timer = setTimeout(() => {
+          ws.terminate();
+          reject(new Error('the failed registration never closed the connection'));
+        }, 5000);
+        ws.once('close', (closeCode) => { clearTimeout(timer); resolve(closeCode); });
+        ws.once('error', () => {});
+      });
+      assert.equal(code, 1011, 'an internal registration error closes 1011');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 

@@ -26,6 +26,7 @@ import { EventEmitter } from 'node:events';
 import { installLifecycle } from '../../../src/server/lifecycle.js';
 import { WISP, wispAttempt, wispFetch, closeWs } from '../../support/wisp-client.mjs';
 import { listenLoopback } from '../../support/in-process-server.mjs';
+import { operatorFreeEnv } from '../../support/harness.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -41,15 +42,9 @@ const parentDeath = path.join(root, 'test/support/parent-death.mjs');
 function spawnEntry(script, env = {}, args = []) {
   const child = spawn(process.execPath, ['--import', parentDeath, path.join(root, script), ...args], {
     cwd: root,
-    env: {
-      ...process.env, PORT: '0', HOST: undefined, LOCAL: undefined,
-      TRUSTED_PROXY: undefined, TRUSTED_PROXY_SOURCES: undefined,
-      METRICS_LOG_INTERVAL_SECONDS: undefined,
-      ALLOWED_DESTINATION_CIDRS: undefined, ALLOWED_ORIGINS: undefined,
-      ALLOW_PRIVATE_DESTINATIONS: undefined,
-      ALLOW_LINK_LOCAL_DESTINATIONS: undefined,
-      ALLOW_LOOPBACK_DESTINATIONS: undefined, ...env,
-    },
+    // No ambient operator variable reaches the child
+    // (operatorFreeEnv): only what this spec sets stands.
+    env: operatorFreeEnv({ PORT: '0', ...env }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   child.stdin.on('error', () => {});
@@ -81,7 +76,7 @@ function spawnEntry(script, env = {}, args = []) {
 function spawnExpectExit(script, args = [], env = {}) {
   const child = spawn(process.execPath, ['--import', parentDeath, path.join(root, script), ...args], {
     cwd: root,
-    env: { ...process.env, PORT: '0', HOST: '127.0.0.1', ...env },
+    env: operatorFreeEnv({ PORT: '0', HOST: '127.0.0.1', ...env }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   child.stdin.on('error', () => {});

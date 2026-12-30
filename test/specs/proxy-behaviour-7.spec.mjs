@@ -138,6 +138,24 @@
  *            clearData with a throwing stand-in still loses
  *            its DownloadURL entry. No case reaches the
  *            fixture origin directly.
+ *   NEW-T104  a value answering differently on a second
+ *            conversion - an execCommand command, a
+ *            processing-instruction target and offset, a
+ *            meta http-equiv name and namespace, a Typed OM
+ *            and setProperty property name - and a value
+ *            that is no string until conversion at the CSS
+ *            entry points stand judged on the one
+ *            conversion, loading through the proxy and
+ *            reading back real. No case reaches the fixture
+ *            origin directly.
+ *   NEW-T105  an external-scheme form rewritten while its
+ *            confirmation stands is planned again on the
+ *            answer: a _blank http(s) rewrite opens a shell
+ *            tab, another unknown scheme asks its own
+ *            confirmation, and no real page opens.
+ *   NEW-T106  a dialog whose message conversion opens a
+ *            tab in front of its own is suppressed, as a
+ *            background tab's dialog is.
   */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -2636,4 +2654,299 @@ describe('proxied-page behaviour', () => {
       });
     });
   });
+  it('NEW-T104: a value answering differently on a second conversion, and a non-string value at a CSS entry point, stand judged on the one conversion', async () => {
+    await withShellTest({ loadPath: '/p2' },
+      async (page, { fixtureBase, context }) => {
+        await withFailureArtifacts('NEW-T104', page, async () => {
+          const frame = await activeFrame(page);
+          const direct = watchDirect(page, fixtureBase);
+          await makeEditor(frame, 't104-ed', 'linkme ', '__t104Log');
+          await focusEditorEnd(frame, 't104-ed');
+          const out = await frame.evaluate(async (fixture) => {
+            const res = {};
+            const flip = (a, b) => {
+              let n = 0;
+              return { toString() { return n++ === 0 ? a : b; } };
+            };
+            const obj = (s) => ({ toString() { return s; } });
+            const ed = document.getElementById('t104-ed');
+            const focusEnd = () => {
+              ed.focus();
+              const sel = getSelection();
+              sel.selectAllChildren(ed);
+              sel.collapseToEnd();
+            };
+            /* execCommand: the command flip stands as the
+             * first conversion named it, and a value that is
+             * no string until conversion stands proxied. */
+            focusEnd();
+            document.execCommand(flip('bold', 'insertHTML'), false,
+              `<img src="${fixture}/icon.png?t104=execflip">`);
+            focusEnd();
+            document.execCommand('insertHTML', false,
+              obj(`<img src="${fixture}/icon.png?t104=execval">`));
+            focusEnd();
+            document.execCommand('insertImage', false,
+              obj(`${fixture}/icon.png?t104=execimg`));
+            ed.focus();
+            const range = document.createRange();
+            range.setStart(ed.firstChild, 0);
+            range.setEnd(ed.firstChild, 6);
+            const sel = getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+            document.execCommand('createLink', false,
+              obj(`${fixture}/p3?t104=execlink`));
+            res.editorImgs = [...ed.querySelectorAll('img')]
+              .map((img) => img.getAttribute('src'));
+            res.editorLink = ed.querySelector('a')
+              ?.getAttribute('href');
+            /* A processing instruction whose target flips to
+             * xml-stylesheet stands as the first conversion
+             * named it, and an insertData offset flip is
+             * refused in its converted form. */
+            const pi = document.createProcessingInstruction(
+              flip('foo', 'xml-stylesheet'),
+              `type="text/css" href="${fixture}/style.css?t104=pi"`);
+            res.piTarget = pi.target;
+            document.insertBefore(pi, document.documentElement);
+            const pi2 = document.createProcessingInstruction(
+              'xml-stylesheet',
+              'type="text/css" href="/x.css?t104=pioff"');
+            let calls = 0;
+            try {
+              pi2.insertData(
+                { valueOf() { return calls++ === 0 ? 9999 : 0; } },
+                flip('x',
+                  `type="text/css" href="${fixture}/style.css?t104=pioff"`));
+              res.piInsert = 'inserted';
+            } catch (err) {
+              res.piInsert = err.name;
+            }
+            res.piInsertData = pi2.data;
+            /* A meta http-equiv whose name or namespace flips
+             * stands as the first conversion named it: no
+             * policy in the no-namespace attribute. */
+            const meta = document.createElement('meta');
+            meta.setAttribute('content', "default-src 'none'");
+            document.head.appendChild(meta);
+            meta.setAttribute(flip('data-x', 'http-equiv'),
+              'content-security-policy');
+            res.cspName = meta.getAttribute('http-equiv');
+            const meta2 = document.createElement('meta');
+            meta2.setAttribute('content', "default-src 'none'");
+            document.head.appendChild(meta2);
+            meta2.setAttributeNS(flip('urn:x', ''), 'http-equiv',
+              'content-security-policy');
+            res.cspNs = meta2.getAttributeNS('', 'http-equiv');
+            res.cspNsAttr = meta2.attributes[1]?.namespaceURI;
+            /* CSS entry points with a value that is no string
+             * until conversion, and a property name flipping
+             * to a custom property. */
+            const sheet = new CSSStyleSheet();
+            document.adoptedStyleSheets = [sheet];
+            const mk = (id) => {
+              const d = document.createElement('div');
+              d.id = id;
+              d.style.width = '10px';
+              d.style.height = '10px';
+              document.body.appendChild(d);
+              return d;
+            };
+            const grpIdx = sheet.insertRule('@media all {}');
+            sheet.cssRules[grpIdx].insertRule(obj(
+              `#t104-grp { background-image: url(${fixture}/icon.png?t104=grp); }`));
+            mk('t104-grp');
+            sheet.addRule('#t104-add', obj(
+              `background-image: url(${fixture}/icon.png?t104=add)`));
+            mk('t104-add');
+            const kfIdx = sheet.insertRule(
+              '@keyframes t104-kf { from { opacity: 0; } }');
+            sheet.cssRules[kfIdx].appendRule(obj(
+              `to { background-image: url(${fixture}/icon.png?t104=kfrule); }`));
+            mk('t104-kfrule').style.animation = 't104-kf 1s forwards';
+            mk('t104-map').attributeStyleMap.set('background-image',
+              obj(`url(${fixture}/icon.png?t104=map)`));
+            const mapFlip = mk('t104-mapflip');
+            mapFlip.attributeStyleMap.set(
+              flip('--t104-mapflip', 'color'),
+              `"${fixture}/icon.png?t104=mapflip"`);
+            res.mapFlipVal =
+              mapFlip.style.getPropertyValue('--t104-mapflip');
+            mapFlip.style.backgroundImage =
+              'image-set(var(--t104-mapflip) 1x)';
+            res.parseAll = CSSStyleValue.parseAll(
+              flip('--t104-parse', 'color'),
+              `"${fixture}/icon.png?t104=parseall"`).map(String);
+            CSS.registerProperty({
+              name: '--t104-reg', syntax: '<image>', inherits: false,
+              initialValue: obj(`url(${fixture}/icon.png?t104=reg)`),
+            });
+            mk('t104-reg').style.backgroundImage = 'var(--t104-reg)';
+            const anim = mk('t104-anim').animate(
+              [{ backgroundImage:
+                obj(`url(${fixture}/icon.png?t104=anim)`) }],
+              { duration: 100, fill: 'forwards' });
+            anim.finish();
+            const animSet = mk('t104-animset').animate(
+              { backgroundImage: new Set(
+                [`url(${fixture}/icon.png?t104=animset)`]) },
+              { duration: 100, fill: 'forwards' });
+            animSet.finish();
+            res.animSetVal =
+              animSet.effect.getKeyframes()[0].backgroundImage;
+            const setFlip = mk('t104-setflip');
+            setFlip.style.setProperty(flip('--t104-setflip', 'color'),
+              `"${fixture}/icon.png?t104=setflip"`);
+            res.setFlipVal =
+              setFlip.style.getPropertyValue('--t104-setflip');
+            setFlip.style.backgroundImage =
+              'image-set(var(--t104-setflip) 1x)';
+            await new Promise((r) => setTimeout(r, 800));
+            return res;
+          }, fixtureBase);
+          assert.ok(!out.editorImgs.some(
+            (src) => src.includes('t104=execflip')),
+            'the command flip inserts no image: ' + out.editorImgs);
+          assert.ok(out.editorImgs.includes(
+            `${fixtureBase}/icon.png?t104=execval`));
+          assert.ok(out.editorImgs.includes(
+            `${fixtureBase}/icon.png?t104=execimg`));
+          assert.equal(out.editorLink,
+            `${fixtureBase}/p3?t104=execlink`);
+          assert.equal(out.piTarget, 'foo');
+          assert.equal(out.piInsert, 'IndexSizeError');
+          assert.ok(!out.piInsertData.includes(fixtureBase),
+            'the offset flip stands uninserted: ' + out.piInsertData);
+          assert.equal(out.cspName, null);
+          assert.equal(out.cspNs, null);
+          assert.equal(out.cspNsAttr, 'urn:x');
+          assert.equal(out.mapFlipVal,
+            `"${fixtureBase}/icon.png?t104=mapflip"`);
+          assert.deepEqual(out.parseAll,
+            [`"${fixtureBase}/icon.png?t104=parseall"`]);
+          assert.ok(out.animSetVal.includes('t104=animset'),
+            'an iterable keyframe value stands: ' + out.animSetVal);
+          assert.equal(out.setFlipVal,
+            `"${fixtureBase}/icon.png?t104=setflip"`);
+          const raw = await rawAttrEntries(page, context);
+          if (raw) {
+            for (const entry of raw) {
+              for (const value of Object.values(entry.attrs)) {
+                assert.ok(!value.startsWith(fixtureBase),
+                  'no raw attribute names the real address: ' +
+                    value);
+              }
+            }
+          }
+          await assertNoDirect(direct, 600,
+            'no NEW-T104 case reaches the fixture origin directly');
+        });
+      });
+  });
+
+  it('NEW-T105: an external-scheme form rewritten while its confirmation stands is planned again, never submitted unconfirmed', async () => {
+    await withShellTest({ loadPath: '/click-forms' },
+      async (page, { fixtureBase, context }) => {
+        await withFailureArtifacts('NEW-T105', page, async () => {
+          let realPageOpened = false;
+          context.on('page', () => { realPageOpened = true; });
+          const frame = await activeFrame(page);
+          const makeForm = (frame, id) => frame.evaluate((formId) => {
+            const form = document.createElement('form');
+            form.id = formId;
+            form.action = 'unknownapp456:open';
+            form.method = 'get';
+            const btn = document.createElement('button');
+            btn.id = formId + '-btn';
+            btn.type = 'submit';
+            btn.textContent = 'go';
+            form.appendChild(btn);
+            document.body.appendChild(form);
+          }, id);
+          const askAndAllow = async (frame, id, scheme) => {
+            await frame.click('#' + id + '-btn');
+            await page.ui.waitForFunction(
+              (s) => document.getElementById('toasts').textContent
+                .includes(s),
+              scheme, { timeout: 15000, polling: 100 });
+          };
+          /* Rewritten to a _blank http(s) submission while the
+           * confirmation stands: allowing it opens a shell
+           * tab, never a real page to the proxied address. */
+          await makeForm(frame, 't105-form');
+          await askAndAllow(frame, 't105-form', 'unknownapp456');
+          await frame.evaluate((fixture) => {
+            const form = document.getElementById('t105-form');
+            form.setAttribute('target', '_blank');
+            form.setAttribute('action', fixture + '/p3?t105=blank');
+          }, fixtureBase);
+          await page.waitForTimeout(900);
+          await page.click('#toasts .toast .toast-action');
+          await waitForTabCount(page, 2);
+          assert.equal((await tabsInfo(page))[1].url,
+            fixtureBase + '/p3');
+          assert.equal(realPageOpened, false,
+            'no real page opened for the rewritten form');
+          /* Rewritten to another unknown scheme: allowing the
+           * first asks the second scheme's own confirmation. */
+          await page.click('.tab:nth-child(1)');
+          const frame2 = await activeFrame(page);
+          await makeForm(frame2, 't105-form2');
+          await askAndAllow(frame2, 't105-form2', 'unknownapp456');
+          await frame2.evaluate(() => {
+            document.getElementById('t105-form2')
+              .setAttribute('action', 'otherapp789:open');
+          });
+          await page.waitForTimeout(900);
+          await page.click('#toasts .toast .toast-action');
+          await page.ui.waitForFunction(
+            () => document.getElementById('toasts').textContent
+              .includes('otherapp789'),
+            null, { timeout: 15000, polling: 100 });
+          await page.click('#toasts .toast .toast-close');
+          assert.equal(realPageOpened, false,
+            'no real page opened for the other scheme');
+        });
+      });
+  });
+
+  it('NEW-T106: a dialog whose message conversion backgrounds its tab is suppressed', async () => {
+    await withShellTest({ loadPath: '/p2' },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('NEW-T106', page, async () => {
+          const dialogs = [];
+          page.on('dialog', async (dialog) => {
+            dialogs.push(dialog.message());
+            await dialog.dismiss();
+          });
+          const frame = await activeFrame(page);
+          await frame.evaluate((fixture) => {
+            window.__t106Alert = () => {
+              alert({
+                toString() {
+                  window.open(fixture + '/p3?t106=dialog', '_blank');
+                  return 't106-dialog';
+                },
+              });
+              return 'returned';
+            };
+          }, fixtureBase);
+          await frame.click('body');
+          const result = await frame.evaluate(
+            () => window.__t106Alert());
+          assert.equal(result, 'returned');
+          await waitForTabCount(page, 2);
+          await assertStable(async () => dialogs.length, {
+            windowMs: 500,
+            expected: 0,
+            message: 'no dialog shows from the backgrounded tab',
+          });
+          const tabs = await tabsInfo(page);
+          assert.equal(tabs[0].active, false);
+          assert.equal(tabs[1].active, true);
+        });
+      });
+  });
+
 });

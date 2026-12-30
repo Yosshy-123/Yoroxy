@@ -1468,6 +1468,30 @@ export class ServerConnection {
       this.note_invalid(`routing a packet failed - ${error.message}`);
       return;
     }
+    try {
+      return this.route_parsed_packet(packet);
+    } catch (error) {
+      // A CONNECT whose routing failed inside this server -
+      // stream creation throwing before the stream registered,
+      // above all - still owes the client an ending for that
+      // id: unannounced, the client holds a stream that never
+      // opens and never closes. NetworkError, as a stream task
+      // failing internally is announced (ServerStream.setup).
+      // Only an id no stream is registered under: a registered
+      // stream is live in the client's view too, and a CLOSE
+      // for it would read as that stream ending; its own
+      // ending announces itself. Stream 0 is the connection's,
+      // never a stream to close. The error itself propagates
+      // to the run loop's count and log either way.
+      if (packet.type === ConnectPayload.type && packet.stream_id !== 0 &&
+          !this.streams.has(packet.stream_id)) {
+        this.send_close_packet(packet.stream_id, close_reasons.NetworkError, true);
+      }
+      throw error;
+    }
+  }
+
+  route_parsed_packet(packet) {
     if (packet.stream_id === 0) {
       // Discarded DATA is charged even here, as gone-stream
       // DATA is below; the invalid count is separate.

@@ -231,7 +231,19 @@ export const stream_types = {
 // UnreachableHost, NoResponse, ConnRefused, HostBlocked,
 // ConnThrottled - and NetworkError only when the failure does
 // not distinguish itself (connection.js stream_failure_reason),
-// so the client's error page can name what happened.
+// so the client's error page can name what happened. That
+// specificity is an accepted policy oracle: a prober can tell
+// a destination this server refuses (HostBlocked - one reason
+// for every refused class, so which class refused it, an own
+// address or an operator CIDR among them, is not told) from
+// one it attempted and the attempt's outcome. Rounding the
+// refusal to NetworkError would not close that oracle - the
+// attempted outcomes keep their own reasons, so refused and
+// attempted stay distinguishable by the reason alone - and
+// would cost the error page its blocked destination, the one
+// failure a reload cannot get past and so is offered no
+// reload. No refused connection is opened either way, and
+// CONNECTs are rate-limited (connection.js).
 export const close_reasons = {
   Unknown: 0x01,
   Voluntary: 0x02,

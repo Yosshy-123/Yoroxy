@@ -813,6 +813,9 @@
           return callHost(boot.registerTabVisibility, null, [listener]);
         }
       : null;
+    var tabVisibleNow = boot.tabVisibleNow
+      ? function () { return callHost(boot.tabVisibleNow, null, []); }
+      : null;
     var codecEncode = function (url) { return callHost(boot.codecEncode, null, [url]); };
     var codecDecode = function (encoded) { return callHost(boot.codecDecode, null, [encoded]); };
     /* The scramjet-attr-* stash form, mirroring the vendor patch in
@@ -3769,7 +3772,50 @@
         plan.restore();
         confirmShellAction('external-scheme', { scheme: plan.scheme },
           function (allowed) {
-            if (allowed) selfSubmitNative(plan.form, plan.submitter);
+            if (!allowed) return;
+            /* The confirmation covers the scheme it named, not
+             * whatever the form stands as when it answers: a
+             * page rewriting the form while the confirmation
+             * stands - another scheme, a _blank target on an
+             * http(s) action - would otherwise submit
+             * unconfirmed, into a real page in the _blank
+             * form. The form is therefore planned again as it
+             * stands, and only a plan still naming the
+             * confirmed scheme submits natively on the
+             * confirmation; any other plan stands as a fresh
+             * submission's would, a different unknown scheme
+             * asking its own confirmation included. */
+            var fresh;
+            try {
+              fresh = planForm(plan.form, plan.submitter, true);
+            } catch (err) {
+              return;
+            }
+            if (!fresh) {
+              /* A plain submission stands native, as the
+               * settle path leaves it; a method=dialog form
+               * the page rewrote it into submits nowhere, the
+               * dialog it would close not being the hand-off
+               * the user confirmed. */
+              var method = (plan.submitter &&
+                  callFn(hasAttr, plan.submitter, 'formmethod')
+                ? callFn(getAttr, plan.submitter, 'formmethod')
+                : callFn(getAttr, plan.form, 'method')) || 'get';
+              if (stringToLowerCase(NativeString(method)) !==
+                  'dialog') {
+                selfSubmitNative(plan.form, plan.submitter);
+              }
+              return;
+            }
+            if (fresh.mode === 'external' &&
+                fresh.scheme === plan.scheme) {
+              selfSubmitNative(fresh.form, fresh.submitter);
+              return;
+            }
+            fresh.restore = neutralize(fresh.holder, fresh.attr);
+            if (handleFormPlan(fresh, null) === 'native') {
+              selfSubmitNative(fresh.form, fresh.submitter);
+            }
           });
         return 'handled';
       }
@@ -7649,6 +7695,33 @@
       return value === undefined ? undefined : NativeString(value);
     }
 
+    /* A DOMString position the patch judges before the native
+     * call: converted once here, and the converted string is
+     * both judged and handed on, so a value answering
+     * differently on a second conversion cannot pass the
+     * judging as one string and stand in the document as
+     * another. A symbol stands as itself, for the native
+     * conversion to refuse in its own words, and undefined
+     * stands as stringPosition leaves it. */
+    function judgedString(value) {
+      return typeof value === 'symbol' ? value
+        : stringPosition(value);
+    }
+
+    /* The same, for a position whose native conversion is not
+     * a plain DOMString one - a Typed OM value, a keyframe
+     * value, a declaration value: only an object or function,
+     * the values whose conversion page code can answer
+     * differently a second time, is converted here. A
+     * primitive stands as written for the native conversion,
+     * whose answer for it is fixed and, for null and
+     * undefined in these positions, not the string form. */
+    function judgedObjectString(value) {
+      return value && (typeof value === 'object' ||
+          typeof value === 'function')
+        ? NativeString(value) : value;
+    }
+
     /* A sequence-of-strings position, fixed as an array of converted
      * strings: a Set, a generator or any other iterable is consumed
      * here, once, and each element is converted once, so the list
@@ -11324,13 +11397,24 @@
          * does not move is not an empty event. Listeners and
          * onchange run in registration order, on the facade
          * itself, as natively. */
+        /* A refresh answers asynchronously, and two standing
+         * at once can answer out of order: only the latest
+         * one's answer moves the state, and a state set
+         * directly - a fresh query refreshing the facade -
+         * stands over every refresh still waiting. */
+        var generation = 0;
         function setState(next) {
+          generation++;
           if (next === current) return;
           current = next;
           fireOnFacade(facade, 'change');
         }
         function refresh() {
-          promiseThen(permissionStateOf(feature, detail), setState);
+          var mine = ++generation;
+          promiseThen(permissionStateOf(feature, detail),
+            function (next) {
+              if (mine === generation) setState(next);
+            });
         }
         try {
           nativeStatus.addEventListener('change', refresh);
@@ -12062,8 +12146,21 @@
         }
         callFn(nativeAdd, o, name, registered, snapshot);
         if (!isListener(listener)) return undefined;
-        if (snapshot.signal && snapshot.signal.aborted) {
-          return undefined;
+        if (snapshot.signal) {
+          /* Through the native getter, as the duplicate
+           * registration above validates it: an own aborted
+           * the page stands on the signal could answer true
+           * for a signal that never aborted - the handler
+           * then registered natively and never reported -
+           * or run page code inside the registration. */
+          var signalDesc = o.AbortSignal && o.AbortSignal.prototype
+            ? objectGetOwnPropertyDescriptor(
+                o.AbortSignal.prototype, 'aborted')
+            : null;
+          var aborted = signalDesc && signalDesc.get
+            ? callFn(signalDesc.get, snapshot.signal)
+            : snapshot.signal.aborted;
+          if (aborted) return undefined;
         }
         pushItem(handlers, fresh);
         if (snapshot.signal) {
@@ -13800,7 +13897,13 @@
      * access the proxied form cannot be serialised or written,
      * and the native command would place the address as given:
      * a command carrying such an address is refused instead, as
-     * a paste without that access falls back to plain text. */
+     * a paste without that access falls back to plain text.
+     * The command and the value are converted once, here, and
+     * only the converted strings are judged and handed on: a
+     * command answering 'bold' to the judging and
+     * 'insertHTML' to the native call, or a value that is no
+     * string until the native conversion makes it one, would
+     * otherwise place its address as written. */
     install(function () {
       var proto = o.Document && o.Document.prototype;
       if (!proto || typeof proto.execCommand !== 'function') return;
@@ -13810,14 +13913,22 @@
         var name;
         var executed = false;
         var executedResult = false;
+        if (typeof command === 'symbol') {
+          return applyFn(nativeExecCommand, this, arguments);
+        }
+        var commandText = judgedString(command);
+        var valueText = arguments.length < 3
+          ? undefined : judgedString(value);
         try {
-          name = stringToLowerCase(NativeString(command));
-          if (name === 'inserthtml' && typeof value === 'string') {
+          name = typeof commandText === 'string'
+            ? stringToLowerCase(commandText) : null;
+          if (name === 'inserthtml' && typeof valueText === 'string') {
+            value = valueText;
             seedInsertedFrameNames(value);
             var rewritten = rewrittenInsertHtml(value, false, true);
             if (rewritten !== null) {
               executed = true;
-              executedResult = callFn(nativeExecCommand, this, command, showUI, rewritten);
+              executedResult = callFn(nativeExecCommand, this, commandText, showUI, rewritten);
               syncFrameAccessors();
               return executedResult;
             }
@@ -13830,7 +13941,8 @@
               }
             }
           } else if (name === 'insertimage' &&
-              typeof value === 'string' && value) {
+              typeof valueText === 'string' && valueText) {
+            value = valueText;
             if (!nativeGetAttr || !nativeAttrNames) {
               if (insertUrlKind(value) ||
                   insertEncodedWhole('src', value)) return false;
@@ -13849,8 +13961,9 @@
               return executedResult;
             }
           } else if (name === 'createlink' &&
-              typeof value === 'string' &&
-              insertUrlKind(value) === 'absolute') {
+              typeof valueText === 'string' &&
+              insertUrlKind(valueText) === 'absolute') {
+            value = valueText;
             if (!nativeGetAttr || !nativeSetAttr) return false;
             /* The link is created naming the proxied form, as
              * an inserted link stands, and the original is
@@ -13865,7 +13978,7 @@
             var proxied = proxiedTarget(abs);
             executed = true;
             var linked = callFn(nativeExecCommand, this,
-              command, showUI, proxied);
+              commandText, showUI, proxied);
             executedResult = linked;
             if (linked && nativeSetAttr) {
               var selection = nativeGetSelection
@@ -13909,7 +14022,12 @@
             return false;
           }
         }
-        var result = applyFn(nativeExecCommand, this, arguments);
+        var result = arguments.length < 2
+          ? callFn(nativeExecCommand, this, commandText)
+          : arguments.length < 3
+            ? callFn(nativeExecCommand, this, commandText, showUI)
+            : callFn(nativeExecCommand, this, commandText, showUI,
+                valueText);
         if (name === 'inserthtml' || name === 'paste') {
           syncFrameAccessors();
         }
@@ -14279,12 +14397,18 @@
             if (arguments.length < 2) {
               return applyFn(nativeCreate, this, arguments);
             }
-            if (stringForm(target) !== 'xml-stylesheet') {
+            /* Converted once, and only the converted strings
+             * handed on: a target answering another name to
+             * the judging and 'xml-stylesheet' to the native
+             * call would stand with its href as written. */
+            var targetText = stringForm(target);
+            if (targetText === null) {
               return applyFn(nativeCreate, this, arguments);
             }
             var text = stringForm(data);
-            if (text === null) {
-              return applyFn(nativeCreate, this, arguments);
+            if (targetText !== 'xml-stylesheet' || text === null) {
+              return callFn(nativeCreate, this, targetText,
+                text === null ? data : text);
             }
             return callFn(nativeCreate, this, 'xml-stylesheet', judgeData(text));
           }, nativeCreate);
@@ -14327,7 +14451,11 @@
        * judged here and only a judged form is set. A result
        * the judging leaves alone goes through the native
        * method in its converted form; an offset past the
-       * data goes to the native call, which refuses it. */
+       * data goes to the native call in that same converted
+       * form, which refuses it - the original arguments
+       * handed back would convert a second time, an offset
+       * then in range and a text then naming the real
+       * address, and stand unjudged. */
       function mutate(node, result, nativeCall) {
         var judged = judgeData(result);
         if (judged === result) nativeCall();
@@ -14342,7 +14470,9 @@
             return applyFn(nativeFn, this, arguments);
           }
           var built = build(this, arguments);
-          if (!built) return applyFn(nativeFn, this, arguments);
+          if (built.result === null) {
+            return applyFn(nativeFn, this, built.args);
+          }
           var node = this;
           mutate(node, built.result, function () {
             applyFn(nativeFn, node, built.args);
@@ -14352,15 +14482,17 @@
       }
       wrapDataMethod('appendData', 1, function (node, args) {
         var text = stringForm(args[0]);
-        if (text === null) return null;
+        if (text === null) return { result: null, args: [args[0]] };
         return { result: currentData(node) + text, args: [text] };
       });
       wrapDataMethod('insertData', 2, function (node, args) {
-        if (typeof args[1] === 'symbol') return null;
         var at = args[0] >>> 0;
         var text = stringForm(args[1]);
         var current = currentData(node);
-        if (at > current.length) return null;
+        if (text === null || at > current.length) {
+          return { result: null,
+            args: [at, text === null ? args[1] : text] };
+        }
         return {
           result: sliceOf(current, 0, at) + text +
             sliceOf(current, at),
@@ -14371,7 +14503,9 @@
         var at = args[0] >>> 0;
         var span = args[1] >>> 0;
         var current = currentData(node);
-        if (at > current.length) return null;
+        if (at > current.length) {
+          return { result: null, args: [at, span] };
+        }
         return {
           result: sliceOf(current, 0, at) +
             sliceOf(current, at + span),
@@ -14379,12 +14513,14 @@
         };
       });
       wrapDataMethod('replaceData', 3, function (node, args) {
-        if (typeof args[2] === 'symbol') return null;
         var at = args[0] >>> 0;
         var span = args[1] >>> 0;
         var text = stringForm(args[2]);
         var current = currentData(node);
-        if (at > current.length) return null;
+        if (text === null || at > current.length) {
+          return { result: null,
+            args: [at, span, text === null ? args[2] : text] };
+        }
         return {
           result: sliceOf(current, 0, at) + text +
             sliceOf(current, at + span),
@@ -14459,18 +14595,24 @@
       if (typeof nativeSetAttribute === 'function') {
         installWrapper(element, 'setAttribute',
           function (name, value) {
-            if (!isMeta(this)) {
+            if (!isMeta(this) || arguments.length < 2) {
               return applyFn(nativeSetAttribute, this, arguments);
             }
+            /* Only the converted strings are handed on, in
+             * every branch: the original arguments converted
+             * a second time by the native call would let a
+             * name answering another attribute to the judging
+             * stand as http-equiv in the document. */
             var attrName = asString(name);
-            if (attrName === null || !isEquivName(this, attrName)) {
+            if (attrName === null) {
               return applyFn(nativeSetAttribute, this, arguments);
             }
             var attrValue = asString(value);
             if (attrValue === null) {
-              return applyFn(nativeSetAttribute, this, arguments);
+              return callFn(nativeSetAttribute, this, attrName, value);
             }
-            if (!isCspValue(attrValue)) {
+            if (!isEquivName(this, attrName) ||
+                !isCspValue(attrValue)) {
               return callFn(nativeSetAttribute, this, attrName, attrValue);
             }
             takeOff(this);
@@ -14481,24 +14623,28 @@
       if (typeof nativeSetAttributeNS === 'function') {
         installWrapper(element, 'setAttributeNS',
           function (namespace, name, value) {
-            if (!isMeta(this)) {
+            if (!isMeta(this) || arguments.length < 3) {
               return applyFn(nativeSetAttributeNS, this, arguments);
             }
+            /* As setAttribute above: the namespace, the name
+             * and the value are each converted once, and only
+             * the converted strings handed on. */
             var ns = namespace === null || namespace === undefined
               ? '' : asString(namespace);
-            if (ns === null || ns !== '') {
+            if (ns === null) {
               return applyFn(nativeSetAttributeNS, this, arguments);
             }
             var attrName = asString(name);
-            if (attrName === null || !isEquivName(this, attrName)) {
-              return applyFn(nativeSetAttributeNS, this, arguments);
+            if (attrName === null) {
+              return callFn(nativeSetAttributeNS, this, ns, name, value);
             }
             var attrValue = asString(value);
             if (attrValue === null) {
-              return applyFn(nativeSetAttributeNS, this, arguments);
+              return callFn(nativeSetAttributeNS, this, ns, attrName, value);
             }
-            if (!isCspValue(attrValue)) {
-              return callFn(nativeSetAttributeNS, this, namespace, attrName, attrValue);
+            if (ns !== '' || !isEquivName(this, attrName) ||
+                !isCspValue(attrValue)) {
+              return callFn(nativeSetAttributeNS, this, ns, attrName, attrValue);
             }
             takeOff(this);
             return undefined;
@@ -16218,8 +16364,21 @@
      * in proxied form in the declaration the browser holds, so
      * handing a read-back value into a map, a keyframe or a
      * declaration loads through the proxy as the original write
-     * did. A value already in proxied form stands as it is. */
+     * did. A value already in proxied form stands as it is.
+     * A plain object or function value is converted once and
+     * judged as the string it answers: left as it stands, the
+     * native conversion would make it a string naming the
+     * real address, unjudged. A primitive stands for the
+     * native conversion, whose answer for it is fixed. */
     function rewriteStyleValue(name, value) {
+      if (value && (typeof value === 'object' ||
+            typeof value === 'function') &&
+          !(NativeCSSUnparsedValue &&
+            isInstanceOf(value, NativeCSSUnparsedValue)) &&
+          !(NativeCSSStyleValue &&
+            isInstanceOf(value, NativeCSSStyleValue))) {
+        value = NativeString(value);
+      }
       if (typeof value === 'string') {
         var text = rewriteCssText(value);
         return isCustomPropName(name)
@@ -16381,18 +16540,26 @@
       var convert = function (entry) {
         return rewriteStyleValue(name, entry);
       };
-      if (typeof value === 'string' ||
+      /* A sequence of values - an array, or any iterable
+       * the native conversion takes as one - stands entry
+       * by entry; a lone value stands converted as
+       * rewriteStyleValue gives. */
+      if (arrayIsArray(value) ||
           (value && typeof value === 'object' &&
-            NativeCSSStyleValue && isInstanceOf(value, NativeCSSStyleValue))) {
-        return convert(value);
-      }
-      if (arrayIsArray(value)) {
-        return listMap(value, function (entry) {
+            !(NativeCSSStyleValue &&
+              isInstanceOf(value, NativeCSSStyleValue)) &&
+            typeof value[symbolIterator] === 'function')) {
+        return listMap(arrayFrom(value), function (entry) {
           return typeof entry === 'string' ||
-            (entry && typeof entry === 'object' &&
-              NativeCSSStyleValue && isInstanceOf(entry, NativeCSSStyleValue))
+            (entry && (typeof entry === 'object' ||
+              typeof entry === 'function'))
             ? convert(entry) : entry;
         });
+      }
+      if (typeof value === 'string' ||
+          (value && (typeof value === 'object' ||
+            typeof value === 'function'))) {
+        return convert(value);
       }
       return value;
     }
@@ -16407,7 +16574,11 @@
         });
         return copy;
       }
-      if (arrayIsArray(keyframes)) return listMap(keyframes, copyFrame);
+      if (arrayIsArray(keyframes) ||
+          (keyframes && typeof keyframes === 'object' &&
+            typeof keyframes[symbolIterator] === 'function')) {
+        return listMap(arrayFrom(keyframes), copyFrame);
+      }
       if (keyframes && typeof keyframes === 'object') {
         return copyFrame(keyframes);
       }
@@ -16950,20 +17121,26 @@
     install(function () {
       wrapCssMethod(o.CSSStyleSheet && o.CSSStyleSheet.prototype,
         'addRule', function (args) {
-          if (typeof args[1] === 'string') {
-            args[1] = rewriteCssText(args[1], sheetBase(this));
+          if (args.length > 0) {
+            args[0] = judgedObjectString(args[0]);
+          }
+          if (args.length > 1) {
+            args[1] = rewriteCssText(
+              judgedObjectString(args[1]), sheetBase(this));
           }
         });
       wrapCssMethod(o.CSSGroupingRule && o.CSSGroupingRule.prototype,
         'insertRule', function (args) {
-          if (typeof args[0] === 'string') {
-            args[0] = rewriteCssText(args[0], ruleBase(this));
+          if (args.length > 0) {
+            args[0] = rewriteCssText(
+              judgedObjectString(args[0]), ruleBase(this));
           }
         });
       wrapCssMethod(o.CSSKeyframesRule && o.CSSKeyframesRule.prototype,
         'appendRule', function (args) {
-          if (typeof args[0] === 'string') {
-            args[0] = rewriteCssText(args[0], ruleBase(this));
+          if (args.length > 0) {
+            args[0] = rewriteCssText(
+              judgedObjectString(args[0]), ruleBase(this));
           }
         });
     });
@@ -17046,6 +17223,21 @@
             }
           });
         } catch (err) { /* this property stays as it was */ }
+      });
+      /* setProperty itself is the vendor rewriter's, and it
+       * judges a custom property by the name as written: a
+       * name that is no string stands judged as no custom
+       * property, and the native conversion then makes it
+       * one, storing a lone-string address as written. The
+       * name and the value are therefore converted once
+       * here, in the native order, and the vendor rewriter
+       * judges the strings the native call will store. A
+       * primitive value stands as written: null removes the
+       * property, and no primitive conversion answers
+       * differently a second time. */
+      wrapCssMethod(proto, 'setProperty', function (args) {
+        if (args.length > 0) args[0] = judgedObjectString(args[0]);
+        if (args.length > 1) args[1] = judgedObjectString(args[1]);
       });
     });
 
@@ -17369,6 +17561,13 @@
         wrapCssMethod(
           o.StylePropertyMap && o.StylePropertyMap.prototype,
           key, function (args) {
+            /* The name converted once, before the values are
+             * judged under it: a name that is no string
+             * stands judged as no custom property, and the
+             * native conversion then makes it one. */
+            if (args.length > 0) {
+              args[0] = judgedObjectString(args[0]);
+            }
             for (var i = 1; i < args.length; i++) {
               args[i] = rewriteStyleValue(args[0], args[i]);
             }
@@ -17379,15 +17578,23 @@
       if (readOnly && typeof readOnly.get === 'function') {
         var nativeGet = readOnly.get;
         installWrapper(readOnly, 'get', function (name) {
-          return unrewriteStyleValue(
-            name, applyFn(nativeGet, this, arguments));
+          var nameText = arguments.length
+            ? judgedObjectString(name) : name;
+          return unrewriteStyleValue(nameText,
+            arguments.length
+              ? callFn(nativeGet, this, nameText)
+              : applyFn(nativeGet, this, arguments));
         });
       }
       if (readOnly && typeof readOnly.getAll === 'function') {
         var nativeGetAll = readOnly.getAll;
         installWrapper(readOnly, 'getAll', function (name) {
-          return unrewriteStyleValue(
-            name, applyFn(nativeGetAll, this, arguments));
+          var nameText = arguments.length
+            ? judgedObjectString(name) : name;
+          return unrewriteStyleValue(nameText,
+            arguments.length
+              ? callFn(nativeGetAll, this, nameText)
+              : applyFn(nativeGetAll, this, arguments));
         });
       }
       /* Iteration stands on the native entries, the one route
@@ -17461,8 +17668,10 @@
           typeof o.CSSStyleValue.parse === 'function') {
         var nativeParse = o.CSSStyleValue.parse;
         installWrapper(o.CSSStyleValue, 'parse', function (name) {
+          var args = callFn(arraySlice, arguments);
+          if (args.length > 0) args[0] = judgedObjectString(name);
           return unrewriteStyleValue(
-            name, applyFn(nativeParse, this, arguments));
+            args[0], applyFn(nativeParse, this, args));
         });
       }
       if (NativeCSSStyleValue &&
@@ -17471,19 +17680,31 @@
         installWrapper(o.CSSStyleValue, 'parseAll',
           function (name) {
             var args = callFn(arraySlice, arguments);
-            if (typeof args[1] === 'string') {
+            if (args.length > 0) {
+              args[0] = judgedObjectString(name);
+            }
+            if (args.length > 1) {
               args[1] = rewriteStyleValue(args[0], args[1]);
             }
             return unrewriteStyleValue(
-              name, applyFn(nativeParseAll, this, args));
+              args[0], applyFn(nativeParseAll, this, args));
           });
       }
       wrapCssConstructor('CSSUnparsedValue', function (args) {
         var members = args[0];
         if (!members || typeof members === 'string') return;
-        var list = arrayFrom(members);
+        /* A member that is neither a string nor a variable
+         * reference is converted once and judged as the
+         * string it answers, as a write of the value judges
+         * it; left standing, the native conversion would
+         * make it a string naming the real address. */
+        var list = listMap(arrayFrom(members), function (member) {
+          return typeof member === 'string' ||
+              isVarReference(member)
+            ? member : judgedObjectString(member);
+        });
         var rewritten = rewriteUnparsedMembers(list, null);
-        if (rewritten !== list) args[0] = rewritten;
+        args[0] = rewritten;
       });
       /* An unparsed value's members read back in real form, its
        * length standing with the members iteration yields. */
@@ -17546,14 +17767,37 @@
        * copied, not mutated. */
       wrapCssMethod(o.CSS, 'registerProperty', function (args) {
         var descriptor = args[0];
-        if (!descriptor || typeof descriptor !== 'object' ||
-            typeof descriptor.initialValue !== 'string') return;
+        if (!descriptor || (typeof descriptor !== 'object' &&
+            typeof descriptor !== 'function')) return;
+        /* Each member is read once, into the copy the native
+         * call reads, and an initialValue that is a string
+         * or converts to one is judged as that string: read
+         * again for the judging, a getter could answer the
+         * copy one value and the judging another, and a
+         * value that is no string until the native
+         * conversion makes it one would stand unjudged. A
+         * primitive initialValue stands in the copy as
+         * read, for the native conversion. */
+        var initialValue = descriptor.initialValue;
+        if (typeof initialValue !== 'string' &&
+            !(initialValue &&
+              (typeof initialValue === 'object' ||
+                typeof initialValue === 'function'))) {
+          return;
+        }
         var copy = {};
         listForEach(objectKeys(descriptor), function (key) {
-          copy[key] = descriptor[key];
+          copy[key] = key === 'initialValue'
+            ? initialValue : descriptor[key];
         });
+        listForEach(['name', 'syntax', 'inherits'],
+          function (key) {
+            if (!(key in copy) && key in descriptor) {
+              copy[key] = descriptor[key];
+            }
+          });
         copy.initialValue = rewriteCustomPropValue(
-          rewriteCssText(descriptor.initialValue));
+          rewriteCssText(judgedObjectString(initialValue)));
         args[0] = copy;
       });
     });
@@ -17597,8 +17841,24 @@
       var tabVisible = true;
       var lastHidden = null;
       var dispatching = false;
+      var dispatchPending = 0;
+      /* The tab's standing as it is now, read from the
+       * shell's mark itself where the boot object answers
+       * it: the observer that announces a switch runs as a
+       * microtask, so the closure alone still answers the
+       * old standing inside the task that switched - a
+       * dialog whose message conversion opened a tab in
+       * front of this one would show over it. The closure
+       * stands where no such answer stands. */
+      function tabInFront() {
+        if (tabVisibleNow) {
+          try { return tabVisibleNow() !== false; }
+          catch (err) { /* the closure stands */ }
+        }
+        return tabVisible;
+      }
       function isHidden() {
-        if (!tabVisible) return true;
+        if (!tabInFront()) return true;
         try { return !!callFn(nativeHidden, patchDocument); }
         catch (err) { return false; }
       }
@@ -17607,13 +17867,29 @@
         if (lastHidden === hidden) return;
         var first = lastHidden === null;
         lastHidden = hidden;
-        if (first || nativeEvent || dispatching) return;
+        if (first || nativeEvent) return;
+        /* A switch made by a listener of the event itself
+         * stands as a further change to announce, not one
+         * swallowed by the dispatch it arrived in: it is
+         * counted here and dispatched once the standing
+         * dispatch returns, as many times as the tab
+         * switched inside it. */
+        if (dispatching) {
+          dispatchPending++;
+          return;
+        }
         dispatching = true;
         try {
-          callFn(nativeDispatchEvent, patchDocument,
-            new NativeEvent('visibilitychange'));
-        } catch (err) { /* ignore */ }
-        dispatching = false;
+          do {
+            dispatchPending = 0;
+            try {
+              callFn(nativeDispatchEvent, patchDocument,
+                new NativeEvent('visibilitychange'));
+            } catch (err) { /* ignore */ }
+          } while (dispatchPending > 0);
+        } finally {
+          dispatching = false;
+        }
       }
       try {
         tabVisible = registerTabVisibility(function (visible) {
@@ -17653,7 +17929,7 @@
       if (typeof proto.hasFocus === 'function') {
         var nativeHasFocus = proto.hasFocus;
         installWrapper(proto, 'hasFocus', function () {
-          if (this === o.document && !tabVisible) return false;
+          if (this === o.document && !tabInFront()) return false;
           return applyFn(nativeHasFocus, this, arguments);
         }, function () { return false; });
       }
@@ -17728,20 +18004,30 @@
         if (!cur || isOpaque()) return text;
         return cur.host + ' says:\n\n' + text;
       }
+      /* The message is converted between two suppression
+       * judgements: a conversion that backgrounds the tab -
+       * a link it clicks, a tab it opens - leaves the
+       * document hidden by the time the dialog would show,
+       * and the second judgement suppresses it there. A
+       * document already hidden answers at the first, its
+       * message never converted, as before; a visible one
+       * is counted at neither. */
       if (typeof o.alert === 'function') {
         var nativeAlert = o.alert;
         installWrapper(o, 'alert', function (message) {
           if (dialogSuppressed('alert')) return undefined;
-          return callFn(nativeAlert, o,
-            arguments.length ? headed(message) : headed(undefined));
+          var text = headed(arguments.length ? message : undefined);
+          if (dialogSuppressed('alert')) return undefined;
+          return callFn(nativeAlert, o, text);
         }, function () { return undefined; });
       }
       if (typeof o.confirm === 'function') {
         var nativeConfirm = o.confirm;
         installWrapper(o, 'confirm', function (message) {
           if (dialogSuppressed('confirm')) return false;
-          return callFn(nativeConfirm, o,
-            arguments.length ? headed(message) : headed(undefined));
+          var text = headed(arguments.length ? message : undefined);
+          if (dialogSuppressed('confirm')) return false;
+          return callFn(nativeConfirm, o, text);
         }, function () { return false; });
       }
       if (typeof o.print === 'function') {
@@ -17826,7 +18112,8 @@
               var real = realUrlInText(raw, true);
               if (real === raw || !nativeSetAttr) continue;
               nativeSetAttr(links[i], 'href', real);
-              pushItem(printHeld, { el: links[i], raw: heldRaw });
+              pushItem(printHeld,
+                { el: links[i], raw: heldRaw, set: real });
             } catch (err) { /* this link stands as it is */ }
           }
         } catch (err) { /* the printed links stand as they are */ }
@@ -17837,6 +18124,13 @@
         printHeld = null;
         listForEach(held, function (entry) {
           try {
+            /* Only a href still standing as the swap left it
+             * is restored: one the page rewrote while the
+             * print stood is the page's, and putting the
+             * held value back would overwrite it. */
+            var current = nativeGetAttr
+              ? nativeGetAttr(entry.el, 'href') : null;
+            if (current !== entry.set) return;
             if (entry.raw === null) {
               if (nativeRemoveAttr) {
                 nativeRemoveAttr(entry.el, 'href');
@@ -17851,9 +18145,11 @@
         var nativePrompt = o.prompt;
         installWrapper(o, 'prompt', function (message, value) {
           if (dialogSuppressed('prompt')) return null;
-          return callFn(nativePrompt, o,
-            arguments.length ? headed(message) : headed(undefined),
-            value);
+          var text = headed(arguments.length ? message : undefined);
+          var defaultText = arguments.length < 2
+            ? undefined : judgedString(value);
+          if (dialogSuppressed('prompt')) return null;
+          return callFn(nativePrompt, o, text, defaultText);
         }, function () { return null; });
       }
     });
@@ -19242,6 +19538,10 @@
             workerRelayState: workerRelayState,
             registerTabVisibility: function (listener) {
               return registerTabVisibility(frame.element, doc, listener);
+            },
+            tabVisibleNow: function () {
+              return !frame.element || !frame.element.classList ||
+                frame.element.classList.contains('is-active');
             },
             initialWindowName: mintedFrameName &&
               nativeWindowName === mintedFrameName

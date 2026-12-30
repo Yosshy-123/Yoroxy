@@ -115,8 +115,21 @@ function launchOptions({ blockExternalNetwork = false, args: extraArgs = [], ...
 const CONTEXT_OPTION_KEYS = new Set([
   'acceptDownloads', 'bypassCSP', 'colorScheme', 'deviceScaleFactor',
   'forcedColors', 'geolocation', 'hasTouch', 'isMobile', 'locale',
-  'permissions', 'reducedMotion', 'viewport',
+  'permissions', 'reducedMotion', 'timezoneId', 'viewport',
 ]);
+
+/*
+ * Locale and time zone stand pinned in every context, not
+ * inherited from the host: pages render dates through
+ * toLocaleString and its kin, so a developer machine in
+ * another locale or zone would render - and screenshot -
+ * different text than CI for the same state. en-US / UTC is
+ * what the CI runner and a default Chromium already report,
+ * so the visual baselines stand as captured. A spec that
+ * judges another locale names it in its contextOptions,
+ * which win over these defaults.
+ */
+const CONTEXT_LOCALE_DEFAULTS = { locale: 'en-US', timezoneId: 'UTC' };
 
 /**
  * Refuses context options outside the list above. Exported so
@@ -160,13 +173,13 @@ function withContextDefaults(browser, defaults) {
 /** Fresh headless browser; contexts bypass CSP. The caller closes it. */
 export async function launchBrowser(options) {
   const browser = await engine().type.launch(launchOptions(options));
-  return withContextDefaults(browser, { bypassCSP: true });
+  return withContextDefaults(browser, { bypassCSP: true, ...CONTEXT_LOCALE_DEFAULTS });
 }
 
 /** Fresh headless browser whose contexts enforce the pages' CSP. The caller closes it. */
 export async function launchBrowserStrictCsp(options) {
   const browser = await engine().type.launch(launchOptions(options));
-  return withContextDefaults(browser, { bypassCSP: false });
+  return withContextDefaults(browser, { bypassCSP: false, ...CONTEXT_LOCALE_DEFAULTS });
 }
 
 /** The engine name this run uses: 'chromium' or 'firefox'. */

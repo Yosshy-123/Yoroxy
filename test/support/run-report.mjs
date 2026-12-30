@@ -51,16 +51,21 @@
  *   whose leaked handle would otherwise hold it open past
  *   its tests; --test-isolation changes the process shape
  *   the specs' isolation stands on; and a preload
- *   (--import / --require / -r) runs arbitrary code in the
- *   runner and every worker before any spec. createSummary,
- *   which run-all calls before any worker starts, refuses
- *   such a flag by name instead. The cost is deliberate
- *   local diagnosis through run-all - a preload profiler, a
- *   force-exit to get past a hang - which stands refused
- *   with the rest; a single spec run directly under
- *   node --test carries no tally to protect and remains the
- *   diagnostic route. Other NODE_OPTIONS (a heap size, say)
- *   stand.
+ *   (--import / --require / -r) or a module loader
+ *   (--loader / --experimental-loader) runs arbitrary code
+ *   in the runner and every worker before any spec.
+ *   createSummary, which run-all calls before any worker
+ *   starts, refuses such a flag by name instead, and
+ *   scripts/test-node.mjs puts the test:node gate through
+ *   the same refusal before spawning node --test: without
+ *   it, NODE_OPTIONS=--test-skip-pattern=.* ran that gate
+ *   with no real test executed and a green exit. The cost
+ *   is deliberate local diagnosis through either gate - a
+ *   preload profiler, a force-exit to get past a hang -
+ *   which stands refused with the rest; a single spec run
+ *   directly under node --test carries no tally to protect
+ *   and remains the diagnostic route. Other NODE_OPTIONS
+ *   (a heap size, say) stand.
  * - Test names and error messages are arbitrary text and can carry
  *   characters XML 1.0 forbids (control characters from a proxied
  *   page's title, a lone surrogate from a truncated string). They
@@ -87,11 +92,17 @@
  * default this suite stands on, in every worker's arguments;
  * only another value (none) changes the shape.
  */
-function refuseRunAlteringFlags() {
+/**
+ * Refuses a run-altering flag (header comment) in this
+ * process's arguments or NODE_OPTIONS. Exported for
+ * scripts/test-node.mjs, the test:node gate's entry point.
+ */
+export function refuseRunAlteringFlags() {
   const altering = [
     '--test-name-pattern', '--test-skip-pattern', '--test-only',
     '--test-shard', '--test-force-exit', '--test-isolation',
     '--import', '--require', '-r',
+    '--loader', '--experimental-loader',
   ];
   const nodeOptions = (process.env.NODE_OPTIONS || '')
     .split(/\s+/)
@@ -131,10 +142,21 @@ export function createSummary(files = []) {
   };
 }
 
-function recordFailure(summary, { name, file, error, durationMs }) {
+function recordFailure(summary, { name, file, error, durationMs, stack }) {
   summary.fail++;
-  summary.failures.push({ name, file, error });
-  summary.cases.push({ name, file, ok: false, error, durationMs });
+  // The stack, where the event carried one, stands beside the
+  // message: summary.json and the JUnit report are what a CI
+  // failure leaves behind, and a message alone does not say
+  // where in the spec it was thrown.
+  const withStack = stack ? { stack } : {};
+  summary.failures.push({ name, file, error, ...withStack });
+  summary.cases.push({ name, file, ok: false, error, durationMs, ...withStack });
+}
+
+/** An error's stack as text, or undefined where it carries none. */
+function stackOf(error) {
+  return typeof error?.stack === 'string' && error.stack !== ''
+    ? error.stack : undefined;
 }
 
 /**
@@ -167,6 +189,7 @@ export function recordEvent(summary, kind, evt, relativeFile) {
       error: kind === 'pass'
         ? 'spec file exited without completing its tests (process.exit, or no tests ran)'
         : (evt.details?.error?.message || 'spec file failed without completing its tests'),
+      stack: kind === 'pass' ? undefined : stackOf(evt.details?.error),
       durationMs,
     });
     return;
@@ -197,6 +220,9 @@ export function recordEvent(summary, kind, evt, relativeFile) {
         file,
         error: (error?.message || 'suite failed') +
           (cause && cause !== error?.message ? `: ${cause}` : ''),
+        // The hook's own stack where it is the cause, else the
+        // suite error's: the cause is where the throw stands.
+        stack: stackOf(error?.cause) ?? stackOf(error),
         durationMs,
       });
     }
@@ -226,6 +252,7 @@ export function recordEvent(summary, kind, evt, relativeFile) {
       name: evt.name,
       file,
       error: evt.details?.error?.message || String(evt.details?.error || 'unknown error'),
+      stack: stackOf(evt.details?.error),
       durationMs,
     });
   }
@@ -270,7 +297,10 @@ export function toJUnitXml(summary) {
       if (c.ok) {
         return `    <testcase name="${xmlEscape(c.name)}" classname="${xmlEscape(c.file || '')}" time="${time}"/>`;
       }
-      return `    <testcase name="${xmlEscape(c.name)}" classname="${xmlEscape(c.file || '')}" time="${time}">\n      <failure message="${xmlEscape(c.error)}"/>\n    </testcase>`;
+      const failure = c.stack
+        ? `<failure message="${xmlEscape(c.error)}">${xmlEscape(c.stack)}</failure>`
+        : `<failure message="${xmlEscape(c.error)}"/>`;
+      return `    <testcase name="${xmlEscape(c.name)}" classname="${xmlEscape(c.file || '')}" time="${time}">\n      ${failure}\n    </testcase>`;
     })
     .join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="yoroxy-e2e" tests="${total}" failures="${summary.fail}">\n${cases}\n</testsuite>\n`;

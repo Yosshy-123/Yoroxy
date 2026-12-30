@@ -145,6 +145,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { read, walk, withoutComments, scanSource } from '../../support/repo-files.mjs';
+import { OPERATOR_ENV_VARS } from '../../support/harness.mjs';
 import { resolveLimits } from '../../../src/server/limits.js';
 import { options as wispOptions } from '../../../src/server/wisp/server/options.js';
 import { readConfig } from '../../../src/server/config.js';
@@ -1666,6 +1667,17 @@ describe('consistency', () => {
       'environment object whole');
     assert.deepEqual(rows.map((r) => r.name).sort(), configAccess.names,
       'the table lists exactly the variables config.js reads');
+    // The entry spawns in the specs clear the ambient operator
+    // variables from the one list in test/support/harness.mjs
+    // (operatorFreeEnv), restated there because config.js does
+    // not export KNOWN_ENV_VARS: the list is exactly the
+    // variables config.js reads, plus LOCAL, which no entry
+    // point reads but a spec judges the ignoring of. A variable
+    // added to config.js without standing in that list would
+    // leak from a caller's environment into a spawned entry.
+    assert.deepEqual([...OPERATOR_ENV_VARS].sort(),
+      [...configAccess.names, 'LOCAL'].sort(),
+      'the ambient-clearing list is the variables config.js reads, plus LOCAL');
 
     // The stated defaults are the ones an empty environment produces.
     const cfg = readConfig({});
@@ -2419,14 +2431,16 @@ describe('consistency', () => {
       pretest: 'npm run verify:vendor',
       test: 'node test/run-all.mjs',
       lint: 'eslint .',
-      'test:node': "node --test --test-concurrency=2 --test-timeout=120000 'test/specs/server/*.spec.mjs' 'test/specs/static/*.spec.mjs' 'test/specs/unit/*.spec.mjs'",
+      'test:node': 'node scripts/test-node.mjs',
       build: 'node scripts/build-assets.mjs',
       'verify:vendor': 'node scripts/verify-vendor.mjs',
       check: 'npm run lint && npm run verify:vendor && npm run test:node',
       audit: 'npm audit --audit-level=moderate',
     }, 'the scripts run what README.md states');
     // The same per-spec timeout and default parallelism the
-    // test:node script states are restated inside run-all.mjs -
+    // test:node gate states (scripts/test-node.mjs, the script
+    // behind the pinned npm command above) are restated inside
+    // run-all.mjs -
     // its runner timeout, its default jobs cap, and both numbers
     // again in its header comment, beside the jobs count CI
     // sets. Each restatement is derived from the script and
@@ -2435,15 +2449,16 @@ describe('consistency', () => {
     // naming a default the code no longer takes) fails instead
     // of standing as a second, drifted statement.
     const runAll = read('test/run-all.mjs');
-    const nodeTimeout = Number(matchOne(pkg.scripts['test:node'],
-      /--test-timeout=(\d+)/, 'test:node timeout')[1]);
+    const testNode = read('scripts/test-node.mjs');
+    const nodeTimeout = Number(codeMatchOne(testNode,
+      /'--test-timeout=(\d+)'/, 'test:node timeout')[1]);
     assert.equal(
       productOf(codeMatchOne(runAll, /timeout: ([0-9][0-9_]*)/,
         'run-all.mjs runner timeout')[1]),
       nodeTimeout,
       'run-all.mjs timeout matches the test:node timeout');
-    const nodeConcurrency = Number(matchOne(pkg.scripts['test:node'],
-      /--test-concurrency=(\d+)/, 'test:node concurrency')[1]);
+    const nodeConcurrency = Number(codeMatchOne(testNode,
+      /'--test-concurrency=(\d+)'/, 'test:node concurrency')[1]);
     assert.equal(
       Number(codeMatchOne(runAll,
         /Math\.min\((\d+), os\.availableParallelism\(\)\)/,

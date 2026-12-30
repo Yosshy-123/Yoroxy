@@ -648,6 +648,49 @@ describe('server: CONNECT charging and stream counters', () => {
     }
   });
 
+  it('SEC-T6n2f: a CONNECT whose routing throws internally is answered NetworkError unless its id registered', async () => {
+    // Staged by a create_stream that throws, which no client
+    // input is known to reach (SEC-T6t4): the error propagates
+    // to the run loop's count and log either way, but a stream
+    // that never registered still owes the client an ending
+    // for that id - one NetworkError CLOSE, as a stream task
+    // failing internally is announced. A stream that did
+    // register before the throw is live in the client's view
+    // too, and a CLOSE for its id would read as that stream
+    // ending, so none is sent for it.
+    const NETWORK_ERROR = 0x03; // close_reasons.NetworkError (packet.js)
+    const failure = new Error('synthetic routing failure');
+    const fake = new FakeWs();
+    const conn = new ServerConnection(fake, { wisp_version: 1 });
+    conn.create_stream = () => { throw failure; };
+    try {
+      assert.throws(() => route(conn, connectPacket(1, 'example.com', 80)),
+        (error) => error === failure, 'the internal error propagates');
+      assert.equal(fake.sent.length, 1, 'one packet answers the failed CONNECT');
+      assert.equal(fake.sent[0][0], WISP.CLOSE, 'the answer is a CLOSE');
+      assert.equal(fake.sent[0].readUInt32LE(1), 1, 'for the CONNECT stream id');
+      assert.equal(fake.sent[0][5], NETWORK_ERROR, 'announced as NetworkError');
+    } finally {
+      await conn.cleanup();
+    }
+
+    const fake2 = new FakeWs();
+    const conn2 = new ServerConnection(fake2, { wisp_version: 1 });
+    conn2.create_stream = (stream_id, hostname) => {
+      conn2.streams.set(stream_id,
+        new ServerStream(conn2, stream_id, hostname, { close() {} }));
+      throw failure;
+    };
+    try {
+      assert.throws(() => route(conn2, connectPacket(1, 'example.com', 80)),
+        (error) => error === failure, 'the internal error still propagates');
+      assert.deepEqual(fake2.sent, [],
+        'no CLOSE for an id a stream registered under');
+    } finally {
+      await conn2.cleanup();
+    }
+  });
+
   it('SEC-T6n2b: an InvalidInfo CONNECT counts as invalid; a HostBlocked one does not', async () => {
     // The two validation refusals differ in both accounts
     // (SEC-T6n2): a blocked CONNECT spends CONNECT budget, an

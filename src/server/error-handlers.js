@@ -67,15 +67,22 @@ export function notFound(req, res, { secure = false } = {}) {
  * Date header rides along as on every other response this
  * server sends, the successful WebSocket upgrade (101) the ws
  * library writes excepted: RFC 9110 requires a sender to
- * generate one in every response.
+ * generate one in every response. A refusal carrying an
+ * Upgrade header - the 426 naming the protocol to retry with
+ * (request-guard.js) - names upgrade in Connection beside
+ * close, as RFC 9110 requires of a sender of Upgrade; the
+ * connection still ends with the refusal either way.
  */
 export function refuseSocket(socket, status, headers = {}, { stylesheet = false, secure = socket.encrypted === true } = {}) {
   const extra = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('');
+  const connection = Object.keys(headers).some((name) => name.toLowerCase() === 'upgrade')
+    ? 'upgrade, close'
+    : 'close';
   const security = securityHeaderLines({ stylesheet, secure }).join('\r\n');
   const timer = setTimeout(() => socket.destroy(), 1000);
   timer.unref();
   socket.end(
-    `HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nDate: ${new Date().toUTCString()}\r\nConnection: close\r\nContent-Length: 0\r\nCache-Control: no-store\r\n${security}\r\n${extra}\r\n`,
+    `HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nDate: ${new Date().toUTCString()}\r\nConnection: ${connection}\r\nContent-Length: 0\r\nCache-Control: no-store\r\n${security}\r\n${extra}\r\n`,
     () => {
       clearTimeout(timer);
       socket.destroy();

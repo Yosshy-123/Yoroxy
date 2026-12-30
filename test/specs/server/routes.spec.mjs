@@ -10,6 +10,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ensureServers } from '../../support/ensure-servers.mjs';
+import { operatorFreeEnv } from '../../support/harness.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -24,8 +25,9 @@ describe('server routes', () => {
   it('S-03: static files resolve regardless of the process working directory', async () => {
     // PORT=0: the child picks an ephemeral port and reports it, so no
     // other process can take a port probed free here first. The bind
-    // address is pinned to loopback and TRUSTED_PROXY is cleared so
-    // the ambient environment cannot change what the child believes.
+    // address is pinned to loopback and every ambient operator
+    // variable is cleared (operatorFreeEnv) so the caller's
+    // environment cannot change what the child believes.
     // parent-death.mjs + the held-open stdin pipe: if this test
     // process is killed outright, the child exits with it instead
     // of staying behind as an orphan listener (see harness.mjs).
@@ -34,7 +36,7 @@ describe('server routes', () => {
       path.join(repoRoot, 'index.js'),
     ], {
       cwd: os.tmpdir(),
-      env: { ...process.env, PORT: '0', HOST: '127.0.0.1', TRUSTED_PROXY: undefined, LOCAL: undefined },
+      env: operatorFreeEnv({ PORT: '0', HOST: '127.0.0.1' }),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     child.stdin.on('error', () => {});

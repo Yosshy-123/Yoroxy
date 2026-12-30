@@ -108,10 +108,14 @@ async function create_connection(ws, path, conn_options) {
     // never had an owner to do it.
     conn_options.streamBudget?.dispose();
     // A failed handshake closes 1002 protocol error, as
-    // connection.js cleanup already asked; anything else is
-    // the normal closure. A close already in flight (shutdown's
-    // 1001) is not overwritten by ws.
-    ws.close(error instanceof HandshakeError ? 1002 : undefined);
+    // connection.js cleanup already asked; anything else here
+    // is this server's own failure - the connection's
+    // constructor, its registration, setup or run throwing -
+    // and closes 1011 internal error, not the normal closure
+    // a finished connection gets. A close already in flight
+    // (shutdown's 1001, the peer's own) is not overwritten by
+    // ws, so an ending already under way keeps its code.
+    ws.close(error instanceof HandshakeError ? 1002 : 1011);
     // A handshake that did not complete - the client's
     // malformed Info or silence, or this server closing the
     // connection during it (shutdown, a drop) - is counted as

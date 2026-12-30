@@ -195,7 +195,7 @@ vendor/scramjet/   Provenance (UPSTREAM.md) and checksums (checksums.json) of th
 
 ## Development
 
-Development requires Node.js 22.13 or later in the 22 line, or 24 or later (Node 23 is outside the lint toolchain's `engines` range); running the server requires only Node.js 22 or later. Install the development dependencies before building or testing:
+Development requires Node.js 22.13 or later in the 22 line, or 24 or later (Node 23 is outside the lint toolchain's `engines` range); running the server requires only Node.js 22 or later. Development and the test suite assume a POSIX environment - the specs use `mkfifo`, symlinks, and POSIX signals (`SIGHUP`, `SIGUSR1`) - and CI runs on `ubuntu-latest`; Windows is not a supported development or test platform. Install the development dependencies before building or testing:
 
 ```sh
 npm ci                           # Development dependencies

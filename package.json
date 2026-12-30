@@ -13,7 +13,7 @@
     "pretest": "npm run verify:vendor",
     "test": "node test/run-all.mjs",
     "lint": "eslint .",
-    "test:node": "node --test --test-concurrency=2 --test-timeout=120000 'test/specs/server/*.spec.mjs' 'test/specs/static/*.spec.mjs' 'test/specs/unit/*.spec.mjs'",
+    "test:node": "node scripts/test-node.mjs",
     "build": "node scripts/build-assets.mjs",
     "verify:vendor": "node scripts/verify-vendor.mjs",
     "check": "npm run lint && npm run verify:vendor && npm run test:node",
