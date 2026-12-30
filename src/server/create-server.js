@@ -318,9 +318,22 @@ const MAX_UNACCOUNTED_CHUNKS = 1024;
 // are still unflushed, so without a bound a client can pipeline
 // tens of thousands of requests on one socket and make the
 // server hold a response object (and its queued body) for each
-// - measured at roughly a kilobyte of RSS per pipelined
-// request. The obvious backpressure, pausing the socket while
-// too many responses are in flight and resuming as they finish,
+// - measured at roughly 1.5-1.7 KiB of RSS per extra held
+// pipelined request on a page or 404 route and roughly
+// 7-9 KiB on a static-asset route (100 sockets pipelining
+// 256 requests each behind a body the client is not reading,
+// RSS against the same sockets holding one request each).
+// The bound therefore has to be read as a product with the
+// plain-HTTP socket cap (limits.js): what one socket may
+// hold, times how many sockets may hold it at once, is a
+// term of the memory sizing (README.md, Deploying), however
+// long the holding lasts - a reader draining slowly enough
+// to keep making flushing progress holds its pipelined
+// responses past every stall deadline, and the static rate
+// bucket only prices how fast they accumulate, not how many
+// stand once accumulated. The obvious backpressure, pausing
+// the socket while too many responses are in flight and
+// resuming as they finish,
 // is not available here: the deadline accounting below needs a
 // data listener on the socket, and with that listener present
 // pause/resume crashes the process inside Node's socketOnData
@@ -331,10 +344,20 @@ const MAX_UNACCOUNTED_CHUNKS = 1024;
 // per-socket request cap: at most this many plain requests are
 // ever emitted on one socket, in flight or not, and the last
 // response carries Connection: close. The number is a design
-// choice: a browser holds a handful of requests per connection
-// and does not pipeline, so 256 is far above a shell load, and
-// a connection that reaches it is replaced transparently by
-// the client's next request.
+// choice, sized by that product: at the standard profile's
+// 1,024 plain-HTTP sockets, 32 held responses a socket at the
+// measured asset-route cost extrapolate to roughly 256 MiB,
+// inside the 1 GiB sizing beside the 256 MiB queued-byte
+// pause threshold, where 256 a socket would extrapolate to
+// roughly 2 GiB on that route and past the sizing on the
+// page route too; at the small profile's 256 sockets the
+// same cap extrapolates to roughly 64 MiB. A browser holds a
+// handful of requests per connection and does not pipeline,
+// and a shell load's dozens of assets spread over its
+// connections, so 32 is still far above either; the cost is
+// a sequential keep-alive connection replaced after every
+// 32 requests instead of every 256, which the client's next
+// request does transparently.
 //
 // What happens past the cap is this server's wiring, not
 // Node's alone (accountRequest and the dropRequest listener
@@ -381,7 +404,7 @@ const MAX_UNACCOUNTED_CHUNKS = 1024;
 // not a dropRequest at all: Node still emits it, and its own
 // handler judges it as it would behind any in-flight
 // response.
-const MAX_REQUESTS_PER_SOCKET = 256;
+const MAX_REQUESTS_PER_SOCKET = 32;
 // Request headers are a Host, an Accept-Encoding and a cookie at
 // most for this server; Node's default cap, stated explicitly so
 // it cannot drift with the runtime.

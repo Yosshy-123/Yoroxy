@@ -68,9 +68,9 @@ describe('new-window: standalone fallback and internal races', () => {
   // the launcher's URL. Internal pages recognise their parent as the shell
   // from that URL, so every launcher spelling must work: '/' and
   // '/index.html' name the same document but are different URLs.
-  async function newTabSearchInInjectedShell(testId, launcherPath) {
+  async function newTabSearchInInjectedShell({ failureArtifact }, launcherPath) {
     await withShellTest({ injected: true, launcherPath }, async (page, { fixtureBase }) => {
-      await withFailureArtifacts(testId, page, async () => {
+      await withFailureArtifacts(failureArtifact, page, async () => {
         const frame = await activeFrame(page);
         await frame.fill('#search-input', fixtureBase + '/p2');
         await frame.press('#search-input', 'Enter');
@@ -80,11 +80,11 @@ describe('new-window: standalone fallback and internal races', () => {
   }
 
   it('T-33b: the New Tab search box works in the shell injected from /', async () => {
-    await newTabSearchInInjectedShell('T-33b', '/');
+    await newTabSearchInInjectedShell({ failureArtifact: 'T-33b' }, '/');
   });
 
   it('T-33c: the New Tab search box works in the shell injected from /index.html', async () => {
-    await newTabSearchInInjectedShell('T-33c', '/index.html');
+    await newTabSearchInInjectedShell({ failureArtifact: 'T-33c' }, '/index.html');
   });
 
   it('T-76: rapid re-navigation before the service worker is ready ends on the later URL, not the earlier one', async () => {

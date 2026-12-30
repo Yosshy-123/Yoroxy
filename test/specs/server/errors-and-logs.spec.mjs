@@ -250,23 +250,23 @@ describe('server errors, logs and configuration', () => {
     // requests past the 1,200 burst meet the 429, not a 417 each.
     // The 429 ends its socket (HTTP-T20), so each socket answers
     // at most one of them and the requests pipelined behind it
-    // are judged and counted but not answered. Ten sockets of
-    // 256 (the per-socket request cap) spend the burst with room
+    // are judged and counted but not answered. Eighty sockets of
+    // 32 (the per-socket request cap) spend the burst with room
     // to spare for the 200/s refill while they are answered.
     const limited = createServer({});
     const limitedPort = await listenLoopback(limited.server);
     try {
       resetMetrics();
       const one = 'GET /container.html HTTP/1.1\r\nHost: a.example\r\nExpect: banana\r\n\r\n';
-      const batches = await Promise.all(Array.from({ length: 10 }, () =>
-        exchangeRaw(limitedPort, one.repeat(255) +
+      const batches = await Promise.all(Array.from({ length: 80 }, () =>
+        exchangeRaw(limitedPort, one.repeat(31) +
           'GET /container.html HTTP/1.1\r\nHost: a.example\r\nExpect: banana\r\nConnection: close\r\n\r\n')));
       const answers = batches.join('');
       const refused417 = answers.split('HTTP/1.1 417 ').length - 1;
       const refused429 = answers.split('HTTP/1.1 429 ').length - 1;
       assert.ok(refused417 >= 1000, `the burst is answered 417 (got ${refused417})`);
       assert.ok(refused429 > 0, 'past the burst the rate refusal answers, not the 417');
-      assert.ok(refused429 <= 10,
+      assert.ok(refused429 <= 80,
         `at most one answered 429 per socket, the close cutting the rest (got ${refused429})`);
       const snapshot = metricsSnapshot();
       assert.ok(snapshot.http_expectation_refused >= refused417,

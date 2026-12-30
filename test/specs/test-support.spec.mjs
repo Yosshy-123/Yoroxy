@@ -10,8 +10,11 @@
  *         browser close failure does not mask the body's error.
  * TST-T5: a screenshot name outside slug form is refused, so two
  *         names cannot share one baseline by slugifying alike,
- *         and the visual allowances are the stated 1% of pixels
- *         at pixelmatch threshold 0.15.
+ *         the visual allowances are the stated 1% of pixels
+ *         at pixelmatch threshold 0.15, and a planted symlink
+ *         at a baseline, diff or failure-artifact path (or its
+ *         directory) is refused instead of written or read
+ *         through, while a regular file there still stands.
  * TST-T6: the stability guards reject what they exist to catch -
  *         a state that changes inside the window, a first read that
  *         is not the expected value, a change after a late first
@@ -43,7 +46,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { PNG } from 'pngjs';
 import { fileURLToPath } from 'node:url';
 import { scanSource, withoutComments } from '../support/repo-files.mjs';
 import { browserEngineName, launchBrowser, launchBrowserStrictCsp, closeBrowser, withBrowser } from '../support/browser.mjs';
@@ -51,7 +56,7 @@ import { spawnServer, killAndWait, readBodyPrefix, runSync, watchForUnexpectedEx
 import { assertScreenshotMatches, MAX_DIFF_RATIO, PIXELMATCH_THRESHOLD } from '../support/visual.mjs';
 import { assertStable, pollUntil } from '../support/stable.mjs';
 import { dispatchPointer, guardPageErrors, openInternal, openShell, typeAddress, withShellTest } from '../support/shell.mjs';
-import { withSettings } from '../support/settings.mjs';
+import { SETTINGS_OVERRIDE_KEYS, withSettings } from '../support/settings.mjs';
 import { wispAttempt } from '../support/wisp-client.mjs';
 import { decide } from '../support/permission-dialog.mjs';
 import { EventEmitter } from 'node:events';
@@ -196,7 +201,7 @@ describe('test support', () => {
       (err) => err === null);
   });
 
-  it('TST-T5: a screenshot name outside slug form is refused before any page work; the visual allowances are the stated ones', async () => {
+  it('TST-T5: a screenshot name outside slug form is refused before any page work; the visual allowances are the stated ones; planted symlink artifacts are refused', async () => {
     // The allowances visual.mjs's header and the visual spec
     // state: 1% of pixels, at pixelmatch threshold 0.15.
     // Loosening either constant widens every screenshot
@@ -211,6 +216,185 @@ describe('test support', () => {
       () => assertScreenshotMatches(null, 'new--tab '),
       /not in slug form/
     );
+    // A planted symlink at an artifact's final path, or at
+    // its directory, is refused instead of written or read
+    // through (visual.mjs / failure-artifacts.mjs headers).
+    // Judged on a copied support tree in a scratch directory:
+    // planting the links in this checkout's baselines would
+    // race the visual spec's coverage check in a parallel
+    // run, and the copied modules resolve their paths from
+    // their own location the same way.
+    const root = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'yoroxy-artifacts-'));
+    try {
+      const supportDir = path.join(root, 'test/support');
+      const baselineDir = path.join(root, 'test/visual/baselines');
+      const diffDir = path.join(root, 'test/reports/visual-diffs');
+      const failuresDir = path.join(root, 'test/reports/failures');
+      for (const dir of [supportDir, baselineDir, diffDir, failuresDir]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      for (const file of ['visual.mjs', 'failure-artifacts.mjs']) {
+        fs.copyFileSync(path.join(here, '../support', file),
+          path.join(supportDir, file));
+      }
+      fs.symlinkSync(path.join(here, '../fonts'),
+        path.join(root, 'test/fonts'), 'dir');
+      fs.symlinkSync(path.resolve(here, '../../node_modules'),
+        path.join(root, 'node_modules'), 'dir');
+      const outside = path.join(root, 'outside.txt');
+      fs.writeFileSync(outside, 'ORIGINAL');
+      // The probe stands where a spec stands in the copied
+      // tree, so its relative imports name the copied
+      // support modules as a spec's name this checkout's.
+      fs.mkdirSync(path.join(root, 'test/specs'));
+      const probe = path.join(root, 'test/specs/probe.mjs');
+      fs.writeFileSync(probe, `
+import fs from 'node:fs';
+const [scenario, name, shotFile] = process.argv.slice(2);
+const frame = {
+  addStyleTag: async () => {},
+  evaluate: async () => [1, 1, 1, 1],
+};
+const page = {
+  frames: () => [frame],
+  mainFrame: () => frame,
+  screenshot: async (opts) => {
+    const buffer = shotFile
+      ? fs.readFileSync(shotFile) : Buffer.from('SHOT');
+    if (opts?.path) fs.writeFileSync(opts.path, buffer);
+    return buffer;
+  },
+  evaluate: async () => null,
+  url: () => 'about:blank',
+  testLogs: ['a log line'],
+};
+try {
+  if (scenario === 'visual') {
+    const { assertScreenshotMatches } =
+      await import('../support/visual.mjs');
+    await assertScreenshotMatches(page, name);
+  } else {
+    const { withFailureArtifacts } =
+      await import('../support/failure-artifacts.mjs');
+    await withFailureArtifacts(name, page, async () => {
+      throw new Error('boom');
+    });
+  }
+  console.log('OK');
+} catch (err) {
+  console.log('REFUSED: ' + err.message);
+}
+`);
+      const runProbe = (scenario, name, { update = false, shot } = {}) => {
+        const env = { ...process.env };
+        delete env.NODE_OPTIONS;
+        if (update) env.YOROXY_UPDATE_BASELINES = '1';
+        else delete env.YOROXY_UPDATE_BASELINES;
+        const shotFile = path.join(root, 'shot.bin');
+        fs.writeFileSync(shotFile, shot ?? 'SHOT');
+        const args = [probe, scenario, name, shotFile];
+        return runSync(process.execPath, args,
+          { encoding: 'utf8', timeout: 60000, env });
+      };
+      const refused = (run, pattern, what) => {
+        assert.match(run.stdout, pattern, `${what}: ${run.stdout}`);
+        assert.equal(fs.readFileSync(outside, 'utf8'), 'ORIGINAL',
+          `${what}: the link target stands unwritten`);
+      };
+      // Baseline recapture over a symlinked final file, and
+      // over a symlinked baselines directory.
+      fs.symlinkSync(outside, path.join(baselineDir, 'probe1.png'));
+      refused(runProbe('visual', 'probe1', { update: true, shot: 'NEW' }),
+        /REFUSED: test\/visual\/baselines\/probe1\.png is not a regular file/,
+        'baseline file symlink');
+      fs.rmSync(baselineDir, { recursive: true });
+      const outsideDir = path.join(root, 'outside-dir');
+      fs.mkdirSync(outsideDir);
+      fs.writeFileSync(path.join(outsideDir, 'probe2.png'), 'ORIGINAL');
+      fs.symlinkSync(outsideDir, baselineDir, 'dir');
+      let run = runProbe('visual', 'probe2', { update: true, shot: 'NEW' });
+      assert.match(run.stdout,
+        /REFUSED: test\/visual\/baselines is not a real directory/,
+        `baseline directory symlink: ${run.stdout}`);
+      assert.equal(
+        fs.readFileSync(path.join(outsideDir, 'probe2.png'), 'utf8'),
+        'ORIGINAL', 'the linked directory stands unwritten');
+      fs.unlinkSync(baselineDir);
+      fs.mkdirSync(baselineDir);
+      // A comparison reading its baseline through a symlink,
+      // the actual image over a symlink where no baseline
+      // stands, and the diff image over a symlink.
+      const solid = (value) => {
+        const png = new PNG({ width: 4, height: 4 });
+        for (let i = 0; i < png.data.length; i += 4) {
+          png.data.fill(value, i, i + 3);
+          png.data[i + 3] = 255;
+        }
+        return PNG.sync.write(png);
+      };
+      fs.writeFileSync(outside, solid(0));
+      fs.symlinkSync(outside, path.join(baselineDir, 'probe3.png'));
+      run = runProbe('visual', 'probe3', { shot: solid(0) });
+      assert.match(run.stdout, /probe3\.png is not a regular file/,
+        `baseline read symlink: ${run.stdout}`);
+      fs.writeFileSync(outside, 'ORIGINAL');
+      fs.symlinkSync(outside, path.join(diffDir, 'probe4.actual.png'));
+      refused(runProbe('visual', 'probe4', { shot: solid(0) }),
+        /REFUSED: test\/reports\/visual-diffs\/probe4\.actual\.png is not a regular file/,
+        'actual file symlink');
+      fs.writeFileSync(path.join(baselineDir, 'probe5.png'), solid(0));
+      fs.symlinkSync(outside, path.join(diffDir, 'probe5.diff.png'));
+      refused(runProbe('visual', 'probe5', { shot: solid(255) }),
+        /REFUSED: test\/reports\/visual-diffs\/probe5\.diff\.png is not a regular file/,
+        'diff file symlink');
+      // Each failure artifact over a symlink: the set is
+      // refused before any of it is written, and the
+      // original failure is the one rethrown.
+      for (const file of ['screenshot.png', 'state.json', 'logs.txt']) {
+        const name = `probe-${file}`;
+        const dir = path.join(failuresDir, name.replace('.', '-'));
+        fs.mkdirSync(dir);
+        fs.symlinkSync(outside, path.join(dir, file));
+        run = runProbe('failure', name);
+        assert.match(run.stdout, /REFUSED: boom/,
+          `${file} symlink: the original failure stands`);
+        assert.match(run.stderr,
+          new RegExp(`${file.replace('.', '\\.')} is not a regular file`),
+          `${file} symlink refused: ${run.stderr}`);
+        assert.equal(fs.readFileSync(outside, 'utf8'), 'ORIGINAL',
+          `${file} symlink: the link target stands unwritten`);
+        assert.deepEqual(fs.readdirSync(dir), [file],
+          `${file} symlink: no artifact written beside it`);
+      }
+      // A regular file at the same paths stands: recapture
+      // overwrites it and failure artifacts land as before.
+      fs.writeFileSync(path.join(baselineDir, 'probe6.png'), 'OLD');
+      run = runProbe('visual', 'probe6', { update: true, shot: 'NEW' });
+      assert.match(run.stdout, /^OK$/m, `regular baseline: ${run.stdout}`);
+      assert.equal(
+        fs.readFileSync(path.join(baselineDir, 'probe6.png'), 'utf8'),
+        'NEW', 'a regular baseline is overwritten');
+      run = runProbe('failure', 'probe-regular');
+      assert.match(run.stdout, /REFUSED: boom/,
+        'regular failure artifacts: the original failure stands');
+      const regularDir = path.join(failuresDir, 'probe-regular');
+      assert.match(
+        fs.readFileSync(path.join(regularDir, 'state.json'), 'utf8'),
+        /"error": "boom"/, 'regular state.json written');
+      assert.equal(
+        fs.readFileSync(path.join(regularDir, 'screenshot.png'), 'utf8'),
+        'SHOT', 'regular screenshot.png written');
+      assert.equal(
+        fs.readFileSync(path.join(regularDir, 'logs.txt'), 'utf8'),
+        'a log line\n', 'regular logs.txt written');
+    } finally {
+      // The two directory links into this checkout come off
+      // as links before the scratch tree is removed.
+      fs.unlinkSync(path.join(root, 'test/fonts'));
+      fs.unlinkSync(path.join(root, 'node_modules'));
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('TST-T6: assertStable rejects a change and an expected mismatch; pollUntil fails at once on a throwing predicate', async () => {
@@ -481,6 +665,17 @@ describe('test support', () => {
         async () => {}),
       /unknown browser\.newContext option\(s\): viewprot/
     );
+    // bypassCSP and timezoneId stand in the launch helpers'
+    // defaults, not among the caller options: naming either
+    // would undo the strict helper's CSP enforcement or
+    // unpin the time zone, so each is refused the same way.
+    for (const key of ['bypassCSP', 'timezoneId']) {
+      await assert.rejects(
+        () => withShellTest(
+          { contextOptions: { [key]: true } }, async () => {}),
+        new RegExp(`unknown browser\\.newContext option\\(s\\): ${key}`),
+        `contextOptions ${key} refused`);
+    }
     await withBrowser(launchBrowser(), async (browser) => {
       await assert.rejects(
         async () => browser.newContext({ viewprot: { width: 500, height: 500 } }),
@@ -541,8 +736,12 @@ describe('test support', () => {
     // function returning one) would seed defaults the same
     // way; each is refused where it lands, in withSettings.
     // The known keys are the schema's own, read from
-    // schema.js, so a setting added there without the helper
-    // learning it fails here instead of at its first use.
+    // schema.js, and the helper's sets stand exactly equal
+    // to them: a setting added there without the helper
+    // learning it fails here instead of at its first use,
+    // and a key standing in the helper that the schema does
+    // not know - seeded, then dropped by sanitize - fails
+    // here the same way.
     const fakeContext = { addInitScript: async () => {} };
     const schema = fs.readFileSync(
       path.join(here, '../../public/assets/js/common/settings/schema.js'),
@@ -553,6 +752,9 @@ describe('test support', () => {
     const schemaKeys = [...defaultsBlock.matchAll(/^ {6}(\w+):/gm)]
       .map((m) => m[1]);
     assert.ok(schemaKeys.length > 0, 'schema defaults keys read');
+    assert.deepEqual([...SETTINGS_OVERRIDE_KEYS.settings].sort(),
+      [...schemaKeys].sort(),
+      'the helper settings keys are exactly the schema defaults keys');
     for (const key of schemaKeys) {
       const value = key === 'features' || key === 'search' ? {} : undefined;
       await assert.doesNotReject(
@@ -562,11 +764,26 @@ describe('test support', () => {
     const featureKeys = [...schema.matchAll(
       /var FEATURES = \[([^\]]+)\]/g)][0][1]
       .match(/'([^']+)'/g).map((s) => s.slice(1, -1));
+    const defaultsFeatureKeys = [...defaultsBlock
+      .match(/features: \{([^}]+)\}/)[1].matchAll(/(\w+):/g)]
+      .map((m) => m[1]);
+    assert.deepEqual([...SETTINGS_OVERRIDE_KEYS.features].sort(),
+      [...featureKeys].sort(),
+      'the helper feature keys are exactly the schema FEATURES');
+    assert.deepEqual([...defaultsFeatureKeys].sort(),
+      [...featureKeys].sort(),
+      'the schema defaults feature keys are exactly FEATURES');
     for (const key of featureKeys) {
       await assert.doesNotReject(
         () => withSettings(fakeContext, { features: { [key]: true } }),
         `withSettings accepts the feature key ${key}`);
     }
+    const searchKeys = [...defaultsBlock
+      .match(/search: \{([^}]+)\}/)[1].matchAll(/(\w+):/g)]
+      .map((m) => m[1]);
+    assert.deepEqual([...SETTINGS_OVERRIDE_KEYS.search].sort(),
+      [...searchKeys].sort(),
+      'the helper search keys are exactly the schema defaults search keys');
     await assert.doesNotReject(
       () => withSettings(fakeContext, {
         search: { defaultEngineId: 'ddg', customEngines: [] },

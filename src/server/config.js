@@ -406,11 +406,26 @@ function originList(name, value) {
     // admitted as an origin that can never match. An empty host
     // label (a leading dot, or two dots together) is the same:
     // the parser keeps it, no browser Origin spells it, and the
-    // entry would only ever refuse. A single trailing dot is
-    // left alone: it is a distinct origin a browser can spell.
+    // entry would only ever refuse. A host name past the DNS
+    // lengths - a label over 63 characters, or the name over
+    // 253 - is the same again, and is judged as the destination
+    // hostname check judges it (filter.js is_valid_hostname):
+    // on the parser's spelling, which is the punycode a browser
+    // Origin carries, with a single trailing dot set aside, so
+    // a 253-character name spelled with one is still the name
+    // a browser can spell. An address literal is not a name
+    // and is not length-judged. A single trailing dot is
+    // otherwise left alone: it is a distinct origin a browser
+    // can spell.
+    const hostName = url && !isIpAddress(url.hostname)
+      ? url.hostname.replace(/\.$/, '')
+      : null;
     if (!url || url.port === '0' ||
-        url.hostname.startsWith('.') || url.hostname.includes('..')) {
-      throw new Error(`${name} entry must be scheme://host[:port] (http or https; no credentials, empty host label, percent spelling, path, query, fragment, or port 0)`);
+        url.hostname.startsWith('.') || url.hostname.includes('..') ||
+        (hostName !== null &&
+          (hostName.length > 253 ||
+            hostName.split('.').some((label) => label.length > 63)))) {
+      throw new Error(`${name} entry must be scheme://host[:port] (http or https; no credentials, empty or over-long host label, over-long host name, percent spelling, path, query, fragment, or port 0)`);
     }
     // The URL parser's spelling, which is also how a browser
     // spells the Origin header for the same site.

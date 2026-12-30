@@ -35,6 +35,16 @@ const FEATURE_KEYS = new Set([
 ]);
 const SEARCH_KEYS = new Set(['defaultEngineId', 'customEngines']);
 
+// Exported so TST-T8 pins the three sets against the schema
+// exactly: a key the schema does not know standing here would
+// seed a setting sanitize drops, the silent typo above, and
+// a schema key missing here would refuse a real setting.
+export const SETTINGS_OVERRIDE_KEYS = {
+  settings: [...SETTINGS_KEYS],
+  features: [...FEATURE_KEYS],
+  search: [...SEARCH_KEYS],
+};
+
 function refuseUnknownKeys(value, known, what) {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error(`withSettings ${what} must be an object`);

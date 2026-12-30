@@ -111,11 +111,15 @@ function launchOptions({ blockExternalNetwork = false, args: extraArgs = [], ...
  * spreads to nothing the same way; both are refused here, the
  * one place every context is created through. A new option a
  * spec needs is added to this list with its first use.
+ * bypassCSP and timezoneId are not caller options: the launch
+ * helpers below stand them in the defaults, and a caller naming
+ * either would undo the strict helper's CSP enforcement or
+ * unpin the time zone (below) without a word.
  */
 const CONTEXT_OPTION_KEYS = new Set([
-  'acceptDownloads', 'bypassCSP', 'colorScheme', 'deviceScaleFactor',
+  'acceptDownloads', 'colorScheme', 'deviceScaleFactor',
   'forcedColors', 'geolocation', 'hasTouch', 'isMobile', 'locale',
-  'permissions', 'reducedMotion', 'timezoneId', 'viewport',
+  'permissions', 'reducedMotion', 'viewport',
 ]);
 
 /*

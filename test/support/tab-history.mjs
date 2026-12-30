@@ -7,16 +7,19 @@
 import { withFailureArtifacts } from './failure-artifacts.mjs';
 import { loadFixturePath, withShellTest } from './shell.mjs';
 
-/* Runs `fn(page, env)` in the real container and in the launcher's injected window. */
-const MODES = [
-  { name: 'container', injected: false },
-  { name: 'injected', injected: true },
-];
-
-export async function inEachMode(testId, fn, opts = {}) {
-  for (const mode of MODES) {
+/*
+ * Runs `fn(page, env, mode)` in the real container and in the
+ * launcher's injected window. The caller names both runs'
+ * failure artifacts as literals in the mode entries
+ * ({ injected, failureArtifact } for each), so R-STR-05
+ * claims each name where it stands instead of a name built
+ * here from a test ID landing on a literal elsewhere unseen.
+ */
+export async function inEachMode(modes, fn, opts = {}) {
+  for (const mode of modes) {
     await withShellTest({ injected: mode.injected, ...opts }, async (page, env) => {
-      await withFailureArtifacts(`${testId}-${mode.name}`, page, () => fn(page, env, mode.name));
+      await withFailureArtifacts(mode.failureArtifact, page,
+        () => fn(page, env, mode.injected ? 'injected' : 'container'));
     });
   }
 }

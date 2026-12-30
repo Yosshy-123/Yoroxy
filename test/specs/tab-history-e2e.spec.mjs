@@ -32,7 +32,10 @@ import {
 
 describe('tab history in a real shell', () => {
   it('HIST-T1 / HIST-T2: quick repeated Back / Forward, and the buttons follow the position', async () => {
-    await inEachMode('HIST-T1', async (page, { fixtureBase }) => {
+    await inEachMode([
+      { injected: false, failureArtifact: 'HIST-T1-container' },
+      { injected: true, failureArtifact: 'HIST-T1-injected' },
+    ], async (page, { fixtureBase }) => {
       assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'), 'true', 'nothing to go back to at first');
       for (const p of ['/p2', '/p3', '/search?q=x']) await goTo(page, fixtureBase, p);
 
@@ -61,7 +64,10 @@ describe('tab history in a real shell', () => {
   });
 
   it("HIST-T3: a site's own history.back() / forward() / go(n) move the shell's history", async () => {
-    await inEachMode('HIST-T3', async (page, { fixtureBase }) => {
+    await inEachMode([
+      { injected: false, failureArtifact: 'HIST-T3-container' },
+      { injected: true, failureArtifact: 'HIST-T3-injected' },
+    ], async (page, { fixtureBase }) => {
       await goTo(page, fixtureBase, '/p2');
       await goTo(page, fixtureBase, '/p3');
       await goTo(page, fixtureBase, '/back-button');
@@ -87,7 +93,10 @@ describe('tab history in a real shell', () => {
   });
 
   it('HIST-T4: an entry made by pushState or a hash link is stepped to without losing the page', async () => {
-    await inEachMode('HIST-T4', async (page, { fixtureBase }, mode) => {
+    await inEachMode([
+      { injected: false, failureArtifact: 'HIST-T4-container' },
+      { injected: true, failureArtifact: 'HIST-T4-injected' },
+    ], async (page, { fixtureBase }, mode) => {
       await goTo(page, fixtureBase, '/spa-multi');
       let frame = await activeFrame(page);
       await frame.evaluate(() => { window.__kept = 'same document'; });
@@ -181,7 +190,10 @@ describe('tab history in a real shell', () => {
   });
 
   it('HIST-T5: location.replace and <meta refresh> redirects are not history entries', async () => {
-    await inEachMode('HIST-T5', async (page, { fixtureBase }) => {
+    await inEachMode([
+      { injected: false, failureArtifact: 'HIST-T5-container' },
+      { injected: true, failureArtifact: 'HIST-T5-injected' },
+    ], async (page, { fixtureBase }) => {
       await goTo(page, fixtureBase, '/p2');
       await typeAddress(page, fixtureBase + '/js-redirect');
       await atUrl(page, fixtureBase + '/p3');

@@ -198,9 +198,12 @@ describe('accessibility scan', () => {
   });
 
   it('A-01: shell chrome has no critical/serious/minor axe violations and only the allowed moderate ones, horizontal, vertical, and with the main menu open', async () => {
-    for (const layout of ['horizontal', 'vertical']) {
+    for (const { layout, failureArtifact } of [
+      { layout: 'horizontal', failureArtifact: 'A-01-shell-horizontal' },
+      { layout: 'vertical', failureArtifact: 'A-01-shell-vertical' },
+    ]) {
       await withShellTest({ contextOptions: { viewport: { width: 1200, height: 800 } }, settingsOverrides: { tabLayout: layout } }, async (page) => {
-        await withFailureArtifacts(`A-01-shell-${layout}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           await page.ui.waitForFunction((l) => document.documentElement.getAttribute('data-tab-layout') === l, layout, { polling: 100 });
           const results = await new AxeBuilder({ page }).exclude('#content').analyze();
           assertAxeResults(results, `shell chrome (${layout})`);
@@ -311,25 +314,45 @@ describe('accessibility scan', () => {
       // the condition ties the scan to what axe must see, where waiting
       // for network quiescence would not.
       const pages = [
-        ['/internal/newtab.html', 'newtab', (page) => page.waitForSelector('#search-input')],
-        ['/internal/settings.html', 'settings', (page) => page.waitForSelector('#engine-list > *')],
-        ['/internal/history.html', 'history', (page) => page.waitForSelector('#closed-list > *')],
-        ['/internal/bookmarks.html', 'bookmarks', (page) => page.waitForSelector('#bookmark-list > *')],
-        ['/internal/downloads.html', 'downloads', (page) => page.waitForSelector('#download-list > *')],
-        [
-          '/internal/version.html',
-          'version',
-          (page) => page.waitForFunction(() => document.getElementById('about-version').textContent.length > 0, null, { polling: 100 }),
-        ],
-        [
-          '/internal/error.html?type=not-found&name=foo',
-          'error',
-          (page) => page.waitForFunction(() => document.getElementById('heading').textContent.length > 0, null, { polling: 100 }),
-        ],
+        {
+          path: '/internal/newtab.html', label: 'newtab',
+          failureArtifact: 'A-01b-newtab',
+          waitForContent: (page) => page.waitForSelector('#search-input'),
+        },
+        {
+          path: '/internal/settings.html', label: 'settings',
+          failureArtifact: 'A-01b-settings',
+          waitForContent: (page) => page.waitForSelector('#engine-list > *'),
+        },
+        {
+          path: '/internal/history.html', label: 'history',
+          failureArtifact: 'A-01b-history',
+          waitForContent: (page) => page.waitForSelector('#closed-list > *'),
+        },
+        {
+          path: '/internal/bookmarks.html', label: 'bookmarks',
+          failureArtifact: 'A-01b-bookmarks',
+          waitForContent: (page) => page.waitForSelector('#bookmark-list > *'),
+        },
+        {
+          path: '/internal/downloads.html', label: 'downloads',
+          failureArtifact: 'A-01b-downloads',
+          waitForContent: (page) => page.waitForSelector('#download-list > *'),
+        },
+        {
+          path: '/internal/version.html', label: 'version',
+          failureArtifact: 'A-01b-version',
+          waitForContent: (page) => page.waitForFunction(() => document.getElementById('about-version').textContent.length > 0, null, { polling: 100 }),
+        },
+        {
+          path: '/internal/error.html?type=not-found&name=foo', label: 'error',
+          failureArtifact: 'A-01b-error',
+          waitForContent: (page) => page.waitForFunction(() => document.getElementById('heading').textContent.length > 0, null, { polling: 100 }),
+        },
       ];
-      for (const [path, label, waitForContent] of pages) {
+      for (const { path, label, failureArtifact, waitForContent } of pages) {
         const page = await context.newPage();
-        await withFailureArtifacts(`A-01b-${label}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           await page.goto(appBase + path);
           await waitForContent(page);
           const results = await new AxeBuilder({ page }).analyze();
@@ -1048,13 +1071,17 @@ describe('accessibility scan', () => {
   });
 
   it('A-09: touch targets and the address field stay usable at 360, 320, 280, and 200px, with no horizontal overflow', async () => {
-    for (const width of [360, 320, 280]) {
+    for (const { width, failureArtifact } of [
+      { width: 360, failureArtifact: 'A-09-360' },
+      { width: 320, failureArtifact: 'A-09-320' },
+      { width: 280, failureArtifact: 'A-09-280' },
+    ]) {
       await withShellTest({
         contextOptions: {
           viewport: { width, height: 600 }, hasTouch: true, isMobile: true,
         },
       }, async (page) => {
-        await withFailureArtifacts(`A-09-${width}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           const m = await page.ui.evaluate(() => {
             const rect = (sel) => {
               const b = document.querySelector(sel).getBoundingClientRect();

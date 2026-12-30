@@ -19,21 +19,41 @@ import { assertStable } from '../support/stable.mjs';
 const LIMIT = 64 * 1024;
 
 describe('favicon size limit and title length', () => {
-  for (const mode of ['length', 'chunked']) {
+  for (const { mode, failureArtifact } of [
+    { mode: 'length', failureArtifact: 'SEC-T8-ok-length' },
+    { mode: 'chunked', failureArtifact: 'SEC-T8-ok-chunked' },
+  ]) {
     it(`SEC-T8: an icon of exactly 64 KiB is shown (${mode})`, async () => {
       await withShellTest({}, async (page, { fixtureBase }) => {
-        await withFailureArtifacts(`SEC-T8-ok-${mode}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           await loadFixturePath(page, fixtureBase, `/favicon-page?bytes=${LIMIT}&mode=${mode}`);
           await waitForActiveTab(page, (t) => typeof t.favicon === 'string' && t.favicon.startsWith('data:image/'), { timeout: 15000 });
           await page.waitForSelector('.tab.is-active .tab-favicon img');
         });
       });
     });
+  }
 
+  for (const { mode, over } of [
+    {
+      mode: 'length',
+      over: [
+        { bytes: LIMIT + 1, failureArtifact: 'SEC-T8-over-length-65537' },
+        { bytes: 4 * 1024 * 1024, failureArtifact: 'SEC-T8-over-length-4194304' },
+      ],
+    },
+    {
+      mode: 'chunked',
+      over: [
+        { bytes: LIMIT + 1, failureArtifact: 'SEC-T8-over-chunked-65537' },
+        { bytes: 4 * 1024 * 1024, failureArtifact: 'SEC-T8-over-chunked-4194304' },
+      ],
+    },
+  ]) {
     it(`SEC-T8: an icon one byte over the limit, and a much larger one, fall back to the globe (${mode})`, async () => {
-      for (const bytes of [LIMIT + 1, 4 * 1024 * 1024]) {
+      for (const { bytes, failureArtifact } of over) {
         await withShellTest({}, async (page, { fixtureBase }) => {
-          await withFailureArtifacts(`SEC-T8-over-${mode}-${bytes}`, page, async () => {
+          await withFailureArtifacts(failureArtifact, page, async () => {
             await loadFixturePath(page, fixtureBase, `/favicon-page?bytes=${bytes}&mode=${mode}`);
             // No positive signal exists for "gave up", so poll the favicon
             // state for the window the larger icon needs to be cut off: it

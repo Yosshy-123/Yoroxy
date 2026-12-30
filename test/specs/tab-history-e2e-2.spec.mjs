@@ -30,7 +30,10 @@ import {
 
 describe('tab history in a real shell', () => {
   it('HIST-T8: history.state survives same-address, handler, same-tick and cross-document steps', async () => {
-    await inEachMode('HIST-T8', async (page, { fixtureBase }) => {
+    await inEachMode([
+      { injected: false, failureArtifact: 'HIST-T8-container' },
+      { injected: true, failureArtifact: 'HIST-T8-injected' },
+    ], async (page, { fixtureBase }) => {
       const snapUrls = () => page.evaluate(() =>
         window.Yoroxy.shell.tabs.getActive().history.snapshot().urls);
       const frameState = async () => {

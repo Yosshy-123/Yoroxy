@@ -22,15 +22,15 @@ import {
 } from '../support/shell.mjs';
 
 const MODES = [
-  { name: 'container', injected: false },
-  { name: 'injected', injected: true },
+  { name: 'container', injected: false, failureArtifact: 'R-INT-01-container' },
+  { name: 'injected', injected: true, failureArtifact: 'R-INT-01-injected' },
 ];
 
 describe('new-window: window.open handle in both shell modes', () => {
   it('R-INT-01: handle.postMessage reaches the opened tab in the container and in the injected window', async () => {
     for (const mode of MODES) {
       await withShellTest({ injected: mode.injected }, async (page, env) => {
-        await withFailureArtifacts(`R-INT-01-${mode.name}`, page, async () => {
+        await withFailureArtifacts(mode.failureArtifact, page, async () => {
           await loadFixturePath(page, env.fixtureBase, '/');
           const opener = await activeFrame(page);
           await opener.click('#open-ret'); // opens /p2 in a new tab; window.__w is the handle

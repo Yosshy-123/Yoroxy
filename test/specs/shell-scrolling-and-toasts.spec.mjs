@@ -16,8 +16,6 @@ import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { activeFrame, tabsInfo, waitForTabCount, withShellTest } from '../support/shell.mjs';
 import { assertStable, pollUntil } from '../support/stable.mjs';
 
-const LAYOUTS = ['horizontal', 'vertical'];
-
 /** Where the middle of the page area is, in the shell window. */
 function contentCenter(page) {
   return page.evaluate(() => {
@@ -60,19 +58,27 @@ async function provokeToast(page) {
 }
 
 describe('shell: scrolling the page area', () => {
-  for (const layout of LAYOUTS) {
+  for (const { layout, failureArtifact } of [
+    { layout: 'horizontal', failureArtifact: 'SCR-T1-horizontal' },
+    { layout: 'vertical', failureArtifact: 'SCR-T1-vertical' },
+  ]) {
     it(`SCR-T1: the wheel scrolls the page in the ${layout} layout`, async () => {
       await withShellTest({ loadPath: '/tall', settingsOverrides: { tabLayout: layout } }, async (page) => {
-        await withFailureArtifacts(`SCR-T1-${layout}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           assert.equal(await page.getAttribute('html', 'data-tab-layout'), layout);
           assert.ok((await wheelOverPage(page)) > 0, 'the page did not scroll');
         });
       });
     });
+  }
 
+  for (const { layout, failureArtifact } of [
+    { layout: 'horizontal', failureArtifact: 'SCR-T2-horizontal' },
+    { layout: 'vertical', failureArtifact: 'SCR-T2-vertical' },
+  ]) {
     it(`SCR-T2: ...also while a toast is shown (${layout})`, async () => {
       await withShellTest({ loadPath: '/', settingsOverrides: { tabLayout: layout } }, async (page, { fixtureBase }) => {
-        await withFailureArtifacts(`SCR-T2-${layout}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           await page.evaluate((url) => window.Yoroxy.shell.tabs.navigate(window.Yoroxy.shell.tabs.getActive(), url), fixtureBase + '/tall');
           await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().url.endsWith('/tall') && window.Yoroxy.shell.tabs.getActive().loadState !== 'loading', null, { polling: 100 });
           const before = await contentCenter(page);
@@ -202,10 +208,13 @@ describe('shell: toasts', () => {
     });
   });
 
-  for (const layout of LAYOUTS) {
+  for (const { layout, failureArtifact } of [
+    { layout: 'horizontal', failureArtifact: 'TOAST-T2-horizontal' },
+    { layout: 'vertical', failureArtifact: 'TOAST-T2-vertical' },
+  ]) {
     it(`TOAST-T2: nothing of the interface paints over the page area (${layout})`, async () => {
       await withShellTest({ loadPath: '/tall', settingsOverrides: { tabLayout: layout } }, async (page) => {
-        await withFailureArtifacts(`TOAST-T2-${layout}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           await provokeToast(page);
           const container = await page.evaluate(() => ({
             clip: document.getElementById('ui').style.clipPath,

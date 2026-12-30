@@ -726,7 +726,20 @@ export function serializedOrigin(value) {
  * Origin's hostname is already the URL parser's punycode, so a
  * Unicode IDN Host compared raw would never match its own site.
  * Address spellings compare after normalization, so
- * [0:0:0:0:0:0:0:1] matches [::1].
+ * [0:0:0:0:0:0:0:1] matches [::1]. A percent in the expected
+ * host matches nothing, as it spells no origin in
+ * requestOrigin: domainToASCII would silently decode a percent
+ * spelling in a name ('exam%70le.com' to example.com) and the
+ * address normalization would silently drop a zone id
+ * ('[fe80::1%eth0]' to fe80::1), either of which would let a
+ * host spelling no browser sends - a browser decodes the name
+ * before sending it, and its URL parser refuses a zone id in
+ * an origin altogether - pass as the site it decodes to. The
+ * cost is that such a Host, sent by a non-browser client or a
+ * proxy that forwards one, is judged cross-site whenever an
+ * Origin is present; a request without Origin is still
+ * allowed above, and an operator-listed origin still admits
+ * its own pages (isAllowedOrigin below).
  */
 export function isSameSiteRequest(req, trustedProxy = 0, trustedProxySources = null) {
   const fetchSite = req.headers['sec-fetch-site'];
@@ -740,7 +753,7 @@ export function isSameSiteRequest(req, trustedProxy = 0, trustedProxySources = n
   if (!url) return false;
   const defaultPort = DEFAULT_PORTS[url.protocol];
   const expected = splitHost(expectedHost(req, trustedProxy, trustedProxySources));
-  if (!expected) return false;
+  if (!expected || expected.hostname.includes('%')) return false;
   const originPort = url.port === '' ? defaultPort : Number(url.port);
   const expectedPort = expected.port === null ? defaultPort : expected.port;
   if (originPort !== expectedPort) return false;

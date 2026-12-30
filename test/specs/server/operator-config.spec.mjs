@@ -130,6 +130,11 @@ describe('server: operator configuration', () => {
       { ALLOWED_ORIGINS: 'https://em\tbed.example' }, // whitespace in the name
       { ALLOWED_ORIGINS: 'https://%65mbed.example' }, // a percent spelling the parser would decode
       { ALLOWED_ORIGINS: 'https://127%2e0%2e0%2e1' }, // likewise, spelled into an address
+      // Past the DNS lengths no browser Origin can spell the
+      // name either: a label over 63, or the name over 253
+      // with every label inside its bound.
+      { ALLOWED_ORIGINS: `https://${'a'.repeat(64)}.example` },
+      { ALLOWED_ORIGINS: `https://${['a'.repeat(63), 'b'.repeat(63), 'c'.repeat(63), 'd'.repeat(62)].join('.')}` },
       { ALLOWED_DESTINATION_CIDRS: '203.0.113.0/33' },
       { ALLOWED_DESTINATION_CIDRS: 'fe80::1%eth0/64' }, // a zone id names an interface, not a range
       { ALLOWED_DESTINATION_CIDRS: '127.1/8' }, // IPv4 ranges are dotted quads only
@@ -271,6 +276,26 @@ describe('server: operator configuration', () => {
     assert.deepEqual(
       readConfig({ ALLOWED_ORIGINS: 'https://embed.example.' }).allowedOrigins,
       ['https://embed.example.']);
+    // The DNS lengths themselves are spellable and accepted: a
+    // 63-character label, a 253-character name, and that name
+    // with its trailing dot, which is set aside for the length
+    // judgement. An address literal is not a name and is not
+    // length-judged.
+    const label63 = 'a'.repeat(63);
+    const name253 = [label63, 'b'.repeat(63), 'c'.repeat(63), 'd'.repeat(61)].join('.');
+    assert.equal(name253.length, 253);
+    assert.deepEqual(
+      readConfig({ ALLOWED_ORIGINS: `https://${label63}.example` }).allowedOrigins,
+      [`https://${label63}.example`]);
+    assert.deepEqual(
+      readConfig({ ALLOWED_ORIGINS: `https://${name253}` }).allowedOrigins,
+      [`https://${name253}`]);
+    assert.deepEqual(
+      readConfig({ ALLOWED_ORIGINS: `https://${name253}.` }).allowedOrigins,
+      [`https://${name253}.`]);
+    assert.deepEqual(
+      readConfig({ ALLOWED_ORIGINS: 'https://[::1], https://127.0.0.1' }).allowedOrigins,
+      ['https://[::1]', 'https://127.0.0.1']);
     // Case and a Unicode IDN name still normalize, as they do
     // on the Origin header side of the shared judgement.
     assert.deepEqual(

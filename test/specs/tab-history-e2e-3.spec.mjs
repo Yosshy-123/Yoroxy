@@ -28,7 +28,10 @@ import {
 
 describe('tab history in a real shell', () => {
   it('HIST-T6: a duplicated tab starts with its source history', async () => {
-    await inEachMode('HIST-T6', async (page, { fixtureBase }) => {
+    await inEachMode([
+      { injected: false, failureArtifact: 'HIST-T6-container' },
+      { injected: true, failureArtifact: 'HIST-T6-injected' },
+    ], async (page, { fixtureBase }) => {
       await goTo(page, fixtureBase, '/p2');
       await goTo(page, fixtureBase, '/p3');
       await page.evaluate(() => window.Yoroxy.shell.tabs.duplicate(window.Yoroxy.shell.tabs.getActive().id));
@@ -44,7 +47,10 @@ describe('tab history in a real shell', () => {
   });
 
   it('HIST-T7: Back while a slow page loads, and a new navigation right after Back', async () => {
-    await inEachMode('HIST-T7', async (page, { fixtureBase }) => {
+    await inEachMode([
+      { injected: false, failureArtifact: 'HIST-T7-container' },
+      { injected: true, failureArtifact: 'HIST-T7-injected' },
+    ], async (page, { fixtureBase }) => {
       await goTo(page, fixtureBase, '/p2');
       await goTo(page, fixtureBase, '/p3');
       await typeAddress(page, fixtureBase + '/slow?ms=4000');

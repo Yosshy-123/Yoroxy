@@ -52,9 +52,12 @@ describe('visual regression', () => {
   after(() => assertScreenshotCoverage());
 
   it('V-01: New Tab, horizontal layout, light and dark', async () => {
-    for (const scheme of ['light', 'dark']) {
+    for (const { scheme, failureArtifact } of [
+      { scheme: 'light', failureArtifact: 'V-01-light' },
+      { scheme: 'dark', failureArtifact: 'V-01-dark' },
+    ]) {
       await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 }, colorScheme: scheme }) }, async (page) => {
-        await withFailureArtifacts(`V-01-${scheme}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           await page.click('#new-tab-btn');
           // The click only starts the tab: wait for its page to
           // finish loading, or the shot can catch the tab still
@@ -70,9 +73,12 @@ describe('visual regression', () => {
   });
 
   it('V-02: Version page, light and dark', async () => {
-    for (const scheme of ['light', 'dark']) {
+    for (const { scheme, failureArtifact } of [
+      { scheme: 'light', failureArtifact: 'V-02-light' },
+      { scheme: 'dark', failureArtifact: 'V-02-dark' },
+    ]) {
       await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 }, colorScheme: scheme }) }, async (page) => {
-        await withFailureArtifacts(`V-02-${scheme}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           await page.click('#address');
           await page.fill('#address', 'yoroxy://version');
           await page.press('#address', 'Enter');

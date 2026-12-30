@@ -62,7 +62,8 @@
  *           --test-force-exit, --test-isolation and its
  *           --experimental-test-isolation spelling,
  *           --test-global-setup, --test-reporter, a preload,
- *           a loader) carried in
+ *           a loader, an inspector flag, a user condition)
+ *           carried in
  *           NODE_OPTIONS or their own arguments before any
  *           worker starts (test/support/run-report.mjs, which
  *           scripts/test-node.mjs puts in front of its
@@ -125,7 +126,13 @@
  *           under one ID in different files are different
  *           tests claiming one name (failure artifacts land
  *           under the name, so same-named calls overwrite
- *           each other's). One file may split a requirement
+ *           each other's). The name stands as a string
+ *           literal, at the call or in a loop entry's or
+ *           helper argument's failureArtifact property; a
+ *           name built at the call from a loop value (a
+ *           template, a concatenation) is refused, since its
+ *           expansion could land on a literal name elsewhere
+ *           unseen. One file may split a requirement
  *           over several tests under its ID only where the
  *           split is pinned below, file by file: a second
  *           test under an ID already standing in its file
@@ -474,12 +481,24 @@ function specDeclarations(file) {
   // dynamic import's, read from the AST so import-shaped text
   // in a string (the fixture's page probes) is no edge.
   const imports = [];
+  // The failure-artifact names loop entries and helper calls
+  // carry as a failureArtifact property (R-STR-05): the value
+  // as written, null where it is not a plainly spelled string.
+  // A destructuring of the property stands in an
+  // ObjectPattern, not an ObjectExpression, and is no entry.
+  const failureArtifacts = [];
   let dynamicNodeTest = false;
-  const visit = (node, conditional = false) => {
+  const visit = (node, conditional = false, parentType = null) => {
     if (!node || typeof node !== 'object') return;
     if (Array.isArray(node)) {
-      for (const child of node) visit(child, conditional);
+      for (const child of node) visit(child, conditional, parentType);
       return;
+    }
+    if (node.type === 'Property' && parentType === 'ObjectExpression' &&
+        ((!node.computed && node.key.type === 'Identifier' &&
+          node.key.name === 'failureArtifact') ||
+          exactString(node.key) === 'failureArtifact')) {
+      failureArtifacts.push(exactString(node.value));
     }
     if ((node.type === 'ImportDeclaration' ||
         node.type === 'ExportAllDeclaration' ||
@@ -558,12 +577,18 @@ function specDeclarations(file) {
       if (name !== null) {
         calls.push(callee.type === 'Identifier'
           ? { form: 'plain', name, args,
-            title: titleString(args[0]), conditional,
+            title: titleString(args[0]),
+            titleExact: exactString(args[0]),
+            firstArgType: args[0]?.type ?? null,
+            firstArgMember: memberName(args[0]), conditional,
             optionsKeys: bannedOptionsKeys(args),
             optionsUnreadable: unreadableOptions(args) }
           : { form: 'member', name,
             receiver: receiverLabel(callee.object), args,
-            title: titleString(args[0]), conditional,
+            title: titleString(args[0]),
+            titleExact: exactString(args[0]),
+            firstArgType: args[0]?.type ?? null,
+            firstArgMember: memberName(args[0]), conditional,
             optionsKeys: bannedOptionsKeys(args),
             optionsUnreadable: unreadableOptions(args) });
         declared = ['it', 'test', 'describe', 'suite',
@@ -589,11 +614,12 @@ function specDeclarations(file) {
         // that path; the try block and the finally block
         // run on every path through the statement and are
         // not conditional in this sense.
-        (node.type === 'TryStatement' && key === 'handler'));
+        (node.type === 'TryStatement' && key === 'handler'),
+      node.type);
     }
   };
   visit(program);
-  const result = { calls, bindings, dynamicNodeTest, imports };
+  const result = { calls, bindings, dynamicNodeTest, imports, failureArtifacts };
   declarationCache.set(file, result);
   return result;
 }
@@ -2234,10 +2260,19 @@ describe('structure rules', () => {
     // refused below. A spec file declaring no title at all -
     // emptied of its tests - is refused on the same reading,
     // instead of passing a test:node run green while declaring
-    // nothing. withFailureArtifacts names are read where the
-    // call spells the name out; the two helper pass-throughs
-    // (a name parameter) are not read, so a collision through
-    // one of those is not caught here.
+    // nothing. A withFailureArtifacts name is read where it
+    // stands as a string literal, at the call or in a loop
+    // entry's or helper argument's failureArtifact property;
+    // a name built at the call - a template or concatenation
+    // expanding a loop value - is refused, since its
+    // expansion could land on a literal name standing
+    // elsewhere and no reading of the template as written
+    // would see the collision. A name handed in as a plain
+    // identifier or read off an entry's failureArtifact
+    // property is claimed where its literal stands; an
+    // identifier bound to a built name in the same file is
+    // not followed, as an alias is not, so a collision
+    // through one of those is not caught here.
     const plainOwners = new Map();
     const combinedClaims = new Map();
     const splitByFile = {};
@@ -2250,8 +2285,26 @@ describe('structure rules', () => {
     // Every *.mjs file under test/ is scanned whole, as in
     // R-STR-04: a title standing in a support helper, a
     // fixture or run-all.mjs is claimed like a spec's own.
+    const claimArtifact = (name, file) => {
+      const slugName = slug(name);
+      if (artifactNames.has(slugName)) {
+        violations.push(
+          `failure-artifact name '${name}' in ${file} lands on ` +
+          `the artifacts of ${artifactNames.get(slugName)}`);
+      } else {
+        artifactNames.set(slugName, file);
+      }
+    };
     for (const file of walk('test', (f) => f.endsWith('.mjs'))) {
-      const { calls } = specDeclarations(file);
+      const { calls, failureArtifacts } = specDeclarations(file);
+      for (const name of failureArtifacts) {
+        if (name === null) {
+          violations.push(
+            `${file}: failureArtifact value is not a string literal`);
+        } else {
+          claimArtifact(name, file);
+        }
+      }
       let titles = 0;
       // The exact titles this file declares: a second test
       // under the identical title is refused (header
@@ -2325,15 +2378,15 @@ describe('structure rules', () => {
           }
         }
         if (call.form === 'plain' &&
-            call.name === 'withFailureArtifacts' &&
-            call.title !== null) {
-          const name = slug(call.title);
-          if (artifactNames.has(name)) {
+            call.name === 'withFailureArtifacts') {
+          if (call.titleExact !== null) {
+            claimArtifact(call.titleExact, file);
+          } else if (call.firstArgType !== 'Identifier' &&
+              !(call.firstArgType === 'MemberExpression' &&
+                call.firstArgMember === 'failureArtifact')) {
             violations.push(
-              `withFailureArtifacts('${call.title}') in ${file} lands on ` +
-              `the artifacts of ${artifactNames.get(name)}`);
-          } else {
-            artifactNames.set(name, file);
+              `${file}: withFailureArtifacts name is not a string ` +
+              'literal or a handed-in failureArtifact name');
           }
         }
       }

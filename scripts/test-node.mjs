@@ -12,7 +12,8 @@
  * --test-rerun-failures, --test-update-snapshots,
  * --test-randomize, --test-random-seed, --test-force-exit,
  * isolation under either name, --test-global-setup,
- * --test-reporter, a preload, a loader.
+ * --test-reporter, a preload, a loader, an inspector flag,
+ * a user condition.
  * The refusal runs before the child is spawned, and the
  * child inherits this process's environment as it stands,
  * so a flag the refusal judged is the flag the child would

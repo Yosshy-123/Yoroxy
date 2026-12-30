@@ -31,7 +31,7 @@ import { decideChecked, waitForPrompt } from '../../support/permission-dialog.mj
 const FLAGS = ['__csp_fn', '__csp_timer', '__csp_inline', '__csp_onerror'];
 
 /** Runs the attack from /csp-probe; returns the flags on the shell, on the page, and from direct shell injection. */
-async function attackShell(launch, { appBase, fixtureBase }, name) {
+async function attackShell(launch, { appBase, fixtureBase }, { failureArtifact }) {
   return withBrowser(launch(), async (browser) => {
     const context = await browser.newContext();
     // The probe catches its own synchronous attempts and the CSP
@@ -39,7 +39,7 @@ async function attackShell(launch, { appBase, fixtureBase }, name) {
     // from the attack itself in either run.
     const pageErrors = guardPageErrors(context);
     const { page } = await openShell(context, appBase, '/container.html', { viaDom: true });
-    return await withFailureArtifacts(name, page, async () => {
+    return await withFailureArtifacts(failureArtifact, page, async () => {
       await page.click('#address');
       await page.fill('#address', fixtureBase + '/csp-probe');
       await page.press('#address', 'Enter');
@@ -170,13 +170,13 @@ describe('security: Content-Security-Policy', () => {
     const none = Object.fromEntries(FLAGS.map((n) => [n, false]));
     const all = Object.fromEntries(FLAGS.map((n) => [n, true]));
 
-    const control = await attackShell(launchBrowser, env, 'SEC-T2-control');
+    const control = await attackShell(launchBrowser, env, { failureArtifact: 'SEC-T2-control' });
     assert.deepEqual(control.shell, none, 'the descriptor route reaches the page itself, not the shell');
     assert.deepEqual(control.own, all, 'positive control: every attempt ran in the page realm');
     assert.deepEqual(control.direct, { inline: true, timer: true },
       'positive control: without the CSP direct injection runs in the shell');
 
-    const enforced = await attackShell(launchBrowserStrictCsp, env, 'SEC-T2');
+    const enforced = await attackShell(launchBrowserStrictCsp, env, { failureArtifact: 'SEC-T2' });
     assert.deepEqual(enforced.shell, none, 'no flag reaches the shell with the CSP enforced');
     assert.deepEqual(enforced.own, all, 'the attempts still ran in the page realm');
     assert.deepEqual(enforced.direct, { inline: false, timer: false },

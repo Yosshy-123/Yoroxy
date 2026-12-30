@@ -29,7 +29,8 @@ describe('run report', () => {
     // A flag that changes what the run executes or how it is
     // judged - filtering, a rerun replay, a snapshot rewrite,
     // a shuffled order, force-exit, isolation, a global setup
-    // or reporter module, a preload, a loader -
+    // or reporter module, a preload, a loader, an inspector
+    // flag, a user condition -
     // leaves no event the tally can count, so createSummary
     // refuses it by name in either source and in each spelling
     // node accepts: plain, underscore (--test_skip_pattern),
@@ -56,6 +57,9 @@ describe('run report', () => {
         '--import=./preload.mjs', '--require=./preload.cjs',
         '-r ./preload.cjs',
         '--loader=./loader.mjs', '--experimental-loader=./loader.mjs',
+        '--inspect', '--inspect=0', '--inspect-brk', '--inspect_brk=0',
+        '--inspect-wait', '--inspect_wait=0',
+        '--conditions=browser', '--conditions browser', '-C browser',
         '"--test-skip-pattern=alpha beta"',
         "'--test_skip_pattern=alpha beta'",
         '--max-old-space-size=512 --test-only',
@@ -73,6 +77,14 @@ describe('run report', () => {
       process.env.NODE_OPTIONS = '--test-reporter-destination=out.txt';
       assert.doesNotThrow(() => createSummary(),
         'a reporter destination alone stands');
+      // An inspector port or publish list alone activates no
+      // inspector; only the activation flags above refuse.
+      for (const value of ['--inspect-port=0',
+        '--inspect-publish-uid=stderr']) {
+        process.env.NODE_OPTIONS = value;
+        assert.doesNotThrow(() => createSummary(),
+          `NODE_OPTIONS=${value} stands`);
+      }
       // The default isolation, which node:test itself puts in
       // every worker's arguments, stands in either spelling
       // and under either of its names.

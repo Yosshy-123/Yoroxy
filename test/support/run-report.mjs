@@ -58,10 +58,18 @@
  *   --experimental-test-isolation) changes the process shape
  *   the specs' isolation stands on; --test-global-setup and
  *   --test-reporter each load a module of the caller's
- *   choosing into the runner; and a preload
+ *   choosing into the runner; a preload
  *   (--import / --require / -r) or a module loader
  *   (--loader / --experimental-loader) runs arbitrary code
- *   in the runner and every worker before any spec.
+ *   in the runner and every worker before any spec; an
+ *   inspector flag (--inspect / --inspect-brk /
+ *   --inspect-wait) opens a debugger port on the runner and
+ *   every worker and, in its -brk/-wait forms, holds each
+ *   worker until a debugger attaches; and a user condition
+ *   (--conditions / -C) changes which export of a package
+ *   every import resolves to (ws carries a browser export,
+ *   so --conditions=browser swaps the server's WebSocket
+ *   implementation for a stub that throws).
  *   createSummary, which run-all calls before any worker
  *   starts, refuses such a flag by name instead, and
  *   scripts/test-node.mjs puts the test:node gate through
@@ -120,6 +128,8 @@ export function refuseRunAlteringFlags() {
     '--test-global-setup', '--test-reporter',
     '--import', '--require', '-r',
     '--loader', '--experimental-loader',
+    '--inspect', '--inspect-brk', '--inspect-wait',
+    '--conditions', '-C',
   ];
   const nodeOptions = (process.env.NODE_OPTIONS || '')
     .split(/\s+/)

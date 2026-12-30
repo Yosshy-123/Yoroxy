@@ -50,12 +50,18 @@
  * environment cannot turn a comparison run green - and overwrite the
  * baselines - without a line in the output saying so.
  *
- * The diff directory's components must each be a real directory
- * where one stands: mkdir recursive accepts a symlink to a
- * directory as the directory it names, so without the check a
- * planted link at reports/ or visual-diffs/ would land the
- * actual and diff images outside the tree. A component that is
- * not there yet is the mkdir's to create.
+ * The diff and baseline directories' components must each be a
+ * real directory where one stands: mkdir recursive accepts a
+ * symlink to a directory as the directory it names, so without
+ * the check a planted link at reports/, visual-diffs/, visual/
+ * or baselines/ would land the actual, diff or recaptured
+ * baseline image outside the tree, and a comparison would read
+ * its baseline from there. A component that is not there yet
+ * is the mkdir's to create. The image files themselves stand
+ * under the same judgement where one is already there: a write
+ * (and the baseline read) follows a symlink at the final path,
+ * so a planted link at the actual, diff or baseline file would
+ * land on, or compare against, the link's target instead.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -63,7 +69,9 @@ import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
 import assert from 'node:assert/strict';
-import { slug } from './failure-artifacts.mjs';
+import {
+  assertRealDirectoryIfPresent, assertRegularFileIfPresent, slug,
+} from './failure-artifacts.mjs';
 
 const testDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const baselineDir = path.join(testDir, 'visual/baselines');
@@ -203,6 +211,7 @@ const takenScreenshots = new Set();
  * mode, wrote). Called from the visual spec's after hook.
  */
 export function assertScreenshotCoverage() {
+  assertBaselineDir();
   let baselines = [];
   try {
     baselines = fs.readdirSync(baselineDir)
@@ -227,30 +236,38 @@ export function assertScreenshotCoverage() {
   }
 }
 
-function writeActual(safeName, buffer) {
-  // Judged before the mkdir (header comment), outermost first;
-  // the diff image written beside the actual one relies on
-  // this same judgement in the same call.
+function writeDiff(safeName, kind, buffer) {
+  // Judged before the mkdir (header comment), outermost first,
+  // and the final file before the write.
   for (const [component, label] of [
     [path.join(testDir, 'reports'), 'test/reports'],
     [diffDir, 'test/reports/visual-diffs'],
   ]) {
-    let stat;
-    try {
-      stat = fs.lstatSync(component);
-    } catch (err) {
-      if (err.code === 'ENOENT') continue;
-      throw err;
-    }
-    if (!stat.isDirectory()) {
-      throw new Error(`${label} is not a real directory; refusing ` +
-        'to write visual diffs through a symlink or special file');
-    }
+    assertRealDirectoryIfPresent(component, label);
   }
   fs.mkdirSync(diffDir, { recursive: true });
-  const actualPath = path.join(diffDir, `${safeName}.actual.png`);
-  fs.writeFileSync(actualPath, buffer);
-  return actualPath;
+  const file = `${safeName}.${kind}.png`;
+  const diffPath = path.join(diffDir, file);
+  assertRegularFileIfPresent(diffPath,
+    `test/reports/visual-diffs/${file}`);
+  fs.writeFileSync(diffPath, buffer);
+  return diffPath;
+}
+
+function assertBaselineDir() {
+  for (const [component, label] of [
+    [path.join(testDir, 'visual'), 'test/visual'],
+    [baselineDir, 'test/visual/baselines'],
+  ]) {
+    assertRealDirectoryIfPresent(component, label);
+  }
+}
+
+function assertBaselinePath(safeName) {
+  assertBaselineDir();
+  assertRegularFileIfPresent(
+    path.join(baselineDir, `${safeName}.png`),
+    `test/visual/baselines/${safeName}.png`);
 }
 
 // Exported so TST-T5 pins the stated allowances: loosening
@@ -287,13 +304,15 @@ async function compareScreenshot(page, name) {
         'baselines instead of comparing them; this run passes ' +
         'without comparing, and the baselines on disk are overwritten.');
     }
+    assertBaselinePath(safeName);
     fs.mkdirSync(baselineDir, { recursive: true });
     fs.writeFileSync(baselinePath, buffer);
     return { updated: true, diffRatio: 0 };
   }
 
+  assertBaselinePath(safeName);
   if (!fs.existsSync(baselinePath)) {
-    const actualPath = writeActual(safeName, buffer);
+    const actualPath = writeDiff(safeName, 'actual', buffer);
     throw new Error(
       `Screenshot "${name}" has no baseline at ${baselinePath} (actual screenshot saved to ${actualPath}). ${updateHint}`
     );
@@ -303,7 +322,7 @@ async function compareScreenshot(page, name) {
   const expected = PNG.sync.read(fs.readFileSync(baselinePath));
 
   if (actual.width !== expected.width || actual.height !== expected.height) {
-    const actualPath = writeActual(safeName, buffer);
+    const actualPath = writeDiff(safeName, 'actual', buffer);
     throw new Error(
       `Screenshot "${name}" size changed: baseline ${expected.width}x${expected.height}, actual ${actual.width}x${actual.height} ` +
         `(actual screenshot saved to ${actualPath}). ${updateHint}`
@@ -316,8 +335,8 @@ async function compareScreenshot(page, name) {
   const diffRatio = diffPixels / (width * height);
 
   if (diffRatio > MAX_DIFF_RATIO) {
-    writeActual(safeName, buffer);
-    fs.writeFileSync(path.join(diffDir, `${safeName}.diff.png`), PNG.sync.write(diff));
+    writeDiff(safeName, 'actual', buffer);
+    writeDiff(safeName, 'diff', PNG.sync.write(diff));
   }
 
   return { updated: false, diffRatio };

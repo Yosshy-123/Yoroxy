@@ -1177,7 +1177,13 @@ describe('server: pipeline bound and gateway prewarm', () => {
     // lingering to the incomplete-request deadline (shortened
     // here) and being counted as one. The admitted bodies all
     // arrive: ending the socket must not reset away response
-    // bytes the client has not read yet.
+    // bytes the client has not read yet. The body is a large
+    // asset so the admitted responses together do not fit the
+    // socket buffers while the client is paused below: with a
+    // small body every admitted response finishes and the
+    // ending's deadline destroy resets the connection over
+    // the unread excess before the client resumes, and the
+    // bodies are lost to that reset instead of arriving.
     const app = await start({ testOnly: { headerDeadlineMs: 300 } });
     const total = 3000;
     let emitted = 0;
@@ -1211,11 +1217,11 @@ describe('server: pipeline bound and gateway prewarm', () => {
       resetMetrics();
       await new Promise((resolve) => socket.once('connect', resolve));
       socket.write(
-        `GET /assets/dist/shell-ui.css HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(total),
+        `GET /assets/dist/container.js HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(total),
       );
       socket.pause();
       await new Promise((resolve) => setTimeout(resolve, 800));
-      assert.ok(emitted <= 256,
+      assert.ok(emitted <= 32,
         `only the per-socket cap was emitted while the client was not reading (emitted ${emitted} of ${total})`);
       socket.resume();
       // Every count together, by condition: heads catching up
@@ -1227,7 +1233,7 @@ describe('server: pipeline bound and gateway prewarm', () => {
       // hold at once.
       await pollUntil(
         () => ({ emitted, ...seen }),
-        (v) => v.emitted === 256 && v.heads === 256 && v.sawConnectionClose && v.closed,
+        (v) => v.emitted === 32 && v.heads === 32 && v.sawConnectionClose && v.closed,
         {
           timeoutMs: 30000,
           pollMs: 100,
@@ -1237,7 +1243,7 @@ describe('server: pipeline bound and gateway prewarm', () => {
       let snapshot = metricsSnapshot();
       assert.ok(snapshot.http_requests_dropped_cap > 0,
         'the excess Node parsed in the capped chunk is counted as dropped');
-      assert.ok(snapshot.http_requests_dropped_cap < total - 256,
+      assert.ok(snapshot.http_requests_dropped_cap < total - 32,
         'later chunks were never parsed into drops (the socket paused at the cap)');
       assert.ok(seen.bare503 >= 1,
         'Node\'s bare 503 for a dropped request reaches the client');
@@ -1245,7 +1251,7 @@ describe('server: pipeline bound and gateway prewarm', () => {
         'no more bare 503s arrive than requests were dropped');
       assert.equal(snapshot.http_response_5xx, undefined,
         'a bare 503 is no finished response and counts in no response class');
-      assert.equal(snapshot.http_response_2xx, 256, 'every admitted response finished');
+      assert.equal(snapshot.http_response_2xx, 32, 'every admitted response finished');
       // Past the shortened deadline: the ending was the cap,
       // not an incomplete request, and is not counted as one.
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -1265,7 +1271,7 @@ describe('server: pipeline bound and gateway prewarm', () => {
       heldSocket = held.socket;
       await new Promise((resolve) => heldSocket.once('connect', resolve));
       heldSocket.write(
-        `GET /assets/dist/shell-ui.css HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(256),
+        `GET /assets/dist/container.js HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(32),
       );
       // The FIN is what the client sees; its own socket stays
       // open because it holds its side, so the server
@@ -1274,7 +1280,7 @@ describe('server: pipeline bound and gateway prewarm', () => {
       // close that only the client could cause.
       await pollUntil(
         () => ({ emitted, ...held.seen }),
-        (v) => v.emitted === 256 && v.heads === 256 && v.sawConnectionClose && v.ended,
+        (v) => v.emitted === 32 && v.heads === 32 && v.sawConnectionClose && v.ended,
         {
           timeoutMs: 30000,
           pollMs: 100,
@@ -1347,11 +1353,11 @@ describe('server: pipeline bound and gateway prewarm', () => {
       first = pipeline();
       await new Promise((resolve) => first.socket.once('connect', resolve));
       first.socket.write(
-        `GET /assets/dist/shell-ui.css HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(258),
+        `GET /assets/dist/shell-ui.css HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\n\r\n`.repeat(34),
       );
       await pollUntil(
         () => ({ heads: heads(first.seen, 200), closed: first.seen.closed }),
-        (v) => v.heads === 256 && v.closed,
+        (v) => v.heads === 32 && v.closed,
         {
           timeoutMs: 30000,
           pollMs: 100,
@@ -1389,8 +1395,8 @@ describe('server: pipeline bound and gateway prewarm', () => {
       snapshot = metricsSnapshot();
       assert.ok(snapshot.http_requests_dropped_cap > 2,
         'the flood excess was dropped and counted');
-      assert.ok(snapshot.http_requests_dropped_cap < 2 + (total - 256),
-        `later chunks were never parsed into drops (dropped ${snapshot.http_requests_dropped_cap} of ${total - 256} excess)`);
+      assert.ok(snapshot.http_requests_dropped_cap < 2 + (total - 32),
+        `later chunks were never parsed into drops (dropped ${snapshot.http_requests_dropped_cap} of ${total - 32} excess)`);
       assert.equal(snapshot.http_refusal_rate_refused, undefined,
         'destroying past the bucket is not a refusal-bucket 429 either');
 
@@ -3825,6 +3831,30 @@ describe('server: /wisp/ guard', () => {
     assert.equal(isSameSiteRequest(req({
       host: '127.0.0.1', origin: 'http://0x7f.1',
     })), true, 'a loose IPv4 Origin still matches its address');
+    // The requested host is judged the same way: a percent in
+    // it - a percent spelling in a name, which domainToASCII
+    // would decode, or a zone id in an IPv6 literal, which the
+    // address normalization would drop - matches no Origin,
+    // directly or through a trusted forwarded host, where the
+    // canonical spellings above still match. Without an
+    // Origin there is nothing to match and the request is
+    // allowed as any other.
+    assert.equal(isSameSiteRequest(req({
+      host: 'exam%70le.com', origin: 'https://example.com',
+    })), false, 'a percent-spelled Host matches no Origin');
+    assert.equal(isSameSiteRequest(req({
+      host: '[fe80::1%eth0]', origin: 'http://[fe80::1]',
+    })), false, 'a zone-id Host matches no Origin');
+    assert.equal(isSameSiteRequest(req({
+      host: '[fe80::1%25eth0]', origin: 'http://[fe80::1]',
+    })), false, 'an encoded zone-id Host matches no Origin');
+    assert.equal(isSameSiteRequest(proxied({
+      origin: 'https://example.com',
+      'x-forwarded-host': 'exam%70le.com',
+    }), 1), false, 'a percent-spelled forwarded host matches no Origin');
+    assert.equal(isSameSiteRequest(req({
+      host: 'exam%70le.com',
+    })), true, 'a percent-spelled Host without Origin is allowed');
 
     // buildCsp spells the explicit origin next to 'self'.
     assert.match(buildCsp([], { selfOrigin: 'https://example.com:8443' }).header, /style-src 'self' https:\/\/example\.com:8443/);
