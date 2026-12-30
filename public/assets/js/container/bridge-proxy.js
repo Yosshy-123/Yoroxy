@@ -23,6 +23,13 @@
  *   initialHistoryState(win, url) -> { state } | null
  *                                              the state a document starting
  *                                              at url begins with
+ *   historyLength(win)            -> number | null
+ *                                              how many entries the tab
+ *                                              win stands in holds, as
+ *                                              its history.length reads;
+ *                                              any frame of the tab may
+ *                                              ask, as a browser answers
+ *                                              the joint length to each
  *   prepareFormTarget({ opener, active, name, noopener, noreferrer,
  *                           source, userActivated, sandboxRestrictions })
  *                                 -> { frameName, tabId, framePrefix } | { abort }
@@ -551,6 +558,26 @@
       var tab = topTabOf(win);
       if (!tab || typeof url !== 'string') return null;
       return tabs.initialHistoryState(tab, url);
+    }
+
+    /* The tab's history length as its pages read it: the recorded
+     * entries, with a load that has committed in the frame but is
+     * not recorded yet stood in as the display stands it in
+     * (container.js displayHistory) - past the recorded position
+     * for a push, over the entry it replaces otherwise, the
+     * entries ahead of a committed push left out as its landing
+     * drops them. A same-document fragment step stands counted
+     * once the poll records it. Null when win stands in no tab:
+     * the patch then answers the frame's own length. */
+    function historyLength(win) {
+      var tab = win ? tabs.tabForWindow(win) : null;
+      if (!tab || tab.closed) return null;
+      var committed = Y.tabSyncPoller.committedLoad(tab);
+      var index = tab.history.committedIndex();
+      if (committed && !(committed.replace && index >= 0)) {
+        return index + 2;
+      }
+      return tab.history.length();
     }
 
     /* Every failure to prepare a form target is an abort with a notice
@@ -1360,7 +1387,7 @@
       return true;
     }
 
-    var bridge = { openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, initialHistoryState: initialHistoryState, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, windowName: windowName, renameWindow: renameWindow, requestPermission: requestPermission, permissionState: permissionState, confirmAction: confirmAction, shortcut: shortcut, notify: notify, saveDownload: saveDownload, noteNavigationDownload: noteNavigationDownload, noteBeforeUnload: noteBeforeUnload, openerHandle: openerHandle };
+    var bridge = { openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, initialHistoryState: initialHistoryState, historyLength: historyLength, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, windowName: windowName, renameWindow: renameWindow, requestPermission: requestPermission, permissionState: permissionState, confirmAction: confirmAction, shortcut: shortcut, notify: notify, saveDownload: saveDownload, noteNavigationDownload: noteNavigationDownload, noteBeforeUnload: noteBeforeUnload, openerHandle: openerHandle };
     /* The functions are frozen with the object: a property hung on
      * one would widen the bridge surface past the pinned keys. */
     Object.keys(bridge).forEach(function (name) {

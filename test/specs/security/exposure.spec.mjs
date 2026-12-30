@@ -89,6 +89,7 @@ describe('security: what is exposed', () => {
           'closeTabOf',
           'confirmAction',
           'consumeNativeTraverse',
+          'historyLength',
           'initialHistoryState',
           'noteBeforeUnload',
           'noteHistory',

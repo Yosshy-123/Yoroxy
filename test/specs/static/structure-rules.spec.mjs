@@ -159,7 +159,11 @@
  *           GitHub gives the heading - a link inside the heading
  *           contributes its text, and a repeated heading's later
  *           anchors carry -1, -2, ...; a heading inside a
- *           fenced code block is not one), every `npm run` script
+ *           fenced code block is not one; a setext heading and
+ *           an ATX heading indented up to three spaces are
+ *           headings, and a link spelled inside a code span is
+ *           read as a link, the residual of not parsing code
+ *           spans), every `npm run` script
  *           and every `node <path>` command
  *           README.md, SECURITY.md, and vendor/scramjet/UPSTREAM.md
  *           name stands in package.json or on disk, the tarball
@@ -720,7 +724,9 @@ describe('structure rules', () => {
     // definition or heading: lines between a fence and its
     // closing fence (the same marker; an unclosed fence runs
     // to the end of the file, as it renders) and HTML
-    // comments are taken out before any of those are read,
+    // comments are blanked before any of those are read,
+    // keeping their line positions so a setext underline
+    // stands next to the line it stood next to as written,
     // so a definition or heading spelled there defines
     // nothing a reader can click or anchor to.
     const visibleText = (text) => {
@@ -737,6 +743,7 @@ describe('structure rules', () => {
             // fence opening (Markdown's own reading).
             if (marker[0] !== '`' || !rest.includes('`')) {
               fence = { char: marker[0], length: marker.length };
+              kept.push('');
               continue;
             }
           } else if (marker[0] === fence.char &&
@@ -746,20 +753,20 @@ describe('structure rules', () => {
             // run or a line like ```js inside is code content,
             // not the close.
             fence = null;
+            kept.push('');
             continue;
           }
         }
-        if (fence === null) kept.push(line);
+        kept.push(fence === null ? line : '');
       }
-      return kept.join('\n').replace(/<!--[\s\S]*?-->/g, '');
+      return kept.join('\n')
+        .replace(/<!--[\s\S]*?-->/g, (comment) => comment.replace(/[^\n]/g, ' '));
     };
     const headingsOf = (rel) => {
       const headings = new Set();
       const taken = new Map();
-      for (const line of visibleText(read(rel)).split('\n')) {
-        const heading = line.match(/^#{1,6}\s+(.+)$/);
-        if (!heading) continue;
-        const base = slugOf(heading[1]);
+      const add = (text) => {
+        const base = slugOf(text);
         let slug = base;
         while (headings.has(slug)) {
           const next = (taken.get(base) ?? 0) + 1;
@@ -767,7 +774,38 @@ describe('structure rules', () => {
           slug = `${base}-${next}`;
         }
         headings.add(slug);
-      }
+      };
+      const lines = visibleText(read(rel)).split('\n');
+      lines.forEach((line, index) => {
+        // An ATX heading indented up to three spaces is
+        // the heading its unindented spelling is; four
+        // spaces would render as code.
+        const atx = line.match(/^ {0,3}#{1,6}\s+(.+)$/);
+        if (atx) {
+          add(atx[1]);
+          return;
+        }
+        // A setext heading: a lone paragraph line over an
+        // = or - underline, each indented up to three
+        // spaces. Only that form is read - a paragraph of
+        // more than one line over an underline, whose
+        // heading text is the whole paragraph, is not, so
+        // no anchor is invented from its last line alone;
+        // and a line that is itself a heading, list item,
+        // blockquote, reference definition or indented
+        // code over a --- line is the thematic break it
+        // renders as, not a heading.
+        if (index === 0 || !/^ {0,3}(?:=+|-+)[ \t]*$/.test(line)) return;
+        const text = lines[index - 1];
+        const before = lines[index - 2] ?? '';
+        if (text.trim() === '' || /^(?: {4}|\t)/.test(text) ||
+            /^ {0,3}(?:#{1,6}(?:\s|$)|>|[-*+]\s|\d{1,9}[.)]\s|\[[^\]]+\]:)/
+              .test(text) ||
+            !(before.trim() === '' || /^ {0,3}#{1,6}\s/.test(before) ||
+              /^ {0,3}(?:=+|-+)[ \t]*$/.test(before)) ||
+            slugOf(text) === '') return;
+        add(text);
+      });
       return headings;
     };
     for (const f of walk('.', (name) => name.endsWith('.md'))) {
@@ -850,6 +888,12 @@ describe('structure rules', () => {
           `${f}: reference link [${m[1]}][${m[2]}] has no definition for label ${JSON.stringify(label)}`
         );
       }
+      // Residual, stated rather than parsed away: a link
+      // spelled inside a code span renders as code, but
+      // this reader does not parse code spans, so the
+      // spelling is read as a link here and a broken
+      // target in one fails loudly, as the HTML forms
+      // above do in a code span.
       const targets = [
         ...visible.matchAll(/\]\(\s*([^)\s]+)(?:\s[^)]*)?\)/g),
         // A footnote definition ([^label]: ...) names no link

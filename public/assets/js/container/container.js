@@ -220,6 +220,39 @@
   var toasts = Y.toastRegistry.create(sendToUi);
   var toast = toasts.toast;
 
+  /* A toast stands for seconds while its tab may navigate, so an
+   * action that reloads, retries or navigates the tab it was
+   * raised for is judged again against the tab as it stands when
+   * the action is taken, not as it stood when the toast was
+   * shown: what the toast named is captured here - the tab's
+   * address, document and navigation identity - and the action
+   * runs only while the tab still stands as captured. A tab
+   * that moved on is left alone; the fresh state raises its own
+   * toast if it still needs one (the dedupe keys of those
+   * toasts carry the same navigation identity, so the fresh
+   * toast is not dropped as a repetition of the stale one). */
+  function captureTabStanding(tab) {
+    var doc = null;
+    try {
+      doc = tab.iframe ? tab.iframe.contentDocument : null;
+    } catch (err) { /* no document stands */ }
+    return {
+      tab: tab, url: tab.url, doc: doc,
+      navToken: tab.navToken, loadStarted: tab.loadStarted
+    };
+  }
+  function tabStillStands(standing) {
+    var tab = standing.tab;
+    if (tab.closed || tab.url !== standing.url ||
+        tab.navToken !== standing.navToken ||
+        tab.loadStarted !== standing.loadStarted) return false;
+    var doc = null;
+    try {
+      doc = tab.iframe ? tab.iframe.contentDocument : null;
+    } catch (err) { /* no document stands */ }
+    return doc === standing.doc;
+  }
+
   /* ---- actions the interface asks for ---- */
 
   function focusContent(tab) {
@@ -484,12 +517,15 @@
         trimmedText.charAt(trimmedText.length - 1) === '\u2026' &&
         Y.url.stripPassword(tab.url || '')
           .indexOf(trimmedText.slice(0, -1)) === 0) {
+      var standing = captureTabStanding(tab);
       toast({
         kind: 'warning',
         message: 'This address is too long to show in full. Reloading the tab keeps the whole address.',
         actionLabel: 'Reload',
         timeout: 10000,
-        onAction: function () { if (!tab.closed) tabs.reload(tab); }
+        onAction: function () {
+          if (tabStillStands(standing)) tabs.reload(tab);
+        }
       });
       return;
     }
@@ -502,13 +538,14 @@
       if (!created) {
         /* At the tab limit the typed address must not just vanish: it stays
          * in the address bar, and the toast can open it in this tab. */
+        var openStanding = captureTabStanding(tab);
         toast({
           kind: 'error',
           message: 'Tab limit reached (' + tabs.tabLimit() + '). The address was not opened.',
           actionLabel: 'Open here',
           timeout: 10000,
           onAction: function () {
-            if (!tab.closed) {
+            if (tabStillStands(openStanding)) {
               tabs.navigate(tab, desc);
               focusContent(tab);
             }
@@ -791,12 +828,8 @@
        * the fresh question is not dropped as a repetition of
        * this one. */
       var asked = closing.map(function (tab) {
-        var doc = null;
-        try {
-          doc = tab.iframe.contentDocument;
-        } catch (err) { /* no document stands */ }
         return {
-          tab: tab, url: tab.url, doc: doc,
+          standing: captureTabStanding(tab),
           beforeUnload: !!tab.beforeUnload
         };
       });
@@ -815,14 +848,8 @@
           }).join(','),
         onAction: function () {
           var unchanged = asked.every(function (entry) {
-            var tab = entry.tab;
-            if (tab.closed || tab.url !== entry.url ||
-                !!tab.beforeUnload !== entry.beforeUnload) return false;
-            var doc = null;
-            try {
-              doc = tab.iframe.contentDocument;
-            } catch (err) { /* no document stands */ }
-            return doc === entry.doc;
+            return tabStillStands(entry.standing) &&
+              !!entry.standing.tab.beforeUnload === entry.beforeUnload;
           });
           if (unchanged) {
             closeWithUndo(closing, message, true, afterClose);
@@ -2901,6 +2928,7 @@
       browserErrorNotified.add(tab);
       var retryUrl = tab.url && tab.url.length < C.MAX_BRIDGE_URL
         ? tab.url : null;
+      var standing = captureTabStanding(tab);
       toast({
         kind: 'warning',
         message: 'This page could not be loaded. The connection ' +
@@ -2908,9 +2936,10 @@
           (retryUrl ? 'try again.' : 'open the address again.'),
         actionLabel: retryUrl ? 'Try again' : undefined,
         timeout: 20000,
-        dedupeKey: 'browser-error\n' + tab.id,
+        dedupeKey: 'browser-error\n' + tab.id + '\n' +
+          standing.navToken + '/' + standing.loadStarted,
         onAction: retryUrl ? function () {
-          if (tab.closed) return;
+          if (!tabStillStands(standing)) return;
           /* The frame does not show the recorded address, so a
            * same-address navigation must load, not settle as a
            * fragment step in the document it assumes is showing
@@ -2940,6 +2969,7 @@
       /* On the browser error document the notice above already
        * named the failure and its retry; this one would claim
        * the load may still finish, which it cannot. */
+      var standing = captureTabStanding(tab);
       if (!onBrowserError) toast({
         kind: 'warning',
         /* A load that left a beforeunload document may never have
@@ -2953,8 +2983,11 @@
             'finish, or you can try again.',
         actionLabel: mayHaveStayed ? 'Reload' : 'Retry',
         timeout: 15000,
-        dedupeKey: 'load-timeout\n' + tab.id,
-        onAction: function () { if (!tab.closed) tabs.reload(tab); }
+        dedupeKey: 'load-timeout\n' + tab.id + '\n' +
+          standing.navToken + '/' + standing.loadStarted,
+        onAction: function () {
+          if (tabStillStands(standing)) tabs.reload(tab);
+        }
       });
     }
     sendToUi({ type: 'ui:update', tab: viewOf(tab), activeId: activeId() });

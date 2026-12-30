@@ -13,6 +13,9 @@
  *            reading storage meets the native refusal
  *   NEW-T37  the service worker gone: navigating re-registers
  *            it and loads, instead of looping on the error page
+ *   NEW-T113 the browser-error toast's Try again answered
+ *            after the tab loaded another page pulls nothing
+ *            back to the failed address
  *   NEW-T94  a reconnect rebuilds the controller: the active
  *            tab reloads onto it instead of hanging loading on
  *            the discarded controller's prefix, a background
@@ -225,6 +228,78 @@ describe('failure and recovery', () => {
         );
         assert.ok(target.state.slowHits >= 2,
           'the retry requested the page again');
+      });
+    } catch (err) {
+      primaryError = err;
+      throw err;
+    } finally {
+      await closeBrowser(browser, primaryError);
+      await stopApp(app, 'SIGKILL');
+      await target.close();
+    }
+  });
+
+  it('NEW-T113: a browser-error Try again answered after the tab loaded another page pulls nothing back', async () => {
+    const target = await startTarget();
+    let app = await startApp();
+    const browser = await launchBrowser();
+    let primaryError = null;
+    try {
+      const context = await browser.newContext();
+      const { page } = await openShell(context, app.base);
+      await withFailureArtifacts('NEW-T113', page, async () => {
+        await typeAddress(page, target.base + '/slow');
+        await pollUntil(() => target.state.slowHits, (n) => n >= 1, {
+          timeoutMs: 15000,
+          message: 'the slow page was never requested',
+        });
+        await stopApp(app, 'SIGKILL');
+        app = null;
+        await page.waitForFunction(
+          () => {
+            const t = window.Yoroxy.shell.tabs.getActive();
+            return t && t.loadState === 'failed';
+          },
+          null,
+          { timeout: 15000, polling: 100 }
+        );
+        await page.ui.waitForFunction(
+          () => document.getElementById('toasts').textContent
+            .includes('Try again'),
+          null,
+          { timeout: 15000, polling: 100 }
+        );
+
+        /* The server back, the tab is taken to a page that
+         * loads while the toast stands. The Try again named
+         * the failed address, not this page: answering it
+         * must not pull the tab back to the failed address
+         * over the loaded page's history entry. */
+        app = await startApp(Number(new URL(page.url()).port));
+        await typeAddress(page, target.base + '/');
+        await page.waitForFunction(
+          () => {
+            const t = window.Yoroxy.shell.tabs.getActive();
+            return t && t.title === 'Target' &&
+              t.loadState === 'loaded';
+          },
+          null,
+          { timeout: 20000, polling: 100 }
+        );
+        await page.ui.evaluate(() => {
+          const button = [...document.querySelectorAll('#toasts button')]
+            .find((b) => b.textContent.includes('Try again'));
+          if (button) button.click();
+        });
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const tab = await page.evaluate(() => {
+          const t = window.Yoroxy.shell.tabs.getActive();
+          return { url: t.url, title: t.title };
+        });
+        assert.equal(tab.url, target.base + '/');
+        assert.equal(tab.title, 'Target');
+        assert.equal(target.state.slowHits, 1,
+          'the stale Try again requested nothing');
       });
     } catch (err) {
       primaryError = err;

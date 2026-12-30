@@ -1461,6 +1461,17 @@ describe('structure', () => {
         '<set attributeName="xlink:href" ' +
         'to="https://evil.example/" /></a></svg>',
       '<animate attributeName="href" values="#a" />',
+      // The same entity refusal on attributeName: the
+      // browser decodes hr&#101;f to href and rewrites the
+      // judged address, so an attributeName carrying an &
+      // is refused whatever attribute it spells.
+      '<a href="/internal/history.html"><svg>' +
+        '<animate attributeName="hr&#101;f" ' +
+        'values="https://evil.example/" /></svg></a>',
+      '<svg><a href="/internal/history.html">' +
+        '<set attributeName="xlink&#58;href" ' +
+        'to="https://evil.example/" /></a></svg>',
+      '<animate attributeName="opacit&#121;" values="0;1" />',
       // A real address in the query or fragment, plain or
       // percent-encoded (judged once percent-decoded).
       '<a href="/internal/history.html?next=//evil.example/">x</a>',
@@ -1511,6 +1522,12 @@ describe('structure', () => {
       '<a id="placeholder">x</a>',
       '<a href="https://discord.gg/QcrEzNtgVc" target="_blank" rel="noopener noreferrer">x</a>',
       '<a href="https://github.com/Yosshy-123/Yoroxy" target="_blank" rel="noopener noreferrer">x</a>',
+      // The target and rel keywords are ASCII
+      // case-insensitive in HTML, so their other-case
+      // spellings stand as the lower-case ones do, a
+      // link's rel included.
+      '<a href="https://discord.gg/QcrEzNtgVc" target="_BLANK" rel="NoOpener NoReferrer">x</a>',
+      '<link rel="ICON" href="data:image/svg+xml,%3Csvg%3E" />',
       // The xlink and SMIL forms in their stated shapes: a
       // root-relative or fragment xlink:href, an animation
       // of another attribute, and a doubly-encoded query
@@ -1525,6 +1542,15 @@ describe('structure', () => {
     for (const html of allowed) {
       assert.doesNotThrow(() => assertKnownTags(html, page, expected), html);
     }
+    // A stylesheet or prefetch link spelled in another
+    // case is that link, judged against the same sequence
+    // its lower-case spelling is.
+    assert.doesNotThrow(() => assertKnownTags(
+      '<link rel="StyleSheet" href="/assets/dist/x.css" />', page,
+      { scripts: [[]], stylesheets: [['/assets/dist/x.css']], prefetches: [[]] }));
+    assert.doesNotThrow(() => assertKnownTags(
+      '<link rel="PreFetch" href="/assets/dist/x.js" />', page,
+      { scripts: [[]], stylesheets: [[]], prefetches: [['/assets/dist/x.js']] }));
   });
 
   it('STRUCT-T7: the public-suffix update refuses a bad source and leaves the bundle standing', (t) => {

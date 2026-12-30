@@ -50,6 +50,7 @@ import assert from 'node:assert/strict';
 import { read, walk, withoutComments, scanSource } from '../../support/repo-files.mjs';
 import { resolveLimits } from '../../../src/server/limits.js';
 import { readConfig } from '../../../src/server/config.js';
+import { parseLiveTags } from '../../../src/server/pages/html-tags.js';
 
 
 /** Backtick-quoted names in a text fragment, in order. */
@@ -602,11 +603,40 @@ describe('consistency', () => {
       codeIncludes(read('test/specs/discord-cta.spec.mjs'), `'${invite}'`),
       'discord-cta.spec.mjs states the same Discord invite',
     );
-    for (const page of ['public/internal/newtab.html', 'public/internal/version.html']) {
+    // The links themselves are read as live tags, not as raw
+    // text: the invite spelled in a comment, on a hidden or
+    // click-disabled anchor, or without its target and rel
+    // is no call to action a reader can follow, while a
+    // meaning-same spelling (attribute order, quoting, an
+    // added class, the case-insensitive target and rel
+    // keywords in another case) stands. A hiding class or
+    // a hidden ancestor is not read here; the anchor's own
+    // form is what this check pins.
+    const liveAnchor = (page, id, href, what) => {
+      const anchors = parseLiveTags(read(page))
+        .filter((tag) => tag.name === 'a' && tag.attrs.get('id') === id);
+      assert.equal(anchors.length, 1,
+        `${page} carries exactly one live ${what} link`);
+      const [anchor] = anchors;
+      assert.equal(anchor.depth, 0,
+        `${page} ${what} link stands in the page, not in inert content`);
+      assert.equal(anchor.attrs.get('href'), href,
+        `${page} ${what} link names ${href}`);
+      assert.equal((anchor.attrs.get('target') ?? '').toLowerCase(), '_blank',
+        `${page} ${what} link opens a new tab`);
+      const rel = (anchor.attrs.get('rel') ?? '').toLowerCase().split(/\s+/);
+      assert.ok(rel.includes('noopener') && rel.includes('noreferrer'),
+        `${page} ${what} link carries rel="noopener noreferrer"`);
+      const style = (anchor.attrs.get('style') ?? '')
+        .toLowerCase().replace(/\s+/g, '');
       assert.ok(
-        read(page).includes(`href="${invite}"`),
-        `${page} links the Discord invite in its markup`,
-      );
+        !anchor.attrs.has('hidden') && !anchor.attrs.has('onclick') &&
+          !style.includes('display:none') &&
+          !style.includes('visibility:hidden'),
+        `${page} ${what} link is visible and follows its href when clicked`);
+    };
+    for (const page of ['public/internal/newtab.html', 'public/internal/version.html']) {
+      liveAnchor(page, 'discord-link', invite, 'Discord invite');
     }
     // README.md states the invite's two homes and the Discord
     // spec's place in the Firefox subset; deleting either
@@ -625,12 +655,8 @@ describe('consistency', () => {
     // repository package.json states, in a real browser tab like
     // the Discord link beside it - never a proxied navigation.
     const source = pkg.repository.url.replace(/^git\+/, '').replace(/\.git$/, '');
-    assert.ok(
-      read('public/internal/version.html').includes(
-        `<a id="source-link" href="${source}" target="_blank" rel="noopener noreferrer"`,
-      ),
-      'version.html links the Corresponding Source repository in a new tab',
-    );
+    liveAnchor('public/internal/version.html', 'source-link', source,
+      'Corresponding Source');
   });
 
   it('CONS-T8: the README configuration table matches the variables config.js reads', () => {

@@ -6633,6 +6633,32 @@
       };
       var nativePushState = o.History.prototype.pushState;
       var nativeReplaceState = o.History.prototype.replaceState;
+      /* history.length counts the shell tab's entries, not the
+       * frame's session history: a pooled frame carries the
+       * entries of every tab it stood for before, and a restored
+       * tab's entries stand in the shell alone. The shell answers
+       * synchronously through the bridge; without it, or for a
+       * receiver that is not this document's history (the native
+       * getter brand-checks it), the native length stands. */
+      var nativeLength = objectGetOwnPropertyDescriptor(
+        o.History.prototype, 'length');
+      if (nativeLength && nativeLength.get) {
+        try {
+          objectDefineProperty(o.History.prototype, 'length', {
+            configurable: true,
+            enumerable: nativeLength.enumerable,
+            get: facadeFunction(function () {
+              if (this !== nativeOwnHistory || !shell ||
+                  typeof shell.historyLength !== 'function') {
+                return callFn(nativeLength.get, this);
+              }
+              var length = callShell('historyLength', [o]);
+              return typeof length === 'number'
+                ? length : callFn(nativeLength.get, this);
+            }, 'get length')
+          });
+        } catch (err) { /* the native length stands */ }
+      }
       /* The report carries the address the call leaves and the
        * state it sets: a pushState while the document is still
        * loading is recorded against the entry the load itself

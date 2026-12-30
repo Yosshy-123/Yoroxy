@@ -657,7 +657,8 @@ function rewriteTags(html, page, kind, bundleUrl) {
       return typeof src === 'string' &&
         (src.startsWith(prefix) || src.startsWith(distPrefix));
     }
-    const href = tag.name === 'link' && tag.attrs.get('rel') === 'stylesheet'
+    const href = tag.name === 'link' &&
+        (tag.attrs.get('rel') ?? '').toLowerCase() === 'stylesheet'
       ? tag.attrs.get('href')
       : null;
     return typeof href === 'string' &&
@@ -695,7 +696,8 @@ function rewriteTags(html, page, kind, bundleUrl) {
  * same href carrying a previous ?v= hash. */
 function rewritePrefetch(html, page, url, hashed) {
   const found = parseLiveTags(html).filter((tag) => {
-    if (tag.name !== 'link' || tag.attrs.get('rel') !== 'prefetch') return false;
+    if (tag.name !== 'link' ||
+        (tag.attrs.get('rel') ?? '').toLowerCase() !== 'prefetch') return false;
     const href = tag.attrs.get('href');
     return href === url ||
       (typeof href === 'string' && href.startsWith(`${url}?v=`) &&
@@ -917,11 +919,17 @@ export function assertAllSourcesUsed(sources = null) {
  * all fail the build. Attribute values are read as
  * written, entities undecoded (html-tags.js), so a judged
  * value carrying an & - which the browser decodes before
- * it navigates, ref&#114;esh and /&#47;host included - is
+ * it navigates, ref&#114;esh, /&#47;host and an
+ * attributeName spelled hr&#101;f included - is
  * refused rather than decoded here, as is an href carrying
  * a tab or newline, which the URL parser removes before
  * resolving (/<tab>/host is //host); no page carries either
  * outside a fragment, where neither can leave the page.
+ * The target and rel keywords judged here, a link's rel
+ * included, are the ASCII case-insensitive keywords HTML
+ * reads them as (_BLANK, NoOpener, StyleSheet stand as
+ * their lower-case spellings do), as the meta refresh and
+ * SMIL attributeName comparisons already read theirs.
  * The stated links are spelled
  * here as the pages spell them; changing the invite or the
  * repository updates this list in the same change, or the
@@ -974,8 +982,8 @@ export function assertKnownTags(html, page, expected) {
         `tab/newline: ${tag.raw.slice(0, 80)}`);
     }
     if (EXTERNAL_ANCHORS.has(href)) {
-      const rel = (tag.attrs.get('rel') ?? '').split(/\s+/);
-      if (tag.attrs.get('target') !== '_blank' ||
+      const rel = (tag.attrs.get('rel') ?? '').toLowerCase().split(/\s+/);
+      if ((tag.attrs.get('target') ?? '').toLowerCase() !== '_blank' ||
           !rel.includes('noopener') || !rel.includes('noreferrer')) {
         throw new Error(
           `${page.html}: external ${tag.name} link does not carry ` +
@@ -1022,9 +1030,19 @@ export function assertKnownTags(html, page, expected) {
     // SMIL animating href or xlink:href rewrites the
     // navigation address after the static judgement above,
     // so the form is refused outright, whatever values it
-    // carries; no page animates either.
+    // carries; no page animates either. An attributeName
+    // carrying an & is refused as a meta http-equiv
+    // carrying one is: the reader does not decode
+    // entities, so hr&#101;f would read as another
+    // attribute here and as href in the browser.
     if (tag.name === 'animate' || tag.name === 'set') {
       const attributeName = tag.attrs.get('attributename');
+      if (typeof attributeName === 'string' &&
+          attributeName.includes('&')) {
+        throw new Error(
+          `${page.html}: ${tag.name} attributeName carries an entity: ` +
+          tag.raw.slice(0, 80));
+      }
       if (typeof attributeName === 'string' &&
           ['href', 'xlink:href']
             .includes(attributeName.trim().toLowerCase())) {
@@ -1053,7 +1071,7 @@ export function assertKnownTags(html, page, expected) {
       }
       scripts.push(src);
     } else {
-      const rel = tag.attrs.get('rel');
+      const rel = (tag.attrs.get('rel') ?? '').toLowerCase();
       const href = tag.attrs.get('href');
       if (keys.length !== 2 || typeof href !== 'string') {
         throw new Error(`${page.html}: link tag is not in an allowed form: ${tag.raw.slice(0, 80)}`);

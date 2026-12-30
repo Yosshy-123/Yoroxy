@@ -514,6 +514,8 @@
         }
         return false;
       },
+      /* How many entries stand recorded. */
+      length: function () { return entries.length; },
       canGoBack: function () { return effective() > 0; },
       canGoForward: function () { var e = effective(); return e !== NONE && e < entries.length - 1; },
       /* The document title changed without a navigation (or arrived
