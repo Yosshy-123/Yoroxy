@@ -15,8 +15,11 @@
  *              in src/server/ (no lib/), .github/ holds exactly the
  *              workflow and the Dependabot config, the root holds
  *              exactly the enumerated entries (files and
- *              directories), and package.json
- *              carries exactly the stated top-level keys (so no main
+ *              directories, the optional community documents
+ *              aside; no editor directory stands in a CI
+ *              checkout), and package.json
+ *              carries exactly the stated top-level keys, the
+ *              optional keywords metadata aside (so no main
  *              entry, imports map, or install hook rides along), the
  *              stated Node floor, and the stated licence, esbuild
  *              and Playwright stand at exact versions (no range),
@@ -32,7 +35,8 @@
  *              install script is esbuild's, and the only non-dev
  *              entries are the two runtime dependencies.
  *              .gitignore's pattern lines
- *              are exactly the stated set (environment files, npm
+ *              are exactly the stated set, the optional *.log
+ *              aside (environment files, npm
  *              configs, private keys, and pack tarballs among
  *              them, and nothing hiding source), .gitattributes'
  *              pattern lines are exactly the stated set (no
@@ -453,11 +457,40 @@ describe('structure', () => {
     // editor directories .gitignore already names (.vscode/,
     // .idea/) stand outside the enumeration; a symlink or other
     // non-regular entry counts by its name, so a linked-in config
-    // cannot slip past as not-a-file.
+    // cannot slip past as not-a-file. The community documents
+    // below are the one optional class: plain Markdown GitHub
+    // renders, changing nothing that builds or runs, so one may
+    // land without editing this enumeration - as a regular
+    // file, not a directory or link wearing the name. The same
+    // three names are exempted in R-DOC-01, which otherwise
+    // requires every *.md the code names to exist.
+    // The editor directories are a local allowance only: they
+    // are gitignored, so one standing in a CI checkout was
+    // force-added, and its run-on-open tasks would execute for
+    // whoever opens the tree. In CI their presence is refused
+    // outright; locally they stay unjudged, which is the cost
+    // of not reddening a developer's own editor state.
+    if (process.env.CI === 'true') {
+      for (const name of ['.vscode', '.idea']) {
+        assert.ok(!fs.existsSync(path.join(root, name)),
+          `${name}/ does not stand in a CI checkout`);
+      }
+    }
+    const optionalDocs = [
+      'CHANGELOG.md', 'CODE_OF_CONDUCT.md', 'CONTRIBUTING.md',
+    ];
+    for (const name of optionalDocs) {
+      const entry = path.join(root, name);
+      if (fs.existsSync(entry)) {
+        assert.ok(fs.lstatSync(entry).isFile(),
+          `${name} is a regular file`);
+      }
+    }
     assert.deepEqual(
       fs.readdirSync(root)
         .filter((name) =>
-          !['.git', 'node_modules', '.vscode', '.idea'].includes(name))
+          !['.git', 'node_modules', '.vscode', '.idea',
+            ...optionalDocs].includes(name))
         .sort(),
       [
         '.gitattributes', '.github', '.gitignore', 'LICENSE',
@@ -503,12 +536,15 @@ describe('structure', () => {
     // package.json's top level as an allowlist: a main entry, an
     // imports/exports map, a bin, a workspaces list, or an install
     // hook key would each change what importing or installing this
-    // package does, unstated. The Node floor and licence are stated facts other
+    // package does, unstated. keywords is the one optional
+    // metadata key: a list of search terms nothing here reads,
+    // so it may stand without editing this enumeration, in its
+    // stated shape. The Node floor and licence are stated facts other
     // checks derive from, so they are pinned to their stated
     // values here rather than merely read.
     const pkg = JSON.parse(read('package.json'));
     assert.deepEqual(
-      Object.keys(pkg).sort(),
+      Object.keys(pkg).filter((key) => key !== 'keywords').sort(),
       [
         'dependencies', 'description', 'devDependencies', 'engines',
         'license', 'name', 'private', 'repository', 'scripts', 'type',
@@ -516,6 +552,11 @@ describe('structure', () => {
       ],
       'package.json carries exactly the stated top-level keys'
     );
+    if ('keywords' in pkg) {
+      assert.ok(Array.isArray(pkg.keywords) &&
+        pkg.keywords.every((word) => typeof word === 'string'),
+      'package.json keywords is a list of strings');
+    }
     assert.deepEqual(pkg.engines, { node: '>=22' }, 'package.json engines is exactly the Node 22 floor');
     assert.equal(pkg.license, 'AGPL-3.0-only', 'package.json licence is AGPL-3.0-only');
     // The repository the Version page's Corresponding Source link
@@ -676,14 +717,20 @@ describe('structure', () => {
     // pinned as the exact ordered set, not by the presence of
     // the secret patterns alone: a pattern added beside them
     // could just as well hide source or a spec tree from the
-    // repository while every required pattern stood. The cost
-    // is that a deliberate pattern addition updates this list in
+    // repository while every required pattern stood. *.log is
+    // the one optional pattern: it names no source, spec, or
+    // secret form this tree carries, so it may stand anywhere
+    // among the stated lines without editing this list; every
+    // other addition - a negation un-ignoring a secret above
+    // all - still fails. The cost for those is that a
+    // deliberate pattern addition updates this list in
     // the same change, which is the review the pin exists for.
     // Comments and blank lines are not pinned; they ignore
     // nothing.
     assert.deepEqual(
       read('.gitignore').split('\n')
-        .filter((line) => line.trim() !== '' && !line.trimStart().startsWith('#')),
+        .filter((line) => line.trim() !== '' &&
+          !line.trimStart().startsWith('#') && line.trim() !== '*.log'),
       [
         'node_modules',
         'test/reports/',

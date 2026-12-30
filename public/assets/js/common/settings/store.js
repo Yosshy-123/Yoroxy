@@ -153,7 +153,8 @@
    * whose lists are gone but whose settings return, an import
    * reported complete over the old lists. transact snapshots
    * the raw values first; fn performs the writes and returns
-   * whether every one reached localStorage. When some did not
+   * whether every one reached localStorage, a throw out of fn
+   * counting as not landed. When some did not
    * and storage exists, the snapshot is written back over
    * whatever changed, so the state stands as it did before, in
    * memory and in storage alike. With no storage at all the
@@ -176,12 +177,24 @@
           base: Persistence.memoryBase(key)
         };
       });
-      var landed = fn();
+      /* A throw out of fn - a listener the change announced
+       * to, a value that would not serialise - is a change
+       * that did not land whole, judged by the same rollback
+       * as a refused write rather than escaping with whatever
+       * part already landed standing. */
+      var landed;
+      var threw = false;
+      try {
+        landed = fn();
+      } catch (err) {
+        landed = false;
+        threw = true;
+      }
       if (landed) {
         return { applied: true, persisted: true, partial: false };
       }
       if (!Persistence.storagePresent()) {
-        return { applied: true, persisted: false, partial: false };
+        return { applied: true, persisted: false, partial: threw };
       }
       var rolledBack = true;
       snapshot.forEach(function (entry) {

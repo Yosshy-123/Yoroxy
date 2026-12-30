@@ -595,7 +595,9 @@
          * prefix before bringing the tab forward: a submission that
          * cannot be owned by it stops here, with the opener still in
          * front. */
-        var existingPrefix = tabs.framePrefix(existing);
+        var existingPrefix = null;
+        try { existingPrefix = tabs.framePrefix(existing); }
+        catch (err) { /* judged as no prefix below */ }
         if (!existingPrefix) return abortFormTarget();
         /* A Ctrl-click submission stands in the background: the
          * receiving tab is not brought forward. */
@@ -619,7 +621,9 @@
         sessionFrom: openerTab
       });
       if (!tab) return { abort: true }; /* MAX_TABS (toast shown by the shell) */
-      var framePrefix = tabs.framePrefix(tab);
+      var framePrefix = null;
+      try { framePrefix = tabs.framePrefix(tab); }
+      catch (err) { /* judged as no prefix below */ }
       if (!framePrefix) {
         /* Close the tab just created for this submission instead of
          * leaving a stray blank tab. No trust is granted for a

@@ -231,15 +231,24 @@
       }
     }
 
+    /* True only when every entry landed. A quota-full store
+     * refuses partway - the namespaces of every tab share the
+     * one session-storage quota, so a copied session can fill
+     * it - and the entries that did land stand; the caller
+     * keeps the source whole so the next adopt retries the
+     * rest instead of the missing entries being dropped
+     * silently with the source. */
     function writeSessionEntries(store, snapshot, prefix) {
       var marker = sessionMarker(prefix);
+      var landed = true;
       snapshot.entries.forEach(function (entry) {
         var namespace = entry[0] === 'null@' + snapshot.fromPrefix
           ? 'null@' + prefix : entry[0];
         try {
           store.setItem(namespace + marker + entry[1], entry[2]);
-        } catch (err) { /* full or denied: that entry does not land */ }
+        } catch (err) { landed = false; }
       });
+      return landed;
     }
 
     function adoptSession(tab, prefix) {
@@ -247,22 +256,46 @@
       var pending = tab.pendingSessionEntries || null;
       if (!pending && tab.sessionPrefix === prefix) return;
       var store = sessionStore();
-      if (store) {
-        try {
-          if (pending) {
-            writeSessionEntries(store, pending, prefix);
-          } else if (tab.sessionPrefix) {
-            var snapshot = {
-              fromPrefix: tab.sessionPrefix,
-              entries: sessionEntriesUnder(store, tab.sessionPrefix)
-            };
-            writeSessionEntries(store, snapshot, prefix);
-            deleteSessionEntries(store, tab.sessionPrefix);
-          }
-        } catch (err) { /* denied: the entries stand where they are */ }
+      if (!store) {
+        /* No store to land in: a pending copy stays pending
+         * for the next load's adopt rather than being dropped,
+         * the tab standing under this prefix meanwhile. A move
+         * keeps the old prefix named, so the entries standing
+         * there are still the tab's to move or forget. */
+        if (pending) tab.sessionPrefix = prefix;
+        return;
       }
-      tab.pendingSessionEntries = null;
-      tab.sessionPrefix = prefix;
+      try {
+        if (pending) {
+          if (writeSessionEntries(store, pending, prefix)) {
+            tab.pendingSessionEntries = null;
+          }
+          tab.sessionPrefix = prefix;
+        } else if (tab.sessionPrefix) {
+          var snapshot = {
+            fromPrefix: tab.sessionPrefix,
+            entries: sessionEntriesUnder(store, tab.sessionPrefix)
+          };
+          /* The old entries come off only once every entry
+           * stands under the new prefix; a partial write
+           * keeps the old prefix named, so the next adopt
+           * retries the move whole. Entries already written
+           * under a prefix the tab then leaves stand there
+           * until that namespace is forgotten with its
+           * element, as a partial write left them before. */
+          if (writeSessionEntries(store, snapshot, prefix)) {
+            deleteSessionEntries(store, tab.sessionPrefix);
+            tab.sessionPrefix = prefix;
+          }
+        } else {
+          tab.sessionPrefix = prefix;
+        }
+      } catch (err) {
+        /* Denied reading the old entries: they stand where
+         * they are, still named by the old prefix, for the
+         * next adopt. A pending copy likewise stays pending. */
+        if (pending) tab.sessionPrefix = prefix;
+      }
     }
 
     function deleteSessionEntries(store, prefix) {

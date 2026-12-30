@@ -407,6 +407,40 @@
  *     these bytes were pulled from the destination at the
  *     client's request and charged to its byte rate, but
  *     never reached the client.
+ *   wisp_upgrade_accepted  an upgrade that passed gateway
+ *     admission, counted before routing: a WebSocket or v2
+ *     handshake that then fails still counts here (and in
+ *     wisp_handshake_failed), so this is admissions, not
+ *     established connections.
+ *   forwarded_chain_<chain>_<status>  a forwarding chain
+ *     disagreeing with TRUSTED_PROXY on a well-formed Wisp
+ *     upgrade past the local gate, one per issue, also
+ *     logged (wisp-gateway.js). Plain HTTP requests fall
+ *     back the same way uncounted, so absence here does not
+ *     say the deployment matches its configuration.
+ *   connect_rate_refused / stream_refused_request  a
+ *     CONNECT refused ConnThrottled because the CONNECT
+ *     bucket was empty (a blocked or duplicate-draining
+ *     CONNECT included), versus one refused for its request
+ *     itself: invalid stream info (uncharged, also counted
+ *     invalid_packet) or a blocked destination the bucket
+ *     did charge. A blocked CONNECT past the bucket counts
+ *     only in the first; budget and limit refusals count
+ *     in neither (stream_refused_* above).
+ *   http_header_deadline / http_upgrade_only_timeout  a
+ *     socket destroyed at the header deadline: an incomplete
+ *     plain request still outstanding, versus an
+ *     upgrade-only socket that presented no upgrade in the
+ *     window (create-server.js). Same window; whichever
+ *     fires first destroys the socket, so one ending counts
+ *     in one of them, not both.
+ *   wisp_idle_close / wisp_pong_deadline_close /
+ *   wisp_invalid_close / wisp_inbound_queue_close  a
+ *     connection this server dropped for idleness (no
+ *     streams, graceful 1001), no pong within the deadline,
+ *     too many invalid packets in the window, or an inbound
+ *     queue past its byte limit. Each also has a
+ *     rate-limited log line; none is wisp_transport_close.
  */
 
 const counters = new Map(); // name -> number

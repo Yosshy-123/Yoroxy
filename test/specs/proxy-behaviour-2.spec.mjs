@@ -17,9 +17,11 @@
  *            holds and no direct request, pasted script, handlers,
  *            javascript: links and srcdoc are stripped as a
  *            native paste strips them, beforeinput and input
- *            fire and undo removes the paste, and a plain-text
+ *            fire and undo removes the paste, a plain-text
  *            paste, a file paste and a page-claimed paste stand
- *            native
+ *            native, and a page handler shadowing the event or
+ *            its dataTransfer before the judgement still
+ *            inserts proxied with no direct request
  *   NEW-T55  execCommand insertHTML (absolute and relative
  *            addresses, and single fragments carrying an
  *            address only in attributionsrc, SMIL values/to,
@@ -461,6 +463,84 @@ describe('proxied-page behaviour', () => {
             document.getElementById('paste-ed').textContent))
             .includes('CLAIMED'),
             'a page-claimed paste stands as the page left it');
+
+          // A page handler running before the paste judgement
+          // shadows the event or its dataTransfer - a throwing
+          // getData, a types list naming Files, a throwing
+          // types, a null dataTransfer, a shadowed inputType,
+          // defaultPrevented, composedPath or preventDefault -
+          // and the insertion still stands proxied with no
+          // direct request: the judgement reads the event
+          // through the accessors captured before page scripts
+          // ran, not the shadow.
+          const shadowVariants = [
+            'getData-throw', 'types-files', 'types-throw',
+            'dataTransfer-null', 'inputType', 'defaultPrevented',
+            'composedPath', 'preventDefault',
+          ];
+          for (const variant of shadowVariants) {
+            await frame.evaluate((name) => {
+              const ed = document.getElementById('paste-ed');
+              ed.innerHTML = 'start ';
+              ed.addEventListener('beforeinput', (ev) => {
+                if (name === 'getData-throw') {
+                  Object.defineProperty(ev.dataTransfer, 'getData', {
+                    value: () => { throw new Error('shadow'); },
+                  });
+                } else if (name === 'types-files') {
+                  Object.defineProperty(ev.dataTransfer, 'types', {
+                    value: ['Files', 'text/html'],
+                  });
+                } else if (name === 'types-throw') {
+                  Object.defineProperty(ev.dataTransfer, 'types', {
+                    get() { throw new Error('shadow'); },
+                  });
+                } else if (name === 'dataTransfer-null') {
+                  Object.defineProperty(ev, 'dataTransfer', {
+                    value: null,
+                  });
+                } else if (name === 'inputType') {
+                  Object.defineProperty(ev, 'inputType', {
+                    value: 'insertText',
+                  });
+                } else if (name === 'defaultPrevented') {
+                  Object.defineProperty(ev, 'defaultPrevented', {
+                    value: true,
+                  });
+                } else if (name === 'composedPath') {
+                  const ta = document.createElement('textarea');
+                  Object.defineProperty(ev, 'composedPath', {
+                    value: () => [ta],
+                  });
+                } else if (name === 'preventDefault') {
+                  Object.defineProperty(ev, 'preventDefault', {
+                    value: () => {},
+                  });
+                }
+              }, { once: true });
+            }, variant);
+            await page.evaluate(async ({ fixture, tag }) => {
+              const html =
+                `<a id="paste-shadow-link" ` +
+                `href="${fixture}/p2?shadow=${tag}">L</a>` +
+                `<img id="paste-shadow-img" ` +
+                `src="${fixture}/icon.png?shadow=${tag}">`;
+              await navigator.clipboard.write([new ClipboardItem({
+                'text/html': new Blob([html],
+                  { type: 'text/html' }),
+                'text/plain': new Blob(['L'],
+                  { type: 'text/plain' }),
+              })]);
+            }, { fixture: fixtureBase, tag: variant });
+            await focusEnd();
+            direct.length = 0;
+            await page.keyboard.press('Control+v');
+            await assertNoDirect(direct, 500,
+              `a paste shadowed by ${variant} makes no ` +
+              'direct request');
+            await assertProxiedRaw(
+              ['paste-shadow-link', 'paste-shadow-img']);
+          }
 
           // Dragging a link into the editor drops it proxied.
           await frame.evaluate((fixture) => {

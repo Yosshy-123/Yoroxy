@@ -641,10 +641,18 @@ describe('structure rules', () => {
 
   it('R-DOC-01: every *.md file named in the code exists, every relative Markdown link resolves, documented npm scripts exist, and the directory tree stands', () => {
     const skipped = new Set(['package-lock.json']);
+    // The optional community documents STRUCT-T2 admits at the
+    // root: naming one in the allowlist is not a reference to
+    // a file that stands, so those three names are exempt
+    // here and nowhere else.
+    const optionalDocs = new Set([
+      'CHANGELOG.md', 'CODE_OF_CONDUCT.md', 'CONTRIBUTING.md',
+    ]);
     const isVendored = (f) => f.startsWith('public/scramjet/') || f.startsWith('src/server/wisp/');
     const files = walk('.', (f) => /\.(m?js|html|css|json|yml)$/.test(f) && !skipped.has(f) && !isVendored(f) && !f.startsWith('test/visual/baselines'));
     for (const f of files) {
       for (const m of read(f).matchAll(/[A-Za-z0-9_./-]+\.md\b/g)) {
+        if (optionalDocs.has(m[0])) continue;
         assert.ok(fs.existsSync(path.join(root, m[0])), `${f} refers to ${m[0]}, which does not exist`);
       }
     }

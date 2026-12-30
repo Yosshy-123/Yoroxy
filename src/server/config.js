@@ -150,12 +150,17 @@
  * Standalone numeric values and the port lists are decimal
  * digits only, read as decimal: leading zeros are accepted
  * and mean what they say (PORT=08080 is 8080,
- * TRUSTED_PROXY=01 is one hop), never octal. A CIDR prefix
- * is narrower (ip-address.js parseCidr): one to three
- * decimal digits, so /08 is accepted and /0008 is not, and
- * whitespace is trimmed around a list entry and around the
- * address but not between the slash and the prefix
- * (8.8.8.8/ 24 is refused).
+ * TRUSTED_PROXY=01 is one hop), never octal. A standalone
+ * (non-list) value is judged as written, whitespace
+ * included, so PORT with a leading space is refused;
+ * whitespace is trimmed around a list entry only. A CIDR
+ * prefix is narrower (ip-address.js parseCidr): one to
+ * three decimal digits, so /08 is accepted and /0008 is
+ * not, whitespace is trimmed around the address but not
+ * between the slash and the prefix (8.8.8.8/ 24 is
+ * refused), and an IPv4-mapped prefix counts the 96
+ * embedding bits first (::ffff:10.0.0.0/120 is the
+ * embedded /24).
  *
  * Local mode is passed as an argument by the entry point
  * (readConfig(env, { local: true }), see start.js). In local mode HOST

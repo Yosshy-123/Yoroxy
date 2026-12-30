@@ -3162,22 +3162,27 @@
         /* Tabs the tab limit stopped stay in the saved session
          * (unopenedSessionTabs), as at boot: the save following
          * this partial restore must not overwrite the session
-         * with only what opened. An address that may not be
-         * stored is not kept - the store would drop it anyway. */
+         * with only what opened. A tab whose creation throws
+         * is judged the same way, so the rest still open. An
+         * address that may not be stored is not kept - the
+         * store would drop it anyway. */
         var unopened = [];
         withoutLimitToast(function () {
           (savedTabs || []).forEach(function (item, index) {
             var clean = item && Y.url.stripCredentials(item.url);
             if (!clean || clean !== item.url) { skipped++; return; }
-            var created = tabs.createTab({
-              target: { kind: 'web', url: clean, via: 'url' },
-              active: false, origin: 'user', pinned: !!item.pinned,
-              sandboxRestrictions: copySandboxRestrictions(
-                item.sandboxRestrictions),
-              /* The saved title, as the boot restore passes it:
-               * the tab is named before its page loads. */
-              title: item.title
-            });
+            var created;
+            try {
+              created = tabs.createTab({
+                target: { kind: 'web', url: clean, via: 'url' },
+                active: false, origin: 'user', pinned: !!item.pinned,
+                sandboxRestrictions: copySandboxRestrictions(
+                  item.sandboxRestrictions),
+                /* The saved title, as the boot restore passes it:
+                 * the tab is named before its page loads. */
+                title: item.title
+              });
+            } catch (err) { created = null; }
             if (created) {
               opened.push({ tab: created, index: index });
               var watchItem = { url: clean, title: item.title,
@@ -3247,10 +3252,13 @@
           (urls || []).forEach(function (url) {
             var clean = Y.url.stripCredentials(url);
             if (!clean || clean !== url) { skipped++; return; }
-            var created = tabs.createTab({
-              target: { kind: 'web', url: clean, via: 'url' },
-              active: false, origin: 'user'
-            });
+            var created;
+            try {
+              created = tabs.createTab({
+                target: { kind: 'web', url: clean, via: 'url' },
+                active: false, origin: 'user'
+              });
+            } catch (err) { created = null; }
             if (created) opened++;
             else skipped++;
           });
@@ -3563,15 +3571,19 @@
         unopenedSessionTabs = session.tabs.slice(limit);
         var openedCount = 0;
         restored.forEach(function (item, i) {
-          var created = tabs.createTab({
-            target: { kind: 'web', url: item.url, via: 'url' },
-            active: i === Math.min(session.activeIndex, restored.length - 1),
-            origin: 'user',
-            title: item.title,
-            pinned: !!item.pinned,
-            sandboxRestrictions: copySandboxRestrictions(
-              item.sandboxRestrictions)
-          });
+          var created;
+          try {
+            created = tabs.createTab({
+              target: { kind: 'web', url: item.url, via: 'url' },
+              active: i === Math.min(session.activeIndex,
+                restored.length - 1),
+              origin: 'user',
+              title: item.title,
+              pinned: !!item.pinned,
+              sandboxRestrictions: copySandboxRestrictions(
+                item.sandboxRestrictions)
+            });
+          } catch (err) { created = null; }
           if (created) {
             openedCount++;
             watchRestoredSessionTab(created, item);

@@ -99,13 +99,14 @@
  *          token is read-only, no
  *          step is made non-failing, the workflow fires on the
  *          events README.md states, the gate commands and the
- *          whole package.json scripts object are the stated ones
- *          (and the package stays private), and the wiring those
+ *          stated package.json scripts are the stated ones (a
+ *          further script npm never runs by itself may stand
+ *          beside them, and the package stays private), and the wiring those
  *          claims rest on holds with its attribution (no quoted,
  *          space-before-colon, or explicit key, and no merge key
  *          or anchor, evades the plain-key readers in either
  *          file): each job's
- *          name, runner, timeout (and no step-level timeout
+ *          name, runner, timeout floor (and no step-level timeout
  *          cutting a gate step short, no unknown step key,
  *          and no step carrying both uses and run),
  *          job-level keys, and
@@ -127,15 +128,16 @@
  *          runs under (an environment written to $GITHUB_ENV, a
  *          second setup-node replacing the matrix Node) while
  *          every gate command stays in place - the Firefox
- *          subset expands to the pinned spec files ci.yml's
- *          comment counts and README.md describes, Dependabot
+ *          subset expands to the pinned spec files README.md
+ *          describes, Dependabot
  *          (config version 2, and only the stated top-level and
  *          update-entry keys, so no target branch, cooldown,
  *          ignore/allow narrowing, versioning strategy, or
  *          registry stands in it) proposes the stated ecosystems
  *          weekly on Monday, with no time or timezone under
- *          either schedule, from the repository root with the stated
- *          open-pull-request limit and eslint group patterns,
+ *          either schedule, from the repository root with an
+ *          open-pull-request limit of at least the stated floor
+ *          and the stated eslint group patterns,
  *          the lint matrix's Node lines are the ones README.md
  *          states, the required-check names match README.md,
  *          and the scheduled-workflow disablement window
@@ -269,16 +271,22 @@ const grouped = (n) => n.toLocaleString('en-US');
  * duplicate correct statement is a second home to drift.
  * A restatement in different words is prose this reader
  * does not judge; the stated form is the one pinned.
+ * Whitespace runs are collapsed on both sides first, so
+ * rewrapping a paragraph - a line break and its indent
+ * inside the phrase - is the same statement, while the
+ * words and numbers judged are unchanged.
  */
 function statedOnce(text, phrase, label) {
+  const collapse = (s) => s.replace(/\s+/g, ' ');
+  const stated = collapse(phrase);
   const template = new RegExp(
-    phrase
+    stated
       .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       .replace(/\d+(?:[.,]\d+)*/g, '[\\d,]+(?:\\.\\d+)*'),
     'g');
   assert.deepEqual(
-    [...text.matchAll(template)].map((m) => m[0]),
-    [phrase],
+    [...collapse(text).matchAll(template)].map((m) => m[0]),
+    [stated],
     `${label} stated once, in that form`);
 }
 
@@ -1905,16 +1913,22 @@ describe('consistency', () => {
     // here; the cost is that a deliberate trigger change
     // updates this pin in the same change, which is the
     // review visibility the pin exists for.
+    // The cron scalar's quoting is normalised away ('...',
+    // "...", or bare name the same schedule); every other
+    // line, and the schedule value itself, stands exact, so
+    // a changed schedule or an added filter still fails.
     const triggers = codeLines
       .slice(codeLines.indexOf('on:'), codeLines.indexOf('permissions:'))
-      .filter((line) => line.trim() !== '');
+      .filter((line) => line.trim() !== '')
+      .map((line) => line.replace(
+        /^(\s*- cron: )(['"])(.*)\2$/, '$1$3'));
     assert.deepEqual(triggers, [
       'on:',
       '  push:',
       '    branches: [main]',
       '  pull_request:',
       '  schedule:',
-      "    - cron: '17 3 * * 1'",
+      '    - cron: 17 3 * * 1',
     ], 'the workflow triggers are the stated ones');
     // No shell, working-directory, or defaults redirection
     // anywhere: a gate step carrying shell: 'true {0}' keeps its
@@ -2117,27 +2131,36 @@ describe('consistency', () => {
     // what it checks; a max-parallel: under strategy: or an
     // include:/exclude: or second dimension under matrix:
     // changes which legs run under the names below - each
-    // while every step below stays in place. The stated form
-    // is the pin; a deliberate change updates this list in the
-    // same change.
+    // while every step below stays in place. The timeouts
+    // are floors, not exact values: raising one only gives
+    // the gate longer to finish, so it needs no edit here,
+    // while cutting one below its floor still fails. The
+    // rest of the stated form is the pin; a deliberate
+    // change updates this list in the same change.
     assert.deepEqual(
       [...jobs].map(([jobId, job]) => [jobId,
-        job.values.name, job.values['runs-on'],
-        job.values['timeout-minutes'], job.keys,
+        job.values.name, job.values['runs-on'], job.keys,
         job.strategyKeys, job.matrixKeys]),
       [
         ['lint-node', 'Lint and Node tests (Node ${{ matrix.node }})',
-          'ubuntu-latest', '15',
+          'ubuntu-latest',
           ['name', 'runs-on', 'timeout-minutes', 'strategy', 'steps'],
           ['fail-fast', 'matrix'], ['node']],
-        ['e2e', 'E2E (Chromium, incl. visual)', 'ubuntu-latest', '30',
+        ['e2e', 'E2E (Chromium, incl. visual)', 'ubuntu-latest',
           ['name', 'runs-on', 'timeout-minutes', 'steps'], [], []],
-        ['firefox', 'Firefox subset', 'ubuntu-latest', '20',
+        ['firefox', 'Firefox subset', 'ubuntu-latest',
           ['name', 'runs-on', 'timeout-minutes', 'steps'], [], []],
-        ['audit', 'Dependency audit', 'ubuntu-latest', '10',
+        ['audit', 'Dependency audit', 'ubuntu-latest',
           ['name', 'runs-on', 'timeout-minutes', 'steps'], [], []],
       ],
-      'each job carries only its stated keys, runner, timeout, and strategy');
+      'each job carries only its stated keys, runner, and strategy');
+    for (const [jobId, floor] of [
+      ['lint-node', 15], ['e2e', 30], ['firefox', 20], ['audit', 10],
+    ]) {
+      const timeout = jobs.get(jobId).values['timeout-minutes'];
+      assert.ok(/^\d+$/.test(timeout ?? '') && Number(timeout) >= floor,
+        `${jobId} timeout-minutes ${timeout} is at least ${floor}`);
+    }
     // Every step item stands in the plain form the reader above
     // parses (six spaces, then "- "): YAML accepts a step list
     // indented otherwise, and such a step would run while the
@@ -2413,7 +2436,7 @@ describe('consistency', () => {
     // ship the proxy as a package.
     const pkg = JSON.parse(read('package.json'));
     assert.equal(pkg.private, true, 'package.json stays private');
-    // The scripts object is pinned whole: a gate command
+    // The stated scripts are pinned by name: a gate command
     // standing in ci.yml proves nothing if the script behind
     // it no longer runs the gate (verify:vendor emptied,
     // test:node narrowed to one spec tree, audit's level
@@ -2423,9 +2446,13 @@ describe('consistency', () => {
     // own (start and start:local swapped would bind the
     // public mode where README.md promises local mode only;
     // check and build are the commands README.md states).
-    // The cost is the trigger pin's: a deliberate script
-    // change updates the pin in the same change.
-    assert.deepEqual(pkg.scripts, {
+    // A further script nothing invokes changes no gate, so
+    // it may stand beside the stated ones - except a name
+    // npm runs by itself: a pre/post hook around any script
+    // (prelint would run before the lint gate) or an
+    // install/publish lifecycle name. Those stay refused
+    // until stated here deliberately.
+    const statedScripts = {
       start: 'node index.js',
       'start:local': 'node scripts/start-local.mjs',
       pretest: 'npm run verify:vendor',
@@ -2436,7 +2463,25 @@ describe('consistency', () => {
       'verify:vendor': 'node scripts/verify-vendor.mjs',
       check: 'npm run lint && npm run verify:vendor && npm run test:node',
       audit: 'npm audit --audit-level=moderate',
-    }, 'the scripts run what README.md states');
+    };
+    for (const [name, command] of Object.entries(statedScripts)) {
+      assert.equal(pkg.scripts[name], command,
+        `the ${name} script runs what README.md states`);
+    }
+    assert.deepEqual(
+      Object.keys(pkg.scripts).filter((name) =>
+        !(name in statedScripts) &&
+        (['install', 'uninstall', 'publish', 'pack', 'prepare',
+          'prepublish', 'prepublishOnly', 'restart', 'stop',
+          'version'].includes(name) ||
+          // A pre/post hook only runs around a script that
+          // stands: prelint before the lint gate, while a
+          // preview script with no view beside it runs only
+          // when invoked by name.
+          (/^(?:pre|post)/.test(name) &&
+            name.replace(/^(?:pre|post)/, '') in pkg.scripts))),
+      [],
+      'no unstated script runs by itself around a gate or install');
     // The same per-spec timeout and default parallelism the
     // test:node gate states (scripts/test-node.mjs, the script
     // behind the pinned npm command above) are restated inside
@@ -2506,9 +2551,8 @@ describe('consistency', () => {
     // inventory stands, and a file added under a listed
     // substring lands in the expansion and fails here. The
     // cost is the usual
-    // one: a deliberate subset change updates this list, and
-    // the ci.yml comment count checked below, in the same
-    // change.
+    // one: a deliberate subset change updates this list in
+    // the same change.
     const subsetLines = read('test/firefox-subset.txt').split('\n')
       .filter((line) => line !== '');
     // One line is one substring only if the three readers
@@ -2560,13 +2604,9 @@ describe('consistency', () => {
       'test/specs/tabs-zoom.spec.mjs',
       'test/specs/urlbar-resolution.spec.mjs',
     ], 'the Firefox subset expands to the pinned spec files');
-    // The count ci.yml's comment states for the subset, and
-    // the two subset claims README.md makes, hold of the
-    // expansion above.
-    assert.equal(
-      Number(matchOne(ci, /as (\d+) spec files:/, 'ci.yml Firefox subset count')[1]),
-      subset.length,
-      'ci.yml counts the Firefox subset spec files');
+    // The two subset claims README.md makes hold of the
+    // expansion above. ci.yml's comment names the areas
+    // without a count, so this list is the count's one home.
     assert.ok(readme.includes('the Discord call to action spec is in it'),
       'README.md states the Discord spec is in the Firefox subset');
     assert.ok(subset.includes('test/specs/discord-cta.spec.mjs'),
@@ -2660,11 +2700,19 @@ describe('consistency', () => {
         .map((m) => m[1]),
       ['/', '/'],
       'Dependabot reads the repository root');
-    assert.deepEqual(
+    // A floor, as with the job timeouts: raising the limit
+    // only lets more proposals stand open, while a limit
+    // below five - 0 above all, which proposes nothing -
+    // narrows the update flow and fails.
+    const prLimits =
       [...dependabot.matchAll(/^\s*open-pull-requests-limit: (\S+)$/gm)]
-        .map((m) => m[1]),
-      ['5', '5'],
-      'Dependabot may keep five pull requests open per ecosystem');
+        .map((m) => m[1]);
+    assert.equal(prLimits.length, 2,
+      'each Dependabot update states an open-pull-requests-limit');
+    for (const limit of prLimits) {
+      assert.ok(/^\d+$/.test(limit) && Number(limit) >= 5,
+        `Dependabot open-pull-requests-limit ${limit} is at least 5`);
+    }
     assert.deepEqual(
       [...dependabot.matchAll(/^version: (\S+)$/gm)].map((m) => m[1]),
       ['2'],

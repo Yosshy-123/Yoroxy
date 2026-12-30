@@ -490,8 +490,10 @@ export function createServer({
             // it, so nobody awaits this close: a failure is
             // logged here rather than surfacing as an unhandled
             // rejection in a process already shutting down.
+            // Its own bucket: the gateway's per-socket close
+            // warnings (wisp-gateway.js) must not suppress it.
             const logCloseFailure = (err) =>
-              errorLimited('gateway-close', 'Wisp gateway close failed:', err.code || err.name);
+              errorLimited('gateway-late-close', 'Wisp gateway close failed:', err.code || err.name);
             try {
               gateway.close().catch(logCloseFailure);
             } catch (err) {

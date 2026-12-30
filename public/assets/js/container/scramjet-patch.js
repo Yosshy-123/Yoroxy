@@ -1193,6 +1193,66 @@
       ? o.DataTransfer.prototype.getData : null;
     var nativeDataTransferSetData = o.DataTransfer
       ? o.DataTransfer.prototype.setData : null;
+    /* The event and drag-data accessors the drag, copy, paste
+     * and drop judgements below read through, captured the
+     * same way: those listeners stand in the bubble phase
+     * after the page's own handlers - a paste the page claimed
+     * keeps its insertion - so a handler running first could
+     * otherwise shadow inputType, dataTransfer,
+     * clipboardData, types, defaultPrevented, target or
+     * preventDefault on the event, or getData on its
+     * dataTransfer, and the judgement would read the shadow
+     * and let the native insertion place the markup's
+     * addresses as written, fetched directly. Where a capture
+     * does not stand the plain read stands in its place, as
+     * the drag data methods above fall back. */
+    var nativeEventDefaultPrevented =
+      nativeGetter(o.Event.prototype, 'defaultPrevented');
+    var nativeEventTarget = nativeGetter(o.Event.prototype, 'target');
+    var nativeEventType = nativeGetter(o.Event.prototype, 'type');
+    var nativeEventIsTrusted =
+      nativeGetter(o.Event.prototype, 'isTrusted');
+    var nativeEventComposedPath = o.Event.prototype.composedPath;
+    var nativeEventPreventDefault = o.Event.prototype.preventDefault;
+    var nativeInputType = o.InputEvent
+      ? nativeGetter(o.InputEvent.prototype, 'inputType') : null;
+    var nativeInputDataTransfer = o.InputEvent
+      ? nativeGetter(o.InputEvent.prototype, 'dataTransfer') : null;
+    var nativeDragDataTransfer = o.DragEvent
+      ? nativeGetter(o.DragEvent.prototype, 'dataTransfer') : null;
+    var nativeClipboardData = o.ClipboardEvent
+      ? nativeGetter(o.ClipboardEvent.prototype, 'clipboardData')
+      : null;
+    var nativeDataTransferTypes = o.DataTransfer
+      ? nativeGetter(o.DataTransfer.prototype, 'types') : null;
+    var nativeDataTransferDropEffect = o.DataTransfer
+      ? objectGetOwnPropertyDescriptor(
+          o.DataTransfer.prototype, 'dropEffect') : null;
+    var nativeDesignMode = o.Document
+      ? nativeGetter(o.Document.prototype, 'designMode') : null;
+    function eventDefaultPrevented(ev) {
+      return nativeEventDefaultPrevented
+        ? callFn(nativeEventDefaultPrevented, ev)
+        : ev.defaultPrevented;
+    }
+    function preventEventDefault(ev) {
+      try {
+        if (nativeEventPreventDefault) {
+          callFn(nativeEventPreventDefault, ev);
+        } else {
+          ev.preventDefault();
+        }
+      } catch (ignore) { /* the insertion stands as it does */ }
+    }
+    function dataTransferTypes(dt) {
+      return nativeDataTransferTypes
+        ? callFn(nativeDataTransferTypes, dt) : dt.types;
+    }
+    function dataTransferGetData(dt, type) {
+      return nativeDataTransferGetData
+        ? callFn(nativeDataTransferGetData, dt, type)
+        : dt.getData(type);
+    }
     var getAttr = o.Element.prototype.getAttribute;
     var setAttr = o.Element.prototype.setAttribute;
     var removeAttr = o.Element.prototype.removeAttribute;
@@ -13657,7 +13717,20 @@
     }
     install(function () {
       callFn(nativeAddEventListener, o, 'dragstart', function (ev) {
-        if (ev.defaultPrevented || !ev.dataTransfer) return;
+        var dt;
+        try {
+          if (eventDefaultPrevented(ev)) return;
+          dt = nativeDragDataTransfer
+            ? callFn(nativeDragDataTransfer, ev) : ev.dataTransfer;
+        } catch (err) {
+          /* Unreadable through the native accessors: the drag
+           * is refused whole, as a clear that fails refuses
+           * it below, rather than carry a DownloadURL entry
+           * the judgement never saw. The price is that drag. */
+          preventEventDefault(ev);
+          return;
+        }
+        if (!dt) return;
         /* A DownloadURL entry names the address the browser
          * itself downloads on a drop to the desktop, outside
          * the service worker: the real address a page writes
@@ -13673,22 +13746,20 @@
          * the price is that drag. */
         try {
           if (nativeDataTransferClearData) {
-            callFn(nativeDataTransferClearData, ev.dataTransfer,
+            callFn(nativeDataTransferClearData, dt,
               'DownloadURL');
-          } else if (typeof ev.dataTransfer.clearData === 'function') {
-            ev.dataTransfer.clearData('DownloadURL');
+          } else if (typeof dt.clearData === 'function') {
+            dt.clearData('DownloadURL');
           }
         } catch (err) {
-          try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
+          preventEventDefault(ev);
           return;
         }
         try {
           listForEach(['text/uri-list', 'text/plain', 'text/html'], function (type) {
             var data = '';
             try {
-              data = (nativeDataTransferGetData
-                ? callFn(nativeDataTransferGetData, ev.dataTransfer, type)
-                : ev.dataTransfer.getData(type)) || '';
+              data = dataTransferGetData(dt, type) || '';
             } catch (err) { /* unreadable */ }
             if (!data || indexOfOf(data, '/sj/') === -1 &&
                 indexOfOf(data, 'scramjet-attr-') === -1) return;
@@ -13708,23 +13779,29 @@
             real = realUrlInText(real);
             if (real !== data) {
               if (nativeDataTransferSetData) {
-                callFn(nativeDataTransferSetData, ev.dataTransfer,
+                callFn(nativeDataTransferSetData, dt,
                   type, real);
               } else {
-                ev.dataTransfer.setData(type, real);
+                dt.setData(type, real);
               }
             }
           });
         } catch (err) { /* the browser's data stands */ }
       });
       var onCopyCut = function (ev) {
-        if (ev.defaultPrevented || !ev.clipboardData) return;
+        var clipboardData;
+        try {
+          if (eventDefaultPrevented(ev)) return;
+          clipboardData = nativeClipboardData
+            ? callFn(nativeClipboardData, ev) : ev.clipboardData;
+        } catch (err) { return; }
+        if (!clipboardData) return;
         try {
           /* Data the page set itself is the page's: native copy data
            * is not readable back in the event, so anything present
            * came from a page handler that ran before this one. */
-          if (ev.clipboardData.getData('text/plain') ||
-              ev.clipboardData.getData('text/html')) return;
+          if (dataTransferGetData(clipboardData, 'text/plain') ||
+              dataTransferGetData(clipboardData, 'text/html')) return;
           var selection = nativeGetSelection
             ? callFn(nativeGetSelection, o) : null;
           var rangeCount = selection && nativeRangeCount
@@ -13791,9 +13868,16 @@
           listForEach(held, function (entry) {
             html = listJoin(stringSplit(html, entry.placeholder), stringReplace(stringReplace(stringReplace(entry.real, /&/g, '&amp;'), /"/g, '&quot;'), /</g, '&lt;'));
           });
-          ev.clipboardData.setData('text/plain', realPlain);
-          ev.clipboardData.setData('text/html', html);
-          ev.preventDefault();
+          if (nativeDataTransferSetData) {
+            callFn(nativeDataTransferSetData, clipboardData,
+              'text/plain', realPlain);
+            callFn(nativeDataTransferSetData, clipboardData,
+              'text/html', html);
+          } else {
+            clipboardData.setData('text/plain', realPlain);
+            clipboardData.setData('text/html', html);
+          }
+          preventEventDefault(ev);
           /* A cut whose clipboard data was replaced here still
            * cuts: preventing the default would otherwise leave
            * the selection standing. The deletion goes through
@@ -13803,7 +13887,8 @@
            * and undo could not bring the content back. A cut
            * nothing was scrubbed from never reaches this - the
            * browser's own cut ran. */
-          if (ev.type === 'cut') {
+          if ((nativeEventType
+              ? callFn(nativeEventType, ev) : ev.type) === 'cut') {
             var deleted = false;
             try {
               deleted = nativeExec('delete');
@@ -13822,21 +13907,52 @@
        * textarea or input (text only), an insertion the page
        * already claimed - stands native. */
       callFn(nativeAddEventListener, o, 'beforeinput', function (ev) {
-        if (ev.defaultPrevented) return;
-        if (ev.inputType !== 'insertFromPaste' &&
-            ev.inputType !== 'insertFromDrop') return;
-        var dt = ev.dataTransfer;
-        if (!dt || (dt.types && indexOfOf(dt.types, 'Files') !== -1)) return;
-        var path = ev.composedPath ? ev.composedPath() : null;
-        var target = path && path[0] ? path[0] : ev.target;
-        if (target && (localNameOf(target) === 'textarea' ||
-            localNameOf(target) === 'input')) return;
-        if (target && nodeTypeOf(target) === 1 &&
-            !(nativeIsContentEditable &&
-              callFn(nativeIsContentEditable, target)) &&
-            patchDocument.designMode !== 'on') return;
+        var dt;
+        var target;
+        try {
+          if (eventDefaultPrevented(ev)) return;
+          var inputType = nativeInputType
+            ? callFn(nativeInputType, ev) : ev.inputType;
+          if (inputType !== 'insertFromPaste' &&
+              inputType !== 'insertFromDrop') return;
+          dt = nativeInputDataTransfer
+            ? callFn(nativeInputDataTransfer, ev) : ev.dataTransfer;
+          if (!dt) return;
+          var types = dataTransferTypes(dt);
+          if (types && indexOfOf(types, 'Files') !== -1) return;
+          var path = nativeEventComposedPath
+            ? callFn(nativeEventComposedPath, ev)
+            : (ev.composedPath ? ev.composedPath() : null);
+          target = path && path[0] ? path[0]
+            : (nativeEventTarget
+              ? callFn(nativeEventTarget, ev) : ev.target);
+        } catch (err) {
+          /* Unreadable through the native accessors: the
+           * insertion is refused whole, as a rewriting failure
+           * refuses it below, rather than place markup the
+           * judgement never saw. The price is the paste or
+           * drop itself. */
+          preventEventDefault(ev);
+          return;
+        }
+        try {
+          if (target && (localNameOf(target) === 'textarea' ||
+              localNameOf(target) === 'input')) return;
+          if (target && nodeTypeOf(target) === 1 &&
+              !(nativeIsContentEditable &&
+                callFn(nativeIsContentEditable, target)) &&
+              (nativeDesignMode
+                ? callFn(nativeDesignMode, patchDocument)
+                : patchDocument.designMode) !== 'on') return;
+        } catch (err) {
+          preventEventDefault(ev);
+          return;
+        }
         var html;
-        try { html = dt.getData('text/html') || ''; } catch (err) {
+        try {
+          html = dataTransferGetData(dt, 'text/html') || '';
+        } catch (err) {
+          preventEventDefault(ev);
           return;
         }
         if (!html) return;
@@ -13848,23 +13964,20 @@
             /* Without the native attribute access the raw form
              * cannot be serialised, and inserting the markup as
              * it stands would load its addresses directly: the
-             * plain text stands instead. */
-            var plain = '';
-            try { plain = dt.getData('text/plain') || ''; } catch (err) {
-              /* no text either */
-            }
-            if (!plain) return;
-            ev.preventDefault();
-            nativeExec('insertText', false, plain);
+             * plain text stands instead, and where no plain
+             * text stands either nothing is inserted. */
+            var plain = dataTransferGetData(dt, 'text/plain') || '';
+            preventEventDefault(ev);
+            if (plain) nativeExec('insertText', false, plain);
             return;
           }
-          ev.preventDefault();
+          preventEventDefault(ev);
           nativeExec('insertHTML', false, rewritten);
         } catch (err) {
           /* Rewriting failed: the native insertion would place
            * the markup's addresses as written, so nothing is
            * inserted. The price is the paste or drop itself. */
-          try { ev.preventDefault(); } catch (ignore) { /* ignore */ }
+          preventEventDefault(ev);
         }
       });
       /* A file dropped on the page where no page handler took it
@@ -13873,18 +13986,49 @@
        * page handler that prevented the default (an upload zone)
        * keeps its drop, and only a real drag is announced. */
       var fileDrag = function (ev) {
-        var types = ev.dataTransfer ? ev.dataTransfer.types : null;
-        return !!types && indexOfOf(types, 'Files') !== -1;
+        var dt = nativeDragDataTransfer
+          ? callFn(nativeDragDataTransfer, ev) : ev.dataTransfer;
+        if (!dt) return null;
+        var types = dataTransferTypes(dt);
+        return types && indexOfOf(types, 'Files') !== -1 ? dt : null;
       };
       callFn(nativeAddEventListener, o, 'dragover', function (ev) {
-        if (ev.defaultPrevented || !fileDrag(ev)) return;
-        ev.preventDefault();
-        ev.dataTransfer.dropEffect = 'copy';
+        var dt;
+        try {
+          if (eventDefaultPrevented(ev)) return;
+          dt = fileDrag(ev);
+        } catch (err) {
+          /* Unreadable: not preventing the dragover leaves the
+           * drop unallowed, so nothing navigates. */
+          return;
+        }
+        if (!dt) return;
+        preventEventDefault(ev);
+        try {
+          if (nativeDataTransferDropEffect &&
+              nativeDataTransferDropEffect.set) {
+            callFn(nativeDataTransferDropEffect.set, dt, 'copy');
+          } else {
+            dt.dropEffect = 'copy';
+          }
+        } catch (err) { /* the drop handler still refuses it */ }
       });
       callFn(nativeAddEventListener, o, 'drop', function (ev) {
-        if (ev.defaultPrevented || !fileDrag(ev)) return;
-        ev.preventDefault();
-        if (ev.isTrusted) notifyShell('file-drop-blocked');
+        var dt;
+        try {
+          if (eventDefaultPrevented(ev)) return;
+          dt = fileDrag(ev);
+        } catch (err) {
+          /* Unreadable: the drop is refused rather than let a
+           * file the judgement never saw navigate the frame. */
+          preventEventDefault(ev);
+          return;
+        }
+        if (!dt) return;
+        preventEventDefault(ev);
+        var trusted = nativeEventIsTrusted
+          ? callFn(nativeEventIsTrusted, ev) : ev.isTrusted;
+        if (trusted) notifyShell('file-drop-blocked');
       });
     });
 
