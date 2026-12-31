@@ -160,16 +160,25 @@ async function main() {
   // versions as strings, which orders timestamps, and a token
   // like 9999 embedded as the version would stand above every
   // real timestamp and refuse every later update as a rollback.
-  // The fields are held to their calendar ranges for the same
-  // reason: 9999-99-99_99-99-99_UTC in timestamp shape alone
-  // would embed above every real timestamp the same way. The
-  // embedded version below is judged by this same reading.
+  // The fields are held to a real calendar date and time for
+  // the same reason: 9999-99-99_99-99-99_UTC in timestamp
+  // shape alone would embed above every real timestamp the
+  // same way, and a day past its month's end (2026-02-31)
+  // would embed as a version no real list carries, ordering
+  // above that month's real lists in the rollback
+  // comparison. The embedded version below is judged by
+  // this same reading.
   const isTimestampVersion = (value) => {
     const fields = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})_UTC$/
       .exec(value);
     if (!fields) return false;
-    const [, , month, day, hour, minute, second] = fields.map(Number);
-    return month >= 1 && month <= 12 && day >= 1 && day <= 31 &&
+    const [, year, month, day, hour, minute, second] =
+      fields.map(Number);
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30,
+      31, 31, 30, 31, 30, 31][month - 1];
+    return daysInMonth !== undefined && day >= 1 &&
+      day <= daysInMonth &&
       hour <= 23 && minute <= 59 && second <= 59;
   };
   // A future timestamp in the same form embeds above every

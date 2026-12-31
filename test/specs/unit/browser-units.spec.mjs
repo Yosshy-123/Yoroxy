@@ -6413,4 +6413,28 @@ describe('browser units', () => {
       assert.equal(key(ev), want, JSON.stringify(ev));
     }
   });
+
+  it('R-UNIT-74: an origin label decoding to a bidi or separator character stands in punycode', () => {
+    const { displayOrigin } = load(
+      'common/text.js', 'common/origin-display.js').originDisplay;
+    assert.equal(displayOrigin('https://example.com'),
+      'https://example.com');
+    assert.equal(displayOrigin('https://xn--wgv71a.example'),
+      'https://\u65e5\u672c.example (https://xn--wgv71a.example)',
+      'a plain internationalised label is shown decoded');
+    /* A subdomain label is its owner's to choose: one decoding
+     * to a direction override, an isolate, a zero-width
+     * character or a dot-equivalent separator is not decoded
+     * into the prompt, where it would reorder or re-split the
+     * exact origin beside it. */
+    for (const origin of [
+      'https://xn--evil-ud7a.example', // U+202E + evil
+      'https://xn--ab-g4t.example', // a + U+202E + b
+      'https://xn--x-wlnk.example', // U+2066 x U+2069
+      'https://xn--evil-9oa4398b.example', // e-acute + U+200B + evil
+      'https://xn--b-9fa5827a.example', // e-acute + U+3002 + b
+    ]) {
+      assert.equal(displayOrigin(origin), origin, origin);
+    }
+  });
 });

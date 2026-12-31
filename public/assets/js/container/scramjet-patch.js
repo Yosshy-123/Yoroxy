@@ -13987,12 +13987,17 @@
       if (INSERT_EXTRA_ATTRS[name]) return true;
       return !INSERT_VENDOR_ATTRS || !!INSERT_VENDOR_ATTRS[name];
     }
-    /* Every key a meta URL address is named by - a media
+    /* The keys a meta URL address is named by - a media
      * address (og:image and kin) and the canonical og:url /
      * twitter:url alike: property, name and itemprop are all
      * read, as a meta can carry more than one of them and any
-     * one can be the URL key. The document scrub below reads
-     * the same list. */
+     * one can be the URL key. A listed key's relative address
+     * is judged at insertion like its absolute one; an
+     * absolute address standing as a meta's whole content is
+     * put in proxied form under any key, listed or not, so
+     * the plain address never stands in the document - the
+     * stash beside it answers the page's reads. The document
+     * scrub below reads the same list. */
     var META_URL_KEYS = [
       'og:url', 'twitter:url',
       'og:image', 'og:image:url', 'og:image:secure_url',
@@ -14410,8 +14415,10 @@
           }
           if (typeof value !== 'string') continue;
           if (name === 'content' && localNameOf(el) === 'meta') {
-            if (metaUrlKey(el) && insertKindMatters(
-                insertUrlKind(value), includeRelative)) {
+            var contentKind = insertUrlKind(value);
+            if (contentKind === 'absolute' ||
+                (metaUrlKey(el) && insertKindMatters(
+                  contentKind, includeRelative))) {
               return true;
             }
             var equiv = stringToLowerCase(stringReplace((callFn(getAttr, el, 'http-equiv') || ''), /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ''));
@@ -14578,7 +14585,7 @@
                     refresh[0] + proxiedTarget(absRefresh));
                 }
               }
-            } else if (metaUrlKey(el) && raw && nativeSetAttr &&
+            } else if (raw && nativeSetAttr &&
                 insertUrlKind(raw) === 'absolute' &&
                 !insertIsProxied(raw)) {
               var absMetaUrl = toAbsolute(value) || toAbsolute(raw);
@@ -15404,7 +15411,6 @@
       }
       function scrubMeta(el) {
         try {
-          if (!metaUrlKey(el)) return;
           scrubAttr(el, 'content');
         } catch (err) { /* ignore */ }
       }

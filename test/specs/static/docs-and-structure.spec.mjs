@@ -1768,6 +1768,12 @@ describe('structure', () => {
     const nonTimestamp = path.join(dir, 'list-non-timestamp.dat');
     fs.writeFileSync(nonTimestamp, fs.readFileSync(big, 'utf8')
       .replace('2026-01-01_00-00-00_UTC', '9999'));
+    // A VERSION in timestamp shape naming no calendar date:
+    // embedded, it would order above that month's real lists
+    // in the rollback comparison.
+    const nonDate = path.join(dir, 'list-non-date.dat');
+    fs.writeFileSync(nonDate, fs.readFileSync(big, 'utf8')
+      .replace('2026-01-01_00-00-00_UTC', '2026-02-31_00-00-00_UTC'));
     const headerless = path.join(dir, 'list-headerless.dat');
     fs.writeFileSync(headerless,
       fs.readFileSync(big, 'utf8').split('\n').slice(2).join('\n'));
@@ -1805,6 +1811,7 @@ describe('structure', () => {
       [[headerless], {}, /carries no VERSION header/],
       [[stale], {}, /older than the embedded/],
       [[nonTimestamp], {}, /VERSION is not a .* timestamp/],
+      [[nonDate], {}, /VERSION is not a .* timestamp/],
     ];
     for (const [args, env, message] of refused) {
       const result = run(args, env);

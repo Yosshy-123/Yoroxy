@@ -1041,13 +1041,21 @@ try {
     const subBase = fixtureBase.replace('127.0.0.1', 'x.localhost');
     const zeroBase = fixtureBase.replace('127.0.0.1', '0.0.0.0');
     const v6Base = fixtureBase.replace('127.0.0.1', '[::1]');
+    // Loopback and unspecified spellings that reach no
+    // listener here but still fire a request event: recorded
+    // as direct the same way (proxy-behaviour.mjs).
+    const loopback2Base = fixtureBase.replace('127.0.0.1', '127.0.0.2');
+    const mappedBase = fixtureBase.replace('127.0.0.1', '[::ffff:127.0.0.1]');
+    const siitBase = fixtureBase.replace('127.0.0.1', '[::ffff:0:127.0.0.1]');
+    const v6ZeroBase = fixtureBase.replace('127.0.0.1', '[::]');
     try {
       await withBrowser(launchBrowser(), async (browser) => {
         const context = await browser.newContext();
         const page = await context.newPage();
         await page.goto(appBase + '/');
         const direct = watchDirect(page, fixtureBase);
-        await page.evaluate(async ({ fixture, other, sub, zero, v6, app }) => {
+        await page.evaluate(async ({ fixture, other, sub, zero, v6,
+          loopback2, mapped, siit, v6Zero, app }) => {
           // Proxied-form traffic stands on the app origin, the
           // fixture address riding in its query: not direct.
           await fetch(app + '/sj/x?next=' +
@@ -1059,6 +1067,13 @@ try {
             .catch(() => {});
           await fetch(zero + '/direct-http-zero').catch(() => {});
           await fetch(v6 + '/direct-http-v6').catch(() => {});
+          await fetch(loopback2 + '/direct-http-127-2')
+            .catch(() => {});
+          await fetch(mapped + '/direct-http-mapped')
+            .catch(() => {});
+          await fetch(siit + '/direct-http-siit').catch(() => {});
+          await fetch(v6Zero + '/direct-http-v6-zero')
+            .catch(() => {});
           const socket = (url) => new Promise((resolve) => {
             const ws = new WebSocket(url);
             ws.onopen = () => { ws.close(); resolve('open'); };
@@ -1090,7 +1105,9 @@ try {
           button.onclick = () => window.open(other + '/direct-popup');
           document.body.appendChild(button);
         }, { fixture: fixtureBase, other: otherBase, sub: subBase,
-          zero: zeroBase, v6: v6Base, app: appBase });
+          zero: zeroBase, v6: v6Base, loopback2: loopback2Base,
+          mapped: mappedBase, siit: siitBase, v6Zero: v6ZeroBase,
+          app: appBase });
         const popupPromise = context.waitForEvent('page');
         await page.click('#open-popup');
         const popup = await popupPromise;
@@ -1107,6 +1124,13 @@ try {
           subBase + '/direct-http-sub-localhost',
           zeroBase + '/direct-http-zero',
           v6Base + '/direct-http-v6',
+          loopback2Base + '/direct-http-127-2',
+          // The request URL carries the normalized spelling.
+          fixtureBase.replace('127.0.0.1', '[::ffff:7f00:1]') +
+            '/direct-http-mapped',
+          fixtureBase.replace('127.0.0.1', '[::ffff:0:7f00:1]') +
+            '/direct-http-siit',
+          v6ZeroBase + '/direct-http-v6-zero',
           fixtureBase.replace('http', 'ws') + '/direct-ws-127',
           otherBase.replace('http', 'ws') + '/direct-ws-localhost',
           subBase.replace('http', 'ws') +

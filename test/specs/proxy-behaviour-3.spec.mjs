@@ -297,6 +297,18 @@ describe('proxied-page behaviour', () => {
           meta.setAttribute('content',
             '//' + new URL(fixture).host + '/og.png');
           document.head.appendChild(meta);
+          /* An absolute address as a meta's whole content
+           * stands proxied under any key, not only the listed
+           * media keys: og:see_also and a description that is
+           * one address alike. */
+          const seeAlso = document.createElement('meta');
+          seeAlso.setAttribute('property', 'og:see_also');
+          seeAlso.setAttribute('content', fixture + '/seealso.png');
+          document.head.appendChild(seeAlso);
+          const desc = document.createElement('meta');
+          desc.setAttribute('name', 'description');
+          desc.setAttribute('content', fixture + '/desc.png');
+          document.head.appendChild(desc);
           const div = document.createElement('div');
           div.setAttribute('content', fixture + '/plain-data');
           document.body.appendChild(div);
@@ -304,6 +316,8 @@ describe('proxied-page behaviour', () => {
             setTimeout(() => resolve({
               stack: window.__stack,
               metaReadBack: meta.getAttribute('content'),
+              seeAlsoReadBack: seeAlso.getAttribute('content'),
+              descReadBack: desc.getAttribute('content'),
               divContent: div.getAttribute('content'),
               divStash: div.getAttribute('scramjet-attr-content'),
             }), 300);
@@ -320,6 +334,12 @@ describe('proxied-page behaviour', () => {
         assert.equal(seen.metaReadBack,
           '//' + new URL(fixtureBase).host + '/og.png',
           'the page reads its own meta value back');
+        assert.equal(seen.seeAlsoReadBack,
+          fixtureBase + '/seealso.png',
+          'an unlisted meta key reads its own value back');
+        assert.equal(seen.descReadBack,
+          fixtureBase + '/desc.png',
+          'a description that is one address reads back');
         /* The document as the browser holds it, shadow trees
          * included: the meta and usemap addresses stand proxied,
          * no plain protocol-relative address among them. */
@@ -328,7 +348,8 @@ describe('proxied-page behaviour', () => {
         const { root } = await cdp.send('DOM.getDocument',
           { depth: -1, pierce: true });
         const dom = JSON.stringify(root);
-        for (const plain of ['/og.png', '/shadow.png', '/map']) {
+        for (const plain of ['/og.png', '/shadow.png', '/map',
+          '/seealso.png', '/desc.png']) {
           assert.ok(!dom.includes(
             '//' + new URL(fixtureBase).host + plain),
             'no plain ' + plain + ' stands in the document');
