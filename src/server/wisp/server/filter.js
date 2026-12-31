@@ -53,17 +53,22 @@ import { cidrInterval, ipInAnyCidr, isIpv4CompatibleAddress } from "../../ip-add
  * directory and database services, unauthenticated
  * infrastructure APIs (Docker, Elasticsearch, Redis, MongoDB,
  * memcached, rpcbind, SNMP, etcd, kubelet), or the debugging
- * endpoints on their default ports: Chrome DevTools Protocol
- * on 9222 and the Node inspector on 9229, both without
+ * endpoints on their conventional default ports: Chrome
+ * DevTools Protocol on 9222, the Node inspector on 9229,
+ * JDWP on 5005 and debugpy on 5678, all without
  * authentication, where connecting is code execution. The
- * latter is also one a Node process can end up listening on
- * without its operator choosing a port: SIGUSR1 opens it
+ * Node inspector is also one a process can end up listening
+ * on without its operator choosing a port: SIGUSR1 opens it
  * there unless the process handles the signal, as
  * lifecycle.js does for this one; another process on a host
  * this proxy may reach gets no such protection from that.
  * Leaving those open would let anyone use the server to probe
- * and attack third parties' infrastructure. Alternate web
- * ports stay open: sites do serve HTTP from them. Operators
+ * and attack third parties' infrastructure. The set names
+ * each service's conventional ports - the plain and TLS
+ * forms where both are conventional, as with WinRM and the
+ * LDAP global catalog - not every port a service could be
+ * moved to. Alternate web ports stay open: sites do serve
+ * HTTP from them. Operators
  * can add ports, or replace the open set with an allow list
  * (config.js); the built-in set cannot be unblocked. Exported
  * for config.js, which drops these ports from both operator
@@ -72,8 +77,9 @@ import { cidrInterval, ipInAnyCidr, isIpv4CompatibleAddress } from "../../ip-add
  */
 export const BLOCKED_PORTS = new Set([
   22, 23, 25, 53, 111, 135, 139, 161, 389, 445, 465, 587, 636,
-  1433, 2049, 2375, 2379, 3268, 3306, 3389, 5432, 5900, 5985,
-  6379, 9200, 9222, 9229, 10250, 11211, 27017,
+  1433, 2049, 2375, 2379, 3268, 3269, 3306, 3389, 5005, 5432,
+  5678, 5900, 5985, 5986, 6379, 9200, 9222, 9229, 10250, 11211,
+  27017,
 ]);
 
 /*

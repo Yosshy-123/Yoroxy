@@ -42,11 +42,15 @@
  *         blanks comments without eating code after a comment
  *         marker inside a string, template or regex literal, and
  *         reports literal spans at their source indices.
- * TST-T13: watchDirect records a direct connection however it is
- *         made - an HTTP request or a WebSocket, from the page, a
- *         worker or a pop-up opened after the watch stands, to
- *         the fixture port under either loopback spelling - and
- *         records no proxied-form traffic on the app origin.
+ * TST-T13: watchDirect records a direct connection in the forms
+ *         its events reach - an HTTP request or a WebSocket,
+ *         from the page, a dedicated worker or a pop-up opened
+ *         after the watch stands, to the fixture port under a
+ *         loopback spelling (127.0.0.1, localhost or a
+ *         localhost subdomain) - and records no proxied-form
+ *         traffic on the app origin. A SharedWorker's socket
+ *         stands on no page and is the stated residual
+ *         (proxy-behaviour.mjs), not a form judged here.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -970,7 +974,7 @@ try {
     }
   });
 
-  it('TST-T13: watchDirect records direct HTTP, WebSocket, worker and pop-up connections to either loopback spelling, and no proxied-form traffic', async () => {
+  it('TST-T13: watchDirect records direct HTTP, WebSocket, worker and pop-up connections to the loopback spellings, and no proxied-form traffic', async () => {
     const listen = (server) => new Promise((resolve) => {
       server.listen(0, '127.0.0.1', () =>
         resolve(`http://127.0.0.1:${server.address().port}`));
@@ -987,19 +991,22 @@ try {
     const fixtureBase = await listen(fixture);
     const appBase = await listen(app);
     const otherBase = fixtureBase.replace('127.0.0.1', 'localhost');
+    const subBase = fixtureBase.replace('127.0.0.1', 'x.localhost');
     try {
       await withBrowser(launchBrowser(), async (browser) => {
         const context = await browser.newContext();
         const page = await context.newPage();
         await page.goto(appBase + '/');
         const direct = watchDirect(page, fixtureBase);
-        await page.evaluate(async ({ fixture, other, app }) => {
+        await page.evaluate(async ({ fixture, other, sub, app }) => {
           // Proxied-form traffic stands on the app origin, the
           // fixture address riding in its query: not direct.
           await fetch(app + '/sj/x?next=' +
             encodeURIComponent(fixture + '/p')).catch(() => {});
           await fetch(fixture + '/direct-http-127').catch(() => {});
           await fetch(other + '/direct-http-localhost')
+            .catch(() => {});
+          await fetch(sub + '/direct-http-sub-localhost')
             .catch(() => {});
           const socket = (url) => new Promise((resolve) => {
             const ws = new WebSocket(url);
@@ -1011,6 +1018,8 @@ try {
             '/direct-ws-127');
           await socket(other.replace('http', 'ws') +
             '/direct-ws-localhost');
+          await socket(sub.replace('http', 'ws') +
+            '/direct-ws-sub-localhost');
           await new Promise((resolve) => {
             const code = 'const ws = new WebSocket(' +
               JSON.stringify(fixture.replace('http', 'ws') +
@@ -1029,7 +1038,8 @@ try {
           button.textContent = 'open';
           button.onclick = () => window.open(other + '/direct-popup');
           document.body.appendChild(button);
-        }, { fixture: fixtureBase, other: otherBase, app: appBase });
+        }, { fixture: fixtureBase, other: otherBase, sub: subBase,
+          app: appBase });
         const popupPromise = context.waitForEvent('page');
         await page.click('#open-popup');
         const popup = await popupPromise;
@@ -1043,8 +1053,11 @@ try {
         const expected = [
           fixtureBase + '/direct-http-127',
           otherBase + '/direct-http-localhost',
+          subBase + '/direct-http-sub-localhost',
           fixtureBase.replace('http', 'ws') + '/direct-ws-127',
           otherBase.replace('http', 'ws') + '/direct-ws-localhost',
+          subBase.replace('http', 'ws') +
+            '/direct-ws-sub-localhost',
           fixtureBase.replace('http', 'ws') + '/direct-ws-worker',
           otherBase + '/direct-popup',
           otherBase.replace('http', 'ws') + '/direct-ws-popup',

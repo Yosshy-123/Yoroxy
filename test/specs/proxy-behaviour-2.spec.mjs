@@ -719,6 +719,27 @@ describe('proxied-page behaviour', () => {
               `attributeName="href" ` +
               `to="${fixtureBase}/icon.png?exec=smil3"/>` +
               `</image></svg>`, 'to'],
+            ['exec-smil-color',
+              `<svg><image><animateColor id="exec-smil-color" ` +
+              `attributeName="href" ` +
+              `values="${fixtureBase}/icon.png?exec=smil4"/>` +
+              `</image></svg>`, 'values'],
+            ['exec-smil-bgimage',
+              `<svg><rect><animate id="exec-smil-bgimage" ` +
+              `attributeName="background-image" ` +
+              `values="url(${fixtureBase}/icon.png?exec=smil5)"/>` +
+              `</rect></svg>`, 'values'],
+            ['exec-smil-background',
+              `<svg><rect><animate id="exec-smil-background" ` +
+              `attributeName="background" ` +
+              `values="url(${fixtureBase}/icon.png?exec=smil6);` +
+              `${fixtureBase}/icon.png?exec=smil7"/>` +
+              `</rect></svg>`, 'values'],
+            ['exec-smil-content',
+              `<svg><rect><set id="exec-smil-content" ` +
+              `attributeName="content" ` +
+              `to="url(${fixtureBase}/icon.png?exec=smil8)"/>` +
+              `</rect></svg>`, 'to'],
             ['exec-fill',
               `<svg><rect id="exec-fill" ` +
               `fill="url(${fixtureBase}/icon.png?exec=fill)" ` +
@@ -798,6 +819,73 @@ describe('proxied-page behaviour', () => {
               assert.ok(!entry.text.includes(fixtureBase),
                 `${id} text carries no plain real address: ` +
                 entry.text);
+            }
+          }
+          // SMIL values standing before their attributeName:
+          // setting attributeName after the values re-judges
+          // them under the new name, for animate, animateColor
+          // and a CSS property name alike, so the raw values
+          // stand proxied, the page reads its own values back,
+          // and beginning the animation loads nothing direct.
+          direct.length = 0;
+          const dynSmil = await frame.evaluate((fixture) => {
+            const svg = document.createElementNS(
+              'http://www.w3.org/2000/svg', 'svg');
+            svg.innerHTML =
+              `<image width="10" height="10">` +
+              `<animate id="dyn-smil" ` +
+              `values="${fixture}/icon.png?dyn=smil" ` +
+              `begin="indefinite" dur="1s" fill="freeze"/></image>` +
+              `<image width="10" height="10">` +
+              `<animateColor id="dyn-smil-color" ` +
+              `to="${fixture}/icon.png?dyn=color"/></image>` +
+              `<rect width="10" height="10">` +
+              `<animate id="dyn-smil-bg" ` +
+              `values="url(${fixture}/icon.png?dyn=bg)"/>` +
+              `</rect>`;
+            document.body.appendChild(svg);
+            const anim = document.getElementById('dyn-smil');
+            anim.setAttribute('attributeName', 'href');
+            if (anim.beginElement) anim.beginElement();
+            const color = document.getElementById('dyn-smil-color');
+            color.setAttribute('attributeName', 'href');
+            const bg = document.getElementById('dyn-smil-bg');
+            bg.setAttribute('attributeName', 'background-image');
+            return {
+              values: anim.getAttribute('values'),
+              colorTo: color.getAttribute('to'),
+              bgValues: bg.getAttribute('values'),
+            };
+          }, fixtureBase);
+          await assertNoDirect(direct, 600,
+            'SMIL values re-judged on attributeName load ' +
+            'nothing direct');
+          assert.equal(dynSmil.values,
+            `${fixtureBase}/icon.png?dyn=smil`,
+            'the page reads its SMIL values back as written');
+          assert.equal(dynSmil.colorTo,
+            `${fixtureBase}/icon.png?dyn=color`,
+            'the page reads its animateColor value back');
+          assert.equal(dynSmil.bgValues,
+            `url(${fixtureBase}/icon.png?dyn=bg)`,
+            'the page reads its background-image value back');
+          const dynRaw = await rawAttrEntries(page, context);
+          if (dynRaw) {
+            for (const [id, attr] of [['dyn-smil', 'values'],
+              ['dyn-smil-color', 'to'],
+              ['dyn-smil-bg', 'values']]) {
+              const entry = dynRaw.find(
+                (item) => item.attrs.id === id);
+              assert.ok(entry, `${id} stands in the document`);
+              assert.ok(entry.attrs[attr]?.includes('/sj/'),
+                `${id} ${attr} stands proxied: ` +
+                entry.attrs[attr]);
+              for (const [name, value] of
+                Object.entries(entry.attrs)) {
+                assert.ok(!value.includes(fixtureBase),
+                  `${id} ${name} carries no plain real ` +
+                  `address: ${value}`);
+              }
             }
           }
           // The document scrub for the attributes the vendor

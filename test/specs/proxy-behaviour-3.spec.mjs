@@ -498,7 +498,7 @@ describe('proxied-page behaviour', () => {
         const realRequests = [];
         // realRequests judges the real address standing in
         // plain form in a request's text; watchDirect judges
-        // the connection itself, either loopback spelling,
+        // the connection itself, the loopback spellings,
         // sockets and pop-ups included.
         const direct = watchDirect(page, fixtureBase);
         page.on('request', (req) => {
@@ -1658,7 +1658,7 @@ describe('proxied-page behaviour', () => {
         const realRequests = [];
         // realRequests judges the real address standing in
         // plain form in a request's text; watchDirect judges
-        // the connection itself, either loopback spelling,
+        // the connection itself, the loopback spellings,
         // sockets and pop-ups included.
         const direct = watchDirect(page, fixtureBase);
         page.on('request', (req) => {

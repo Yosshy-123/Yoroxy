@@ -97,13 +97,19 @@
  *              attributes, an unknown link relation, a second favicon),
  *              a meta refresh, an anchor or area href outside
  *              the fragment, root-relative and stated external
- *              forms, any xlink:href outside the fragment and
- *              root-relative forms, the stated external links
- *              spelled in xlink:href included (a real address in
- *              the query or fragment, plain or
- *              percent-encoded, included), and a SMIL
- *              animate/set of href or xlink:href, and accepts
- *              the forms the pages carry.
+ *              forms, an href on any other element but a
+ *              script or link (a MathML href, an SVG image or
+ *              use href, the stated external links spelled
+ *              there included) outside the fragment and
+ *              root-relative forms, any xlink:href outside
+ *              those forms, the stated external links spelled
+ *              in xlink:href included (a real address in the
+ *              query or fragment, plain or percent-encoded,
+ *              included), a repeated href or xlink:href, and
+ *              a SMIL animate, set, animateColor,
+ *              animateTransform or animateMotion of href or
+ *              xlink:href, and accepts the forms the pages
+ *              carry.
  * STRUCT-T7    The public-suffix update script refuses a failed,
  *              plain-http or truncated list source (the fetch
  *              carrying a timeout signal), an empty source, a rule
@@ -1466,6 +1472,27 @@ describe('structure', () => {
         'target="_blank" rel="noopener noreferrer">x</a>',
       '<svg><image xlink:href="https://discord.gg/QcrEzNtgVc" /></svg>',
       '<svg><use xlink:href="https://github.com/Yosshy-123/Yoroxy" /></svg>',
+      // An href on any element but a script or link is
+      // judged as an anchor's is, the stated external links
+      // standing in an anchor or area href alone: a MathML
+      // href navigates, an SVG image or use href loads, and
+      // a stated link spelled in either - target and rel
+      // carried or not - is refused as any other external
+      // href there is. A repeated href is refused as a
+      // repeated anchor href is.
+      '<math><mi href="https://evil.example/">x</mi></math>',
+      '<math><annotation href="//evil.example/">a</annotation></math>',
+      '<svg><image href="https://evil.example/x.png" /></svg>',
+      '<svg><use href="https://evil.example/u" /></svg>',
+      '<svg><image href="https://discord.gg/QcrEzNtgVc" /></svg>',
+      '<svg><use href="https://github.com/Yosshy-123/Yoroxy" ' +
+        'target="_blank" rel="noopener noreferrer" /></svg>',
+      '<math><mi href="https://discord.gg/QcrEzNtgVc" ' +
+        'target="_blank" rel="noopener noreferrer">x</mi></math>',
+      '<base href="https://evil.example/" />',
+      '<svg><image href="/x.png" href="https://evil.example/x.png" /></svg>',
+      '<math><mi href="/x" href="https://evil.example/">x</mi></math>',
+      '<meta href="https://evil.example/" />',
       // SMIL animating href or xlink:href rewrites the
       // judged address after the check, whatever values it
       // carries - a fragment value included.
@@ -1476,6 +1503,15 @@ describe('structure', () => {
         '<set attributeName="xlink:href" ' +
         'to="https://evil.example/" /></a></svg>',
       '<animate attributeName="href" values="#a" />',
+      '<svg><a href="/internal/history.html">' +
+        '<animateColor attributeName="href" ' +
+        'values="https://evil.example/" /></a></svg>',
+      '<svg><image href="/x.png">' +
+        '<animateColor attributeName="xlink:href" ' +
+        'to="https://evil.example/x.png" /></image></svg>',
+      '<animateTransform attributeName="href" values="#a" />',
+      '<animateMotion attributeName="xlink:href" values="#a" />',
+      '<animateColor attributeName="hr&#101;f" values="#a" />',
       // The same entity refusal on attributeName: the
       // browser decodes hr&#101;f to href and rewrites the
       // judged address, so an attributeName carrying an &
@@ -1580,6 +1616,13 @@ describe('structure', () => {
       '<svg><a xlink:href="#frag"><text>x</text></a></svg>',
       '<svg><circle r="1">' +
         '<animate attributeName="opacity" values="0;1" /></circle></svg>',
+      '<svg><circle r="1">' +
+        '<animateColor attributeName="fill" values="red;blue" />' +
+        '</circle></svg>',
+      // A MathML, image or use href in the fragment or
+      // root-relative form stands as an anchor's does.
+      '<math><mi href="/internal/history.html">x</mi></math>',
+      '<svg><image href="#frag" /><use href="/sprite.svg#i" /></svg>',
       '<a href="/internal/history.html?next=%252F%252Fevil.example">x</a>',
       // An ordinary colon value is no address: only a
       // special scheme's colon form is refused above.

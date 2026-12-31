@@ -25,7 +25,7 @@
  *            real address, loads nothing directly. A SpeechGrammar
  *            address stands proxied and reads back real, and
  *            the contact picker stands removed while
- *            navigator.vibrate stands ungated.
+ *            navigator.vibrate stands removed.
  *   NEW-T69  a CSSUnparsedValue whose load address a variable
  *            reference splits - an image-set() or url() string
  *            fragment, a fallback string, a lone custom-property
@@ -829,8 +829,8 @@ describe('proxied-page behaviour', () => {
             'navigator.contacts stands removed');
           assert.equal(out.contactManager, 'undefined',
             'ContactManager stands removed');
-          assert.equal(out.vibrate, 'function',
-            'navigator.vibrate stands ungated');
+          assert.equal(out.vibrate, 'undefined',
+            'navigator.vibrate stands removed');
 
           // A pasted fencedframe comes off whole, as a pasted
           // embed does; the text beside it stands.

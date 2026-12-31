@@ -192,6 +192,25 @@
  *            once, reading back as written, and the ping
  *            still goes through the proxy on click. No case
  *            reaches the fixture origin directly.
+ *   NEW-T120 a DownloadURL entry is refused where it is
+ *            written - a window dragstart handler registered
+ *            after the scrub, an ondragstart assigned on the
+ *            window, any letter case, and the Firefox
+ *            file-promise-url type where mozSetDataAt stands -
+ *            while ordinary drag types stand; an SVG class
+ *            and target written through baseVal stand as
+ *            written with identity, instanceof and a live
+ *            animVal, an href baseVal reading back real as
+ *            before; navigator.vibrate stands removed with
+ *            managed, ink and virtualKeyboard, smartCard
+ *            absent as the browser leaves it; the legacy
+ *            dynsrc, applet archive/codeBase and object
+ *            classId properties carry no IDL and set no
+ *            attribute; and the CSS image() / cross-fade()
+ *            string forms and typed attr() load nothing,
+ *            a -webkit-cross-fade url() loading through the
+ *            proxy where the browser carries it. No case
+ *            reaches the fixture origin directly.
   */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -3528,5 +3547,277 @@ describe('proxied-page behaviour', () => {
       });
   });
 
-});
+  it('NEW-T120: DownloadURL refused at setData, SVG class/target baseVal stands as written, vibrate removed, legacy and CSS string forms load nothing', async () => {
+    await withShellTest({ loadPath: '/' },
+      async (page, { fixtureBase, context }) => {
+        await withFailureArtifacts('NEW-T120', page, async () => {
+          const direct = watchDirect(page, fixtureBase);
+          const requests = [];
+          page.on('request', (req) => requests.push(req.url()));
+          const frame = await activeFrame(page);
+          const sjBefore = requests.filter((url) =>
+            url.includes('/sj/')).length;
+          const out = await frame.evaluate((fixture) => {
+            const res = {};
+            /* DownloadURL written after the scrub: a window
+             * handler registered now, an ondragstart assigned
+             * on the window, and every letter case, leave no
+             * entry; ordinary types stand. */
+            const drag = document.createElement('div');
+            drag.draggable = true;
+            document.body.append(drag);
+            const fire = (setup) => {
+              const dt = new DataTransfer();
+              setup(dt);
+              drag.dispatchEvent(new DragEvent('dragstart', {
+                bubbles: true, cancelable: true, dataTransfer: dt,
+              }));
+              return {
+                types: [...dt.types],
+                plain: dt.getData('text/plain'),
+                download: dt.getData('DownloadURL'),
+              };
+            };
+            const late = (ev) => {
+              ev.dataTransfer.setData('DownloadURL',
+                'text/plain:f:' + fixture + '/dl');
+              ev.dataTransfer.setData('downloadurl',
+                'text/plain:f:' + fixture + '/dl');
+              ev.dataTransfer.setData('DOWNLOADURL',
+                'text/plain:f:' + fixture + '/dl');
+              ev.dataTransfer.setData('text/plain', 'hello');
+              ev.dataTransfer.setData('application/x-t120', 'x');
+            };
+            window.addEventListener('dragstart', late);
+            res.lateWindow = fire(() => {});
+            window.removeEventListener('dragstart', late);
+            window.ondragstart = late;
+            res.onDragStart = fire(() => {});
+            window.ondragstart = null;
+            res.direct = fire((dt) => {
+              dt.setData('DownloadURL',
+                'text/plain:f:' + fixture + '/dl');
+              dt.setData('text/uri-list', fixture + '/p2');
+            });
+            res.mozSetDataAt = typeof DataTransfer.prototype
+              .mozSetDataAt;
+            if (res.mozSetDataAt === 'function') {
+              res.moz = fire((dt) => {
+                dt.mozSetDataAt(
+                  'application/x-moz-file-promise-url',
+                  fixture + '/dl', 0);
+                dt.setData('text/plain', 'hello');
+              });
+            }
+            try {
+              new DataTransfer().setData('text/plain');
+              res.shortArgs = 'no-throw';
+            } catch (err) { res.shortArgs = err.name; }
+            try {
+              DataTransfer.prototype.setData.call({},
+                'DownloadURL', 'x');
+              res.wrongReceiver = 'no-throw';
+            } catch (err) { res.wrongReceiver = err.name; }
 
+            /* class / target baseVal stands as written; href
+             * baseVal still reads back real through the proxy. */
+            const NS = 'http://www.w3.org/2000/svg';
+            const svg = document.createElementNS(NS, 'svg');
+            const rect = document.createElementNS(NS, 'rect');
+            rect.id = 't120-rect';
+            const link = document.createElementNS(NS, 'a');
+            link.id = 't120-link';
+            svg.append(rect, link);
+            document.body.append(svg);
+            rect.className.baseVal = fixture + '/cls';
+            res.classAttr = rect.getAttribute('class');
+            res.classBase = rect.className.baseVal;
+            res.classIdentity = rect.className === rect.className;
+            res.classInstanceof =
+              rect.className instanceof SVGAnimatedString;
+            rect.setAttribute('class', 'live');
+            res.classAnimLive = rect.className.animVal;
+            res.classBaseLive = rect.className.baseVal;
+            link.target.baseVal = fixture + '/tgt';
+            res.targetAttr = link.getAttribute('target');
+            res.targetBase = link.target.baseVal;
+            res.targetIdentity = link.target === link.target;
+            link.target.baseVal = '_blank';
+            res.targetBlank = link.getAttribute('target');
+            link.href.baseVal = fixture + '/p2';
+            res.hrefBase = link.href.baseVal;
+            try {
+              Object.getOwnPropertyDescriptor(
+                SVGElement.prototype, 'className').get.call({});
+              res.classIllegal = 'no-throw';
+            } catch (err) { res.classIllegal = err.name; }
+
+            /* Removed, and absent as the browser leaves them. */
+            res.vibrate = typeof navigator.vibrate;
+            res.smartCard = typeof navigator.smartCard;
+            res.managed = typeof navigator.managed;
+            res.ink = typeof navigator.ink;
+            res.virtualKeyboard = typeof navigator.virtualKeyboard;
+
+            /* Legacy URL properties with no IDL in a current
+             * Chromium or Firefox: assignment is an expando,
+             * sets no attribute, loads nothing. */
+            const img = document.createElement('img');
+            img.dynsrc = fixture + '/icon.png?t120=dynsrc';
+            const applet = document.createElement('applet');
+            applet.archive = fixture + '/a.jar';
+            applet.codeBase = fixture + '/cb/';
+            const object = document.createElement('object');
+            object.classId = fixture + '/cls';
+            res.legacy = {
+              dynsrcDesc: !!Object.getOwnPropertyDescriptor(
+                HTMLImageElement.prototype, 'dynsrc'),
+              appletCtor: typeof window.HTMLAppletElement,
+              classIdDesc: !!Object.getOwnPropertyDescriptor(
+                HTMLObjectElement.prototype, 'classId'),
+              dynsrcAttr: img.getAttribute('dynsrc'),
+              archiveAttr: applet.getAttribute('archive'),
+              codeBaseAttr: applet.getAttribute('codebase'),
+              classIdAttr: object.getAttribute('classid'),
+            };
+
+            /* CSS string and typed-attr forms load nothing in a
+             * current Chromium or Firefox; the -webkit-cross-fade
+             * url() form loads, through the proxy where the
+             * browser carries it. */
+            const css = (value, attrs) => {
+              const d = document.createElement('div');
+              d.style.cssText = 'width:10px;height:10px';
+              if (attrs) {
+                for (const [k, v] of Object.entries(attrs)) {
+                  d.setAttribute(k, v);
+                }
+              }
+              d.style.backgroundImage = value;
+              document.body.append(d);
+              return getComputedStyle(d).backgroundImage;
+            };
+            res.cssImageString =
+              css('image("' + fixture + '/icon.png?t120=im")');
+            res.cssCrossFadeString = css('cross-fade("' +
+              fixture + '/icon.png?t120=cf1" 50%, "' + fixture +
+              '/icon.png?t120=cf2")');
+            res.cssAttrUrl = css('attr(data-u url)',
+              { 'data-u': fixture + '/icon.png?t120=at' });
+            res.cssWebkitCrossFade = css('-webkit-cross-fade(url("' +
+              fixture + '/icon.png?t120=wcf"), url("' + fixture +
+              '/icon.png?t120=wcf"), 50%)');
+            return res;
+          }, fixtureBase);
+
+          for (const name of ['lateWindow', 'onDragStart',
+            'direct']) {
+            assert.ok(!out[name].types.includes('downloadurl'),
+              name + ': no DownloadURL entry stands: ' +
+              JSON.stringify(out[name]));
+            assert.equal(out[name].download, '',
+              name + ': DownloadURL reads back empty');
+          }
+          assert.equal(out.lateWindow.plain, 'hello',
+            'an ordinary type stands beside the refused one');
+          assert.ok(out.lateWindow.types
+            .includes('application/x-t120'),
+            'a custom type stands: ' +
+            JSON.stringify(out.lateWindow.types));
+          assert.equal(out.shortArgs, 'TypeError',
+            'a short setData refuses as natively');
+          assert.equal(out.wrongReceiver, 'TypeError',
+            'setData on a wrong receiver refuses as natively');
+          if (out.mozSetDataAt === 'function') {
+            assert.ok(!out.moz.types
+              .includes('application/x-moz-file-promise-url'),
+              'no file-promise-url entry stands: ' +
+              JSON.stringify(out.moz.types));
+            assert.equal(out.moz.plain, 'hello',
+              'an ordinary type stands beside the refused moz one');
+          }
+          assert.equal(out.classAttr, fixtureBase + '/cls',
+            'a URL-shaped class stands as written');
+          assert.equal(out.classBase, fixtureBase + '/cls',
+            'className.baseVal reads back as written');
+          assert.equal(out.classIdentity, true,
+            'className identity stands');
+          assert.equal(out.classInstanceof, true,
+            'className is an SVGAnimatedString');
+          assert.equal(out.classAnimLive, 'live',
+            'className.animVal follows the attribute live');
+          assert.equal(out.classBaseLive, 'live',
+            'className.baseVal follows the attribute live');
+          assert.equal(out.targetAttr, fixtureBase + '/tgt',
+            'a URL-shaped target stands as written');
+          assert.equal(out.targetBase, fixtureBase + '/tgt',
+            'target.baseVal reads back as written');
+          assert.equal(out.targetIdentity, true,
+            'target identity stands');
+          assert.equal(out.targetBlank, '_blank',
+            'an ordinary target stands');
+          assert.equal(out.hrefBase, fixtureBase + '/p2',
+            'href.baseVal still reads back real');
+          assert.equal(out.classIllegal, 'TypeError',
+            'the className getter refuses a wrong receiver');
+          for (const name of ['vibrate', 'smartCard', 'managed',
+            'ink', 'virtualKeyboard']) {
+            assert.equal(out[name], 'undefined',
+              'navigator.' + name + ' stands absent');
+          }
+          assert.deepEqual(out.legacy, {
+            dynsrcDesc: false, appletCtor: 'undefined',
+            classIdDesc: false, dynsrcAttr: null,
+            archiveAttr: null, codeBaseAttr: null,
+            classIdAttr: null,
+          }, 'the legacy URL properties carry no IDL: ' +
+            JSON.stringify(out.legacy));
+          assert.equal(out.cssImageString, 'none',
+            'image() with a string loads nothing');
+          assert.equal(out.cssCrossFadeString, 'none',
+            'cross-fade() with strings loads nothing');
+          assert.equal(out.cssAttrUrl, 'none',
+            'typed attr() loads nothing');
+          /* The computed value reads back real, as a url()
+           * does; that it loads through the proxy and never
+           * directly is judged on the requests below. */
+          assert.ok(out.cssWebkitCrossFade === 'none' ||
+            out.cssWebkitCrossFade.includes(fixtureBase),
+            '-webkit-cross-fade stands or reads back real: ' +
+            out.cssWebkitCrossFade);
+          if (out.cssWebkitCrossFade !== 'none') {
+            await pollUntil(() => requests,
+              (urls) => urls.filter((url) =>
+                url.includes('/sj/')).length > sjBefore,
+              { timeoutMs: 15000,
+                message: '-webkit-cross-fade loads through ' +
+                  'the proxy' });
+          }
+          /* Raw, as the browser holds them: the class and
+           * target attributes are the text as written, no
+           * proxied form standing in either. */
+          const raw = await rawAttrEntries(page, context);
+          if (raw) {
+            const rect = raw.find((item) =>
+              item.attrs.id === 't120-rect');
+            assert.ok(rect, 'the rect stands in the raw DOM');
+            assert.equal(rect.attrs.class, 'live',
+              'the raw class is the text as written');
+            const link = raw.find((item) =>
+              item.attrs.id === 't120-link');
+            assert.ok(link, 'the link stands in the raw DOM');
+            assert.equal(link.attrs.target, '_blank',
+              'the raw target is the text as written');
+            assert.ok(link.attrs.href &&
+              !link.attrs.href.includes(fixtureBase),
+              'the raw href names no real address: ' +
+              link.attrs.href);
+          }
+          await assertNoDirect(direct, 600,
+            'no NEW-T120 case reaches the fixture origin ' +
+            'directly');
+        });
+      });
+  });
+
+});

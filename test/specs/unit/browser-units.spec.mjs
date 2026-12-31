@@ -4008,7 +4008,33 @@ describe('browser units', () => {
       '<animate attributeName="fill" ' +
       'values="red;url(https://example.com/f.svg)"/>' +
       '<a><set attributeName="href" ' +
-      'values="https://example.com/set1;https://example.com/set2"/></a></svg>' +
+      'values="https://example.com/set1;https://example.com/set2"/></a>' +
+      '<image><animateColor attributeName="href" ' +
+      'values="https://example.com/ac1;https://example.com/ac2" ' +
+      'to="https://example.com/ac3"/></image>' +
+      '<animate attributeName="background-image" ' +
+      'values="url(https://example.com/bg1.png);' +
+      'url(https://example.com/bg2.png)"/>' +
+      '<animate attributeName="mask-image" ' +
+      'to="url(https://example.com/mask.png)"/>' +
+      '<animate attributeName="-webkit-mask-image" ' +
+      'from="url(https://example.com/wmask.png)"/>' +
+      '<animate attributeName="content" ' +
+      'values="url(https://example.com/content.png)"/>' +
+      '<animate attributeName="border-image-source" ' +
+      'by="url(https://example.com/border.png)"/>' +
+      '<animate attributeName="shape-outside" ' +
+      'values="url(https://example.com/shape.png)"/>' +
+      '<animate attributeName="list-style-image" ' +
+      'values="url(https://example.com/list.png)"/>' +
+      '<animate attributeName="offset-path" ' +
+      'values="url(https://example.com/offset.svg)"/>' +
+      '<animate attributeName="background" ' +
+      'values="url(https://example.com/bgcss.png);' +
+      'https://example.com/bgplain.png"/>' +
+      '<animate attributeName="src" ' +
+      'values="url(https://example.com/srccss.png)" ' +
+      'to="https://example.com/srcplain.png"/></svg>' +
       '<img attributionsrc="https://example.com/attr ' +
       'https://example.com/attr2" src="/i.png">' +
       '<a attributionsrc="https://example.com/attr3" href="/x">a</a>' +
@@ -4065,6 +4091,21 @@ describe('browser units', () => {
       'to="https://example.com/i.png"',
       'values="red;url(https://example.com/f.svg)"',
       'values="https://example.com/set1;https://example.com/set2"',
+      'values="https://example.com/ac1;https://example.com/ac2"',
+      'to="https://example.com/ac3"',
+      'values="url(https://example.com/bg1.png);' +
+        'url(https://example.com/bg2.png)"',
+      'to="url(https://example.com/mask.png)"',
+      'from="url(https://example.com/wmask.png)"',
+      'values="url(https://example.com/content.png)"',
+      'by="url(https://example.com/border.png)"',
+      'values="url(https://example.com/shape.png)"',
+      'values="url(https://example.com/list.png)"',
+      'values="url(https://example.com/offset.svg)"',
+      'values="url(https://example.com/bgcss.png);' +
+        'https://example.com/bgplain.png"',
+      'values="url(https://example.com/srccss.png)"',
+      'to="https://example.com/srcplain.png"',
       'attributionsrc="https://example.com/attr ' +
         'https://example.com/attr2"',
       'attributionsrc="https://example.com/attr3"',
@@ -4077,6 +4118,20 @@ describe('browser units', () => {
       assert.ok(back.includes(original),
         'unrewrite restores ' + original + ' in ' + back);
     }
+    /* A url() in a value animating a name that carries no
+     * address is not CSS and stands as written: judging
+     * every url() in values would rewrite a non-CSS
+     * attribute's value out of its own grammar. */
+    const nonCss = SJ.rewriteHtml(
+      '<svg><animate attributeName="opacity" ' +
+      'values="url(https://example.com/notcss)"/></svg>',
+      context, meta, {
+        loadScripts: false, inline: true,
+        source: meta.origin.href, apisource: 'test',
+      });
+    assert.ok(nonCss.includes(
+      'values="url(https://example.com/notcss)"'),
+      'a non-CSS SMIL value stands as written: ' + nonCss);
     /* An about:blank child resolves relative addresses against the
      * proxied opener that created it, not against about:blank. */
     sandbox.opener = {
@@ -4101,7 +4156,7 @@ describe('browser units', () => {
     /* The dynamic paths and the patch-side pieces are in place.
      * The static forms - the attributionsrc table (img and a
      * above, area and script in R-UNIT-53) and the SMIL values
-     * table (animate and set above) - are judged by the rewriting
+     * table (animate, set and animateColor above) - are judged by the rewriting
      * itself, so no identifier marker stands for them. What
      * remains pinned is what a rewriteHtml judgement cannot
      * reach: the attributionSrc property setters, the dynamic
@@ -6219,5 +6274,70 @@ describe('browser units', () => {
       ['c-none']);
     assert.deepEqual(names(jar.getCookies(url, false, 'strict')),
       ['c-default', 'c-lax', 'c-none', 'c-strict']);
+  });
+  it('R-UNIT-72: removeMember judges presence by descriptor, a throwing getter stopping nothing after it', () => {
+    const patch = fs.readFileSync(
+      new URL('container/scramjet-patch.js', JS), 'utf8');
+    const start = patch.indexOf('function removeMember(target, key) {');
+    assert.ok(start !== -1, 'removeMember stands in the patch');
+    const end = patch.indexOf('\n    }\n', start);
+    assert.ok(end !== -1, 'removeMember body closes');
+    const removeMember = new Function(
+      'objectGetOwnPropertyDescriptor', 'objectGetPrototypeOf',
+      'objectDefineProperty',
+      patch.slice(start, end + 7) + '\nreturn removeMember;')(
+      Object.getOwnPropertyDescriptor, Object.getPrototypeOf,
+      Object.defineProperty);
+
+    /* An own accessor whose getter throws, standing
+     * non-configurable so deletion leaves it: the removal
+     * reads no value, throws nothing, and the member after
+     * it in the same section is still removed. */
+    const proto = {};
+    Object.defineProperty(proto, 'throwing', {
+      configurable: false, enumerable: true,
+      get() { throw new Error('getter read'); },
+    });
+    proto.after = function () {};
+    removeMember(proto, 'throwing');
+    removeMember(proto, 'after');
+    assert.equal('after' in proto, false,
+      'the removal after a throwing getter still runs');
+
+    /* An inherited accessor is shadowed with undefined
+     * without its getter running. */
+    let reads = 0;
+    const base = {};
+    Object.defineProperty(base, 'inherited', {
+      configurable: true, enumerable: true,
+      get() { reads++; return {}; },
+    });
+    const child = Object.create(base);
+    removeMember(child, 'inherited');
+    assert.equal(reads, 0, 'the inherited getter never runs');
+    assert.equal(child.inherited, undefined,
+      'the inherited member stands shadowed undefined');
+    assert.ok(Object.getOwnPropertyDescriptor(child, 'inherited'),
+      'the shadow stands on the target itself');
+
+    /* A member the browser does not have is left absent,
+     * never defined into being; one standing undefined as
+     * a non-configurable data member is left as it stands,
+     * no shadow defined over it. */
+    const bare = {};
+    Object.defineProperty(bare, 'standing', {
+      value: undefined, writable: true, enumerable: true,
+      configurable: false,
+    });
+    removeMember(bare, 'absent');
+    assert.equal('absent' in bare, false,
+      'an absent member stays absent');
+    removeMember(bare, 'standing');
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(bare, 'standing'),
+      { value: undefined, writable: true, enumerable: true,
+        configurable: false },
+      'a member standing undefined keeps its descriptor');
+    removeMember(null, 'anything');
   });
 });

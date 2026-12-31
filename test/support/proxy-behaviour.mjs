@@ -53,23 +53,33 @@ export const assertNoRealPage = (opened) => assertStable(opened, {
  * as the shell page is, and it reads WebSocket openings as
  * well as requests (a socket is no request event), on the
  * pages already open and on each page the context opens
- * after. The fixture stands at one port under both loopback
- * spellings, 127.0.0.1 and localhost, and a connection to
- * either at that port is direct, whatever scheme spells it.
- * Proxied fixture traffic stands on the app origin - the
- * same loopback host at the app's port, the fixture address
- * riding encoded in its path - so it is not recorded here;
- * a proxied address naming the fixture in plain form is
- * exposure, judged where the request text is read, not a
- * direct connection. */
+ * after. The fixture stands at one port under the loopback
+ * spellings 127.0.0.1 and localhost, and a connection to
+ * that port under either - or under a localhost subdomain
+ * or trailing-dot spelling (x.localhost, localhost.,
+ * a.localhost., a.b.localhost, each measured reaching the
+ * fixture in Chromium) - is direct, whatever scheme spells
+ * it. The residual: a WebSocket a SharedWorker opens
+ * stands on no page, so no context or page event here
+ * records it; a direct connection of that one form is
+ * outside this watch, and a claim resting on it alone
+ * does not cover that form. Proxied fixture traffic stands
+ * on the app origin - the same loopback host at the app's
+ * port, the fixture address riding encoded in its path -
+ * so it is not recorded here; a proxied address naming
+ * the fixture in plain form is exposure, judged where the
+ * request text is read, not a direct connection. */
 export const watchDirect = (page, fixtureBase) => {
   const direct = [];
   const fixturePort = new URL(fixtureBase).port;
   const isFixture = (raw) => {
     try {
       const url = new URL(raw);
-      return (url.hostname === '127.0.0.1' ||
-        url.hostname === 'localhost') && url.port === fixturePort;
+      const host = url.hostname;
+      return (host === '127.0.0.1' || host === 'localhost' ||
+        host === 'localhost.' || host.endsWith('.localhost') ||
+        host.endsWith('.localhost.')) &&
+        url.port === fixturePort;
     } catch { return false; /* not a URL the fixture could own */ }
   };
   const context = page.context();

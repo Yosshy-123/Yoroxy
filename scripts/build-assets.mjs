@@ -46,11 +46,14 @@
  * .js/.css source in no bundle; a <script> or <link> tag in a page
  * (outside comments) other than the manifest's
  * bundle (or its source list), the page's vendored scripts and an
- * inline data: favicon; a meta refresh, an anchor or area
- * href other than a fragment, a root-relative path, or one
- * of the stated external links carrying target="_blank" and
- * rel="noopener noreferrer", any xlink:href other than a
- * fragment or a root-relative path, or a SMIL animate/set
+ * inline data: favicon; a meta refresh, an href on any
+ * element but a script or link (whose forms are judged
+ * above) other than a fragment or a root-relative path -
+ * an anchor or area href alone may instead be one of the
+ * stated external links carrying target="_blank" and
+ * rel="noopener noreferrer" - any xlink:href other than a
+ * fragment or a root-relative path, or a SMIL animate,
+ * set, animateColor, animateTransform or animateMotion
  * of href or xlink:href
  * (assertKnownTags); a prefetch
  * that is not a manifest page or
@@ -898,18 +901,23 @@ export function assertAllSourcesUsed(sources = null) {
  * The navigation forms no CSP directive governs are judged
  * here too: a page's CSP (csp.js) bounds what the page may
  * load and where a form may submit, but no directive bounds
- * where an anchor or area href navigates or a meta refresh
+ * where an href navigates or loads or a meta refresh
  * sends the page, so a real address standing in one of
  * those positions would ship unchecked behind the CSP
  * claim. A meta refresh stands in no page and is refused
- * outright, delayed or not. An anchor or area href (an SVG
- * anchor's href included) is a fragment, a root-relative
- * path carrying no real address in its query or fragment -
+ * outright, delayed or not. An href on any element but a
+ * script or link - whose href forms are judged against
+ * the manifest below - is a fragment or a root-relative
+ * path carrying no real address in its query or fragment,
  * plain or percent-encoded, judged as written and once
- * percent-decoded - or one of the two stated external links
- * below - the Discord invite and the Corresponding Source
- * repository, each opening a real browser tab with
- * target="_blank" and rel="noopener noreferrer". An
+ * percent-decoded: an anchor or area href (an SVG
+ * anchor's included) alone may instead be one of the two
+ * stated external links below - the Discord invite and
+ * the Corresponding Source repository, each opening a
+ * real browser tab with target="_blank" and
+ * rel="noopener noreferrer" - while a MathML element's
+ * href, an SVG image or use href and every other href
+ * may not, a stated link spelled there included. An
  * xlink:href on any element (an SVG anchor navigates by it
  * as by href, and an image or use loads by it) is a
  * fragment or such a root-relative path alone: the stated
@@ -919,7 +927,8 @@ export function assertAllSourcesUsed(sources = null) {
  * protocol-relative, script or
  * other external href, an external link without that
  * target and rel, a ping attribute (a load the click
- * sends), and a SMIL animate or set whose attributeName
+ * sends), and a SMIL animate, set, animateColor,
+ * animateTransform or animateMotion whose attributeName
  * is href or xlink:href - which rewrites the judged
  * address after this check, whatever values it carries -
  * all fail the build. Attribute values are read as
@@ -954,11 +963,12 @@ export function assertKnownTags(html, page, expected) {
   const stylesheets = [];
   const prefetches = [];
   let icons = 0;
-  // One address judged, wherever it stands: an anchor or
-  // area href, which alone may carry a stated external
-  // link, and an xlink:href on any element (an SVG anchor
-  // navigates by it exactly as by href, and an image loads
-  // by it), which may not. A fragment or a root-relative
+  // One address judged, wherever it stands: an href on any
+  // element but a script or link, an anchor or area href
+  // alone carrying a stated external link, and an
+  // xlink:href on any element (an SVG anchor navigates by
+  // it exactly as by href, and an image loads by it),
+  // which may not. A fragment or a root-relative
   // path stands only carrying no real address in its query
   // or fragment, plain or percent-encoded: the value is
   // judged as written and once percent-decoded, so
@@ -1017,13 +1027,17 @@ export function assertKnownTags(html, page, expected) {
     // A repeated judged attribute is refused as on a script
     // or link tag: HTML keeps the first spelling and drops
     // the rest, so the tag is not the form it reads as.
+    const smil = ['animate', 'set', 'animatecolor',
+      'animatetransform', 'animatemotion'].includes(tag.name);
     const judged = tag.name === 'meta'
-      ? ['http-equiv']
+      ? ['http-equiv', 'href', 'xlink:href']
       : tag.name === 'a' || tag.name === 'area'
         ? ['href', 'xlink:href', 'target', 'rel', 'ping']
-        : tag.name === 'animate' || tag.name === 'set'
-          ? ['attributename', 'xlink:href']
-          : ['xlink:href'];
+        : smil
+          ? ['attributename', 'href', 'xlink:href']
+          : tag.name === 'script' || tag.name === 'link'
+            ? ['xlink:href']
+            : ['href', 'xlink:href'];
     for (const name of judged) {
       if (tag.attrList.filter((attr) => attr.name === name).length > 1) {
         throw new Error(
@@ -1041,7 +1055,8 @@ export function assertKnownTags(html, page, expected) {
         throw new Error(
           `${page.html}: meta refresh is not allowed: ${tag.raw.slice(0, 80)}`);
       }
-      continue;
+      // No continue: an href or xlink:href spelled on the
+      // meta is judged below as on any other element.
     }
     // SMIL animating href or xlink:href rewrites the
     // navigation address after the static judgement above,
@@ -1051,7 +1066,7 @@ export function assertKnownTags(html, page, expected) {
     // carrying one is: the reader does not decode
     // entities, so hr&#101;f would read as another
     // attribute here and as href in the browser.
-    if (tag.name === 'animate' || tag.name === 'set') {
+    if (smil) {
       const attributeName = tag.attrs.get('attributename');
       if (typeof attributeName === 'string' &&
           attributeName.includes('&')) {
@@ -1072,8 +1087,10 @@ export function assertKnownTags(html, page, expected) {
       throw new Error(
         `${page.html}: ${tag.name} tag carries ping: ${tag.raw.slice(0, 80)}`);
     }
-    if (tag.name === 'a' || tag.name === 'area') {
-      judgeHref(tag, 'href', tag.attrs.get('href'), true);
+    if (tag.name !== 'script' && tag.name !== 'link' &&
+        tag.attrs.has('href')) {
+      judgeHref(tag, 'href', tag.attrs.get('href'),
+        tag.name === 'a' || tag.name === 'area');
     }
     if (tag.attrs.has('xlink:href')) {
       judgeHref(tag, 'xlink:href', tag.attrs.get('xlink:href'), false);

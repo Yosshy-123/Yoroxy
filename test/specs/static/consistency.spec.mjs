@@ -44,7 +44,10 @@
  *          the Playwright version) would hand a later run an
  *          older tree or older browsers in place of the ones
  *          under test, and an upload step's inputs are the
- *          stated evidence a failed run leaves.
+ *          stated evidence a failed run leaves. The failure-
+ *          summary step's run is pinned whole in both jobs
+ *          the same way, so a command appended after the
+ *          stated script fails here.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -833,7 +836,7 @@ describe('consistency', () => {
     // added (a secrets-sending one included), dropped, or
     // replaced (npm ci by npm install) fails here. The failure
     // summary's script stands under its own name; its run is
-    // checked at its load-bearing points below.
+    // pinned whole below.
     // Split so STRUCT-T1's edge scan does not read the quoted
     // command as a module edge of this spec.
     const versionRun =
@@ -1042,27 +1045,31 @@ describe('consistency', () => {
           }, `${jobId} upload-artifact inputs`);
         }
         if (kind === 'failure-summary') {
-          // The script at its load-bearing points (ci.yml):
-          // it reads the summary run-all wrote, names each
-          // failure's file, test and error, flattens newlines
-          // and backticks and fences the lines so arbitrary
-          // test text cannot inject its own headings or HTML
-          // into the run summary, and a summary jq cannot
-          // parse is given up on with exit 0 so the step
-          // never adds a failure of its own.
-          const run = String(step.run);
-          for (const fragment of [
+          // The script whole (ci.yml), in both jobs: it reads
+          // the summary run-all wrote, names each failure's
+          // file, test and error, flattens newlines and
+          // backticks and fences the lines so arbitrary test
+          // text cannot inject its own headings or HTML into
+          // the run summary, and a summary jq cannot parse is
+          // given up on with exit 0 so the step never adds a
+          // failure of its own. Pinned whole, not at its
+          // load-bearing points: a line appended after the
+          // stated script - one more command the step runs
+          // on failure - would stand beside every fragment
+          // a fragment pin reads.
+          assert.equal(String(step.run), [
             'if [ -f test/reports/summary.json ]; then',
-            'lines=$(jq -r \'.failures[] | "- \\(.file) \\(.name): ' +
-              '\\(.error)" | gsub("[\\n\\r`]+"; " ")\' ' +
+            '  lines=$(jq -r \'.failures[] | "- \\(.file) ' +
+              '\\(.name): \\(.error)" | ' +
+              'gsub("[\\n\\r`]+"; " ")\' ' +
               'test/reports/summary.json) || exit 0',
-            'if [ -n "$lines" ]; then',
-            '{ echo \'## Failed tests\'; echo; echo \'```\'; ' +
-              'echo "$lines"; echo \'```\'; } >> "$GITHUB_STEP_SUMMARY"',
-          ]) {
-            assert.ok(run.includes(fragment),
-              `${jobId} failure summary carries: ${fragment}`);
-          }
+            '  if [ -n "$lines" ]; then',
+            '    { echo \'## Failed tests\'; echo; echo \'```\'; ' +
+              'echo "$lines"; echo \'```\'; } ' +
+              '>> "$GITHUB_STEP_SUMMARY"',
+            '  fi',
+            'fi',
+          ].join('\n'), `${jobId} failure summary run whole`);
         }
       }
     }

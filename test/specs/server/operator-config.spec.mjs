@@ -13,8 +13,11 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { WISP, PacketCollector, connectPacket, wispAttempt, wispFetch, closeWs } from '../../support/wisp-client.mjs';
 import { listenLoopback } from '../../support/in-process-server.mjs';
 import { createServer } from '../../../src/server/create-server.js';
@@ -26,6 +29,7 @@ import { count, metricsSnapshot, resetMetrics } from '../../../src/server/metric
 // tests alone; production reaches the same judgement
 // through allowed_addresses and destination_cidrs_reachable.
 import {
+  BLOCKED_PORTS,
   allowed_addresses,
   check_stream_request,
   destination_cidrs_reachable,
@@ -316,8 +320,8 @@ describe('server: operator configuration', () => {
     // stays set and empty; a block list of only built-in ports
     // adds nothing and reads as unset.
     const builtin = readConfig({
-      ALLOWED_DESTINATION_PORTS: '22,80,443',
-      BLOCKED_DESTINATION_PORTS: '22,8080',
+      ALLOWED_DESTINATION_PORTS: '22,5986,80,443',
+      BLOCKED_DESTINATION_PORTS: '22,3269,5005,5678,8080',
     });
     assert.deepEqual(builtin.destinationPorts, { allowed: [80, 443], blocked: [8080] },
       'built-in blocked ports leave both operator lists');
@@ -561,10 +565,25 @@ describe('server: operator configuration', () => {
     );
 
     // Ports: the built-in blocked set, the operator block list, and
-    // an allow list that cannot unblock the built-in set.
+    // an allow list that cannot unblock the built-in set. The set
+    // filter.js enforces, the list SECURITY.md prints and the
+    // ports refused here are one set: a port added to one and not
+    // the others fails. The TLS forms of WinRM (5986) and the
+    // LDAP global catalog (3269) and the JDWP (5005) and debugpy
+    // (5678) conventional defaults are in it.
     const tcp = 1;
-    for (const port of [22, 23, 25, 53, 111, 135, 139, 161, 389, 445, 465, 587, 636, 1433, 2049, 2375, 2379, 3268, 3306, 3389, 5432, 5900, 5985, 6379, 9200, 9222, 9229, 10250, 11211, 27017]) {
-      assert.notEqual(check_stream_request(tcp, 'example.com', port), 0, `port ${port} is blocked`);
+    const blockedPorts = [22, 23, 25, 53, 111, 135, 139, 161, 389, 445, 465, 587, 636, 1433, 2049, 2375, 2379, 3268, 3269, 3306, 3389, 5005, 5432, 5678, 5900, 5985, 5986, 6379, 9200, 9222, 9229, 10250, 11211, 27017];
+    assert.deepEqual([...BLOCKED_PORTS].sort((a, b) => a - b), blockedPorts,
+      'BLOCKED_PORTS is the set this test refuses port by port');
+    const security = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..', 'SECURITY.md'), 'utf8');
+    const printed = security.match(/debugging endpoints are denied: ([\d, and]+)\./);
+    assert.ok(printed, 'SECURITY.md prints the blocked port list');
+    assert.deepEqual(printed[1].match(/\d+/g).map(Number), blockedPorts,
+      'the SECURITY.md list is the enforced set');
+    for (const port of blockedPorts) {
+      assert.equal(check_stream_request(tcp, 'example.com', port), WISP.HOST_BLOCKED,
+        `port ${port} is refused HostBlocked`);
     }
     for (const port of [80, 443, 8080, 8443]) {
       assert.equal(check_stream_request(tcp, 'example.com', port), 0, `port ${port} is open`);

@@ -1348,6 +1348,8 @@
       ? o.DataTransfer.prototype.getData : null;
     var nativeDataTransferSetData = o.DataTransfer
       ? o.DataTransfer.prototype.setData : null;
+    var nativeDataTransferMozSetDataAt = o.DataTransfer
+      ? o.DataTransfer.prototype.mozSetDataAt : null;
     /* The event and drag-data accessors the drag, copy, paste
      * and drop judgements below read through, captured the
      * same way: those listeners stand in the bubble phase
@@ -10316,6 +10318,39 @@
       });
     });
 
+    /* The removals below share one form: delete the member,
+     * and where deletion leaves it standing (an inherited or
+     * non-configurable form), shadow it with undefined. A
+     * member the browser does not have is left absent, never
+     * defined into being. Presence is judged from descriptors
+     * alone, never by reading the value: a getter standing on
+     * the member could throw, and one throwing removal must
+     * not stop the removals after it in the same section. */
+    function removeMember(target, key) {
+      if (!target) return;
+      try { delete target[key]; } catch (err) {
+        /* shadowed below */
+      }
+      try {
+        var holder = target;
+        var desc = null;
+        while (holder && !desc) {
+          desc = objectGetOwnPropertyDescriptor(holder, key);
+          if (!desc) holder = objectGetPrototypeOf(holder);
+        }
+        if (!desc) return;
+        /* A data member already standing undefined is removed
+         * as it stands; an accessor is shadowed whatever its
+         * getter would answer, unread. */
+        if ('value' in desc && desc.value === undefined) return;
+        objectDefineProperty(target, key, {
+          value: undefined, writable: true, configurable: true
+        });
+      } catch (err) {
+        /* neither deletable nor definable */
+      }
+    }
+
     /* Managed configuration: navigator.managed hands a page
      * the enterprise configuration an administrator set for
      * this origin, and here that origin is the shell, shared
@@ -10329,49 +10364,28 @@
      * managed configuration does not get one in a proxied
      * page. */
     install(function () {
-      var proto = o.Navigator && o.Navigator.prototype;
-      if (!proto) return;
-      try { delete proto.managed; } catch (err) {
-        /* defined below */
-      }
-      if (typeof proto.managed !== 'undefined') {
-        try {
-          objectDefineProperty(proto, 'managed', {
-            value: undefined, writable: true, configurable: true
-          });
-        } catch (err) {
-          /* neither deletable nor definable */
-        }
-      }
+      removeMember(o.Navigator && o.Navigator.prototype, 'managed');
     });
 
-    /* Delegated ink and the virtual keyboard stand removed the
-     * same way: navigator.ink.requestPresenter hands the page
-     * an ink trail the browser draws over the shell around the
-     * tab, and navigator.virtualKeyboard shows and hides the
-     * keyboard over the shell and reports its geometry, each
+    /* Delegated ink, the virtual keyboard and vibration stand
+     * removed the same way: navigator.ink.requestPresenter
+     * hands the page an ink trail the browser draws over the
+     * shell around the tab, navigator.virtualKeyboard shows
+     * and hides the keyboard over the shell and reports its
+     * geometry, and navigator.vibrate buzzes the device, each
      * with no permission feature in the shell's list to
-     * confirm it under and no prompt naming the site. Both are
+     * confirm it under and no prompt naming the site. A
+     * Permissions-Policy name does not stand in for one:
+     * 'vibrate' is no feature a current Chromium recognises,
+     * and a header naming it is ignored with a console
+     * warning while the call still answers. All three are
      * absent in Firefox, so feature detection reads as it does
-     * there; the price is that a page built on either does not
-     * get it in a proxied page. */
+     * there; the price is that a page built on any of them
+     * does not get it in a proxied page. */
     install(function () {
       var proto = o.Navigator && o.Navigator.prototype;
-      if (!proto) return;
-      listForEach(['ink', 'virtualKeyboard'], function (key) {
-        try { delete proto[key]; } catch (err) {
-          /* defined below */
-        }
-        if (typeof proto[key] !== 'undefined') {
-          try {
-            objectDefineProperty(proto, key, {
-              value: undefined, writable: true, configurable: true
-            });
-          } catch (err) {
-            /* neither deletable nor definable */
-          }
-        }
-      });
+      listForEach(['ink', 'virtualKeyboard', 'vibrate'],
+        function (key) { removeMember(proto, key); });
     });
 
     /* Protocol handler registration: the vendor replaces both
@@ -10601,14 +10615,7 @@
     install(function () {
       listForEach(['XSLTProcessor', 'NDEFReader', 'EyeDropper',
         'FileSystemObserver'], function (name) {
-        try { delete o[name]; } catch (err) { /* defined below */ }
-        if (typeof o[name] !== 'undefined') {
-          try {
-            objectDefineProperty(o, name, {
-              value: undefined, writable: true, configurable: true
-            });
-          } catch (err) { /* neither deletable nor definable */ }
-        }
+        removeMember(o, name);
       });
     });
 
@@ -10624,17 +10631,7 @@
      * in a proxied page. */
     install(function () {
       listForEach([o.Element, o.Document], function (ctor) {
-        if (!ctor || !ctor.prototype) return;
-        try { delete ctor.prototype.ariaNotify; } catch (err) {
-          /* defined below */
-        }
-        if (typeof ctor.prototype.ariaNotify !== 'undefined') {
-          try {
-            objectDefineProperty(ctor.prototype, 'ariaNotify', {
-              value: undefined, writable: true, configurable: true
-            });
-          } catch (err) { /* neither deletable nor definable */ }
-        }
+        removeMember(ctor && ctor.prototype, 'ariaNotify');
       });
     });
 
@@ -10660,45 +10657,12 @@
      * not render that content in a proxied page. */
     install(function () {
       listForEach([o.Element, o.ShadowRoot], function (ctor) {
-        if (!ctor || !ctor.prototype) return;
-        listForEach(['streamHTMLUnsafe', 'streamAppendHTMLUnsafe'], function (key) {
-            try { delete ctor.prototype[key]; } catch (err) {
-              /* defined below */
-            }
-            if (typeof ctor.prototype[key] !== 'undefined') {
-              try {
-                objectDefineProperty(ctor.prototype, key, {
-                  value: undefined, writable: true,
-                  configurable: true
-                });
-              } catch (err) {
-                /* neither deletable nor definable */
-              }
-            }
+        listForEach(['streamHTMLUnsafe', 'streamAppendHTMLUnsafe'],
+          function (key) {
+            removeMember(ctor && ctor.prototype, key);
           });
       });
     });
-
-    /* The three removals below share one form: delete the
-     * member, and where deletion leaves it standing (an
-     * inherited or non-configurable form), shadow it with
-     * undefined. A member the browser does not have is left
-     * absent, never defined into being. */
-    function removeMember(target, key) {
-      if (!target) return;
-      try { delete target[key]; } catch (err) {
-        /* defined below */
-      }
-      if (typeof target[key] !== 'undefined') {
-        try {
-          objectDefineProperty(target, key, {
-            value: undefined, writable: true, configurable: true
-          });
-        } catch (err) {
-          /* neither deletable nor definable */
-        }
-      }
-    }
 
     /* HTML-in-Canvas (drawElementImage on both 2D contexts,
      * captureElementImage on the canvas): the methods paint a
@@ -13415,12 +13379,32 @@
       sandbox: true, integrity: true, nonce: true, csp: true,
       credentialless: true, target: true
     };
+    /* The presentation attributes and the style-side url()
+     * properties (the hyphen forms CSS_URL_PROPERTIES names
+     * below): a value in either grammar loads from its url(),
+     * so both are judged and rewritten as CSS. content,
+     * background and src are not here: a meta content and a
+     * plain background or src address stand in the single-
+     * address grammar, and only a SMIL value animating one
+     * in url() form is CSS (insertSmilIsCss below). */
     var INSERT_CSS_ATTRS = {
       style: true, fill: true, stroke: true, 'clip-path': true,
       filter: true, mask: true, marker: true,
       'marker-start': true, 'marker-mid': true,
       'marker-end': true, cursor: true,
-      'color-profile': true, 'enable-background': true
+      'color-profile': true, 'enable-background': true,
+      'background-image': true, 'border-image': true,
+      'border-image-source': true, 'list-style': true,
+      'list-style-image': true, 'mask-image': true,
+      'mask-border': true, 'mask-border-source': true,
+      '-webkit-mask': true, '-webkit-mask-image': true,
+      'shape-outside': true, 'offset-path': true,
+      offset: true, 'backdrop-filter': true,
+      '-webkit-backdrop-filter': true,
+      '-webkit-box-reflect': true,
+      '-webkit-mask-box-image': true,
+      '-webkit-mask-box-image-source': true,
+      '-webkit-border-image': true
     };
     var INSERT_LIST_ATTRS = {
       attributionsrc: true, archive: true, ping: true
@@ -13644,12 +13628,32 @@
           return abs ? proxiedTarget(abs) : token;
         }), ' ');
     }
-    /* A SMIL animate/set value: what it animates is named by
-     * attributeName, and the value is read in that
-     * attribute's grammar - a list, a srcset, a CSS value or
-     * a single address, semicolon-separated in values - as
-     * the vendor table's SMIL rule reads it. Animating a
-     * name that carries no address judges nothing. */
+    /* A SMIL animate/set/animateColor value: what it
+     * animates is named by attributeName, and the value is
+     * read in that attribute's grammar - a list, a srcset,
+     * a CSS value or a single address, semicolon-separated
+     * in values - as the vendor table's SMIL rule reads it.
+     * Animating a name that carries no address judges
+     * nothing, a url() in such a value included: the CSS
+     * grammar stands only where the named property is one
+     * whose style value loads from url(). background and
+     * src stand in both grammars, judged by the form the
+     * part carries, as the vendor rule judges them. The
+     * element name is read lower-cased: an SVG animateColor
+     * stands as that local name, not the lower-case
+     * spelling an HTML element carries. */
+    function insertIsSmil(local) {
+      if (!local) return false;
+      var lower = stringToLowerCase(local);
+      return lower === 'animate' || lower === 'set' ||
+        lower === 'animatecolor';
+    }
+    function insertSmilIsCss(target, part) {
+      if (target === 'background' || target === 'src') {
+        return regexpTest(/url\s*\(/i, part);
+      }
+      return target === 'content' || !!INSERT_CSS_ATTRS[target];
+    }
     function insertSmilTarget(el) {
       var name = callFn(getAttr, el, 'attributeName');
       return name ? stringToLowerCase(name) : null;
@@ -13667,7 +13671,7 @@
         if (target === 'srcset' || target === 'imagesrcset') {
           return insertSrcsetHas(part, includeRelative);
         }
-        if (INSERT_CSS_ATTRS[target]) {
+        if (insertSmilIsCss(target, part)) {
           return insertCssHas(part, includeRelative);
         }
         if (!insertAttrIsUrl(target) ||
@@ -13686,7 +13690,7 @@
         if (target === 'srcset' || target === 'imagesrcset') {
           return insertProxiedSrcset(part);
         }
-        if (INSERT_CSS_ATTRS[target]) return rewriteCssText(part);
+        if (insertSmilIsCss(target, part)) return rewriteCssText(part);
         var trimmed = stringTrim(part);
         var abs = insertUrlKind(trimmed) === 'absolute'
           ? toAbsolute(trimmed) : null;
@@ -13851,8 +13855,7 @@
               }
             }
           } else if (INSERT_SMIL_ATTRS[name]) {
-            if ((localNameOf(el) === 'animate' ||
-                 localNameOf(el) === 'set') &&
+            if (insertIsSmil(localNameOf(el)) &&
                 insertSmilHas(el, name, value, includeRelative)) {
               return true;
             }
@@ -13956,9 +13959,11 @@
             return;
           }
           if (sanitize &&
-              (local === 'animate' || local === 'set' ||
-               local === 'animatetransform' ||
-               local === 'animatemotion') &&
+              (insertIsSmil(local) ||
+               (local && (stringToLowerCase(local) ===
+                 'animatetransform' ||
+                 stringToLowerCase(local) ===
+                 'animatemotion'))) &&
               (lower === 'values' || lower === 'to' ||
                lower === 'from' || lower === 'by') &&
               regexpTest(/(?:javascript|vbscript)\s*:/i, bare)) {
@@ -14017,7 +14022,7 @@
             return;
           }
           if (INSERT_SMIL_ATTRS[lower]) {
-            if ((local === 'animate' || local === 'set') &&
+            if (insertIsSmil(local) &&
                 raw && nativeSetAttr && !insertIsProxied(raw) &&
                 insertSmilHas(el, lower, raw, false)) {
               nativeSetAttr(el, 'scramjet-attr-' + name,
@@ -14202,6 +14207,60 @@
       return applyFn(fn, patchDocument, arguments);
     }
     install(function () {
+      /* A DownloadURL entry is refused where it is written,
+       * not only taken off at dragstart below: the scrub
+       * listener stands on the window in the bubble phase, so
+       * a page handler registered on the window after it - or
+       * an ondragstart assigned there - runs after the scrub
+       * and could write the entry back for the browser to
+       * download directly on a drop to the desktop. The type
+       * is judged as the native call converts it, in any
+       * letter case (the browser stores the type lowercased),
+       * and a refused write answers undefined as a stored one
+       * does, leaving no entry in types. Every other type
+       * stands native, conversion and refusal included: a
+       * short argument list and a wrong receiver are handed
+       * to the native call to refuse as it refuses them. The
+       * Firefox file-promise address type stands refused the
+       * same way where the browser carries mozSetDataAt; a
+       * current Firefox does not hand it to a page, so there
+       * the wrap is simply not installed and the member stays
+       * absent. The dragstart clear below stands as the
+       * backstop for an entry written any other way. */
+      if (o.DataTransfer && nativeDataTransferSetData) {
+        installWrapper(o.DataTransfer.prototype, 'setData',
+          function (type, data) {
+            if (arguments.length < 2 ||
+                !isInstance(this, o.DataTransfer)) {
+              return applyFn(nativeDataTransferSetData, this,
+                arguments);
+            }
+            var format = NativeString(type);
+            if (stringToLowerCase(format) === 'downloadurl') {
+              return undefined;
+            }
+            return callFn(nativeDataTransferSetData, this,
+              format, data);
+          });
+      }
+      if (o.DataTransfer &&
+          typeof nativeDataTransferMozSetDataAt === 'function') {
+        installWrapper(o.DataTransfer.prototype, 'mozSetDataAt',
+          function (format, data, index) {
+            if (arguments.length < 3 ||
+                !isInstance(this, o.DataTransfer)) {
+              return applyFn(nativeDataTransferMozSetDataAt,
+                this, arguments);
+            }
+            var type = NativeString(format);
+            if (stringToLowerCase(type) ===
+                'application/x-moz-file-promise-url') {
+              return undefined;
+            }
+            return callFn(nativeDataTransferMozSetDataAt, this,
+              type, data, index);
+          });
+      }
       callFn(nativeAddEventListener, o, 'dragstart', function (ev) {
         var dt;
         try {
@@ -14870,6 +14929,82 @@
             scrubAttr(el, 'lowsrc');
           } catch (err) { /* ignore */ }
         });
+      /* An SVGAnimatedString whose attribute is no address -
+       * an element's className, a link's target - stands
+       * behind the same vendor baseVal setter an href stands
+       * behind, so a URL-shaped class or target written
+       * through baseVal was rewritten into proxied form in
+       * the attribute itself, where a stylesheet or a target
+       * lookup then read the proxied text. The two getters
+       * are facaded here: each answers the native animated
+       * string object itself, identity and instanceof and
+       * the native animVal standing as they did, with an own
+       * baseVal accessor on it whose setter writes the
+       * attribute as written and whose getter reads it back
+       * live, attribute changes included. The price is that
+       * own accessor, standing where a native animated
+       * string carries none; a page deleting it (it is
+       * configurable, as the native descriptor is) meets the
+       * facade again on the next className or target read,
+       * which re-stands it. An href's baseVal is not touched
+       * and stands rewritten and read back real as before. */
+      function hookAnimatedString(ctorName, prop, attr) {
+        var ctor = o[ctorName];
+        var proto = ctor && ctor.prototype;
+        if (!proto) return;
+        var desc = objectGetOwnPropertyDescriptor(proto, prop);
+        if (!desc || typeof desc.get !== 'function' ||
+            desc.set || !desc.configurable) return;
+        var nativeGet = desc.get;
+        try {
+          objectDefineProperty(proto, prop, {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: facadeFunction(function () {
+              if (!isInstance(this, ctor)) {
+                throw new NativeTypeError('Illegal invocation');
+              }
+              var animated = callFn(nativeGet, this);
+              var el = this;
+              try {
+                if (animated &&
+                    !objectGetOwnPropertyDescriptor(animated,
+                      'baseVal')) {
+                  objectDefineProperty(animated, 'baseVal', {
+                    configurable: true,
+                    enumerable: true,
+                    get: facadeFunction(function () {
+                      if (this !== animated) {
+                        throw new NativeTypeError(
+                          'Illegal invocation');
+                      }
+                      var value = nativeGetAttr
+                        ? nativeGetAttr(el, attr)
+                        : callFn(getAttr, el, attr);
+                      return value || '';
+                    }, 'get baseVal'),
+                    set: facadeFunction(function (value) {
+                      if (this !== animated) {
+                        throw new NativeTypeError(
+                          'Illegal invocation');
+                      }
+                      var text = NativeString(value);
+                      if (nativeSetAttr) {
+                        nativeSetAttr(el, attr, text);
+                      } else {
+                        callFn(setAttr, el, attr, text);
+                      }
+                    }, 'set baseVal')
+                  });
+                }
+              } catch (err) { /* the native object stands */ }
+              return animated;
+            }, 'get ' + prop)
+          });
+        } catch (err) { /* the vendor form stands */ }
+      }
+      hookAnimatedString('SVGElement', 'className', 'class');
+      hookAnimatedString('SVGAElement', 'target', 'target');
       /* The element-specific forms: src is a load position
        * only on these inert elements here (a live element's
        * src stands rewritten by the table), preload only on

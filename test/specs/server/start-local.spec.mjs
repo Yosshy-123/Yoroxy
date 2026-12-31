@@ -255,7 +255,7 @@ describe('server: start:local', () => {
       // Built-in blocked ports named in either list are not
       // counted: they change nothing either list says.
       [
-        { ALLOWED_DESTINATION_PORTS: '22,80', BLOCKED_DESTINATION_PORTS: '22,8080' },
+        { ALLOWED_DESTINATION_PORTS: '22,5986,80', BLOCKED_DESTINATION_PORTS: '22,3269,5005,5678,8080' },
         'destinationPorts=allow-1+blocked-1',
       ],
       [{ BLOCKED_DESTINATION_PORTS: '22' }, 'destinationPorts=any-unblocked metricsLogIntervalSeconds=0)'],

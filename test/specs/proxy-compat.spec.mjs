@@ -713,7 +713,7 @@ describe('proxied-page compatibility', () => {
         const realRequests = [];
         // realRequests judges the real host standing in plain
         // form in a request's text; watchDirect judges the
-        // connection itself, either loopback spelling,
+        // connection itself, the loopback spellings,
         // sockets and pop-ups included.
         const direct = watchDirect(page, fixtureBase);
         page.on('request', (req) => {
