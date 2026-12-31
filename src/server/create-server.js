@@ -704,20 +704,17 @@ export function createServer({
   // refused at assignment for a per-client bound never took a
   // per-client place to release. At most one of the two is
   // held, under state.clientKey.
-  function releaseUpgradeOnlyClient(state) {
-    if (!state.countedUpgradeOnlyClient) return;
-    state.countedUpgradeOnlyClient = false;
-    const open = (upgradeOnlyByClient.get(state.clientKey) || 1) - 1;
-    if (open <= 0) upgradeOnlyByClient.delete(state.clientKey);
-    else upgradeOnlyByClient.set(state.clientKey, open);
+  function releaseClientPlace(state, flag, byClient) {
+    if (!state[flag]) return;
+    state[flag] = false;
+    const open = (byClient.get(state.clientKey) || 1) - 1;
+    if (open <= 0) byClient.delete(state.clientKey);
+    else byClient.set(state.clientKey, open);
   }
-  function releaseCountedClient(state) {
-    if (!state.countedClientSocket) return;
-    state.countedClientSocket = false;
-    const open = (socketsByClient.get(state.clientKey) || 1) - 1;
-    if (open <= 0) socketsByClient.delete(state.clientKey);
-    else socketsByClient.set(state.clientKey, open);
-  }
+  const releaseUpgradeOnlyClient = (state) =>
+    releaseClientPlace(state, 'countedUpgradeOnlyClient', upgradeOnlyByClient);
+  const releaseCountedClient = (state) =>
+    releaseClientPlace(state, 'countedClientSocket', socketsByClient);
   function releaseUpgradeOnly(state) {
     if (!state?.countedUpgradeOnly) return;
     state.countedUpgradeOnly = false;

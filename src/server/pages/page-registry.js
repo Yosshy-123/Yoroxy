@@ -159,9 +159,9 @@ function markTestMode(html) {
 
 /**
  * Reads every page under publicDir. Returns
- *   { pages: Map<relPath, { html, csp, metaCsp, framed, hashes, render }>,
+ *   { pages: Map<relPath, { html, csp, framed, hashes, render }>,
  *     routes: Map<urlPath, relPath> }
- * `csp` is the header policy, `metaCsp` the <meta> copy inside `html`,
+ * `csp` is the header policy (the <meta> copy stands inside `html`),
  * and `framed` whether this origin may embed the page. Those three are
  * the origin-less rendering; `render(selfOrigin)` returns the same
  * { html, csp } with the requested origin spelled into the policy
@@ -208,7 +208,6 @@ export function buildShellPages({ publicDir, exposeTestHooks = false }) {
       html: withMetaCsp(parts, meta),
       hashes: all,
       csp: header,
-      metaCsp: meta,
       framed: Boolean(needs.framed),
       templateHash: crypto.createHash('sha256').update(parts[0]).update(parts[1]).digest('hex'),
       render(selfOrigin) {

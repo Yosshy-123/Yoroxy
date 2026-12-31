@@ -2044,7 +2044,7 @@
         new URL(params.value).hash.slice(1)).get('goto');
     } catch (err) { /* not a generated link, below */ }
     if (params.value.indexOf(expected) !== 0 ||
-        !goto || goto.charAt(0) !== '~') {
+        !goto || !/^~\.?[A-Za-z0-9_-]+$/.test(goto)) {
       section.hidden = true;
       section.removeAttribute('data-available');
       if (toc) toc.hidden = true;

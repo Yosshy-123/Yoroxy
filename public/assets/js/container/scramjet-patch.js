@@ -160,6 +160,18 @@
    * is never evicted, however many stand. Without WeakRef
    * the entry holds no element and stands, as a plain set
    * of names did. */
+  /* A pending child's facade, by its real window, against
+   * the initial document it was registered for: that
+   * document's defaultView answers the facade, a later
+   * document standing in the same window answers itself.
+   * The first facade registered stands, so the identity
+   * does not flip between naming documents. */
+  var pendingFacades = new WeakMap(); // window -> { facade, doc }
+  /* Document.prototype.defaultView, by prototype: the
+   * native getter the first patch install in that realm
+   * captured, and the judgement of the latest document
+   * standing in it. */
+  var defaultViewGetters = new WeakMap(); // proto -> { native, judge }
   var mintedNames = new Map(); // name -> WeakRef(element) | null
   var MINTED_NAME_SWEEP_AT = 1024;
   function recordMintedName(name, element) {
@@ -194,6 +206,8 @@
    *     nativeSetNodeData, nativeGetNodeData, nativeAppendChild,
    *     getLocation,
    *     getParent, judgeWindow, registerWindowFacade,
+   *     registerPendingFacade, claimDefaultViewGetter,
+   *     defaultViewFor,
    *     registerFacadeOrigin, hasMessageSource, tabIdOfWindow,
    *     isSandboxOpaque, getFrames,
    *     nativePostMessage, handlePostMessage,
@@ -375,6 +389,13 @@
     var jsonStringify = o.JSON.stringify;
     var jsonParse = o.JSON.parse;
     var reflectDefineProperty = o.Reflect.defineProperty;
+    /* A computed delete in this source stands rewritten
+     * through the vendor wrap-property names, so deleting
+     * a facade target's eval by name would delete its
+     * rewritten name again and leave the claim standing:
+     * the facade's deletes go through the captured
+     * Reflect.deleteProperty, naming the property itself. */
+    var reflectDeleteProperty = o.Reflect.deleteProperty;
     var reflectOwnKeys = o.Reflect.ownKeys;
     var reflectGet = o.Reflect.get;
     var reflectSet = o.Reflect.set;
@@ -4715,31 +4736,77 @@
      * reference that stays readable after the cross-origin
      * document commits (it stands on the app origin, as
      * this document does). The named destination therefore
-     * judges the child while it stands blank: a cross-origin
-     * http(s) destination answers the facade, whose document
-     * stands readable only while the initial document does,
-     * as a browser answers it, and throws once the
-     * cross-origin document commits. A srcdoc or blank child
-     * keeps the usual judgement. */
-    function pendingCrossOrigin(w) {
+     * judges the child while it stands blank: only a srcdoc
+     * or a same-origin http(s) destination keeps the usual
+     * judgement, and every other standing answers the
+     * facade, whose document stands readable only while
+     * the initial document does, as a browser answers it,
+     * and throws once a cross-origin document commits. An
+     * element this document cannot find - a closed shadow
+     * tree's frame, a sibling named from another frame -
+     * names no destination here, and an element naming
+     * none may already stand under a navigation a form
+     * target or a location assignment started, which an
+     * idle blank cannot be told from; both stand
+     * unreadable the same way. The cost is a blank child's
+     * window standing as the facade, one object on the
+     * named, indexed, contentWindow and message-source
+     * routes alike, where a browser answers the real
+     * window; a same-origin or srcdoc destination named
+     * by an element in this document or an open shadow
+     * tree keeps the real window. */
+    function pendingUnreadable(w) {
       try {
         if (realUrlOf(w) !== 'about:blank') return false;
         var tags = ['iframe', 'frame', 'object', 'embed'];
-        for (var t = 0; t < tags.length; t++) {
-          var els = elementsByTag(patchDocument, tags[t]);
-          for (var i = 0; i < els.length; i++) {
-            var getter = nativeContentWindowGetters[tags[t]];
-            var child = null;
-            try { child = getter && callFn(getter, els[i]); }
-            catch (err) { /* not this element */ }
-            if (child !== w) continue;
-            if (callFn(getAttr, els[i], 'srcdoc') !== null) return false;
-            var dest = callFn(getAttr, els[i],
-              tags[t] === 'object' ? 'data' : 'src');
-            var abs = dest ? toAbsolute(dest) : null;
-            return !!(abs && regexpTest(/^https?:/i, abs) &&
-              !canReadUrl(abs));
+        /* Only an iframe's srcdoc names its destination; a
+         * srcdoc attribute on a frame, object or embed is
+         * inert beside the src or data that does. */
+        function destinationUnreadable(el, tag) {
+          if (tag === 'iframe' &&
+              callFn(getAttr, el, 'srcdoc') !== null) return false;
+          var dest = callFn(getAttr, el,
+            tag === 'object' ? 'data' : 'src');
+          var abs = dest ? toAbsolute(dest) : null;
+          return !(abs && canReadUrl(abs));
+        }
+        function findIn(root) {
+          for (var t = 0; t < tags.length; t++) {
+            var els = root === patchDocument
+              ? elementsByTag(root, tags[t]) : queryAll(root, tags[t]);
+            for (var i = 0; i < els.length; i++) {
+              var getter = nativeContentWindowGetters[tags[t]];
+              var child = null;
+              try { child = getter && callFn(getter, els[i]); }
+              catch (err) { /* not this element */ }
+              if (child === w) {
+                return destinationUnreadable(els[i], tags[t]);
+              }
+            }
           }
+          return null;
+        }
+        var found = findIn(patchDocument);
+        if (found !== null) return found;
+        /* The element stands in no light tree here: an open
+         * shadow tree's frame names its destination there,
+         * so those trees stand searched before the child
+         * stands unreadable for want of an element. */
+        var roots = [];
+        function collectRoots(root) {
+          var els = queryAll(root, '*');
+          for (var i = 0; i < els.length; i++) {
+            var shadow = getShadowRoot(els[i]);
+            if (shadow) pushItem(roots, shadow);
+          }
+        }
+        collectRoots(patchDocument);
+        while (roots.length) {
+          var root = roots[roots.length - 1];
+          roots.length--;
+          found = findIn(root);
+          if (found !== null) return found;
+          collectRoots(root);
         }
       } catch (err) {
         /* The destination could not be judged: the facade
@@ -4748,10 +4815,38 @@
          * document would keep readable. */
         return true;
       }
-      return false;
+      return true;
     }
     function judgeChild(w) {
-      return pendingCrossOrigin(w) ? wrapWindow(w) : judgeWindow(w);
+      if (!pendingUnreadable(w)) return judgeWindow(w);
+      /* The vendor judge stands first where it already
+       * answers a facade - a sandboxed child's initial
+       * document, hooked and marked opaque there, throws
+       * through that facade - and only a real window it
+       * hands back for the pending child is replaced. */
+      var judged = judgeWindow(w);
+      return judged === w ? wrapWindow(w) : judged;
+    }
+    /* The judge the vendor routes a window through where a
+     * page names one by its element (contentWindow,
+     * contentDocument), by a window.open result, or by a
+     * message's source, registered on the client below in
+     * place of the vendor judge: the pending judgement
+     * stands on those routes as it does on the named and
+     * indexed ones, so no route hands out the real window
+     * of a child still standing on its initial document
+     * under a cross-origin or unnamed destination. This
+     * document's own window and a facade already standing
+     * answer through the vendor judge as they did. */
+    function judgeWindowRoute(w) {
+      if (!w || (typeof w !== 'object' &&
+          typeof w !== 'function') || w === o) {
+        return judgeWindow(w);
+      }
+      try {
+        if (w.__yoroxyFacade) return judgeWindow(w);
+      } catch (err) { /* the pending judgement stands */ }
+      return judgeChild(w);
     }
 
     /* A page-realm Location facade. `read` gives the current real URL,
@@ -4856,6 +4951,23 @@
       document: true, localStorage: true, sessionStorage: true,
       frameElement: true
     };
+    /* The properties the facade answers itself, under either
+     * name: a readable facade forwards every other property
+     * of the window it stands for (below), and these never
+     * forward, so deleting one cannot resurface the real
+     * value - the real frame element, the real parent -
+     * behind the facade's own answer. */
+    var FACADE_MANAGED = {
+      location: true, $scramjet__location: true, closed: true,
+      name: true, opener: true, $scramjet__opener: true,
+      self: true, window: true, frameElement: true,
+      frames: true, $scramjet__frames: true, document: true,
+      localStorage: true, sessionStorage: true, history: true,
+      $scramjet__history: true, top: true, $scramjet__top: true,
+      parent: true, $scramjet__parent: true, length: true,
+      postMessage: true, focus: true, blur: true, close: true,
+      __yoroxyFacade: true
+    };
     function getterOnlyError(raw) {
       return new NativeTypeError('Cannot set property ' + raw +
         ' of #<Window> which has only a getter');
@@ -4875,7 +4987,7 @@
       });
     }
     function makeFacadeProxy(canRead, childWindow, listChildren,
-        shape) {
+        shape, forwardWindow) {
       var target = {};
       var constructing = true;
       /* The facade's shape as a browser answers for the window
@@ -4927,6 +5039,13 @@
         return prop === 'constructor' || prop === '__proto__';
       }
       function counterpart(prop) {
+        /* The eval pair stands named by strings: a literal
+         * eval key in this source stands rewritten to its
+         * rewritten name, so a table entry for it would
+         * name that name twice and the raw property would
+         * never stand defined beside a claim. */
+        if (prop === 'eval') return '$scramjet__eval';
+        if (prop === '$scramjet__eval') return 'eval';
         return FACADE_SJ[prop] || FACADE_RAW[prop] || null;
       }
       /* Define under the named property, then mirror under its
@@ -4951,6 +5070,51 @@
         return childWindow && typeof prop === 'string'
           ? childWindow(prop) : null;
       }
+      /* A frame facade whose window this document may read -
+       * a blank child's above all, whose contentWindow now
+       * stands as the facade - answers the window's other
+       * properties as a same-origin WindowProxy does: its
+       * realm's constructors, fetch, navigator and the
+       * globals its document set, eval through the vendor
+       * descriptor layer's judged wrapper. Where the window
+       * may not be read nothing forwards, as a cross-origin
+       * WindowProxy answers undefined there. A forwarded
+       * window or document value stands judged like any
+       * other named window, and this window itself answers
+       * the facade. A shell handle facade forwards nothing:
+       * its window's realm is the shell's to keep. Deleting
+       * a forwarded property stands deleted on the facade
+       * (a tombstone below) instead of resurfacing on the
+       * next read, as deleting a window's own eval leaves
+       * it undefined; a claim or definition clears the
+       * tombstone and stands as the facade's own. */
+      var deletedForwarded = objectCreate(null);
+      function forwards(prop) {
+        return !!forwardWindow && !FACADE_MANAGED[prop] &&
+          !deletedForwarded[prop] && canRead();
+      }
+      function forwardedValue(prop) {
+        var value = reflectGet(forwardWindow, prop, forwardWindow);
+        if (value === forwardWindow) return facade;
+        if (value && (typeof value === 'object' ||
+            typeof value === 'function')) {
+          try {
+            if (value.__yoroxyFacade) return value;
+            if (value.window === value) {
+              return judgeWindowRoute(value);
+            }
+            if (value.nodeType === 9 && value.defaultView) {
+              var judged = judgeWindowRoute(value.defaultView);
+              return judged === value.defaultView
+                ? value : judged.document;
+            }
+          } catch (err) {
+            if (err && err.name === 'SecurityError') throw err;
+            /* the value stands as it was read */
+          }
+        }
+        return value;
+      }
       var facade = new NativeProxy(target, {
         get: function (t, prop) {
           if (callFn(hasOwnPropertyFn, t, prop)) {
@@ -4964,8 +5128,22 @@
             return prop === 'constructor'
               ? shapeCtor() : shapeProto();
           }
+          /* The rewritten eval name stands on
+           * Object.prototype, whose getter answers undefined
+           * for the facade's target: the facade answers it
+           * as the eval property itself - a claimed value,
+           * the forwarded judged wrapper, or undefined
+           * where the window may not be read or the claim
+           * stands deleted. */
+          if (prop === '$scramjet__eval') {
+            if (callFn(hasOwnPropertyFn, t, 'eval')) return t.eval;
+            return forwards('eval')
+              ? forwardedValue('eval') : undefined;
+          }
           if (prop in t) return t[prop];
-          return child(prop) || undefined;
+          var found = child(prop);
+          if (found) return found;
+          return forwards(prop) ? forwardedValue(prop) : undefined;
         },
         has: function (t, prop) {
           if (isShapeProp(prop) &&
@@ -4973,7 +5151,8 @@
               !canRead()) {
             throw securityError();
           }
-          return prop in t || !!child(prop);
+          return prop in t || !!child(prop) ||
+            (forwards(prop) && prop in forwardWindow);
         },
         getPrototypeOf: function () {
           return shapeProto();
@@ -5000,6 +5179,19 @@
               }
             } catch (err) { /* the facade's own keys stand */ }
           }
+          if (forwardWindow && canRead()) {
+            try {
+              var forwarded = reflectOwnKeys(forwardWindow);
+              for (var j = 0; j < forwarded.length; j++) {
+                var key = forwarded[j];
+                if (!FACADE_MANAGED[key] &&
+                    !deletedForwarded[key] &&
+                    indexOfOf(keys, key) === -1) {
+                  pushItem(keys, key);
+                }
+              }
+            } catch (err) { /* the facade's own keys stand */ }
+          }
           return keys;
         },
         getOwnPropertyDescriptor: function (t, prop) {
@@ -5014,7 +5206,33 @@
               configurable: true, enumerable: true, value: found
             };
           }
-          return undefined;
+          /* The vendor descriptor layer judges a forwarded
+           * descriptor's window and eval values as it judges
+           * the member read. A forwarded descriptor stands
+           * configurable here whatever it stands on the real
+           * window (Infinity, NaN and undefined stand
+           * non-configurable there): the proxy target holds
+           * no such property, and reporting it
+           * non-configurable throws on the read instead of
+           * answering the descriptor. */
+          if (!forwards(prop)) return undefined;
+          var forwardedDesc = objectGetOwnPropertyDescriptor(
+            forwardWindow, prop);
+          if (!forwardedDesc || forwardedDesc.configurable) {
+            return forwardedDesc;
+          }
+          var copy = {
+            enumerable: forwardedDesc.enumerable,
+            configurable: true
+          };
+          if ('value' in forwardedDesc) {
+            copy.value = forwardedDesc.value;
+            copy.writable = forwardedDesc.writable;
+          } else {
+            copy.get = forwardedDesc.get;
+            copy.set = forwardedDesc.set;
+          }
+          return copy;
         },
         set: function (t, prop, value) {
           if (constructing) {
@@ -5048,23 +5266,47 @@
             configurable: true, enumerable: true,
             writable: true, value: value
           });
+          callFn(reflectDeleteProperty, o.Reflect,
+            deletedForwarded, prop);
+          var other = counterpart(prop);
+          if (other) {
+            callFn(reflectDeleteProperty, o.Reflect,
+              deletedForwarded, other);
+          }
           return true;
         },
         deleteProperty: function (t, prop) {
-          if (constructing) return delete t[prop];
+          if (constructing) {
+            return callFn(reflectDeleteProperty, o.Reflect, t, prop);
+          }
           if (!canRead()) throw securityError();
           /* A non-configurable property (top, window, document,
            * location) answers false, as a browser's delete does;
            * this strict code would throw deleting it directly,
            * and a strict caller throws on the false instead. */
           var ok;
-          try { ok = delete t[prop]; }
+          try {
+            ok = callFn(reflectDeleteProperty, o.Reflect, t, prop);
+          }
           catch (err) { return false; }
           if (ok) {
             var other = counterpart(prop);
             if (other) {
-              try { delete t[other]; }
+              try {
+                callFn(reflectDeleteProperty, o.Reflect, t, other);
+              }
               catch (err) { /* the named property stands deleted */ }
+            }
+            if (forwardWindow && !FACADE_MANAGED[prop] &&
+                prop in forwardWindow) {
+              deletedForwarded[prop] = true;
+              if (other) deletedForwarded[other] = true;
+              if (prop === 'eval') {
+                deletedForwarded.$scramjet__eval = true;
+              }
+              if (prop === '$scramjet__eval') {
+                deletedForwarded.eval = true;
+              }
             }
           }
           return ok;
@@ -5074,9 +5316,19 @@
             return reflectDefineProperty(t, prop, descriptor);
           }
           if (!canRead()) throw securityError();
-          return mirror(prop, function (key) {
+          var defined = mirror(prop, function (key) {
             return reflectDefineProperty(t, key, descriptor);
           });
+          if (defined) {
+            callFn(reflectDeleteProperty, o.Reflect,
+            deletedForwarded, prop);
+            var other = counterpart(prop);
+            if (other) {
+            callFn(reflectDeleteProperty, o.Reflect,
+              deletedForwarded, other);
+          }
+          }
+          return defined;
         }
       });
       return {
@@ -5305,7 +5557,7 @@
         function () { return getFrames(w); }, {
           ctor: function () { return w.Window; },
           proto: function () { return objectGetPrototypeOf(w); }
-        });
+        }, w);
       var facade = made.facade;
       /* Whether this document may navigate w: itself and its
        * descendants always; the tab's top document only under
@@ -5521,15 +5773,99 @@
       });
       made.done();
       stateSet(wrappedWindows, w, facade);
+      /* A pending child's facade stands registered against
+       * its initial document, so that document's
+       * defaultView answers the facade on every route -
+       * the member read, Reflect and a descriptor getter
+       * taken off the prototype alike - instead of the
+       * real window a committed cross-origin document
+       * would keep readable. This document's own facade
+       * (its frames) registers nothing. */
+      if (w !== o && boot.registerPendingFacade) {
+        try {
+          if (pendingUnreadable(w)) {
+            callHost(boot.registerPendingFacade, null,
+              [w, facade, w.document]);
+          }
+        } catch (err) { /* the facade stands unregistered */ }
+      }
       return facade;
     }
     if (boot.registerWindowFacade) {
       try {
         callHost(boot.registerWindowFacade, null,
-          [wrapWindow, handleFacadeFor]);
+          [wrapWindow, handleFacadeFor, judgeWindowRoute]);
       }
       catch (err) { /* the vendor judge answers this window itself */ }
     }
+    /* contentDocument answers the judged window's document
+     * where this document may read it and null where it may
+     * not: the vendor trap answers null for every facade,
+     * a pending child's included, where its initial
+     * document stands readable through the facade - a
+     * blank child's contentDocument written into before
+     * any navigation - as a browser answers it. The
+     * vendor contentWindow getter stands called first, so
+     * the child stands hooked and judged as that route
+     * judges it, a sandboxed child's initial document
+     * answering null through the facade's throwing
+     * document. */
+    install(function installContentDocument() {
+      listForEach([o.HTMLIFrameElement, o.HTMLFrameElement,
+        o.HTMLObjectElement, o.HTMLEmbedElement], function (ctor) {
+          var proto = ctor && ctor.prototype;
+          if (!proto) return;
+          var cwDesc = objectGetOwnPropertyDescriptor(
+            proto, 'contentWindow');
+          var cdDesc = objectGetOwnPropertyDescriptor(
+            proto, 'contentDocument');
+          if (!cwDesc || typeof cwDesc.get !== 'function' ||
+              !cdDesc || typeof cdDesc.get !== 'function') return;
+          var vendorContentWindow = cwDesc.get;
+          var getter = facadeFunction(function () {
+            var judged = callFn(vendorContentWindow, this);
+            if (!judged) return null;
+            try { return judged.document; }
+            catch (err) { return null; }
+          }, 'get contentDocument');
+          objectDefineProperty(proto, 'contentDocument', {
+            get: getter,
+            enumerable: cdDesc.enumerable,
+            configurable: cdDesc.configurable
+          });
+        });
+    });
+    /* A document's defaultView answers the judged window:
+     * this document's own window, or the pending facade
+     * registered against its initial document where an
+     * embedder holds one, and any other document's window
+     * under the pending judgement of this document. The
+     * prototype stands across navigations while the patch
+     * installs per document, so the host keeps the native
+     * getter the first install captured and the judgement
+     * of the latest, and the getter installed first asks
+     * the host each time. */
+    install(function installDefaultView() {
+      var proto = o.Document && o.Document.prototype;
+      if (!proto || !boot.claimDefaultViewGetter ||
+          !boot.defaultViewFor) return;
+      var desc = objectGetOwnPropertyDescriptor(proto, 'defaultView');
+      if (!desc || typeof desc.get !== 'function') return;
+      var judge = function (realWin) {
+        return realWin === o ? o : judgeWindowRoute(realWin);
+      };
+      var claimed = callHost(boot.claimDefaultViewGetter, null,
+        [proto, desc.get, judge]);
+      if (!claimed) return;
+      var getter = facadeFunction(function () {
+        return callHost(boot.defaultViewFor, null, [proto, this]);
+      }, 'get defaultView');
+      objectDefineProperty(proto, 'defaultView', {
+        get: getter,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable
+      });
+    });
     /* This window's replaceable properties (parent, frames)
      * stand under two names at once: the property itself, which
      * a bare identifier and a descriptor read, and the rewritten
@@ -20825,15 +21161,64 @@
             tabTop: tabTopWin,
             getLocation: function (obj) { return obj.location; },
             getParent: function (obj) { return parentOf(obj); },
+            /* The vendor judge itself, kept apart from the
+             * patch judge registered over it below: the
+             * patch's pending judgement asks the vendor
+             * judge first and replaces only a real window it
+             * hands back, so the two never call each other
+             * in a circle. A repeated install in a document
+             * standing on the same client keeps the vendor
+             * judge the first install recorded. */
             judgeWindow: function (w) {
-              return client && client.__yoroxyJudgeWindow
-                ? client.__yoroxyJudgeWindow(w) : w;
+              var judge = client &&
+                (client.__yoroxyVendorJudgeWindow ||
+                  client.__yoroxyJudgeWindow);
+              return judge ? judge(w) : w;
             },
-            registerWindowFacade: function (fn, handleFacadeFor) {
-              if (client) {
-                client.__yoroxyWrapWindow = fn;
-                client.__yoroxyHandleFacade = handleFacadeFor;
+            registerWindowFacade: function (fn, handleFacadeFor,
+                judgeWindowRoute) {
+              if (!client) return;
+              client.__yoroxyWrapWindow = fn;
+              client.__yoroxyHandleFacade = handleFacadeFor;
+              /* The vendor contentWindow, window.open and
+               * message-source routes judge through
+               * __yoroxyJudgeWindow: the patch judge stands
+               * there, so a pending child's real window is
+               * handed out on none of them. */
+              if (judgeWindowRoute && client.__yoroxyJudgeWindow &&
+                  client.__yoroxyJudgeWindow !== judgeWindowRoute) {
+                if (!client.__yoroxyVendorJudgeWindow) {
+                  client.__yoroxyVendorJudgeWindow =
+                    client.__yoroxyJudgeWindow;
+                }
+                client.__yoroxyJudgeWindow = judgeWindowRoute;
               }
+            },
+            registerPendingFacade: function (w, facade, doc) {
+              if (w && facade && doc && !pendingFacades.has(w)) {
+                pendingFacades.set(w, { facade: facade, doc: doc });
+              }
+            },
+            claimDefaultViewGetter: function (proto, native, judge) {
+              var entry = defaultViewGetters.get(proto);
+              if (entry) {
+                entry.judge = judge;
+                return null;
+              }
+              defaultViewGetters.set(proto,
+                { native: native, judge: judge });
+              return native;
+            },
+            defaultViewFor: function (proto, doc) {
+              var entry = defaultViewGetters.get(proto);
+              if (!entry) return null;
+              var realWin = entry.native.call(doc);
+              if (!realWin) return null;
+              var pending = pendingFacades.get(realWin);
+              if (pending && pending.doc === doc) {
+                return pending.facade;
+              }
+              return entry.judge(realWin);
             },
             /* A facade's recipient-origin reader for the vendor
              * postMessage judge, in the shared box's WeakMap:

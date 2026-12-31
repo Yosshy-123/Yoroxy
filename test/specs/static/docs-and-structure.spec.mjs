@@ -2079,5 +2079,48 @@ describe('structure', () => {
       fs.readFileSync(
         path.join(outsideVendor, 'scramjet/checksums.json'), 'utf8'),
       outsideRecord, 'the record outside the link stands unchanged');
+    fs.rmSync(vendorDir);
+    fs.renameSync(outsideVendor, vendorDir);
+
+    // A baseline recording nothing under a vendored tree is
+    // malformed, not a baseline an empty tree verifies
+    // against: the empty files map, and a map recording only
+    // the other tree, each fail naming the tree left out.
+    const standingRecord = JSON.parse(
+      fs.readFileSync(recordPath, 'utf8'));
+    fs.writeFileSync(recordPath,
+      JSON.stringify({ files: {} }) + '\n');
+    const emptyRecord = run([]);
+    assert.notEqual(emptyRecord.status, 0,
+      'an empty files map must fail verification');
+    assert.match(emptyRecord.stderr,
+      /records no files under public\/scramjet\//);
+    const [onlyPublic] = Object.entries(standingRecord.files)
+      .filter(([name]) => name.startsWith('public/scramjet/'));
+    fs.writeFileSync(recordPath, JSON.stringify(
+      { files: { [onlyPublic[0]]: onlyPublic[1] } }) + '\n');
+    const oneTreeRecord = run([]);
+    assert.notEqual(oneTreeRecord.status, 0,
+      'a baseline recording one tree only must fail verification');
+    assert.match(oneTreeRecord.stderr,
+      /records no files under src\/server\/wisp\//);
+    fs.writeFileSync(recordPath,
+      JSON.stringify(standingRecord, null, 2) + '\n');
+
+    // Recording an emptied vendored tree is refused the same
+    // way, and the standing record stands unchanged: the
+    // baseline --update writes is one verification accepts.
+    fs.rmSync(path.join(dir, 'src/server/wisp'),
+      { recursive: true });
+    fs.mkdirSync(path.join(dir, 'src/server/wisp'),
+      { recursive: true });
+    const emptyUpdate = run(['--update']);
+    assert.notEqual(emptyUpdate.status, 0,
+      'recording an empty vendored tree must fail');
+    assert.match(emptyUpdate.stderr,
+      /no vendored files stand under src\/server\/wisp\//);
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(recordPath, 'utf8')),
+      standingRecord, 'the standing record stands unchanged');
   });
 });

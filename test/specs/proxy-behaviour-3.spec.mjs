@@ -1222,7 +1222,7 @@ describe('proxied-page behaviour', () => {
          * a cross-site fetch site, an Origin of "null" on the
          * POST - as a browser sends them. The form GET and
          * the meta refresh are planned by the patch itself,
-         * where the mark was once missing. */
+         * and carry the same mark. */
         const selfCases = [
           ['sand-link', '<a id="go" href="/compat-headers?case=sand-link">x</a>',
             () => document.getElementById('go').click()],

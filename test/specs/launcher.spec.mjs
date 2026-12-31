@@ -95,6 +95,12 @@ describe('launcher (index.html)', () => {
         for (const plain of [
           '/?goto=' + encodeURIComponent('https://example.com/plain-query'),
           '/#goto=' + encodeURIComponent('https://example.com/plain-fragment'),
+          // A '~' in front of a plain address is not the codec
+          // form either: the codec writes only base64url behind
+          // the marker, so this stands plain and is stripped
+          // the same way instead of riding to the shell.
+          '/?goto=' + encodeURIComponent('~https://example.com/tilde-query'),
+          '/#goto=' + encodeURIComponent('~https://example.com/tilde-fragment'),
         ]) {
           const plainPage = await context.newPage();
           await plainPage.goto(appBase + plain);
@@ -162,6 +168,12 @@ describe('launcher (index.html)', () => {
           'a plain goto share link is not shown in Settings');
         assert.ok(!plainShare.body.includes('plain-share'),
           'the plain share destination is not named in Settings');
+        const tildeShare = await settingsShare(appBase +
+          '/#goto=' + encodeURIComponent('~https://example.com/tilde-share'));
+        assert.equal(tildeShare.hidden, true,
+          'a tilde-prefixed plain goto share link is not shown in Settings');
+        assert.ok(!tildeShare.body.includes('tilde-share'),
+          'the tilde share destination is not named in Settings');
         const encodedShare = await settingsShare(appBase +
           '/#goto=' + encodeURIComponent(encoded));
         assert.equal(encodedShare.hidden, false,
@@ -187,6 +199,23 @@ describe('launcher (index.html)', () => {
         assert.ok(!containerPage.url().includes('goto='),
           'the container strips the goto value from its address');
         await containerPage.close();
+        const tildeContainerPage = await context.newPage();
+        await tildeContainerPage.goto(appBase + '/container.html#goto=' +
+          encodeURIComponent('~https://example.com/tilde-container'));
+        await waitForShell(tildeContainerPage);
+        const tildeFirstTab = await tildeContainerPage.evaluate(() => {
+          const t = window.Yoroxy.shell.tabs.getTabs()[0];
+          return { kind: t.kind, url: t.url };
+        });
+        assert.equal(tildeFirstTab.kind, 'internal',
+          'a tilde-prefixed plain container goto does not navigate');
+        assert.ok(!String(tildeFirstTab.url).includes('example.com'),
+          'the first tab is not the tilde plain destination');
+        assert.ok(!tildeContainerPage.url().includes('goto='),
+          'the container strips the tilde goto value from its address');
+        assert.ok(!tildeContainerPage.url().includes('example.com'),
+          'no plain real address stays in the container address');
+        await tildeContainerPage.close();
 
         // ...and the button keeps working: it can be pressed again after allowing pop-ups.
         assert.equal(await page.isEnabled('#goButton'), true);

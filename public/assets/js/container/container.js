@@ -3591,7 +3591,7 @@
      * codec's hiding. No other plain address is taken. */
     if (goto === 'about:blank') return { kind: 'blank' };
     try {
-      var decoded = goto && goto.charAt(0) === '~'
+      var decoded = goto && /^~\.?[A-Za-z0-9_-]+$/.test(goto)
         ? Y.urlCodec.decode(goto) : null;
       if (decoded === 'about:blank') return { kind: 'blank' };
       if (decoded && decoded.length <= C.MAX_BRIDGE_URL &&

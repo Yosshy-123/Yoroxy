@@ -73,6 +73,7 @@ import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { WISP, connectPacket, wispAttempt, wispPacket, closeWs } from '../../support/wisp-client.mjs';
 import { listenLoopback } from '../../support/in-process-server.mjs';
+import { FakeWs } from '../../support/fake-ws.mjs';
 import { createServer } from '../../../src/server/create-server.js';
 import { ServerConnection, ServerStream } from '../../../src/server/wisp/server/connection.js';
 import { AsyncWebSocket } from '../../../src/server/wisp/websocket.js';
@@ -843,16 +844,6 @@ describe('server: Wisp backpressure', () => {
     // fires only after every refusal. The assertion is the
     // ordering, not a wall-clock bound: the timer must fire
     // while refusals are still draining.
-    class FakeWs extends EventEmitter {
-      constructor() { super(); this.OPEN = 1; this.readyState = 1; this.sent = []; }
-      send(data, cb) { this.sent.push(Buffer.from(data)); if (cb) cb(); }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() {}
-      resume() {}
-      pong(data, mask, cb) { if (cb) cb(); }
-    }
     const fake = new FakeWs();
     const conn = new ServerConnection(fake, { wisp_version: 1 });
     await conn.setup();
@@ -939,16 +930,6 @@ describe('server: Wisp backpressure', () => {
     // the receiver produces - the message event, then the raw
     // chunk that carried its end - so the accounting is exact,
     // not sampled through a live socket.
-    class FakeWs extends EventEmitter {
-      constructor() { super(); this.OPEN = 1; this.readyState = 1; }
-      send(data, cb) { if (cb) cb(); }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() {}
-      resume() {}
-      pong(data, mask, cb) { if (cb) cb(); }
-    }
     const fake = new FakeWs();
     const raw = new EventEmitter();
     const ws = new AsyncWebSocket(fake, raw);
@@ -1021,16 +1002,6 @@ describe('server: Wisp backpressure', () => {
     // already prices the whole payload, so the estimate - the
     // same message's first part - must only be released, not
     // charged again on top.
-    class FakeWs extends EventEmitter {
-      constructor() { super(); this.OPEN = 1; this.readyState = 1; }
-      send(data, cb) { if (cb) cb(); }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() {}
-      resume() {}
-      pong(data, mask, cb) { if (cb) cb(); }
-    }
     const setup = () => {
       const fake = new FakeWs();
       const raw = new EventEmitter();
@@ -1201,24 +1172,9 @@ describe('server: Wisp backpressure', () => {
     // the chunk, then the raw chunk is accounted - so the
     // queue discard, the waiter wake and the grace deadline
     // are exact, not sampled through a live socket.
-    class FakeWs extends EventEmitter {
-      constructor() {
-        super();
-        this.OPEN = 1;
-        this.readyState = 1;
-        this.terminations = 0;
-      }
-      send(data, cb) { if (cb) cb(); }
-      close() { this.readyState = 2; }
-      terminate() { this.terminations += 1; this.readyState = 3; this.emit('close'); }
-      ping() {}
-      pause() {}
-      resume() {}
-      pong(data, mask, cb) { if (cb) cb(); }
-    }
     mock.timers.enable({ apis: ['setTimeout'] });
     try {
-      const fake = new FakeWs();
+      const fake = new FakeWs({ closeHolds: true });
       const raw = new EventEmitter();
       const ws = new AsyncWebSocket(fake, raw);
       let reported = 0;
@@ -1265,15 +1221,9 @@ describe('server: Wisp backpressure', () => {
     // fires it, so without returning them at the throw the
     // bytes stayed reserved against the send cap and the byte
     // budget for the connection's life.
-    class ThrowingWs extends EventEmitter {
-      constructor() { super(); this.OPEN = 1; this.readyState = 1; }
+    class ThrowingWs extends FakeWs {
       send() { throw new Error('send failed'); }
       pong() { throw new Error('pong failed'); }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() {}
-      resume() {}
     }
     resetMetrics();
     const ws = new AsyncWebSocket(new ThrowingWs());
@@ -1312,23 +1262,12 @@ describe('server: Wisp backpressure', () => {
     // delivered and not discarded, and a handover that throws
     // (BP-T15) counts discarded once, from send() resolving
     // false, with neither callback firing.
-    class FlushWs extends EventEmitter {
-      constructor(mode) {
-        super();
-        this.OPEN = 1;
-        this.readyState = 1;
-        this.mode = mode;
-      }
+    class FlushWs extends FakeWs {
+      constructor(mode) { super(); this.mode = mode; }
       send(data, cb) {
         if (this.mode === 'throw') throw new Error('send failed');
         if (cb) cb(this.mode === 'error' ? new Error('flush failed') : null);
       }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() {}
-      resume() {}
-      pong(data, mask, cb) { if (cb) cb(); }
     }
     const run = async (mode, bytes) => {
       resetMetrics();
@@ -1483,21 +1422,12 @@ describe('server: Wisp backpressure', () => {
     // mark_closed and the discard at the peer's close frame,
     // the reason clearing after it, then the cleanup close -
     // not a reason still standing at the close.
-    class PausedWs extends EventEmitter {
+    class PausedWs extends FakeWs {
       constructor(readyState = 1) {
-        super();
-        this.OPEN = 1;
-        this.CONNECTING = 0;
+        super({ closeHolds: true });
         this.readyState = readyState;
-        this.pauses = 0;
-        this.resumes = 0;
       }
-      send(data, cb) { if (cb) cb(); }
-      close() { this.readyState = 2; }
       terminate() { this.readyState = 3; }
-      ping() {}
-      pause() { this.pauses += 1; }
-      resume() { this.resumes += 1; }
     }
     // This side closes while the budget pause stands.
     const fake = new PausedWs();
@@ -1598,21 +1528,6 @@ describe('server: Wisp backpressure', () => {
     // under the budget, latch or not, because the pause
     // also blocks pongs and CLOSE packets. A held partial
     // message stays paused through the hysteresis band.
-    class FakeWs extends EventEmitter {
-      constructor() {
-        super();
-        this.OPEN = 1;
-        this.readyState = 1;
-        this.pauses = 0;
-        this.resumes = 0;
-      }
-      send(data, cb) { if (cb) cb(); }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() { this.pauses += 1; }
-      resume() { this.resumes += 1; }
-    }
     const BUDGET = 16 * 1024 * 1024;
     const fake = new FakeWs();
     const conn = new ServerConnection(fake, { wisp_version: 1 });
@@ -1671,27 +1586,11 @@ describe('server: Wisp backpressure', () => {
     // frame events, the 4 MiB inbound queue limit in
     // discarded bytes - and past either the connection
     // terminates at once, logged and counted once.
-    class FakeWs extends EventEmitter {
-      constructor() {
-        super();
-        this.OPEN = 1;
-        this.CONNECTING = 0;
-        this.readyState = 1;
-        this.terminations = 0;
-      }
-      send(data, cb) { if (cb) cb(); }
-      close() { this.readyState = 2; }
-      terminate() { this.terminations += 1; this.readyState = 3; this.emit('close'); }
-      ping() {}
-      pause() {}
-      resume() {}
-      pong(data, mask, cb) { if (cb) cb(); }
-    }
     resetMetrics();
     try {
       // A replying peer's worth of traffic - a few racing
       // frames - ends nothing early.
-      const calmFake = new FakeWs();
+      const calmFake = new FakeWs({ closeHolds: true });
       const calmRaw = new EventEmitter();
       const calm = new AsyncWebSocket(calmFake, calmRaw);
       calm.close(1001, 'idle timeout');
@@ -1701,7 +1600,7 @@ describe('server: Wisp backpressure', () => {
       clearTimeout(calm.close_grace_timer);
 
       // The frame bound: small frames past the burst limit.
-      const frameFake = new FakeWs();
+      const frameFake = new FakeWs({ closeHolds: true });
       const framed = new AsyncWebSocket(frameFake, new EventEmitter());
       framed.close(1001, 'idle timeout');
       for (let i = 0; i < 1023; i += 1) frameFake.emit('ping', Buffer.alloc(0));
@@ -1714,7 +1613,7 @@ describe('server: Wisp backpressure', () => {
 
       // The byte bound from the raw chunks, garbage after a
       // peer close frame included: no frame events at all.
-      const byteFake = new FakeWs();
+      const byteFake = new FakeWs({ closeHolds: true });
       const byteRaw = new EventEmitter();
       const byted = new AsyncWebSocket(byteFake, byteRaw);
       byted.close(1001, 'idle timeout');
@@ -1726,7 +1625,7 @@ describe('server: Wisp backpressure', () => {
 
       // Without a raw socket the frame payloads carry the
       // byte bound instead, counted once either way.
-      const bareFake = new FakeWs();
+      const bareFake = new FakeWs({ closeHolds: true });
       const bare = new AsyncWebSocket(bareFake);
       bare.close(1001, 'idle timeout');
       for (let i = 0; i < 4; i += 1) bareFake.emit('message', new ArrayBuffer(1024 * 1024), true);

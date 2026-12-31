@@ -312,6 +312,14 @@
  *     failing through its callback (websocket.js send): its
  *     reservation is returned and the frame is dropped, but
  *     the connection is not closed by this alone.
+ *   wisp_close_packet_failed  one stream CLOSE announcement
+ *     whose sending threw (connection.js send_close_packet),
+ *     counted and logged there: most callers do not await the
+ *     announcement, so the failure is settled where it
+ *     happens instead of rejecting into a caller that never
+ *     held the promise. The stream or refusal it announced
+ *     is already settled; a frame the WebSocket handover
+ *     itself refused is wisp_send_failed above, not here.
  *   wisp_routing_error  one packet that parsed but whose
  *     routing threw (connection.js run): an internal error,
  *     counted and logged apart, the packet dropped and the
@@ -386,8 +394,11 @@
  *     stream closed during its byte-rate wait, the destination
  *     send failed, the frame could not be handed to the
  *     client, or its flush failed after handover. Bytes
- *     discarded after gateway shutdown begins are counted
- *     here but take on no byte-rate debt: the budget is shut
+ *     discarded past one burst of byte-rate debt are counted
+ *     here but charged nothing further at that rate
+ *     (rate-limit.js chargeDiscarded), and bytes discarded
+ *     after gateway shutdown begins are counted here but
+ *     take on no byte-rate debt either: the budget is shut
  *     and its limiter disposed (wisp-gateway.js close), so
  *     there is no later traffic of this process for a debt
  *     to delay.

@@ -422,6 +422,13 @@ export function createWispGateway({
         if (closed) return 0;
         return byteRateLimiter === null ? 0 : byteRateLimiter.waitMs(key, bytes);
       },
+      // Discarded bytes nobody waits out: charged only down
+      // to one burst of debt (rate-limit.js chargeDiscarded),
+      // so churn cannot stack future debt past the byte rate.
+      chargeDiscardedBytes(bytes) {
+        if (closed || byteRateLimiter === null) return;
+        byteRateLimiter.chargeDiscarded(key, bytes);
+      },
       adjustBytes(delta) {
         adjustQueuedBytes(key, delta);
       },
@@ -672,8 +679,12 @@ export function createWispGateway({
    * Origin) that passed the isLocalUser gate above. Otherwise
    * the operator's per-class settings apply to everyone, and
    * the person on this machine additionally reaches loopback
-   * and this host's own addresses - the addresses they could
-   * reach directly anyway - when the connection is same-site.
+   * and this host's own addresses in classes already open -
+   * loopback itself and ordinary unicast, not an own private,
+   * carrier-grade NAT or link-local address, whose class
+   * stays shut (filter.js allowed_addresses: an own address
+   * needs its class and the ownAddress class both open) -
+   * when the connection is same-site.
    * A page of an allowed embedding origin served from this
    * machine is still somebody else's page, in local mode as in
    * public: it gets only what the operator opened for

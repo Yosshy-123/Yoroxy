@@ -37,12 +37,13 @@
  * is depends on the bucket: a token bucket never goes below
  * empty, so its shared debt is at most one capacity -
  * capacity / refillPerSecond seconds of refill - while the
- * byte bucket's debt is uncapped (createByteRateLimiter):
- * every chunk every sharing key charged ahead of the rate
- * adds to it, refilling to full takes the burst's two
- * seconds plus debt / bytesPerSecond - hours at a low
- * configured rate - and a new key's first chunk waits behind
- * that same debt.
+ * byte bucket's delivered debt is uncapped
+ * (createByteRateLimiter): every chunk every sharing key
+ * charged ahead of the rate adds to it, refilling to full
+ * takes the burst's two seconds plus debt / bytesPerSecond
+ * - hours at a low configured rate - and a new key's first
+ * chunk waits behind that same debt. Discarded bytes alone
+ * cannot build that debt past one burst (chargeDiscarded).
  */
 function createBucketTable({
   capacity,
@@ -171,6 +172,25 @@ export function createRateLimiter({ capacity, refillPerSecond, ...tableOptions }
  * never moved stay charged until the refill time has passed -
  * the bucket is per client, so reconnecting does not clear it
  * either).
+ *
+ * chargeDiscarded(key, bytes) is the charge for proxied bytes
+ * this server discards undelivered, which nobody waits out
+ * (connection.js charge_discarded_bytes): the caller does not
+ * sleep, so charging them in full let connection churn stack
+ * future debt faster than the byte rate - each connection
+ * discarding up to its invalid-packet allowance, then a fresh
+ * connection discarding more - and behind shared NAT or a
+ * trusted proxy that debt throttled every other user of the
+ * client key for as long as it took to refill. Discarded
+ * bytes therefore never drive the bucket below -burstBytes:
+ * at most one burst of debt, two seconds of refill, is
+ * theirs. The cost is that discarded bytes past that floor
+ * are charged nothing at this rate; they are still counted
+ * (metrics.js bytes_discarded) and still bounded by the
+ * invalid-packet, connection and CONNECT limits that govern
+ * how fast a client can present them. A bucket already below
+ * the floor on delivered debt is left exactly there:
+ * discarded bytes neither deepen nor forgive that debt.
  */
 export function createByteRateLimiter({
   bytesPerSecond,
@@ -195,5 +215,12 @@ export function createByteRateLimiter({
     return Math.ceil((-b.tokens / bytesPerSecond) * 1000);
   }
 
-  return { waitMs, dispose: table.dispose };
+  function chargeDiscarded(key, bytes) {
+    if (!(bytes > 0)) return;
+    const b = table.bucketFor(key, now());
+    if (b.tokens <= -burstBytes) return;
+    b.tokens = Math.max(-burstBytes, b.tokens - bytes);
+  }
+
+  return { waitMs, chargeDiscarded, dispose: table.dispose };
 }

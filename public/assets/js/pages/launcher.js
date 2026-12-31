@@ -54,7 +54,11 @@
    * removing it here cannot undo.
    */
   function isEncodedGoto(value) {
-    return !!value && value.charAt(0) === '~';
+    /* The codec form alone: '~' (the nonce-less form) or
+     * '~.' (the current form) and base64url behind it. A
+     * '~' in front of a plain address is not that form, so
+     * the address stands plain and is stripped below. */
+    return !!value && /^~\.?[A-Za-z0-9_-]+$/.test(value);
   }
 
   function stripPlainGoto() {

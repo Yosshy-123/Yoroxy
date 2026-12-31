@@ -110,7 +110,7 @@ function httpStatus(host, port, requestPath = '/container.html', timeoutMs = 300
 }
 
 describe('server: start:local', () => {
-  it('SRV-T7: start:local binds loopback, reaches local targets, and stops on SIGTERM', async () => {
+  it('SRV-T7: start:local binds loopback, reaches local targets, and stops on SIGTERM', async (t) => {
     const target = http.createServer((_req, res) => res.end('hello'));
     await listenLoopback(target);
     const { child, ready, output } = spawnEntry('scripts/start-local.mjs');
@@ -132,6 +132,12 @@ describe('server: start:local', () => {
         .find((i) => i && i.family === 'IPv4' && !i.internal);
       if (external) {
         assert.equal(await httpStatus(external.address, port), null, `not reachable on ${external.address}`);
+      } else {
+        // No address to probe: the check does not run in
+        // this environment, and the run says so instead of
+        // passing it silently.
+        t.diagnostic('no non-loopback IPv4 interface on this ' +
+          'machine: non-loopback reachability is not checked here');
       }
 
       // Local mode: the local user may reach a loopback target
@@ -590,7 +596,7 @@ describe('server: start:local', () => {
     }
   });
 
-  it('SRV-T7l: SIGUSR1 is ignored and does not open the Node inspector', async () => {
+  it('SRV-T7l: SIGUSR1 is ignored and does not open the Node inspector', async (t) => {
     // SIGUSR1 is Node's inspector signal: unhandled, it opens
     // an unauthenticated debugging endpoint on 127.0.0.1:9229
     // where connecting is code execution - reachable through
@@ -617,6 +623,16 @@ describe('server: start:local', () => {
       if (inspectorBefore === null) {
         assert.equal(await httpStatus('127.0.0.1', 9229, '/json/list', 1000), null,
           'nothing answers on the inspector port after SIGUSR1');
+      } else {
+        // The port answered before the signal, so an answer
+        // after it cannot be attributed to this process:
+        // that check does not run here, and the run says so
+        // instead of passing it silently. The log line and
+        // the absence of a Debugger listening line above
+        // still stand.
+        t.diagnostic('127.0.0.1:9229 answered before SIGUSR1: ' +
+          'an answer after it cannot be attributed to this ' +
+          'process, so the inspector-port check is not run here');
       }
       assert.equal(await httpStatus('127.0.0.1', port, '/container.html', 10000), 200,
         'the server still serves after SIGUSR1');

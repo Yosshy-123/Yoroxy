@@ -716,11 +716,24 @@ export function serializedOrigin(value) {
  * of the known tokens grants nothing a missing header would
  * not, so it is not refused for its spelling alone.
  *
- * Host comparison is by hostname and effective port: an Origin of
- * https://example.com and a Host of example.com:443 are the same host,
- * as are http://example.com and example.com. The scheme itself is not
- * compared - behind a TLS-terminating proxy the Origin scheme is https
- * while this server sees plain HTTP - but a non-web scheme is refused.
+ * Host comparison is by scheme, hostname and effective port: an
+ * Origin of https://example.com and a Host of example.com:443 are
+ * the same host when the request itself arrived over https, as
+ * are http://example.com and example.com over http. The request
+ * scheme is the socket's, or the trusted X-Forwarded-Proto
+ * segment's behind a trusted proxy (isSecureRequest), so a
+ * TLS-terminating proxy that is configured as trusted - the
+ * deployment README.md requires, every proxy appending
+ * X-Forwarded-Proto - still matches its https Origin while this
+ * server sees plain HTTP. An Origin scheme that differs from
+ * the request scheme is another site: an http page on the same
+ * host does not open connections to the https site, nor the
+ * reverse. The cost is that a TLS-terminating proxy left
+ * unconfigured, or one that appends no X-Forwarded-Proto,
+ * presents https Origins over a plain socket and they are
+ * refused; that deployment already shares one rate-limit
+ * bucket across its visitors. A non-web scheme is refused
+ * outright.
  * Hostnames compare after trailing-dot removal, and the expected
  * host goes through domainToASCII as requestOrigin spells it: the
  * Origin's hostname is already the URL parser's punycode, so a
@@ -751,7 +764,9 @@ export function isSameSiteRequest(req, trustedProxy = 0, trustedProxySources = n
   if (origin === undefined) return true;
   const url = serializedOrigin(origin);
   if (!url) return false;
-  const defaultPort = DEFAULT_PORTS[url.protocol];
+  const scheme = isSecureRequest(req, trustedProxy, trustedProxySources) ? 'https:' : 'http:';
+  if (url.protocol !== scheme) return false;
+  const defaultPort = DEFAULT_PORTS[scheme];
   const expected = splitHost(expectedHost(req, trustedProxy, trustedProxySources));
   if (!expected || expected.hostname.includes('%')) return false;
   const originPort = url.port === '' ? defaultPort : Number(url.port);

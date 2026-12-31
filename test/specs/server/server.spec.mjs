@@ -3788,11 +3788,33 @@ describe('server: /wisp/ guard', () => {
     assert.equal(isSameSiteRequest(proxied({
       origin: 'https://real.example',
       'x-forwarded-host': 'evil.example, real.example',
+      'x-forwarded-proto': 'https',
     }), 1), true, 'Origin compared against the trusted-segment host');
     assert.equal(isSameSiteRequest(proxied({
       origin: 'https://evil.example',
       'x-forwarded-host': 'evil.example, real.example',
+      'x-forwarded-proto': 'https',
     }), 1), false, 'the spoofed entry to the left is not the host');
+    // The scheme is compared against the request scheme - the
+    // socket's, or the trusted X-Forwarded-Proto segment's - so
+    // an http page on the same host does not reach the https
+    // site, nor an https Origin a plain socket no trusted proxy
+    // vouches for; a configured TLS-terminating proxy (the
+    // https proto above) still matches over its plain socket.
+    assert.equal(isSameSiteRequest(proxied({
+      origin: 'http://real.example',
+      'x-forwarded-host': 'real.example',
+      'x-forwarded-proto': 'https',
+    }), 1), false, 'an http Origin does not reach the https site');
+    assert.equal(isSameSiteRequest(req({
+      host: 'example.com', origin: 'https://example.com',
+    })), false, 'an https Origin over a plain socket is another site');
+    assert.equal(isSameSiteRequest(req({
+      host: 'example.com', origin: 'https://example.com',
+    }, { encrypted: true })), true, 'an https Origin on a TLS socket matches');
+    assert.equal(isSameSiteRequest(req({
+      host: 'example.com', origin: 'http://example.com',
+    }, { encrypted: true })), false, 'an http Origin on a TLS socket is another site');
     // A Unicode IDN Host is the same site as the punycode Origin a
     // browser spells, directly and through a trusted forwarded
     // host: the expected host is normalized as requestOrigin
@@ -3801,14 +3823,15 @@ describe('server: /wisp/ guard', () => {
     // IPv6 literal) and the routable underscore name keep
     // matching as they did.
     assert.equal(isSameSiteRequest(req({
-      host: '例え.テスト', origin: 'https://xn--r8jz45g.xn--zckzah',
+      host: '例え.テスト', origin: 'http://xn--r8jz45g.xn--zckzah',
     })), true, 'Unicode IDN Host matches its punycode Origin');
     assert.equal(isSameSiteRequest(proxied({
       origin: 'https://xn--r8jz45g.xn--zckzah',
       'x-forwarded-host': '例え.テスト',
+      'x-forwarded-proto': 'https',
     }), 1), true, 'Unicode IDN forwarded host matches its punycode Origin');
     assert.equal(isSameSiteRequest(req({
-      host: '例え.テスト', origin: 'https://xn--mnchen-3ya.de',
+      host: '例え.テスト', origin: 'http://xn--mnchen-3ya.de',
     })), false, 'a different IDN is still another site');
     assert.equal(isSameSiteRequest(req({
       host: '[::1]:8080', origin: 'http://[::1]:8080',

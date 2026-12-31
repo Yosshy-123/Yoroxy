@@ -73,7 +73,13 @@
 // bytes have already arrived and pausing routing for the wait
 // would block the connection's live streams behind them - the
 // debt instead delays the client's subsequent bytes in either
-// direction.
+// direction, but only down to one burst of debt: nobody sleeps
+// this charge out, so in full it let connection churn stack
+// future debt faster than the byte rate and throttle everyone
+// sharing the client key (rate-limit.js chargeDiscarded).
+// Discarded bytes past that floor are charged nothing at this
+// rate; the invalid-packet, connection and CONNECT limits
+// still bound how fast they can be presented.
 
 import * as logging from "../logging.js";
 import * as filter from "./filter.js";
@@ -1412,12 +1418,15 @@ export class ServerConnection {
   // and pausing routing for it would block the connection's
   // live streams behind discarded bytes; the debt delays the
   // client's subsequent bytes instead, in either direction,
-  // and reconnecting does not clear it (rate-limit.js). No
-  // byte_rate_pause is counted: no chunk waits.
+  // and reconnecting does not clear it (rate-limit.js). The
+  // charge stops at one burst of debt (chargeDiscardedBytes):
+  // past that floor discarded bytes are counted here but
+  // charged nothing at the byte rate. No byte_rate_pause is
+  // counted: no chunk waits.
   charge_discarded_bytes(bytes) {
     if (bytes <= 0) return;
     count("bytes_discarded", bytes);
-    this.stream_budget?.waitBytes(bytes);
+    this.stream_budget?.chargeDiscardedBytes(bytes);
   }
 
   // The counter half alone, for a chunk a stream task already
@@ -1687,13 +1696,23 @@ export class ServerConnection {
     // crossing it; credit that teardown before the announcement
     // goes out (note_gone_stream_packet). A refused CONNECT's
     // credits, and a never-opened stream's, come out of the
-    // separate ration there (close_stream).
-    this.grant_teardown_credits(refused_connect);
-    await this.ws.send(new WispPacket({
-      type: ClosePayload.type,
-      stream_id,
-      payload: new ClosePayload({ reason: reason || close_reasons.Unknown }),
-    }), { control: true });
+    // separate ration there (close_stream). Most callers do
+    // not await this - routing must not park behind a close
+    // announcement - so a failure here is counted and logged
+    // here rather than surfacing as an unhandled rejection in
+    // a caller that never held the promise; the stream or
+    // refusal it announced is already settled either way.
+    try {
+      this.grant_teardown_credits(refused_connect);
+      await this.ws.send(new WispPacket({
+        type: ClosePayload.type,
+        stream_id,
+        payload: new ClosePayload({ reason: reason || close_reasons.Unknown }),
+      }), { control: true });
+    } catch (error) {
+      count("wisp_close_packet_failed");
+      logging.error_limited("close-packet-failed", `(${this.conn_id}) sending a close packet failed - ${error.stack || error}`);
+    }
   }
 
   async run() {

@@ -74,8 +74,9 @@ function matchOne(text, pattern, what) {
  * One match in code, judged on the code with comments removed and
  * required to be the only match: a value stated in a comment must
  * not shadow the definition the documents are checked against
- * (a leading `/* RATE_LIMIT = 3; *\/` once let the real constant
- * drift to 4 while CONS-T6 stayed green), and a second definition
+ * (a leading `/* RATE_LIMIT = 3; *\/` would match first while the
+ * real constant stood at another value, and the check would judge
+ * the comment), and a second definition
  * in code is drift the first-match reader would hide the same way.
  * Document text keeps matchOne: there the words are the claim.
  */

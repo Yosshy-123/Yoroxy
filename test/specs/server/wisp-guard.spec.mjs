@@ -20,6 +20,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { WISP, PacketCollector, connectPacket, wispAttempt, wispFetch, wispPacket, closeWs } from '../../support/wisp-client.mjs';
 import { listenLoopback } from '../../support/in-process-server.mjs';
+import { FakeWs } from '../../support/fake-ws.mjs';
 import { createServer } from '../../../src/server/create-server.js';
 import { NodeTCPSocket, normalize_hostname } from '../../../src/server/wisp/server/net.js';
 import { isIpAddress, normalizeIpExact } from '../../../src/server/ip-address.js';
@@ -28,7 +29,6 @@ import { WispBuffer, WispPacket } from '../../../src/server/wisp/packet.js';
 import { AsyncQueue, AsyncWebSocket } from '../../../src/server/wisp/websocket.js';
 import { options as wispOptions } from '../../../src/server/wisp/server/options.js';
 import { metricsSnapshot, resetMetrics } from '../../../src/server/metrics.js';
-import { EventEmitter } from 'node:events';
 
 async function start(testOnly = {}) {
   const app = createServer({ testOnly: { disableRateLimit: true, ...testOnly } });
@@ -350,15 +350,6 @@ describe('server: Wisp stream limits', () => {
     // Only bytes moving count as activity: a stream created and
     // closed (here refused as loopback for a connection with no
     // destination policy) must leave last_activity where it was.
-    class FakeWs extends EventEmitter {
-      constructor() { super(); this.OPEN = 1; this.readyState = 1; }
-      send(data, cb) { if (cb) cb(); }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() {}
-      resume() {}
-    }
     const conn = new ServerConnection(new FakeWs(), { wisp_version: 1 });
     conn.last_activity = 0;
     conn.create_stream(1, 1, '127.0.0.1', 80);
@@ -540,15 +531,6 @@ describe('server: Wisp teardown traffic and CONNECT rate', () => {
 });
 
 describe('server: CONNECT charging and stream counters', () => {
-  class FakeWs extends EventEmitter {
-    constructor() { super(); this.OPEN = 1; this.readyState = 1; this.sent = []; }
-    send(data, cb) { this.sent.push(Buffer.from(data)); if (cb) cb(); }
-    close() { this.readyState = 3; this.emit('close'); }
-    terminate() { this.close(); }
-    ping() {}
-    pause() {}
-    resume() {}
-  }
   const route = (conn, packet) => conn.route_packet(new WispBuffer(new Uint8Array(packet)));
 
   it('SEC-T6n2: a blocked CONNECT is charged; an invalid one is not', async () => {
@@ -863,15 +845,6 @@ describe('server: Wisp cancellation', () => {
       socket.on('error', () => {});
     });
     await listenLoopback(target);
-    class FakeWs extends EventEmitter {
-      constructor() { super(); this.OPEN = 1; this.readyState = 1; }
-      send(data, cb) { if (cb) cb(); }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() {}
-      resume() {}
-    }
     try {
       resetMetrics();
       const fake = new FakeWs();
@@ -898,30 +871,13 @@ describe('server: Wisp cancellation', () => {
   it('SEC-T6p2: a cancelled send waiter neither blocks nor starves live frames; queue-limit, pong-deadline, ping/pong-flood, transport and stream limit/timeout drops are counted', async () => {
     // Fake ws whose send callbacks are released by hand, so the
     // reservation queue can be staged exactly.
-    class FakeWs extends EventEmitter {
-      constructor() {
-        super();
-        this.OPEN = 1;
-        this.readyState = 1;
-        this.callbacks = [];
-        this.pongs = [];
-        this.pongCallbacks = [];
-      }
-      send(data, cb) { this.callbacks.push(cb); }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() {}
-      resume() {}
-      pong(data, mask, cb) { this.pongs.push([data, mask]); this.pongCallbacks.push(cb); }
-    }
     const limit = wispOptions.send_buffer_limit_bytes;
     // Case 1: the cancelled frame is granted its reservation,
     // drops it at handover, and the live waiter behind it must
     // be woken by the freed space - nothing else is in flight to
     // wake it later.
     {
-      const fake = new FakeWs();
+      const fake = new FakeWs({ deferCallbacks: true });
       const aws = new AsyncWebSocket(fake);
       assert.equal(await aws.send(new Uint8Array(limit)), true);
       let wanted = true;
@@ -941,7 +897,7 @@ describe('server: Wisp cancellation', () => {
     // false and letting the live frame behind it proceed once
     // space frees.
     {
-      const fake = new FakeWs();
+      const fake = new FakeWs({ deferCallbacks: true });
       const aws = new AsyncWebSocket(fake);
       assert.equal(await aws.send(new Uint8Array(limit)), true);
       let wanted = true;
@@ -965,7 +921,7 @@ describe('server: Wisp cancellation', () => {
     try {
       resetMetrics();
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         const aws = new AsyncWebSocket(fake);
         fake.emit('message', new ArrayBuffer(wispOptions.inbound_queue_limit_bytes + 1), true);
         assert.equal(fake.readyState, 3, 'an inbound flood terminates the connection');
@@ -977,7 +933,7 @@ describe('server: Wisp cancellation', () => {
         assert.equal(aws.closed, true);
       }
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         const aws = new AsyncWebSocket(fake);
         // The fake never flushes, so the first control frame
         // stays outstanding at exactly the limit and one more
@@ -993,7 +949,7 @@ describe('server: Wisp cancellation', () => {
           'and the drop is counted');
       }
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         fake.send = (data, cb) => { if (cb) cb(); };
         const conn = new ServerConnection(fake, { wisp_version: 1 });
         mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
@@ -1030,7 +986,7 @@ describe('server: Wisp cancellation', () => {
       // one pong with the latest payload, sent on the next
       // turn, so a ping flood draws one pong per turn.
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         const aws = new AsyncWebSocket(fake);
         fake.emit('ping', Buffer.from('abc'));
         fake.emit('ping', Buffer.from('abcd'));
@@ -1057,7 +1013,7 @@ describe('server: Wisp cancellation', () => {
       // the drop counts as the control-buffer drop above. A
       // ping racing that terminate draws nothing.
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         const aws = new AsyncWebSocket(fake);
         assert.equal(
           await aws.send(
@@ -1088,7 +1044,7 @@ describe('server: Wisp cancellation', () => {
       // so occasional pinging stays far under the limit while
       // the 50th in the window disconnects.
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         fake.send = (data, cb) => { if (cb) cb(); };
         const conn = new ServerConnection(fake, { wisp_version: 1 });
         const before = metricsSnapshot().invalid_packet ?? 0;
@@ -1125,7 +1081,7 @@ describe('server: Wisp cancellation', () => {
         await conn.cleanup();
       }
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         fake.send = (data, cb) => { if (cb) cb(); };
         const conn = new ServerConnection(fake, { wisp_version: 1 });
         const before = metricsSnapshot().invalid_packet ?? 0;
@@ -1154,7 +1110,7 @@ describe('server: Wisp cancellation', () => {
       // close count nothing: the first is no drop this server
       // decided, the second was counted where it was decided.
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         new AsyncWebSocket(fake);
         const oversized = new RangeError('Max payload size exceeded');
         oversized.code = 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH';
@@ -1163,7 +1119,7 @@ describe('server: Wisp cancellation', () => {
           'a receiver error counts as a transport close');
       }
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         new AsyncWebSocket(fake);
         const reset = new Error('read ECONNRESET');
         reset.code = 'ECONNRESET';
@@ -1172,7 +1128,7 @@ describe('server: Wisp cancellation', () => {
           'an ignorable network error counts nothing');
       }
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         const aws = new AsyncWebSocket(fake);
         aws.close(1001, 'idle timeout');
         const oversized = new RangeError('Max payload size exceeded');
@@ -1188,7 +1144,7 @@ describe('server: Wisp cancellation', () => {
       // Each counts once; a second put_data on the closed
       // stream and a second idle tick count nothing.
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         fake.send = (data, cb) => { if (cb) cb(); };
         const conn = new ServerConnection(fake, { wisp_version: 1 });
         const socket = {
@@ -1212,7 +1168,7 @@ describe('server: Wisp cancellation', () => {
         await conn.cleanup();
       }
       {
-        const fake = new FakeWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         fake.send = (data, cb) => { if (cb) cb(); };
         const conn = new ServerConnection(fake, { wisp_version: 1 });
         const socket = {
@@ -1300,15 +1256,6 @@ describe('server: Wisp cancellation', () => {
     // budget; at a low configured rate the wait is proportional
     // to the debt, so closing the stream must end the wait and
     // release the chunk at once, not when the debt is repaid.
-    class FakeWs extends EventEmitter {
-      constructor() { super(); this.OPEN = 1; this.readyState = 1; }
-      send(data, cb) { if (cb) cb(); }
-      close() { this.readyState = 3; this.emit('close'); }
-      terminate() { this.close(); }
-      ping() {}
-      pause() {}
-      resume() {}
-    }
     let gatewayBytes = 0;
     const streamBudget = {
       waitBytes: () => 60_000,
@@ -1425,15 +1372,6 @@ describe('server: Wisp cancellation', () => {
 });
 
 describe('server: Wisp packet accounting', () => {
-  class FakeWs extends EventEmitter {
-    constructor() { super(); this.OPEN = 1; this.readyState = 1; this.closeCodes = []; }
-    send(data, cb) { if (cb) cb(); }
-    close(code) { this.closeCodes.push(code); this.readyState = 3; this.emit('close'); }
-    terminate() { this.close(); }
-    ping() {}
-    pause() {}
-    resume() {}
-  }
   const route = (conn, packet) => conn.route_packet(new WispBuffer(new Uint8Array(packet)));
 
   it('SEC-T6m2: empty DATA is invalid, and gone-stream packets are exempt only against teardown credits', async () => {
@@ -1665,10 +1603,6 @@ describe('server: Wisp packet accounting', () => {
     // A duplicate CONNECT for a stream the client has not closed
     // stays a silent invalid packet: a CLOSE for that id would
     // read as the live stream ending.
-    class CapturingWs extends FakeWs {
-      constructor() { super(); this.sent = []; }
-      send(data, cb) { this.sent.push(Buffer.from(data)); if (cb) cb(); }
-    }
     const socket = () => ({
       budget_pause_active: null,
       on_queue_bytes: null,
@@ -1676,7 +1610,7 @@ describe('server: Wisp packet accounting', () => {
       has_budget_paused: () => false,
       budget_cleared: () => {},
     });
-    const fake = new CapturingWs();
+    const fake = new FakeWs();
     const conn = new ServerConnection(fake, { wisp_version: 1 });
     try {
       resetMetrics();
@@ -1733,10 +1667,6 @@ describe('server: Wisp packet accounting', () => {
     // closed ConnThrottled: the deliberate trade-off spelled out
     // at SEND_QUEUE_LIMIT_BYTES in connection.js, pinned here so
     // the window and the cap cannot drift apart silently.
-    class CapturingWs extends FakeWs {
-      constructor() { super(); this.sent = []; }
-      send(data, cb) { this.sent.push(Buffer.from(data)); if (cb) cb(); }
-    }
     const socket = () => ({
       budget_pause_active: null,
       on_queue_bytes: null,
@@ -1745,7 +1675,7 @@ describe('server: Wisp packet accounting', () => {
       budget_cleared: () => {},
     });
     resetMetrics();
-    const fake = new CapturingWs();
+    const fake = new FakeWs();
     const conn = new ServerConnection(fake, { wisp_version: 1 });
     try {
       await conn.setup();
@@ -1766,7 +1696,7 @@ describe('server: Wisp packet accounting', () => {
       await conn.cleanup();
     }
 
-    const fake2 = new CapturingWs();
+    const fake2 = new FakeWs();
     const conn2 = new ServerConnection(fake2, { wisp_version: 1 });
     try {
       const stream = new ServerStream(conn2, 1, 'example.com', socket());
@@ -1806,6 +1736,7 @@ describe('server: Wisp packet accounting', () => {
     const charges = [];
     const streamBudget = {
       waitBytes: (bytes) => { charges.push(bytes); return 0; },
+      chargeDiscardedBytes: (bytes) => { charges.push(bytes); },
       adjustBytes: () => {},
       overBytes: () => false,
       budgetPauseActive: () => false,
@@ -1892,6 +1823,7 @@ describe('server: Wisp packet accounting', () => {
     const charges = [];
     const streamBudget = {
       waitBytes: (bytes) => { charges.push(bytes); return 0; },
+      chargeDiscardedBytes: (bytes) => { charges.push(bytes); },
       adjustBytes: () => {},
       overBytes: () => false,
       budgetPauseActive: () => false,
@@ -1970,12 +1902,8 @@ describe('server: Wisp packet accounting', () => {
       budget_cleared: () => {},
       ...extra,
     });
-    class CapturingWs extends FakeWs {
-      constructor() { super(); this.sent = []; }
-      send(data, cb) { this.sent.push(Buffer.from(data)); if (cb) cb(); }
-    }
     resetMetrics();
-    const fake = new CapturingWs();
+    const fake = new FakeWs();
     const conn = new ServerConnection(fake, { wisp_version: 1, streamBudget });
     try {
       // Destination send fails, then succeeds, one packet short
@@ -2064,6 +1992,7 @@ describe('server: Wisp packet accounting', () => {
     const charges = [];
     const streamBudget = {
       waitBytes: (bytes) => { charges.push(bytes); return 0; },
+      chargeDiscardedBytes: (bytes) => { charges.push(bytes); },
       adjustBytes: () => {},
       overBytes: () => false,
       budgetPauseActive: () => false,
@@ -2420,6 +2349,7 @@ describe('server: Wisp packet accounting', () => {
       const charges = [];
       const streamBudget = {
         waitBytes: (bytes) => { charges.push(bytes); return 0; },
+        chargeDiscardedBytes: (bytes) => { charges.push(bytes); },
         adjustBytes: () => {},
         overBytes: () => false,
         budgetPauseActive: () => false,
@@ -2474,6 +2404,7 @@ describe('server: Wisp packet accounting', () => {
     const charges = [];
     const streamBudget = {
       waitBytes: (bytes) => { charges.push(bytes); return 0; },
+      chargeDiscardedBytes: (bytes) => { charges.push(bytes); },
       adjustBytes: () => {},
       overBytes: () => false,
       budgetPauseActive: () => false,
@@ -2522,6 +2453,21 @@ describe('server: Wisp packet accounting', () => {
     resetMetrics();
   });
 
+  it('SEC-T6t5: a close announcement that fails to send is counted, not an unhandled rejection', async () => {
+    // Most send_close_packet callers do not await it - routing
+    // must not park behind an announcement - so a send failure
+    // is settled inside it: counted apart and logged, never
+    // rejecting into a caller that never held the promise.
+    resetMetrics();
+    const conn = new ServerConnection(new FakeWs(), { wisp_version: 1 });
+    conn.ws.send = async () => { throw new Error('synthetic send failure'); };
+    await conn.send_close_packet(999, 0x02);
+    assert.equal(metricsSnapshot().wisp_close_packet_failed, 1,
+      'the failed announcement is counted');
+    resetMetrics();
+    await conn.cleanup();
+  });
+
   it('SEC-T6v: a server-initiated close terminates a peer that never answers it', async () => {
     // The peer never answers the close frame (readyState stays
     // CLOSING, no close event): without a grace terminate the
@@ -2530,24 +2476,9 @@ describe('server: Wisp packet accounting', () => {
     // as every other server-initiated close (the wrapper's, in
     // websocket.js), and a cleanup close after the peer already
     // closed sends no frame and arms nothing.
-    class SilentWs extends EventEmitter {
-      constructor() {
-        super();
-        this.OPEN = 1;
-        this.readyState = 1;
-        this.closeCodes = [];
-        this.terminations = 0;
-      }
-      send(data, cb) { if (cb) cb(); }
-      close(code) { this.closeCodes.push(code); this.readyState = 2; }
-      terminate() { this.terminations += 1; this.readyState = 3; this.emit('close'); }
-      ping() {}
-      pause() {}
-      resume() {}
-    }
     mock.timers.enable({ apis: ['setTimeout'] });
     try {
-      const fake = new SilentWs();
+      const fake = new FakeWs({ closeHolds: true });
       const conn = new ServerConnection(fake, { wisp_version: 2 });
       const setup = conn.setup();
       fake.emit('message', Buffer.from([0x05, 0, 0, 0, 0, 3, 0]), true);
@@ -2561,14 +2492,14 @@ describe('server: Wisp packet accounting', () => {
       await conn.cleanup();
 
       // The idle close shape, through the wrapper directly.
-      const idleFake = new SilentWs();
+      const idleFake = new FakeWs({ closeHolds: true });
       const idle = new AsyncWebSocket(idleFake);
       idle.close(1001, 'idle timeout');
       mock.timers.tick(5000);
       assert.equal(idleFake.terminations, 1, 'an unanswered idle close terminates the same way');
 
       // Already closed by the peer: no frame, no grace timer.
-      const goneFake = new SilentWs();
+      const goneFake = new FakeWs({ closeHolds: true });
       goneFake.readyState = 3;
       const gone = new AsyncWebSocket(goneFake);
       gone.close();
@@ -2629,19 +2560,14 @@ describe('server: Wisp packet accounting', () => {
       // callback reporting an error never counts.
       for (const [flushError, expected] of [[null, 100], [new Error('send failed'), undefined]]) {
         resetMetrics();
-        class DeferredWs extends FakeWs {
-          constructor() { super(); this.callbacks = []; }
-          send(data, cb) { this.callbacks.push(cb); }
-          flush() { for (const cb of this.callbacks.splice(0)) cb(flushError); }
-        }
-        const fake = new DeferredWs();
+        const fake = new FakeWs({ deferCallbacks: true });
         const conn = new ServerConnection(fake, { wisp_version: 1 });
         const stream = new ServerStream(conn, 1, 'example.com', stubSocket({ recvData: Buffer.alloc(100) }));
         conn.streams.set(1, stream);
         await stream.tcp_to_ws();
         assert.equal(metricsSnapshot().bytes_to_client, undefined,
           'handover alone is not delivery');
-        fake.flush();
+        for (const cb of fake.callbacks.splice(0)) cb(flushError);
         assert.equal(metricsSnapshot().bytes_to_client, expected,
           `send callback ${flushError ? 'reporting an error' : 'reporting success'}`);
         await conn.cleanup();

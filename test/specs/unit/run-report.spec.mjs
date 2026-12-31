@@ -376,9 +376,10 @@ describe('run report', () => {
     // finishSummary directly; they cannot see the wiring that
     // connects them to a real run. Deleting run-all's fail
     // listener, its finishSummary call or its non-zero exit,
-    // or test-node's refusal, a glob, its usage refusal or
-    // its child timeout, left every check green while the
-    // gate itself passed a failing or empty run. Both scripts
+    // its worker timeout, or test-node's refusal, a glob, its
+    // usage refusal or its child timeout, left every check
+    // green while the gate itself passed a failing or empty
+    // run. Both scripts
     // therefore run for real here, copied with the tally they
     // import into a scratch tree whose spec files are stated
     // below, so each weakening turns this test red on the
@@ -406,9 +407,22 @@ describe('run report', () => {
       body,
       '',
     ].join('\n');
-    // One passing file in each tree run-all walks.
-    put('test/specs/pass-specs.spec.mjs',
-      spec("it('scratch-specs-pass', () => {});"));
+    // One passing file in each tree run-all walks. The specs
+    // one asserts the worker arguments it was spawned under:
+    // run-all's timeout reaches the worker as
+    // --test-timeout=120000 there (beside the =0 the worker
+    // also carries), so deleting or extending that bound -
+    // the bound R-STR-04 refuses a per-test timeout for
+    // overriding - turns this test red. The value stands
+    // spelled in run-all, in test-node and in the markers
+    // here; a deliberate change to the bound updates all
+    // three, and any drift between them fails here.
+    put('test/specs/pass-specs.spec.mjs', spec([
+      "it('scratch-specs-pass', () => {",
+      "  assert.ok(process.execArgv.includes('--test-timeout=120000'),",
+      "    'the worker carries the stated test timeout');",
+      '});',
+    ].join('\n')));
     put('test/visual/pass-visual.spec.mjs',
       spec("it('scratch-visual-pass', () => {});"));
     put('test/a11y/pass-a11y.spec.mjs',

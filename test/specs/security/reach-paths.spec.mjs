@@ -324,9 +324,15 @@ describe('security: reaching the shell from a proxied page', () => {
          * the same task; the name then stands in `in` with
          * an undefined value, and an element naming itself
          * by that id answers instead. Repeated
-         * initial-document installs keep
-         * answering the real window for an unsandboxed blank
-         * child and the facade for a sandboxed one. */
+         * initial-document installs keep answering the facade
+         * for a sandboxed child, and for an unsandboxed blank
+         * child too: its element names no destination, so a
+         * navigation already pending into it (a form target,
+         * a location assignment) cannot be told from an idle
+         * blank, and the named access and contentWindow alike
+         * answer the facade, one object on both routes. Its
+         * initial document still stands readable through the
+         * facade. */
         const renamed = await frame.evaluate(async () => {
           const t = (f) => {
             try { return String(f()); }
@@ -606,5 +612,433 @@ describe('security: reaching the shell from a proxied page', () => {
             '#<Window> which has only a getter');
       });
     });
+  });
+
+  it('SEC-T1e: a pending cross-origin child answers the facade where its element or destination cannot be judged', async () => {
+    await withShellTest({ loadPath: '/iso-embed' },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('SEC-T1e', page, async () => {
+          const frame = await activeFrame(page);
+          const cross = fixtureBase.replace('127.0.0.1', 'localhost');
+          /* Each held reference is taken while the child still
+           * stands on its initial about:blank document, then
+           * read again after the cross-origin document commits:
+           * the facade throws then, the real window (standing
+           * on the app origin) would still answer the title.
+           * The shadow-tree child's element is not in this
+           * document, the sibling's element is in the ancestor
+           * document of the frame that grabs it, and the form
+           * target's element names no destination at all. A
+           * plain blank child is judged the same way - no
+           * destination stands to judge - the named access
+           * and contentWindow answering the one facade, while
+           * a child whose element names a same-origin or
+           * srcdoc destination keeps the real window. */
+          const seen = await frame.evaluate(async (crossBase) => {
+            const t = (f) => {
+              try { return String(f()); }
+              catch (e) { return 'ERR ' + e.name; }
+            };
+            const waitLoad = (el) => new Promise((resolve) => {
+              el.addEventListener('load', resolve, { once: true });
+              setTimeout(resolve, 4000);
+            });
+            const out = {};
+            const host = document.createElement('div');
+            const shadow = host.attachShadow({ mode: 'open' });
+            const shadowEl = document.createElement('iframe');
+            shadowEl.name = 'isoShadowCross';
+            shadowEl.src = crossBase + '/iso-child?v=shadowCross';
+            shadow.appendChild(shadowEl);
+            document.body.appendChild(host);
+            const heldShadow = window.isoShadowCross;
+            out.shadowEarlyDoc = heldShadow
+              ? t(() => heldShadow.document.title) : 'absent';
+            await waitLoad(shadowEl);
+            out.shadowAfterDoc = heldShadow
+              ? t(() => heldShadow.document.title) : 'absent';
+            host.remove();
+            const mid = document.createElement('iframe');
+            mid.name = 'isoMid';
+            mid.srcdoc = '<script>' +
+              'window.__grab = (name) => {' +
+              ' window.__held = parent[name];' +
+              ' try { return String(window.__held.document.title); }' +
+              ' catch (e) { return "ERR " + e.name; } };' +
+              'window.__heldDoc = () => {' +
+              ' try { return String(window.__held.document.title); }' +
+              ' catch (e) { return "ERR " + e.name; } };' +
+              '</' + 'script>';
+            const midLoaded = waitLoad(mid);
+            document.body.appendChild(mid);
+            await midLoaded;
+            const sib = document.createElement('iframe');
+            sib.name = 'isoSibCross';
+            sib.src = crossBase + '/iso-child?v=sibCross';
+            document.body.appendChild(sib);
+            out.sibEarlyDoc = mid.contentWindow.__grab('isoSibCross');
+            await waitLoad(sib);
+            out.sibAfterDoc = mid.contentWindow.__heldDoc();
+            sib.remove();
+            mid.remove();
+            const formEl = document.createElement('iframe');
+            formEl.name = 'isoFormCross';
+            document.body.appendChild(formEl);
+            const form = document.createElement('form');
+            form.target = 'isoFormCross';
+            form.action = crossBase + '/iso-child?v=formCross';
+            document.body.appendChild(form);
+            form.submit();
+            const heldForm = window.isoFormCross;
+            out.formEarlyDoc = t(() => heldForm.document.title);
+            await waitLoad(formEl);
+            out.formAfterDoc = t(() => heldForm.document.title);
+            form.remove();
+            formEl.remove();
+            const blank = document.createElement('iframe');
+            blank.name = 'isoBlankHeld';
+            document.body.appendChild(blank);
+            out.blankSame = window.isoBlankHeld === blank.contentWindow;
+            out.blankDoc = t(() => window.isoBlankHeld.document.title);
+            blank.remove();
+            const same = document.createElement('iframe');
+            same.name = 'isoSameHeld';
+            same.src = '/iso-child?v=sameHeld';
+            document.body.appendChild(same);
+            out.sameSame = window.isoSameHeld === same.contentWindow;
+            out.sameEarlyDoc = t(() => window.isoSameHeld.document.title);
+            same.remove();
+            const srcdoc = document.createElement('iframe');
+            srcdoc.name = 'isoSrcdocHeld';
+            srcdoc.srcdoc = '<title>Srcdoc Held</title>';
+            document.body.appendChild(srcdoc);
+            out.srcdocSame = window.isoSrcdocHeld === srcdoc.contentWindow;
+            out.srcdocEarlyDoc =
+              t(() => window.isoSrcdocHeld.document.title);
+            srcdoc.remove();
+            return out;
+          }, cross);
+          /* The shadow-tree child stands absent on the named
+           * route in Chromium (its element is not in this
+           * document); where a named value does stand, it is
+           * the facade and throws after the commit. Either
+           * way the cross-origin document is not readable
+           * through a reference held from the initial one. */
+          assert.ok(['absent', 'ERR SecurityError']
+            .includes(seen.shadowAfterDoc),
+            'shadow pending child after commit: ' +
+              seen.shadowAfterDoc);
+          delete seen.shadowEarlyDoc;
+          delete seen.shadowAfterDoc;
+          assert.deepEqual(seen, {
+            sibEarlyDoc: '',
+            sibAfterDoc: 'ERR SecurityError',
+            formEarlyDoc: '',
+            formAfterDoc: 'ERR SecurityError',
+            blankSame: true,
+            blankDoc: '',
+            sameSame: true,
+            sameEarlyDoc: '',
+            srcdocSame: true,
+            srcdocEarlyDoc: '',
+          }, 'pending children whose element or destination ' +
+            'cannot be judged answer the facade');
+        });
+      });
+  });
+
+  it('SEC-T1f: a pending child answers the facade on the contentWindow route too', async () => {
+    await withShellTest({ loadPath: '/iso-embed' },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('SEC-T1f', page, async () => {
+          const frame = await activeFrame(page);
+          const cross = fixtureBase.replace('127.0.0.1', 'localhost');
+          /* The contentWindow route stands under the same
+           * pending judgement as the named and indexed routes
+           * (SEC-T1e): a reference taken while the child still
+           * stands on its initial about:blank document is the
+           * facade where the element names a cross-origin
+           * destination or no destination at all - a plain
+           * blank child and a form target included - in a
+           * shadow tree as in the document, and on the
+           * descriptor and Reflect routes and a message's
+           * source as on the member route. Its initial
+           * document stands readable through the facade and
+           * through contentDocument, as a browser leaves it,
+           * and throws (contentDocument answering null) once
+           * a cross-origin document commits. A sandboxed
+           * child's initial document answers neither. A child
+           * whose element names a same-origin or srcdoc
+           * destination keeps the real window, one object on
+           * the named and contentWindow routes, in a shadow
+           * tree as in the document. */
+          const seen = await frame.evaluate(async (crossBase) => {
+            const t = (f) => {
+              try { return String(f()); }
+              catch (e) { return 'ERR ' + e.name; }
+            };
+            const waitLoad = (el) => new Promise((resolve) => {
+              el.addEventListener('load', resolve, { once: true });
+              setTimeout(resolve, 4000);
+            });
+            const out = {};
+            const cwDesc = Object.getOwnPropertyDescriptor(
+              HTMLIFrameElement.prototype, 'contentWindow');
+            const cdDesc = Object.getOwnPropertyDescriptor(
+              HTMLIFrameElement.prototype, 'contentDocument');
+            let sourceHeld = null;
+            const onMessage = (e) => {
+              if (e.data === 'iso-pending-source') {
+                sourceHeld = e.source;
+              }
+            };
+            addEventListener('message', onMessage);
+            const crossEl = document.createElement('iframe');
+            crossEl.name = 'isoCwCross';
+            crossEl.src = crossBase + '/iso-child?v=cwCross';
+            document.body.appendChild(crossEl);
+            const heldCross = crossEl.contentWindow;
+            const heldCrossDesc = cwDesc.get.call(crossEl);
+            out.crossEarlyDoc = t(() => heldCross.document.title);
+            out.crossCdEarly = t(() => crossEl.contentDocument.title);
+            out.crossCdDescEarly =
+              t(() => cdDesc.get.call(crossEl).title);
+            out.crossDescSame = heldCrossDesc === heldCross;
+            out.crossReflectSame =
+              Reflect.get(crossEl, 'contentWindow') === heldCross;
+            out.crossNamedSame = window.isoCwCross === heldCross;
+            const heldCrossView = heldCross.document.defaultView;
+            out.crossViewSame = heldCrossView === heldCross;
+            out.crossCdViewSame =
+              crossEl.contentDocument.defaultView === heldCross;
+            let viewProto = Object.getPrototypeOf(heldCross.document);
+            let viewDesc = null;
+            while (viewProto && !viewDesc) {
+              viewDesc = Object.getOwnPropertyDescriptor(
+                viewProto, 'defaultView');
+              viewProto = Object.getPrototypeOf(viewProto);
+            }
+            const heldCrossViewDesc = viewDesc && viewDesc.get
+              ? viewDesc.get.call(heldCross.document) : null;
+            out.crossViewDescSame = heldCrossViewDesc === heldCross;
+            out.crossViewReflectSame =
+              Reflect.get(heldCross.document, 'defaultView') ===
+                heldCross;
+            const earlyDoc = heldCross.document;
+            const script = earlyDoc.createElement('script');
+            script.textContent =
+              'parent.postMessage("iso-pending-source", "*");';
+            earlyDoc.body.appendChild(script);
+            await waitLoad(crossEl);
+            await new Promise((resolve) => {
+              const check = () => sourceHeld ? resolve()
+                : setTimeout(check, 50);
+              check();
+              setTimeout(resolve, 2000);
+            });
+            removeEventListener('message', onMessage);
+            out.crossAfterDoc = t(() => heldCross.document.title);
+            out.crossDescAfterDoc =
+              t(() => heldCrossDesc.document.title);
+            out.crossFreshDoc =
+              t(() => crossEl.contentWindow.document.title);
+            out.crossFreshSame = crossEl.contentWindow === heldCross;
+            out.crossCdAfter = crossEl.contentDocument === null
+              ? 'null' : t(() => crossEl.contentDocument.title);
+            out.crossCdDescAfter = cdDesc.get.call(crossEl) === null
+              ? 'null' : 'doc';
+            out.sourceSame = sourceHeld === heldCross;
+            out.sourceAfterDoc = sourceHeld
+              ? t(() => sourceHeld.document.title) : 'absent';
+            out.crossViewAfterDoc =
+              t(() => heldCrossView.document.title);
+            out.crossViewDescAfterDoc = heldCrossViewDesc
+              ? t(() => heldCrossViewDesc.document.title) : 'absent';
+            crossEl.remove();
+            const host = document.createElement('div');
+            const shadow = host.attachShadow({ mode: 'open' });
+            const shadowCross = document.createElement('iframe');
+            shadowCross.src = crossBase + '/iso-child?v=cwShadowCross';
+            shadow.appendChild(shadowCross);
+            document.body.appendChild(host);
+            const heldShadowCross = shadowCross.contentWindow;
+            out.shadowCrossEarlyDoc =
+              t(() => heldShadowCross.document.title);
+            out.shadowCrossCdEarly =
+              t(() => shadowCross.contentDocument.title);
+            await waitLoad(shadowCross);
+            out.shadowCrossAfterDoc =
+              t(() => heldShadowCross.document.title);
+            out.shadowCrossCdAfter =
+              shadowCross.contentDocument === null ? 'null' : 'doc';
+            const shadowSame = document.createElement('iframe');
+            shadowSame.src = '/iso-child?v=cwShadowSame';
+            shadow.appendChild(shadowSame);
+            const heldShadowSame = shadowSame.contentWindow;
+            await waitLoad(shadowSame);
+            out.shadowSameAfterDoc =
+              t(() => heldShadowSame.document.title);
+            out.shadowSameSame =
+              shadowSame.contentWindow === heldShadowSame;
+            host.remove();
+            const formEl = document.createElement('iframe');
+            formEl.name = 'isoCwForm';
+            document.body.appendChild(formEl);
+            const form = document.createElement('form');
+            form.target = 'isoCwForm';
+            form.action = crossBase + '/iso-child?v=cwForm';
+            document.body.appendChild(form);
+            const heldForm = formEl.contentWindow;
+            form.submit();
+            out.formEarlyDoc = t(() => heldForm.document.title);
+            out.formCdEarly = t(() => formEl.contentDocument.title);
+            await waitLoad(formEl);
+            out.formAfterDoc = t(() => heldForm.document.title);
+            out.formCdAfter = formEl.contentDocument === null
+              ? 'null' : 'doc';
+            form.remove();
+            formEl.remove();
+            const blank = document.createElement('iframe');
+            blank.name = 'isoCwBlank';
+            document.body.appendChild(blank);
+            const heldBlank = blank.contentWindow;
+            out.blankDoc = t(() => heldBlank.document.title);
+            out.blankCdWrite = t(() => {
+              blank.contentDocument.body.innerHTML = '<p>blank</p>';
+              return blank.contentDocument.body.innerHTML;
+            });
+            out.blankNamedSame = window.isoCwBlank === heldBlank;
+            out.blankEvalType = typeof heldBlank.eval;
+            out.blankObjectType = typeof heldBlank.Object;
+            out.blankFetchType = typeof heldBlank.fetch;
+            out.blankViewSame =
+              heldBlank.document.defaultView === heldBlank;
+            out.blankFreshSame = blank.contentWindow === heldBlank;
+            blank.remove();
+            const sandBlank = document.createElement('iframe');
+            sandBlank.setAttribute('sandbox', 'allow-scripts');
+            document.body.appendChild(sandBlank);
+            const heldSandBlank = sandBlank.contentWindow;
+            out.sandBlankDoc = t(() => heldSandBlank.document.title);
+            out.sandBlankCd = sandBlank.contentDocument === null
+              ? 'null' : 'doc';
+            sandBlank.remove();
+            const sandCross = document.createElement('iframe');
+            sandCross.setAttribute('sandbox', 'allow-scripts');
+            sandCross.src = crossBase + '/iso-child?v=cwSandCross';
+            document.body.appendChild(sandCross);
+            const heldSandCross = sandCross.contentWindow;
+            out.sandCrossEarlyDoc =
+              t(() => heldSandCross.document.title);
+            out.sandCrossCdEarly =
+              sandCross.contentDocument === null ? 'null' : 'doc';
+            await waitLoad(sandCross);
+            out.sandCrossAfterDoc =
+              t(() => heldSandCross.document.title);
+            sandCross.remove();
+            const same = document.createElement('iframe');
+            same.name = 'isoCwSame';
+            same.src = '/iso-child?v=cwSame';
+            document.body.appendChild(same);
+            const heldSame = same.contentWindow;
+            out.sameEarlyDoc = t(() => heldSame.document.title);
+            await waitLoad(same);
+            out.sameAfterDoc = t(() => heldSame.document.title);
+            out.sameSame = same.contentWindow === heldSame;
+            out.sameNamedSame = window.isoCwSame === heldSame;
+            same.remove();
+            const srcdoc = document.createElement('iframe');
+            srcdoc.name = 'isoCwSrcdoc';
+            srcdoc.srcdoc = '<title>Cw Srcdoc</title>';
+            document.body.appendChild(srcdoc);
+            const heldSrcdoc = srcdoc.contentWindow;
+            await waitLoad(srcdoc);
+            out.srcdocAfterDoc = t(() => heldSrcdoc.document.title);
+            out.srcdocSame = srcdoc.contentWindow === heldSrcdoc;
+            out.srcdocNamedSame = window.isoCwSrcdoc === heldSrcdoc;
+            srcdoc.remove();
+            const obj = document.createElement('object');
+            obj.setAttribute('srcdoc', '<title>Fake</title>');
+            obj.data = crossBase + '/iso-child?v=cwObject';
+            document.body.appendChild(obj);
+            const heldObj = obj.contentWindow;
+            out.objEarlyDoc = heldObj
+              ? t(() => heldObj.document.title) : 'null';
+            await waitLoad(obj);
+            out.objAfterDoc = heldObj
+              ? t(() => heldObj.document.title) : 'null';
+            out.objCdAfter = obj.contentDocument === null
+              ? 'null' : t(() => obj.contentDocument.title);
+            obj.remove();
+            return out;
+          }, cross);
+          assert.ok(['', 'ERR SecurityError', 'null']
+            .includes(seen.objEarlyDoc),
+            'object pending child early: ' + seen.objEarlyDoc);
+          assert.ok(['ERR SecurityError', 'null']
+            .includes(seen.objAfterDoc),
+            'object pending child after commit: ' +
+              seen.objAfterDoc);
+          assert.equal(seen.objCdAfter, 'null',
+            'object contentDocument after commit');
+          delete seen.objEarlyDoc;
+          delete seen.objAfterDoc;
+          delete seen.objCdAfter;
+          assert.deepEqual(seen, {
+            crossEarlyDoc: '',
+            crossCdEarly: '',
+            crossCdDescEarly: '',
+            crossDescSame: true,
+            crossReflectSame: true,
+            crossNamedSame: true,
+            crossViewSame: true,
+            crossCdViewSame: true,
+            crossViewDescSame: true,
+            crossViewReflectSame: true,
+            crossAfterDoc: 'ERR SecurityError',
+            crossDescAfterDoc: 'ERR SecurityError',
+            crossFreshDoc: 'ERR SecurityError',
+            crossFreshSame: true,
+            crossCdAfter: 'null',
+            crossCdDescAfter: 'null',
+            sourceSame: true,
+            sourceAfterDoc: 'ERR SecurityError',
+            crossViewAfterDoc: 'ERR SecurityError',
+            crossViewDescAfterDoc: 'ERR SecurityError',
+            shadowCrossEarlyDoc: '',
+            shadowCrossCdEarly: '',
+            shadowCrossAfterDoc: 'ERR SecurityError',
+            shadowCrossCdAfter: 'null',
+            shadowSameAfterDoc: 'Iso Child',
+            shadowSameSame: true,
+            formEarlyDoc: '',
+            formCdEarly: '',
+            formAfterDoc: 'ERR SecurityError',
+            formCdAfter: 'null',
+            blankDoc: '',
+            blankCdWrite: '<p>blank</p>',
+            blankNamedSame: true,
+            blankEvalType: 'function',
+            blankObjectType: 'function',
+            blankFetchType: 'function',
+            blankViewSame: true,
+            blankFreshSame: true,
+            sandBlankDoc: 'ERR SecurityError',
+            sandBlankCd: 'null',
+            sandCrossEarlyDoc: 'ERR SecurityError',
+            sandCrossCdEarly: 'null',
+            sandCrossAfterDoc: 'ERR SecurityError',
+            sameEarlyDoc: '',
+            sameAfterDoc: 'Iso Child',
+            sameSame: true,
+            sameNamedSame: true,
+            srcdocAfterDoc: 'Cw Srcdoc',
+            srcdocSame: true,
+            srcdocNamedSame: true,
+          }, 'pending children answer the facade on the ' +
+            'contentWindow route, same-origin and srcdoc ' +
+            'children keeping the real window');
+        });
+      });
   });
 });

@@ -2047,10 +2047,11 @@ describe('server: rate refusal closing and pipelined body writes', () => {
 
   it('HTTP-T21: pipelined entry bodies write one at a time per socket', async (t) => {
     // Node emits pipelined requests however many responses are
-    // still unflushed, so each pipelined large body used to run
-    // its own slice loop and queue its slices behind the
+    // still unflushed, so a pipelined large body running its
+    // own slice loop at once would queue its slices behind the
     // responses ahead of it - up to the per-socket request cap
-    // of queued bodies per socket. Driven through the handler
+    // of queued bodies per socket. One body writes at a time
+    // per socket instead. Driven through the handler
     // with a response whose buffer never drains: the second
     // response on the socket must not write a slice until the
     // first has finished, while a response on another socket
@@ -2157,14 +2158,14 @@ describe('server: rate refusal closing and pipelined body writes', () => {
   });
 
   it('HTTP-T24: a pipelined small page response materialises only after the body ahead flushes', async (t) => {
-    // A page body of one slice or less used to be handed to
-    // res.end without waiting for its flush, releasing the
+    // A page body of one slice or less handed to res.end
+    // without waiting for its flush would release the
     // body-write slot while its per-origin copy still sat in
     // Node's outgoing queue: every pipelined page response
-    // behind it materialised its own copy and queued it the
-    // same way, past the entry cache's bound (HTTP-T22 holds
-    // only while a large body ahead is still draining). The
-    // slot is therefore held until the last slice flushes,
+    // behind it would materialise its own copy and queue it
+    // the same way, past the entry cache's bound (HTTP-T22
+    // holds only while a large body ahead is still draining).
+    // The slot is therefore held until the last slice flushes,
     // whatever the body's size. Driven through the handler
     // with each response's flush held: eight pipelined page
     // requests for eight origins render one entry and queue

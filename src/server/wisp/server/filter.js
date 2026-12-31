@@ -485,8 +485,15 @@ function ownAddressSet() {
 // Empty means every answer is blocked. The connection carries its
 // destination policy (destinationPolicy, or the allowLocalTargets
 // boolean shorthand) and the operator's destination CIDR
-// allow-list, if any; this host's own interface addresses need
-// the policy's ownAddress class like any other non-public class.
+// allow-list, if any. This host's own interface addresses need
+// two things open, not one: their own class (loopback, private,
+// link-local, carrier-grade NAT, or ordinary unicast, which is
+// always open) under the class rules, and the policy's
+// ownAddress class here. ownAddress alone reaches only an own
+// unicast address; an own private address under a policy that
+// opens ownAddress but not private is still refused, as is an
+// own unicast address under a policy that does not open
+// ownAddress.
 // Each candidate is parsed once (parse_candidate) and that parse
 // serves both the class rules and the own-address comparison;
 // the addresses returned are the answer's own spellings.

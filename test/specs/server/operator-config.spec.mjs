@@ -774,6 +774,32 @@ describe('server: operator configuration', () => {
     assert.equal(swept.waitMs('a', 2000), 0, 'once refilled, the full burst is there');
     swept.dispose();
 
+    // Discarded bytes nobody waits out stop at one burst of
+    // debt (chargeDiscarded): however much churn discards, the
+    // next delivered chunk waits behind at most the burst
+    // plus its own charge, not the whole discarded volume.
+    // Delivered debt past the floor is neither deepened nor
+    // forgiven by a discarded charge.
+    let discardNow = 0;
+    const discarded = createByteRateLimiter({
+      bytesPerSecond: 1000, burstBytes: 2000, now: () => discardNow,
+    });
+    discarded.chargeDiscarded('a', 100000);
+    discarded.chargeDiscarded('a', 100000);
+    assert.equal(discarded.waitMs('a', 1000), 3000,
+      'discarded debt stops at the burst floor');
+    assert.equal(discarded.waitMs('b', 10000), 8000, 'delivered debt in full');
+    discarded.chargeDiscarded('b', 100000);
+    assert.equal(discarded.waitMs('b', 1000), 9000,
+      'a discarded charge neither deepens nor forgives delivered debt');
+    discarded.chargeDiscarded('c', 3000);
+    assert.equal(discarded.waitMs('c', 1000), 2000,
+      'a discarded charge inside the floor is charged in full');
+    discardNow = 6000;
+    assert.equal(discarded.waitMs('a', 2000), 0,
+      'the floor debt and the delivered chunk behind it refill');
+    discarded.dispose();
+
     resetMetrics();
     count('wisp_upgrade_accepted');
     count('wisp_upgrade_accepted');

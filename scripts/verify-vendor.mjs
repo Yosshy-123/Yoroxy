@@ -13,6 +13,9 @@
  * Verification runs before the test suite (`pretest`), as part of
  * `npm run check`, and as its own CI step, so a vendored change whose
  * checksums were not re-recorded fails locally before it can fail CI.
+ * The baseline records at least one file under each vendored tree:
+ * a record with none under a tree is malformed, and recording one
+ * is refused the same way.
  *
  * A regular file is recorded by the bare SHA-256 of its bytes; a
  * symlink or a special file (FIFO, socket, device) is recorded by a
@@ -155,6 +158,17 @@ function readRecord() {
       throw new Error(`vendor/scramjet/checksums.json has a malformed entry: ${name}`);
     }
   }
+  // Each vendored tree stands in the baseline: an empty files
+  // map, or one recording nothing under a tree, verifies an
+  // equally empty tree green while recording nothing at all
+  // for it, so it is malformed here rather than a baseline.
+  for (const dir of VENDORED_DIRS) {
+    if (!Object.keys(record.files)
+      .some((name) => name === dir || name.startsWith(dir + '/'))) {
+      throw new Error(
+        `vendor/scramjet/checksums.json records no files under ${dir}/`);
+    }
+  }
   return record;
 }
 
@@ -214,6 +228,17 @@ function update() {
     if (!alive) fs.rmSync(path.join(path.dirname(RECORD), entry.name));
   }
   const files = measure();
+  // The baseline written here is one readRecord accepts: a
+  // vendored tree holding no files records nothing under it,
+  // and that baseline is malformed on the next read, so the
+  // recording refuses it here instead of writing it.
+  for (const dir of VENDORED_DIRS) {
+    if (!Object.keys(files)
+      .some((name) => name === dir || name.startsWith(dir + '/'))) {
+      throw new Error(
+        `no vendored files stand under ${dir}/; refusing to record an empty baseline for it`);
+    }
+  }
   let previous = null;
   try {
     previous = readRecord();
