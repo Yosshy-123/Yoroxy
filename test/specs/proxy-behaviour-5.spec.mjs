@@ -93,6 +93,11 @@
  *            availability and immersive XR support checks
  *            prompt as their request APIs do and a denial
  *            answers false, an inline XR check unprompted.
+ *   NEW-T121 a SpeechRecognition start stands until its own
+ *            end event: a second start while it runs throws
+ *            InvalidStateError synchronously with no second
+ *            prompt, a synthetic end frees nothing, and a
+ *            start(track) hands the track to the native call.
  *   NEW-T75  a data: document in an iframe or frame - static
  *            markup, base64, XHTML, a frameset frame, and a
  *            child frame navigated by its location in every
@@ -126,8 +131,10 @@ import {
   watchDirect,
 } from '../support/proxy-behaviour.mjs';
 import {
+  FAKE_MEDIA,
   decide,
   expectApi,
+  promptVisible,
 } from '../support/permission-dialog.mjs';
 import { pollUntil } from '../support/stable.mjs';
 
@@ -2612,6 +2619,127 @@ describe('proxied-page behaviour', () => {
           gates.gates);
         await assertNoDirect(direct, 600,
           'no NEW-T75 case reaches the fixture origin directly');
+      });
+    });
+  });
+
+  it('NEW-T121: a running SpeechRecognition refuses a second start synchronously, and start(track) reaches the native call', async () => {
+    await withShellTest({
+      loadPath: '/',
+      browserArgs: FAKE_MEDIA,
+      contextOptions: { permissions: ['microphone'] },
+    }, async (page) => {
+      await withFailureArtifacts('NEW-T121', page, async () => {
+        const frame = await activeFrame(page);
+        const present = await frame.evaluate(() => {
+          const Ctor = window.SpeechRecognition ||
+            window.webkitSpeechRecognition;
+          if (!Ctor) return false;
+          const r = new Ctor();
+          window.__speech = { r, events: [] };
+          for (const type of ['start', 'audiostart', 'error', 'end']) {
+            r.addEventListener(type, (ev) => {
+              window.__speech.events.push(
+                type + (ev.error ? ':' + ev.error : '') +
+                (ev.isTrusted ? '' : ':synthetic'));
+            });
+          }
+          r.start();
+          return true;
+        });
+        assert.equal(present, true,
+          'SpeechRecognition stands in this browser');
+        await decide(page, 'allow');
+        // The native recognition stands running (no end event
+        // of its own in this environment): a second start is
+        // the synchronous InvalidStateError a browser throws,
+        // with no second prompt and no error/end pair.
+        const second = await frame.evaluate(async () => {
+          await new Promise((r) => setTimeout(r, 400));
+          let name = 'no-throw';
+          try { window.__speech.r.start(); } catch (err) {
+            name = err.name;
+          }
+          return { name, events: [...window.__speech.events] };
+        });
+        assert.equal(second.name, 'InvalidStateError',
+          'a second start while running throws synchronously: ' +
+            JSON.stringify(second));
+        assert.equal(await promptVisible(page), false,
+          'a second start while running asks nothing again');
+        assert.ok(!second.events.some((e) => e.startsWith('error')),
+          'a second start fires no error event: ' + second.events);
+
+        // A synthetic end the page dispatches stops nothing
+        // and frees no second start; the recognition's own
+        // end after abort does.
+        const afterSynthetic = await frame.evaluate(() => {
+          window.__speech.r.dispatchEvent(new Event('end'));
+          let name = 'no-throw';
+          try { window.__speech.r.start(); } catch (err) {
+            name = err.name;
+          }
+          return name;
+        });
+        assert.equal(afterSynthetic, 'InvalidStateError',
+          'a synthetic end frees no second start');
+        await frame.evaluate(() => { window.__speech.r.abort(); });
+        await frame.waitForFunction(
+          () => window.__speech.events.includes('end'),
+          null, { timeout: 15000, polling: 50 });
+        const restarted = await frame.evaluate(() => {
+          let name = 'no-throw';
+          try { window.__speech.r.start(); } catch (err) {
+            name = err.name;
+          }
+          return name;
+        });
+        assert.equal(restarted, 'no-throw',
+          'a start after the recognition ended stands');
+        await decide(page, 'allow');
+        await frame.evaluate(async () => {
+          await new Promise((r) => setTimeout(r, 400));
+          window.__speech.r.abort();
+        });
+        await frame.waitForFunction(
+          () => window.__speech.events
+            .filter((e) => e === 'end').length >= 2,
+          null, { timeout: 15000, polling: 50 });
+
+        // start(track): the track reaches the native call,
+        // whose recognition then actually starts (a start
+        // event) where a trackless one in this environment
+        // stands silent. The microphone request for the track
+        // and the recognition's own ask are two prompts.
+        const trackAsk = frame.evaluate(async () => {
+          const stream = await navigator.mediaDevices
+            .getUserMedia({ audio: true });
+          window.__speechTrack = stream.getAudioTracks()[0];
+          return window.__speechTrack.kind;
+        });
+        await decide(page, 'allow');
+        assert.equal(await trackAsk, 'audio');
+        await frame.evaluate(() => {
+          const Ctor = window.SpeechRecognition ||
+            window.webkitSpeechRecognition;
+          const r = new Ctor();
+          window.__speech2 = { r, events: [] };
+          for (const type of ['start', 'audiostart', 'error', 'end']) {
+            r.addEventListener(type, (ev) => {
+              window.__speech2.events.push(
+                type + (ev.error ? ':' + ev.error : ''));
+            });
+          }
+          r.start(window.__speechTrack);
+        });
+        await decide(page, 'allow');
+        await frame.waitForFunction(
+          () => window.__speech2.events.includes('start'),
+          null, { timeout: 15000, polling: 50 });
+        await frame.evaluate(() => {
+          try { window.__speech2.r.abort(); } catch (err) { /* ended */ }
+          window.__speechTrack.stop();
+        });
       });
     });
   });

@@ -81,7 +81,8 @@
         var current = documentUrl(frameWin);
         var base = current ||
           (!tab.pending && /^https?:/i.test(tab.url) ? tab.url
-            : (openerTab && /^https?:/i.test(openerTab.url)
+            : (openerTab && !openerTab.pending &&
+                /^https?:/i.test(openerTab.url)
               ? openerTab.url : undefined));
         try {
           var abs = new URL(String(value), base).href;
@@ -99,12 +100,15 @@
        * from its proxied location, so a navigation it asks for
        * carries cookies as a browser carries them for one that
        * document started. The opener tab's top origin stands
-       * where the holding document cannot be read. */
+       * where the holding document cannot be read, unless that
+       * tab is loading: its url then names the pending
+       * destination, not a document that asked for anything. */
       function initiatorOrigin() {
         var here = documentUrl(openerWin);
         if (here) return new URL(here).origin;
         try {
-          return openerTab && /^https?:/i.test(openerTab.url)
+          return openerTab && !openerTab.pending &&
+              /^https?:/i.test(openerTab.url)
             ? new URL(openerTab.url).origin : null;
         } catch (err) {
           return null;
@@ -140,8 +144,28 @@
         guard.trustOrigin(tab, abs, openerTab);
       }
 
+      /* The address of the document standing in the tab now,
+       * as a real Window's location reads it: the decoded
+       * proxied address, 'about:blank' for a blank document,
+       * and '' where no web document stands (an internal page).
+       * Never tab.url: while a load is in flight it names the
+       * pending destination the opener has not committed to,
+       * and settled it is the display form (password stripped,
+       * capped), neither of which the standing document's
+       * location is. The facade judges whether the opener may
+       * read it from this same value. */
       function currentUrl() {
-        return tab.kind === 'web' || tab.kind === 'blank' ? tab.url : '';
+        var frameWin = null;
+        try { frameWin = tab.iframe.contentWindow; }
+        catch (err) { /* no document stands in the tab */ }
+        var doc = documentUrl(frameWin);
+        if (doc) return doc;
+        try {
+          if (frameWin && frameWin.location.href === 'about:blank') {
+            return 'about:blank';
+          }
+        } catch (err) { /* no blank document stands there */ }
+        return '';
       }
 
       var loc = {

@@ -11,6 +11,10 @@
  *   openTab({ url, active, name, opener, noopener, noreferrer,
  *             userActivated, source, sandboxRestrictions })
  *       -> { blocked: boolean, window: WindowHandle | null }
+ *          url is an http(s) address, 'about:blank' (navigates
+ *          a named tab there), or '' (window.open's empty
+ *          address: obtains the named tab without navigating
+ *          it, a created tab starts blank)
  *   closeTabOf(win)               -> boolean
  *   traverse(win, delta)          -> boolean   history.back/forward/go of a tab's page
  *   replaceNext(win)              -> boolean   the page's next load replaces it (meta refresh)
@@ -400,8 +404,13 @@
       var tabName = name;
       var groupId = openerTab ? groupOf(openerTab) : null;
       var openerId = openerTab ? openerTab.id : null;
-      var host = openerTab ? Y.url.hostOf(openerTab.url) : '';
-      var destination = target === 'about:blank' ? 'a blank tab' : Y.url.hostOf(target);
+      /* The site named is the asking document's, decoded from
+       * its own location: openerTab.url names the tab's pending
+       * destination while a load is in flight, which is not the
+       * document that asked. */
+      var host = initiator ? Y.url.hostOf(initiator) : '';
+      var destination = target === '' || target === 'about:blank'
+        ? 'a blank tab' : Y.url.hostOf(target);
       toast({
         kind: 'warning',
         message: 'Pop-up blocked: ' + (host || 'this site') + ' tried to open ' +
@@ -414,14 +423,17 @@
         onAction: function () {
           var existing = tabName ? tabs.findByName(tabName, groupId) : null;
           if (existing) {
-            if (target !== 'about:blank') {
+            /* An empty address only obtains the named tab; an
+             * explicit about:blank navigates it there. */
+            if (target !== '') {
               tabs.navigate(existing, webTarget(target, initiator, referrerSource));
             }
             tabs.activate(existing.id);
             return;
           }
           var created = tabs.createTab({
-            target: webTarget(target, initiator, referrerSource),
+            target: webTarget(target === '' ? 'about:blank' : target,
+              initiator, referrerSource),
             active: true,
             openerId: openerTab && !openerTab.closed ? openerId : null,
             origin: 'script',
@@ -447,7 +459,13 @@
 
     function openTab(req) {
       req = req || {};
-      if (!isValidUrl(req.url)) return { blocked: false, window: null };
+      /* '' is window.open's empty address: it obtains the named
+       * context without navigating one that already stands, and
+       * a context it creates starts blank. It is not an address
+       * isValidUrl judges; 'about:blank' is, and navigates. */
+      if (req.url !== '' && !isValidUrl(req.url)) {
+        return { blocked: false, window: null };
+      }
 
       var openerTab = req.opener ? tabs.tabForWindow(req.opener) : null;
       /* Fail closed: a caller the shell cannot place in a tab gets no tab. */
@@ -490,7 +508,7 @@
        * here inherits the opener's. */
       var existing = name ? tabs.findByName(name, groupOf(openerTab)) : null;
       if (existing) {
-        if (url !== 'about:blank') {
+        if (url !== '') {
           tabs.navigate(existing, webTarget(url, initiatorOrigin, referrer));
         }
         if (req.active !== false) tabs.activate(existing.id);
@@ -499,7 +517,8 @@
       }
 
       var tab = tabs.createTab({
-        target: webTarget(url, initiatorOrigin, referrer),
+        target: webTarget(url === '' ? 'about:blank' : url,
+          initiatorOrigin, referrer),
         active: req.active !== false,
         openerId: noopener ? null : openerTab.id,
         origin: noopener ? 'user' : source,

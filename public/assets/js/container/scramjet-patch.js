@@ -6919,12 +6919,22 @@
     install(function () {
       installWrapper(o, 'open', function (url, name, features) {
         var flags = parseFeatures(features);
-        var urlText = url === undefined || url === null ? '' : NativeString(url);
-        var isBlank = urlText === '' || isAboutBlank(urlText);
-        var abs = isBlank ? 'about:blank' : toAbsolute(urlText);
+        /* Only an omitted (undefined) argument takes the default:
+         * null is the string "null", a relative address and a
+         * context name, as a browser reads both arguments. An
+         * empty address and an explicit about:blank are different
+         * calls: the empty one only obtains the named context,
+         * navigating nothing that already stands (a context it
+         * creates starts blank), where about:blank navigates an
+         * existing context there. The empty form crosses to the
+         * shell as '' so the bridge keeps the two apart. */
+        var urlText = url === undefined ? '' : NativeString(url);
+        var emptyUrl = urlText === '';
+        var blankUrl = isAboutBlank(urlText);
+        var abs = emptyUrl || blankUrl ? 'about:blank' : toAbsolute(urlText);
         if (!abs) return null; // javascript:, data:, blob: ... are not supported
 
-        var nameText = name == null ? '' : NativeString(name);
+        var nameText = name === undefined ? '' : NativeString(name);
         var t = nameText === '' ? { kind: 'blank' } : parseTarget(nameText, false);
 
         if (t.kind === 'self' || t.kind === 'top' || t.kind === 'parent') {
@@ -6938,11 +6948,9 @@
               (t.kind === 'top' ||
                (t.kind === 'parent' && getParent(o) === tabTop)) &&
               !sandboxTopNavigationAllowed(false)) return null;
-          if (isBlank) {
-            /* An empty URL is about:blank, and naming an existing context
-             * navigates it there, _self included. */
+          if (blankUrl) {
             try { nativeAssign(w, 'about:blank'); } catch (err) { /* ignore */ }
-          } else {
+          } else if (!emptyUrl) {
             navigateWindow(w, abs,
               flags.noreferrer ? 'no-referrer' : null);
           }
@@ -6950,7 +6958,7 @@
         }
         if (opaqueNavigation()) return null;
         if (!shell) {
-          if (!isBlank) navigateWindow(o, abs);
+          if (!emptyUrl && !blankUrl) navigateWindow(o, abs);
           return null;
         }
         if (t.kind === 'named') {
@@ -6961,9 +6969,9 @@
           if (frame === tabTop && !isTabTop() &&
               !sandboxTopNavigationAllowed(false)) return null;
           if (frame) {
-            if (isBlank) {
+            if (blankUrl) {
               try { nativeAssign(frame, 'about:blank'); } catch (err) { /* ignore */ }
-            } else {
+            } else if (!emptyUrl) {
               navigateWindow(frame, abs,
                 flags.noreferrer ? 'no-referrer' : null);
             }
@@ -6971,7 +6979,8 @@
           }
         }
         if (!sandboxPopupAllowed()) return null;
-        var res = openInShell(abs, true, t.kind === 'named' ? t.name : null, 'script', flags);
+        var res = openInShell(emptyUrl ? '' : abs, true,
+          t.kind === 'named' ? t.name : null, 'script', flags);
         if (flags.noopener) return null;
         return res && res.window ? wrapHandle(res.window) : null;
       });
@@ -11898,7 +11907,14 @@
           var nativeStart = proto.start;
           var nativeStop = proto.stop;
           var nativeAbort = proto.abort;
-          var pendingStarts = new NativeWeakMap(); // instance -> { cancelled }
+          /* instance -> { cancelled, running }: a start stands
+           * from the call until its denial, its cancellation, or
+           * the recognition's own end event, so a second start
+           * while the prompt is up and while recognition runs
+           * alike throws InvalidStateError synchronously, as the
+           * native call does, instead of asking again and
+           * reporting the native throw as an error event. */
+          var speechStarts = new NativeWeakMap();
           var fireSpeech = function (instance, type, errorName) {
             var ev;
             if (type === 'error') {
@@ -11919,23 +11935,43 @@
           };
           installWrapper(proto, 'start', function () {
             if (!isInstance(this, ctor)) throw new NativeTypeError('Illegal invocation');
-            if (stateHas(pendingStarts, this)) {
+            if (stateHas(speechStarts, this)) {
               throw deniedError('InvalidStateError', 'Speech recognition has already started.');
             }
             var self = this;
-            var state = { cancelled: false };
-            stateSet(pendingStarts, this, state);
+            var args = callFn(arraySlice, arguments);
+            var state = { cancelled: false, running: false };
+            stateSet(speechStarts, this, state);
             confirmAll(['microphone'], function (allowed) {
-              if (stateGet(pendingStarts, self) === state) stateDelete(pendingStarts, self);
               if (state.cancelled) return;
               if (!allowed) {
+                if (stateGet(speechStarts, self) === state) {
+                  stateDelete(speechStarts, self);
+                }
                 fireSpeech(self, 'error', 'not-allowed');
                 fireSpeech(self, 'end');
                 return;
               }
+              /* The recognition's own end event ends the start:
+               * a synthetic one the page dispatches does not stop
+               * recognition and must not free a second start (nor
+               * spend the listener the real end needs). */
+              var onEnd = function (ev) {
+                if (!ev.isTrusted) return;
+                callFn(nativeRemoveEventListener, self, 'end', onEnd);
+                if (stateGet(speechStarts, self) === state) {
+                  stateDelete(speechStarts, self);
+                }
+              };
+              callFn(nativeAddEventListener, self, 'end', onEnd);
               try {
-                callFn(nativeStart, self);
+                applyFn(nativeStart, self, args);
+                state.running = true;
               } catch (err) {
+                callFn(nativeRemoveEventListener, self, 'end', onEnd);
+                if (stateGet(speechStarts, self) === state) {
+                  stateDelete(speechStarts, self);
+                }
                 fireSpeech(self, 'error', 'service-not-allowed');
                 fireSpeech(self, 'end');
               }
@@ -11950,10 +11986,10 @@
           });
           if (typeof nativeStop === 'function') {
             installWrapper(proto, 'stop', function () {
-              var state = stateGet(pendingStarts, this);
-              if (state) {
+              var state = stateGet(speechStarts, this);
+              if (state && !state.running) {
                 state.cancelled = true;
-                stateDelete(pendingStarts, this);
+                stateDelete(speechStarts, this);
                 var self = this;
                 callFn(nativeSetTimeout, o, function () { fireSpeech(self, 'end'); }, 0);
                 return;
@@ -11963,10 +11999,10 @@
           }
           if (typeof nativeAbort === 'function') {
             installWrapper(proto, 'abort', function () {
-              var state = stateGet(pendingStarts, this);
-              if (state) {
+              var state = stateGet(speechStarts, this);
+              if (state && !state.running) {
                 state.cancelled = true;
-                stateDelete(pendingStarts, this);
+                stateDelete(speechStarts, this);
                 var self = this;
                 callFn(nativeSetTimeout, o, function () {
                   fireSpeech(self, 'error', 'aborted');

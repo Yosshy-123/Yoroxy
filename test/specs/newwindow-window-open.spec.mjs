@@ -57,6 +57,79 @@ describe('new-window: window.open', () => {
     });
   });
 
+  it('T-22c: an empty window.open address obtains a context without navigating it; about:blank and null navigate', async () => {
+    await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('T-22c', page, async () => {
+        const frame = await activeFrame(page);
+        // A second named frame, named "null": a null name
+        // argument is that name, as a browser reads it.
+        await frame.evaluate(() => {
+          const f = document.createElement('iframe');
+          f.name = 'null';
+          f.id = 'nullframe';
+          f.src = '/inner';
+          document.body.append(f);
+        });
+        // A child frame's location read from here is its
+        // proxied form, so the frame stands identified by its
+        // document title, with the href compared for change.
+        const stateOf = (id) => frame.evaluate((elId) => {
+          const win = document.getElementById(elId).contentWindow;
+          let title = '';
+          try { title = win.document.title; } catch (err) { /* blank */ }
+          return { title, href: win.location.href };
+        }, id);
+        await pollUntil(() => stateOf('nullframe'),
+          (state) => state.title === 'Inner',
+          { message: 'the null-named frame loaded' });
+        const innerBefore = await stateOf('innerframe');
+        assert.equal(innerBefore.title, 'Inner',
+          'the inner frame stands on its page');
+
+        // Empty (and omitted) addresses obtain the named frame
+        // and _self without navigating either.
+        const obtained = await frame.evaluate(() => ({
+          inner: typeof window.open('', 'inner'),
+          nullName: typeof window.open('', null),
+          self: typeof window.open('', '_self'),
+          omitted: typeof window.open(undefined, '_self'),
+        }));
+        assert.deepEqual(obtained, {
+          inner: 'object', nullName: 'object',
+          self: 'object', omitted: 'object',
+        });
+        await assertStable(async () => (await stateOf('innerframe')).href, {
+          windowMs: 400,
+          expected: innerBefore.href,
+          message: 'an empty address must not navigate the named frame',
+        });
+        assert.equal((await stateOf('nullframe')).title, 'Inner',
+          'an empty address must not navigate the null-named frame');
+        assert.equal((await tabsInfo(page))[0].url, fixtureBase + '/',
+          'an empty address must not navigate _self');
+
+        // A null address is the relative address "null"; an
+        // explicit about:blank navigates the named frame there.
+        await frame.evaluate(() => { window.open(null, 'inner'); });
+        await pollUntil(() => stateOf('innerframe'),
+          (state) => state.title === 'Not found' &&
+            state.href !== innerBefore.href,
+          { message: 'a null address navigates to the relative "null"' });
+        await frame.evaluate(() => { window.open('about:blank', null); });
+        await pollUntil(() => stateOf('nullframe'),
+          (state) => state.href === 'about:blank',
+          { message: 'about:blank navigates the null-named frame' });
+
+        // And about:blank navigates _self, where the empty
+        // address above left it standing.
+        await frame.evaluate(() => { window.open('about:blank', '_self'); });
+        await pollUntil(async () => (await tabsInfo(page))[0],
+          (tab) => tab.kind === 'blank' || tab.url === 'about:blank',
+          { message: 'about:blank navigates _self to a blank tab' });
+      });
+    });
+  });
+
   it('T-32: window.close() closes a script/link-created tab, but is ignored on a user-opened tab', async () => {
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-32', page, async () => {
@@ -274,6 +347,160 @@ describe('new-window: window.open', () => {
           openerNavigated: 1,
         };
         assert.deepEqual(results, expected);
+      });
+    });
+  });
+
+  it('T-73c: the bridge keeps an empty address apart from about:blank, and a handle location reads the standing document', async () => {
+    // The real createBridgeProxy() over a fake tab manager, as
+    // T-73b: the named tab, its pending destination and the
+    // document standing in it are set independently, which a
+    // live tab cannot be made to hold still for.
+    await withShellTest({}, async (page) => {
+      await withFailureArtifacts('T-73c', page, async () => {
+        const results = await page.evaluate(() => {
+          const Y = window.Yoroxy;
+          const site = (u) =>
+            Y.url.abs(Y.url.proxyPath('/sj/test-controller/test-frame/', u));
+          const A = 'https://a.example/x?y=1';
+          const PENDING = 'https://pending.example/secret?q=2';
+          const makeTab = (id, href) => {
+            const win = { location: { href }, postMessage: () => {} };
+            const tab = Y.tabModel.createTabRecord({
+              id, iframe: { contentWindow: win }, origin: 'user',
+            });
+            tab.kind = 'web';
+            tab.url = A;
+            tab.win = win;
+            return tab;
+          };
+          const setup = ({ existing = null, activation = true } = {}) => {
+            const openerTab = makeTab('opener', site(A));
+            const navCalls = [];
+            const created = [];
+            const toasts = [];
+            const tabs = {
+              on: () => {},
+              tabForWindow: (w) => (w === openerTab.win ? openerTab : null),
+              getActive: () => openerTab,
+              getTabs: () => [openerTab, existing].filter(Boolean),
+              findByName: (name) =>
+                existing && existing.name === name ? existing : null,
+              createTab: (opts) => {
+                const tab = makeTab('created-' + created.length,
+                  'about:blank');
+                tab.name = opts.name;
+                created.push(opts);
+                return tab;
+              },
+              navigate: (t, target) => { navCalls.push({ t, target }); },
+              reload: () => {},
+              activate: () => {},
+              close: () => {},
+              rename: () => {},
+            };
+            const bridge = Y.createBridgeProxy({
+              tabs,
+              activation: () => activation,
+              toast: (opts) => { toasts.push(opts); },
+            });
+            const open = (url, name) => bridge.openTab({
+              url, name, opener: openerTab.win,
+              userActivated: true, source: 'script',
+            });
+            return { openerTab, navCalls, created, toasts, open };
+          };
+          const out = {};
+
+          // An empty address obtains the named tab and navigates
+          // nothing; about:blank navigates it there; an empty
+          // address with no named tab creates a blank one.
+          {
+            const existing = makeTab('named', site(A));
+            existing.name = 'foo';
+            const s = setup({ existing });
+            const got = s.open('', 'foo');
+            out.emptyExistingHandle = !!got.window;
+            out.emptyExistingNav = s.navCalls.length;
+            s.open('about:blank', 'foo');
+            out.blankExistingNav = s.navCalls.map((c) => c.target);
+            const fresh = setup({});
+            fresh.open('', 'bar');
+            out.emptyCreatedTarget = fresh.created[0] &&
+              fresh.created[0].target;
+          }
+
+          // The handle's location is the document standing in
+          // the tab, never the pending destination tab.url
+          // names while a load is in flight, and never the
+          // display form tab.url settles to.
+          {
+            const existing = makeTab('named', site(A));
+            existing.name = 'foo';
+            existing.url = PENDING;
+            existing.pending = PENDING;
+            const s = setup({ existing });
+            const handle = s.open('', 'foo').window;
+            out.pendingHref = handle.location.href;
+            out.pendingOrigin = handle.location.origin;
+            existing.win.location.href = 'about:blank';
+            out.blankHref = handle.location.href;
+            existing.win.location.href = Y.url.abs(
+              Y.url.internalPath({ kind: 'internal', name: 'newtab' }));
+            out.internalHref = handle.location.href;
+            // A relative assignment from a blank opener document
+            // whose tab is loading resolves against no pending
+            // destination: it navigates nowhere. An absolute one
+            // carries no initiator origin from that destination.
+            existing.win.location.href = 'about:blank';
+            s.openerTab.win.location.href = 'about:blank';
+            s.openerTab.url = PENDING;
+            s.openerTab.pending = PENDING;
+            handle.location.href = 'rel';
+            out.relativeFromPendingNav = s.navCalls.length;
+            handle.location.href = 'https://c.example/';
+            out.absoluteFromPendingTarget = s.navCalls.length
+              ? s.navCalls[s.navCalls.length - 1].target : null;
+          }
+
+          // A blocked pop-up names the asking document's site,
+          // not the opener tab's pending destination, and its
+          // Open action keeps '' and about:blank apart.
+          {
+            const existing = makeTab('named', site(A));
+            existing.name = 'foo';
+            const s = setup({ existing, activation: false });
+            s.openerTab.url = PENDING;
+            s.openerTab.pending = PENDING;
+            s.open('', 'foo');
+            out.blockedEmptyMessage = s.toasts[0] && s.toasts[0].message;
+            s.toasts[0].onAction();
+            out.blockedEmptyNav = s.navCalls.length;
+            s.open('about:blank', 'foo');
+            out.blockedBlankMessage = s.toasts[1] && s.toasts[1].message;
+            s.toasts[1].onAction();
+            out.blockedBlankNav = s.navCalls.map((c) => c.target);
+          }
+          return out;
+        });
+        assert.deepEqual(results, {
+          emptyExistingHandle: true,
+          emptyExistingNav: 0,
+          blankExistingNav: ['about:blank'],
+          emptyCreatedTarget: 'about:blank',
+          pendingHref: 'https://a.example/x?y=1',
+          pendingOrigin: 'https://a.example',
+          blankHref: 'about:blank',
+          internalHref: '',
+          relativeFromPendingNav: 0,
+          absoluteFromPendingTarget: 'https://c.example/',
+          blockedEmptyMessage:
+            'Pop-up blocked: a.example tried to open a blank tab.',
+          blockedEmptyNav: 0,
+          blockedBlankMessage:
+            'Pop-up blocked: a.example tried to open a blank tab.',
+          blockedBlankNav: ['about:blank'],
+        });
       });
     });
   });
