@@ -506,6 +506,21 @@ describe('consistency', () => {
     const nodeFloor = matchOne(pkg.engines.node, />=(\d+)/, 'engines floor')[1];
     assert.ok(readme.includes(`Requires Node.js ${nodeFloor} or later.`),
       'README.md Node floor matches engines');
+    // The development floor README.md states is narrower than the
+    // server's: the lint toolchain's engines range sets it, with
+    // the a11y scan's floor just under it. Neither range stands
+    // in package.json, so a bump moving either would leave the
+    // stated floor stale green; both are pinned as the lockfile
+    // records them, so such a bump fails here until rechecked.
+    const lock = JSON.parse(read('package-lock.json'));
+    assert.equal(lock.packages['node_modules/eslint'].engines.node,
+      '^20.19.0 || ^22.13.0 || >=24', 'lint toolchain engines range');
+    assert.equal(
+      lock.packages['node_modules/@axe-core/playwright'].engines.node,
+      '>=22.12.0', 'a11y scan engines floor');
+    assert.ok(readme.includes(
+      'Development requires Node.js 22.13 or later in the 22 line, ' +
+      'or 24 or later'), 'README.md development Node floor');
     assert.ok(
       readme.includes(`npm start          # http://localhost:${readConfig({}).port}`),
       'README.md quickstart address matches the default port'

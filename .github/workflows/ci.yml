@@ -209,10 +209,7 @@ jobs:
       # key only, no restore prefix, saved right after the install
       # on an exact miss and before the tests.
       # A corrupt exact-key cache entry is deleted and the job
-      # rerun, as there:
-      # rerunning alone restores the same entry and saves nothing
-      # fresh, while the run after deletion misses, reinstalls,
-      # and saves a fresh entry before its tests run.
+      # rerun, as there.
       - name: Playwright version
         id: playwright-version
         run: echo "version=$(node -p "require('./node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
@@ -256,17 +253,8 @@ jobs:
         # Word splitting of the list file is the point: one spec-file
         # path substring per line becomes one argument.
         run: node test/run-all.mjs $(cat test/firefox-subset.txt)
-      # The failed tests at the top of the run page, so the cause does
-      # not have to be dug out of the full test log. summary.json is
-      # written by test/run-all.mjs; when the run died before writing
-      # it (a timeout, a crash), there is nothing to summarise and the
-      # log and artifacts are the evidence.
-      # A summary jq cannot parse is given up on the same way
-      # (exit 0), so this step never adds a failure of its own.
-      # The lines are fenced as code and their backticks and
-      # newlines are flattened first: a test name or error is
-      # arbitrary text, and unfenced it could inject its own
-      # headings, links, or HTML into the run summary.
+      # The failure summary and artifact upload stand as in the
+      # Chromium job above.
       - name: Failure summary
         if: ${{ failure() || cancelled() }}
         run: |
@@ -276,10 +264,6 @@ jobs:
               { echo '## Failed tests'; echo; echo '```'; echo "$lines"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
-      # overwrite replaces the same-named artifact from an earlier
-      # attempt of this run, but only when this step runs: a rerun
-      # whose tests pass uploads nothing, and the earlier attempt's
-      # firefox-reports remains on the run, describing that attempt.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ failure() || cancelled() }}
         with:

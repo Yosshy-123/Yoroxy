@@ -1433,14 +1433,14 @@ if (invokedDirectly) {
   try {
     main();
   } catch (err) {
-  // A refusal this script states is one FAIL line, as
-  // verify-vendor.mjs reports it: every refusal below throws
-  // a plain Error carrying its reason, and the fs and esbuild
-  // failures that reach here are plain Errors whose messages
-  // name the path or the transform error. Anything else (a
-  // TypeError from a bug in this script) is not a refusal and
-  // is rethrown, so its stack stands instead of being
-  // flattened into the refusal form.
+    // A refusal this script states is one FAIL line, as
+    // verify-vendor.mjs reports it: every refusal below throws
+    // a plain Error carrying its reason, and the fs and esbuild
+    // failures that reach here are plain Errors whose messages
+    // name the path or the transform error. Anything else (a
+    // TypeError from a bug in this script) is not a refusal and
+    // is rethrown, so its stack stands instead of being
+    // flattened into the refusal form.
     if (err?.constructor !== Error) throw err;
     console.error('FAIL: ' + err.message);
     process.exit(1);

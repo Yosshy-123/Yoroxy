@@ -43,7 +43,7 @@
  * string text are blanked first, so naming a form there is not
  * taking it.
  */
-import { read, walk } from './repo-files.mjs';
+import { read, walk, REGEX_AFTER_KEYWORD } from './repo-files.mjs';
 const JS_DIR = 'public/assets/js';
 const MEMBER = '[A-Za-z_$][\\w$]*';
 
@@ -73,12 +73,6 @@ const MEMBER = '[A-Za-z_$][\\w$]*';
  * a marker this lexer misread, and blanking on past it would
  * silently hide whatever followed.
  */
-/* The same set repo-files.mjs reads: a keyword that cannot end
- * an expression, so a regex may follow it. */
-const REGEX_AFTER_KEYWORD = new Set([
-  'return', 'typeof', 'case', 'delete', 'void', 'in', 'of',
-  'instanceof', 'new', 'do', 'else', 'yield', 'await', 'throw',
-]);
 function blankCommentsAndStrings(source, file, keepStrings = false) {
   const out = source.split('');
   const blank = (i) => { if (out[i] !== '\n') out[i] = ' '; };

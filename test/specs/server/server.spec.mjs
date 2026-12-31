@@ -3878,6 +3878,25 @@ describe('server: /wisp/ guard', () => {
     assert.equal(isSameSiteRequest(req({
       host: 'exam%70le.com',
     })), true, 'a percent-spelled Host without Origin is allowed');
+    // A name over 253 characters spells no origin above and
+    // matches none here, however exactly the Origin repeats it;
+    // the 253-character name itself still matches, trailing dot
+    // and five-digit port included - the longest serialized
+    // origin a browser spells. An Origin longer than that is
+    // refused before the parse, even spelled with characters
+    // IDNA mapping would erase into a listed name.
+    assert.equal(isSameSiteRequest(req({
+      host: name253, origin: `http://${name253}`,
+    })), true, 'a 253-character Host matches its Origin');
+    assert.equal(isSameSiteRequest(req({
+      host: `${name253}x`, origin: `http://${name253}x`,
+    })), false, 'a 254-character Host matches no Origin');
+    assert.equal(isSameSiteRequest(req({
+      host: `${name253}.:65535`, origin: `https://${name253}.:65535`,
+    }, { encrypted: true })), true, 'the longest serialized origin still matches');
+    assert.equal(isSameSiteRequest(req({
+      host: 'example.com', origin: `http://${'\u00ad'.repeat(300)}example.com`,
+    })), false, 'an over-long Origin is refused, mapping or not');
 
     // buildCsp spells the explicit origin next to 'self'.
     assert.match(buildCsp([], { selfOrigin: 'https://example.com:8443' }).header, /style-src 'self' https:\/\/example\.com:8443/);

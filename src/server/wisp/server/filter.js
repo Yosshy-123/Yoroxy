@@ -115,11 +115,18 @@ const METADATA_ADDRESSES = new Set([
  * bits in both forms), as ip-address.js normalizes a literal
  * destination. ipaddr.js converts only the mapped form, so the
  * SIIT form (rfc6145) is built from its last two groups here.
+ * A zone id names the local interface a DNS answer is reached
+ * through, not part of the address: it is set aside before
+ * judging, or a metadata or own-interface address spelled with
+ * one would compare as a different address from the lists
+ * below, which name addresses alone. The answer keeps its own
+ * spelling for the dial (allowed_addresses), zone and all.
  * Null when the text is not an address at all.
  */
 function normalized_ip(ip_str) {
   if (typeof ip_str !== "string" || !ipaddr.isValid(ip_str)) return null;
-  let ip = ipaddr.parse(ip_str);
+  const zone = ip_str.indexOf("%");
+  let ip = ipaddr.parse(zone === -1 ? ip_str : ip_str.slice(0, zone));
   const range = ip.range();
   if (range === "ipv4Mapped" || range === "rfc6145") {
     const [high, low] = ip.parts.slice(6);

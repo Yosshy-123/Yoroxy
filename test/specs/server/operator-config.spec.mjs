@@ -397,6 +397,10 @@ describe('server: operator configuration', () => {
       '169.254.42.42', 'fd00:42::42', 'fd00:ec2::254',
       'fd00:ec2::23', 'fd20:ce::254', 'fd00:a9fe:a9fe::1',
       'fe80::a9fe:a9fe', 'fd00:baba::254', 'fd00:c1::a9fe:a9fe',
+      // A zone id names the interface, not another address: a
+      // DNS answer spelled with one is the same metadata
+      // address, not a neighbour the list does not name.
+      'fe80::a9fe:a9fe%eth0', 'fd00:ec2::254%eth0',
       '::ffff:169.254.169.254',
       '::ffff:168.63.129.16', '::ffff:0:169.254.169.254',
       '::ffff:0:a83f:8110',
@@ -554,6 +558,11 @@ describe('server: operator configuration', () => {
       allowed_addresses({ destinationPolicy: loopbackOnly }, ['::ffff:0:7f00:1']),
       [],
       'a SIIT candidate naming an own IPv4 interface address',
+    );
+    assert.deepEqual(
+      allowed_addresses({ destinationPolicy: loopbackOnly }, ['::1%lo']),
+      [],
+      'a zone-id candidate naming an own interface address',
     );
     assert.deepEqual(
       allowed_addresses(

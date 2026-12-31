@@ -38,9 +38,16 @@ function expandIpv6(text) {
   if (typeof text !== 'string') return null;
   let name = text.toLowerCase();
   // A zone id names a local interface, not part of the address
-  // identity; net.isIPv6 does not accept one, so strip it first.
+  // identity, so it is stripped before the groups are read. An
+  // empty or repeated zone names no interface: that spelling is
+  // not an address, and stripping it anyway would let it pass
+  // as the bare address (config.js refuses the same spellings
+  // in a bracketed HOST for this reason).
   const zone = name.indexOf('%');
-  if (zone !== -1) name = name.slice(0, zone);
+  if (zone !== -1) {
+    if (zone === name.length - 1 || name.includes('%', zone + 1)) return null;
+    name = name.slice(0, zone);
+  }
   if (!net.isIPv6(name)) return null;
   // An embedded IPv4 tail counts as two groups.
   const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(name);

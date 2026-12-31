@@ -279,59 +279,30 @@
       if (!ev.isTrusted || ev.isComposing || ev.keyCode === 229) return;
       var action;
       var index = null;
-      if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
-          (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd' ||
-           ev.key === '-' || ev.key === '_' ||
-           ev.code === 'NumpadSubtract' ||
-           ev.key === '0' || ev.code === 'Numpad0')) {
-        /* Zoom, as ui/shortcuts.js reads it; Alt or Meta beside
-         * Ctrl is not a zoom chord, and a held key repeats. */
-        action = ev.key === '+' || ev.key === '=' ||
-            ev.code === 'NumpadAdd' ? 'zoomIn'
-          : ev.key === '0' || ev.code === 'Numpad0' ? 'zoomReset'
-          : 'zoomOut';
-      } else if (ev.altKey && !ev.ctrlKey && !ev.metaKey &&
-          (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd' ||
-           ev.key === '-' || ev.key === '_' ||
-           ev.code === 'NumpadSubtract' ||
-           ev.key === '0' || ev.code === 'Numpad0')) {
-        /* Interface zoom, the Alt form of the zoom chord above;
-         * a held key repeats. */
-        action = ev.key === '+' || ev.key === '=' ||
-            ev.code === 'NumpadAdd' ? 'interfaceZoomIn'
-          : ev.key === '0' || ev.code === 'Numpad0'
-            ? 'interfaceZoomReset'
-          : 'interfaceZoomOut';
-      } else if (ev.code === 'F3' && !ev.ctrlKey && !ev.altKey &&
-          !ev.metaKey) {
-        /* Find next / previous; a held key repeats. */
-        action = ev.shiftKey ? 'findPrev' : 'findNext';
-      } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
-          typeof ev.key === 'string' &&
-          (ev.key.toLowerCase() === 'f' && !ev.shiftKey ||
-           ev.key.toLowerCase() === 'g')) {
-        /* Find in page and find next / previous, as
-         * ui/shortcuts.js reads them. Opening does not repeat;
-         * stepping does. */
-        if (ev.key.toLowerCase() === 'f') {
+      /* The zoom, interface-zoom and find chords are read by
+       * common/shortcut-keys.js, as every other document reads
+       * them. Zoom and find-stepping repeat on a held key;
+       * opening the find bar does not. */
+      action = Y.shortcutKeys.zoomAction(ev) ||
+        Y.shortcutKeys.interfaceZoomAction(ev) ||
+        Y.shortcutKeys.findAction(ev);
+      if (action === 'find' && ev.repeat) return;
+      if (!action) {
+        if (ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey &&
+            ev.code === 'KeyP') {
           if (ev.repeat) return;
-          action = 'find';
+          action = 'print';
+        } else if (ev.repeat) {
+          return;
+        } else if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey &&
+            !ev.metaKey) {
+          action = 'reload';
         } else {
-          action = ev.shiftKey ? 'findPrev' : 'findNext';
+          var alt = Y.shortcutKeys.altAction(ev);
+          if (!alt) return;
+          action = alt.action;
+          index = alt.index;
         }
-      } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey &&
-          ev.code === 'KeyP') {
-        if (ev.repeat) return;
-        action = 'print';
-      } else if (ev.repeat) {
-        return;
-      } else if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
-        action = 'reload';
-      } else {
-        var alt = Y.shortcutKeys.altAction(ev);
-        if (!alt) return;
-        action = alt.action;
-        index = alt.index;
       }
       if (!action) return;
       /* A confirmation dialog open in this page owns the keyboard:

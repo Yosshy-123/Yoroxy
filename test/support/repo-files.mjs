@@ -65,9 +65,10 @@ export const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
  * string, template and regex literals, and the [start, end) spans
  * of the comments themselves.
  */
-/* The same set namespace-scan.mjs reads: a keyword that cannot end
- * an expression, so a regex may follow it. */
-const REGEX_AFTER_KEYWORD = new Set([
+/* A keyword that cannot end an expression, so a regex may follow
+ * it. namespace-scan.mjs reads the same set from here, so the two
+ * lexers cannot drift apart on which keywords those are. */
+export const REGEX_AFTER_KEYWORD = new Set([
   'return', 'typeof', 'case', 'in', 'of', 'instanceof', 'new',
   'delete', 'void', 'yield', 'await', 'else', 'do', 'throw',
 ]);

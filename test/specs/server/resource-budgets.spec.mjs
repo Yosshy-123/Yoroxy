@@ -882,7 +882,7 @@ describe('server: client identity', () => {
     });
     assert.equal(clientIp(req('198.51.100.9'), 1), '198.51.100.9', 'an address entry is believed');
     assert.equal(clientIp(req('[2001:db8::1]'), 1), '[2001:db8::1]', 'a bracketed IPv6 entry is an address');
-    for (const garbage of ['unknown', 'a'.repeat(500), 'not an ip', 'example.com', '1.2.3.4:5678']) {
+    for (const garbage of ['unknown', 'a'.repeat(500), 'not an ip', 'example.com', '1.2.3.4:5678', 'fe80::1%', 'fe80::1%eth0%eth0']) {
       assert.equal(
         clientKey(req(garbage), 1),
         '203.0.113.7',

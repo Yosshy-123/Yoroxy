@@ -688,7 +688,12 @@ export function requestOrigin(req, trustedProxy = 0, trustedProxySources = null)
  * than the operator wrote.
  */
 export function serializedOrigin(value) {
-  if (typeof value !== 'string' || /\s/.test(value)) return null;
+  // Longer than any serialized origin a browser spells -
+  // "https://" and a 253-character name with its trailing dot
+  // and a five-digit port is 268 - is refused before the parse:
+  // the header block may hold 16 KiB of it, and parsing that
+  // much name is work spent on a value that can never match.
+  if (typeof value !== 'string' || value.length > 268 || /\s/.test(value)) return null;
   let url;
   try {
     url = new URL(value);
@@ -773,9 +778,15 @@ export function isSameSiteRequest(req, trustedProxy = 0, trustedProxySources = n
   const expectedPort = expected.port === null ? defaultPort : expected.port;
   if (originPort !== expectedPort) return false;
   const originName = url.hostname.replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+  const expectedRaw = expected.hostname.replace(/\.$/, '');
+  // A name over 253 characters spells no origin (requestOrigin
+  // above) and matches none: refused before the conversion, as
+  // is_valid_hostname refuses it (wisp/server/filter.js), so a
+  // header block of name is not IDNA-converted on every upgrade
+  // to learn what its length already says.
+  if (expectedRaw.length > 253) return false;
   // domainToASCII reads no IPv6 literal (it answers ''), so the
   // raw spelling stands where it has nothing to say.
-  const expectedRaw = expected.hostname.replace(/\.$/, '');
   const expectedName = domainToASCII(expectedRaw) || expectedRaw;
   if (originName === expectedName) return true;
   // Same address, different spelling (mapped / expanded / leading

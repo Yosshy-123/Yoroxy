@@ -6340,4 +6340,76 @@ describe('browser units', () => {
       'a member standing undefined keeps its descriptor');
     removeMember(null, 'anything');
   });
+
+  it('R-UNIT-73: an internal page forwards the shell chords, repeats included', () => {
+    const posted = [];
+    const listeners = {};
+    const parent = {
+      location: { href: 'http://app.example/container.html' },
+      document: {
+        getElementById: (id) => (id === 'ui' ? { tagName: 'IFRAME' } : {}),
+      },
+      postMessage: (m) => posted.push(m),
+    };
+    const page = {
+      crypto: webcrypto,
+      addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
+      location: {
+        pathname: '/internal/settings.html',
+        origin: 'http://app.example',
+        href: 'http://app.example/internal/settings.html',
+      },
+      parent,
+    };
+    const context = pageRealm(page, {
+      setTimeout,
+      clearTimeout,
+      document: {
+        baseURI: 'http://app.example/internal/settings.html',
+        getElementById: () => null,
+      },
+    });
+    runScripts(context, ['common/config.js', 'common/shortcut-keys.js',
+      'common/shell-client.js']);
+    const key = (ev) => {
+      posted.length = 0;
+      const event = {
+        isTrusted: true, isComposing: false, keyCode: 0, repeat: false,
+        altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
+        key: '', code: '', preventDefault() {}, stopPropagation() {},
+        ...ev,
+      };
+      for (const fn of listeners.keydown || []) fn(event);
+      return posted.map((p) => p.action + (p.index ? ':' + p.index : ''))
+        .join(',');
+    };
+    /* The zoom, interface-zoom and find chords are the shared
+     * readers' (common/shortcut-keys.js); zoom and find-stepping
+     * repeat on a held key, opening find, printing, reloading
+     * and the Alt chords do not. */
+    const cases = [
+      [{ ctrlKey: true, key: '=', code: 'Equal' }, 'zoomIn'],
+      [{ ctrlKey: true, key: '=', code: 'Equal', repeat: true }, 'zoomIn'],
+      [{ ctrlKey: true, key: '0', code: 'Digit0' }, 'zoomReset'],
+      [{ altKey: true, key: '-', code: 'Minus', repeat: true },
+        'interfaceZoomOut'],
+      [{ ctrlKey: true, key: 'f', code: 'KeyF' }, 'find'],
+      [{ ctrlKey: true, key: 'f', code: 'KeyF', repeat: true }, ''],
+      [{ ctrlKey: true, shiftKey: true, key: 'F', code: 'KeyF' }, ''],
+      [{ ctrlKey: true, shiftKey: true, key: 'G', code: 'KeyG',
+        repeat: true }, 'findPrev'],
+      [{ key: 'F3', code: 'F3', shiftKey: true, repeat: true }, 'findPrev'],
+      [{ ctrlKey: true, key: 'p', code: 'KeyP' }, 'print'],
+      [{ ctrlKey: true, key: 'p', code: 'KeyP', repeat: true }, ''],
+      [{ key: 'F5', code: 'F5' }, 'reload'],
+      [{ key: 'F5', code: 'F5', repeat: true }, ''],
+      [{ altKey: true, shiftKey: true, key: 'T', code: 'KeyT' },
+        'reopenClosed'],
+      [{ altKey: true, key: '3', code: 'Digit3' }, 'activateAt:3'],
+      [{ ctrlKey: true, altKey: true, key: '=', code: 'Equal' }, ''],
+    ];
+    for (const [ev, want] of cases) {
+      assert.equal(key(ev), want, JSON.stringify(ev));
+    }
+  });
 });
