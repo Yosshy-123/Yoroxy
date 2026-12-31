@@ -23,6 +23,15 @@
   var Y = (global.Yoroxy = global.Yoroxy || {});
   var C = Y.config;
 
+  /* The native length getter of this realm, which answers a
+   * tab window's child-frame count as the browser holds it:
+   * the tab document's own length property stands replaceable
+   * by its page, so reading it off the window would answer a
+   * value the page claimed, not the count. */
+  var nativeLengthDesc = Object.getOwnPropertyDescriptor(global, 'length');
+  var nativeLengthGetter = nativeLengthDesc && nativeLengthDesc.get
+    ? nativeLengthDesc.get : null;
+
   /* Absolute http(s) URL (or about:blank) within the length limit. */
   function isValidUrl(u) {
     if (typeof u !== 'string' || u.length === 0 || u.length > C.MAX_BRIDGE_URL) return false;
@@ -250,7 +259,21 @@
           tab.lastWindowName = tab.name || '';
         }
       });
-      Object.defineProperty(handle, 'length', { get: function () { return 0; } });
+      /* The child-frame count of the document standing in the
+       * tab now, as a real Window's length reads it; a closed
+       * tab, whose element stands pooled or reused, counts
+       * nothing. The page-realm facade answers the same count
+       * with the indexed and named child access beside it. */
+      Object.defineProperty(handle, 'length', {
+        get: function () {
+          if (tab.closed || !nativeLengthGetter ||
+              tab.iframe.__yoroxyTab !== tab) return 0;
+          var win = Y.tabRegistry.frameWindow(tab);
+          if (!win) return 0;
+          try { return nativeLengthGetter.call(win); }
+          catch (err) { return 0; }
+        }
+      });
       Object.defineProperty(handle, 'frames', { get: function () { return handle; } });
       Object.defineProperty(handle, 'opener', { get: function () { return null; } });
       /* Internal, for the page-realm facade's closures alone: the

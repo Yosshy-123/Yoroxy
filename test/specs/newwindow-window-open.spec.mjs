@@ -14,6 +14,7 @@ import {
   withShellTest,
 } from '../support/shell.mjs';
 import { assertStable, pollUntil } from '../support/stable.mjs';
+import { watchDirect } from '../support/proxy-behaviour.mjs';
 
 describe('new-window: window.open', () => {
   it('T-22: window.open(url, "_blank", features) opens a tab, ignores features, and returns a usable handle', async () => {
@@ -175,6 +176,123 @@ describe('new-window: window.open', () => {
         });
         await opener.evaluate(() => window.__w.postMessage({ hello: 'world' }));
         await destFrame.waitForFunction(() => window.__lastMessage && window.__lastMessage.hello === 'world', null, { polling: 100 });
+      });
+    });
+  });
+
+  it('T-73d: a handle enumerates the tab\'s child frames - length, index and name, judged by origin', async () => {
+    await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('T-73d', page, async () => {
+        const direct = watchDirect(page, fixtureBase);
+        const opener = await activeFrame(page);
+        const openViaClick = async (url) => {
+          await opener.evaluate((u) => {
+            document.getElementById('open-child-frames')?.remove();
+            const b = document.createElement('button');
+            b.id = 'open-child-frames';
+            b.textContent = 'open';
+            b.onclick = () => { window.__w = window.open(u); };
+            document.body.append(b);
+          }, url);
+          await opener.click('#open-child-frames');
+        };
+        const innerCommitted = async (popup) => {
+          await pollUntil(() => popup.childFrames().length,
+            (n) => n >= 1, { message: 'the popup inner frame exists' });
+          const inner = popup.childFrames()[0];
+          await pollUntil(
+            () => inner.evaluate(() => document.title).catch(() => ''),
+            (t) => t === 'Inner', { message: 'the popup inner frame loaded' });
+          return inner;
+        };
+
+        // Same-origin popup: its inner frame stands readable
+        // through the handle, one object on every route.
+        await openViaClick('/');
+        await waitForTabCount(page, 2);
+        const popup = await activeFrame(page);
+        const inner = await innerCommitted(popup);
+        const same = await opener.evaluate(() => {
+          const w = window.__w;
+          return {
+            length: w.length, framesLength: w.frames.length,
+            framesIsHandle: w.frames === w,
+            identity: w[0] === w.inner && w.frames[0] === w[0],
+            parentIsHandle: w.inner.parent === w,
+            topIsHandle: w.inner.top === w,
+            href: w.inner.location.href,
+            title: w.inner.document.title,
+          };
+        });
+        assert.deepEqual(same, {
+          length: 1, framesLength: 1, framesIsHandle: true,
+          identity: true, parentIsHandle: true, topIsHandle: true,
+          href: fixtureBase + '/inner', title: 'Inner',
+        });
+        await inner.evaluate(() => {
+          window.__msgs = [];
+          window.addEventListener('message',
+            (ev) => window.__msgs.push(ev.data));
+        });
+        await opener.evaluate(() => {
+          window.__w.inner.postMessage({ hi: 'child' }, '*');
+        });
+        await pollUntil(() => inner.evaluate(() => window.__msgs),
+          (m) => m.length === 1 && m[0].hi === 'child',
+          { message: 'the popup child received the message' });
+        await opener.evaluate(() => { window.__w.close(); });
+        await waitForTabCount(page, 1);
+        assert.deepEqual(await opener.evaluate(() => ({
+          length: window.__w.length,
+          index: typeof window.__w[0],
+          named: typeof window.__w.inner,
+        })), { length: 0, index: 'undefined', named: 'undefined' },
+        'a closed tab enumerates no child frames');
+
+        // Cross-origin popup: the child frame stands enumerated
+        // and named, and nothing of its document reads.
+        const otherBase = fixtureBase.replace('127.0.0.1', 'localhost');
+        await openViaClick(otherBase + '/');
+        await waitForTabCount(page, 2);
+        const xPopup = await activeFrame(page);
+        const xInner = await innerCommitted(xPopup);
+        const cross = await opener.evaluate(() => {
+          const w = window.__w;
+          const read = (fn) => {
+            try { return fn(); } catch (err) { return 'THROW:' + err.name; }
+          };
+          return {
+            length: w.length,
+            identity: w[0] === w.inner,
+            parentIsHandle: w.inner.parent === w,
+            topIsHandle: w.inner.top === w,
+            name: w.inner.name,
+            href: read(() => w.inner.location.href),
+            title: read(() => w.inner.document.title),
+          };
+        });
+        assert.deepEqual(cross, {
+          length: 1, identity: true, parentIsHandle: true,
+          topIsHandle: true, name: 'inner',
+          href: 'THROW:SecurityError', title: 'THROW:SecurityError',
+        });
+        await xInner.evaluate(() => {
+          window.__msgs = [];
+          window.addEventListener('message',
+            (ev) => window.__msgs.push(ev.data));
+        });
+        await opener.evaluate((origin) => {
+          window.__w.inner.postMessage({ hi: 'xchild' }, origin);
+          window.__w.inner.postMessage({ hi: 'wrong' },
+            'https://example.invalid');
+        }, otherBase);
+        await pollUntil(() => xInner.evaluate(() => window.__msgs),
+          (m) => m.length >= 1,
+          { message: 'the cross-origin child received the message' });
+        assert.deepEqual(await xInner.evaluate(() => window.__msgs),
+          [{ hi: 'xchild' }],
+          'only the exact-origin message stands delivered');
+        assert.deepEqual(direct, [], 'no direct connection stands made');
       });
     });
   });

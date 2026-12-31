@@ -36,11 +36,12 @@
  *           pass. A declaration standing in a conditional
  *           branch (an if/else arm, a ternary arm, the right
  *           side of && / || / ??, a switch case, a catch
- *           handler) is refused
+ *           handler, a while or C-style for body) is refused
  *           the same way: it registers only when the branch
- *           is taken, a skip spelled as control flow. A loop
- *           registering one test per entry of a stated list
- *           stands (the mode/layout parametrizations), so an
+ *           is taken, a skip spelled as control flow. A
+ *           for-of/for-in loop registering one test per entry
+ *           of a stated list stands (the mode/layout
+ *           parametrizations), so an
  *           emptied list, an early return before a
  *           declaration, and a registering helper called
  *           only conditionally are not read here.
@@ -188,8 +189,9 @@
  *           read - an HTML anchor, image, or link element carrying
  *           its address as a spaced attribute (or, for an image or
  *           link element, a slash-separated one), another element
- *           carrying it in an attribute, quoted or unquoted, an
- *           angle-bracket destination or autolink, a reference
+ *           carrying it in an attribute, quoted or unquoted, a
+ *           meta refresh, an angle-bracket destination or
+ *           autolink, a reference
  *           definition whose destination stands on the next line,
  *           a reference link whose label no definition defines -
  *           are refused as unreadable rather than passed unseen.
@@ -343,8 +345,8 @@ import { Linter } from 'eslint';
 
 /*
  * The declaration reading R-STR-04 and R-STR-05 share, from the
- * AST (ESLint's parser, as consistency.spec.mjs's env reader)
- * rather than from spellings: parentheses, whitespace, comments,
+ * AST (ESLint's parser) rather than from spellings:
+ * parentheses, whitespace, comments,
  * and optional chaining are not in the AST, and a .call/.apply
  * on the declaration unwraps to it, so (it).skip(...),
  * it.skip.call(null, ...) and (it)('ID: ...') are read as what
@@ -609,6 +611,15 @@ function specDeclarations(file) {
           node.type === 'ConditionalExpression') && key !== 'test') ||
         (node.type === 'LogicalExpression' && key === 'right') ||
         (node.type === 'SwitchStatement' && key === 'cases') ||
+        // A while or C-style for body runs only while its
+        // condition holds, so a declaration there registers
+        // only on that condition, as in an if arm. A
+        // for-of/for-in body is the stated-list parametrization
+        // the header allows, and a do-while body runs once
+        // before its condition is judged; neither is
+        // conditional in this sense.
+        ((node.type === 'WhileStatement' ||
+          node.type === 'ForStatement') && key === 'body') ||
         // A catch handler runs only when the try block
         // throws, so a declaration there registers only on
         // that path; the try block and the finally block
@@ -845,13 +856,15 @@ describe('structure rules', () => {
       // Forms this reader does not read are refused, not skipped: an
       // HTML anchor, image, or link element carrying its address as
       // a spaced attribute, an image or link element carrying it
-      // slash-separated, or another element carrying its address in
+      // slash-separated, another element carrying its address in
       // an attribute, quoted or unquoted (<video src=x.mp4> no less
       // than the quoted form; the slash-separated spelling stands in
       // vendor/scramjet/UPSTREAM.md as a code-span example of that
       // separator, <img/src=...>, naming no address but the
-      // placeholder), an angle-bracket destination ([text](<target>)
-      // or a definition spelled that way), and an autolink
+      // placeholder), a background or ping address on any element,
+      // a meta refresh, an angle-bracket destination
+      // ([text](<target>) or a definition spelled that way), and
+      // an autolink
       // (<scheme:...> or <address>) each carry a
       // target the target reader below would miss or misread, so
       // a broken one would pass unseen. The documents write links
@@ -872,8 +885,13 @@ describe('structure rules', () => {
       );
       assert.doesNotMatch(
         text,
-        /<(?:img|source|area|blockquote|q|del|ins|video|audio|track|embed|iframe|object|form|input|button|link)\b[^>]*[\s/](?:srcset|imagesrcset|src|href|cite|data|action|formaction|poster)\s*=\s*(?!\.\.\.>)\S/i,
+        /<(?:img|source|area|blockquote|q|del|ins|video|audio|track|embed|iframe|object|form|input|button|link|script|base|frame|image|use)\b[^>]*[\s/](?:srcset|imagesrcset|src|href|xlink:href|cite|data|action|formaction|poster)\s*=\s*(?!\.\.\.>)\S|<[a-z][^>]*[\s/](?:background|ping)\s*=\s*(?!\.\.\.>)\S/i,
         `${f}: an HTML element carrying its address in an attribute is a form this check cannot read; write it as [text](target)`
+      );
+      assert.doesNotMatch(
+        text,
+        /<meta\b[^>]*[\s/]http-equiv\s*=\s*["']?\s*refresh\b/i,
+        `${f}: a meta refresh is a form this check cannot read; write it as [text](target)`
       );
       assert.doesNotMatch(
         text,
@@ -1503,9 +1521,13 @@ describe('structure rules', () => {
     // And that one call is start.js's only touch of process.env: a
     // second read there (a single variable picked out directly)
     // would be configuration the README table cannot see, even
-    // though CONS-T8 already confines process.env to this file.
+    // though CONS-T8 already confines process.env to this file
+    // and net.js. The touch is counted as the token itself, in
+    // the spellings CONS-T8 reads, so a spaced or bracketed
+    // second touch counts here too.
     assert.equal(
-      (start.match(/process\.env\b/g) || []).length,
+      (start.match(/\bprocess\s*(?:\??\.\s*env\b|\[\s*['"]env['"]\s*\])/g)
+        || []).length,
       1,
       'start.js touches process.env only in the readConfig(process.env, { local }) call'
     );
@@ -2050,8 +2072,9 @@ describe('structure rules', () => {
     // options form - refusing only the dot form would leave
     // the others as a way to shrink the run. A declaration in
     // a conditional branch (header comment) shrinks it the
-    // same way and is refused with them; a loop over a stated
-    // list registering one test per entry stands, so an
+    // same way and is refused with them; a for-of/for-in loop
+    // over a stated list registering one test per entry
+    // stands, so an
     // emptied list, an early return, and a conditionally
     // called registering helper are the stated residuals.
     // A local alias (const t = it; t.skip(...)) and a name built

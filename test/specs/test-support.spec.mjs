@@ -406,9 +406,13 @@ try {
         'a log line\n', 'regular logs.txt written');
     } finally {
       // The two directory links into this checkout come off
-      // as links before the scratch tree is removed.
-      fs.unlinkSync(path.join(root, 'test/fonts'));
-      fs.unlinkSync(path.join(root, 'node_modules'));
+      // as links before the scratch tree is removed. Each
+      // removal tolerates the link already being gone, so a
+      // missing link cannot mask the failure that brought
+      // the test here or keep the scratch tree from being
+      // removed.
+      fs.rmSync(path.join(root, 'test/fonts'), { force: true });
+      fs.rmSync(path.join(root, 'node_modules'), { force: true });
       fs.rmSync(root, { recursive: true, force: true });
     }
   });

@@ -209,7 +209,8 @@
    *     registerPendingFacade, claimDefaultViewGetter,
    *     defaultViewFor,
    *     registerFacadeOrigin, hasMessageSource, tabIdOfWindow,
-   *     isSandboxOpaque, getFrames,
+   *     isSandboxOpaque, getFrames, realUrlOfWindow,
+   *     framePrefixOfWindow,
    *     nativePostMessage, handlePostMessage,
    *     nativeAssign,
    *     nativeReplace, setHash, codecEncode,
@@ -837,6 +838,26 @@
     var getFrames = boot.getFrames
       ? function (w) { return callHost(boot.getFrames, null, [w]); }
       : function (w) { return w.frames; };
+    /* The real address of a window in any tab, decoded host
+     * side: this document's own decoding reads only its tab's
+     * frame prefix, so a frame of another tab stands
+     * undecodable here and would read as about:blank - and
+     * with it as readable - whatever origin it stands on.
+     * Null where no proxied web document stands (a blank, a
+     * srcdoc or an internal document). */
+    var hostRealUrlOf = boot.realUrlOfWindow
+      ? function (w) { return callHost(boot.realUrlOfWindow, null, [w]); }
+      : null;
+    /* The frame prefix of the tab a window stands in, read
+     * host side from its own or an ancestor's proxied path: a
+     * navigation into a frame of another tab loads under that
+     * tab's prefix, as a form target's submission does, never
+     * under this document's. */
+    var hostFramePrefixOf = boot.framePrefixOfWindow
+      ? function (w) {
+          return callHost(boot.framePrefixOfWindow, null, [w]);
+        }
+      : null;
     /* A native postMessage call: a member call in this source is
      * rewritten through the vendor wrappostmessage, which would
      * envelope an already-enveloped message a second time. */
@@ -2029,9 +2050,12 @@
       return boot.documentBaseUrl || '';
     }
 
-    // Navigate a frame of this tab to a real URL.
-    function navigateWindow(w, url, referrerPolicy) {
-      var target = proxiedTarget(url, null, w !== tabTop, referrerPolicy,
+    /* Navigate a frame to a real URL: a frame of this tab
+     * under its prefix, a frame of another tab under the
+     * prefix the caller names for that tab. */
+    function navigateWindow(w, url, referrerPolicy, prefix) {
+      var target = proxiedTarget(url, prefix || null,
+        w !== tabTop, referrerPolicy,
         sandboxOpaqueDocument()
           ? (w === tabTop && w !== o ? '3' : '1') : null,
         navigationReferrerUrl());
@@ -2041,6 +2065,10 @@
         if (nativeAssign) nativeAssign(w, target);
         else w.location.assign(target);
       } catch (err) {
+        /* A frame of another tab that refuses the assignment
+         * stands un-navigated: this document never takes a
+         * navigation meant for it. */
+        if (prefix) return;
         if (nativeAssign) nativeAssign(o, target);
         else o.location.assign(target);
       }
@@ -4705,7 +4733,7 @@
      * origin and neither side sandbox-opaque answers the real
      * window, as the vendor judge does; a sandbox-restricted
      * document reaches an ancestor only through the facade. */
-    function canReadWindow(w) {
+    function canReadWindow(w, url) {
       if (boot.isSandboxOpaque) {
         try {
           if (callHost(boot.isSandboxOpaque, null, [w])) return false;
@@ -4717,7 +4745,7 @@
           return false;
         }
       }
-      return canReadUrl(realUrlOf(w));
+      return canReadUrl(url === undefined ? realUrlOf(w) : url);
     }
     function judgeDirect(w) {
       if (w === o) return o;
@@ -4757,6 +4785,11 @@
      * tree keeps the real window. */
     function pendingUnreadable(w) {
       try {
+        /* A committed web document in another tab stands
+         * undecodable here and reads as about:blank above;
+         * the host decoding names it, and it stands pending
+         * on nothing. */
+        if (hostRealUrlOf && hostRealUrlOf(w)) return false;
         if (realUrlOf(w) !== 'about:blank') return false;
         var tags = ['iframe', 'frame', 'object', 'embed'];
         /* Only an iframe's srcdoc names its destination; a
@@ -5533,6 +5566,34 @@
 
     /* Facade for a real frame of this tab (_self / _top / _parent / named). */
     var wrappedWindows = new NativeWeakMap();
+    /* A child frame of another tab, reached through that tab's
+     * handle facade: the frame facade below stands for it, with
+     * its parent and top answering the handle facade (and, for
+     * a deeper frame, the parent frame's facade and the handle
+     * facade), never the other tab's real windows. The context
+     * stands by the real window and the getters read it at
+     * access time, so a facade first made on another route - a
+     * message from the child, judged before the opener read
+     * the child through the handle - takes the same parent and
+     * top when the handle route names it, one object on both
+     * routes. The vendor judge answers a frame of another tab
+     * as the real window whatever its origin (measured: a
+     * cross-origin popup child's document stood readable
+     * through it), so no handle child stands judged there;
+     * the facade's own origin judgement decides what reads. */
+    var handleContexts = new NativeWeakMap();
+    function judgeHandleChild(child, parentFacade, topFacade, tabId,
+        parentRealUrl) {
+      var standing = handleFacadeFor(child);
+      if (standing) return standing;
+      stateSet(handleContexts, child, {
+        parent: parentFacade, top: topFacade, tabId: tabId,
+        parentRealUrl: parentRealUrl
+      });
+      var facade = wrapWindow(child);
+      registerHandleFacade({ win: child, tabId: tabId }, facade);
+      return facade;
+    }
     function wrapWindow(w) {
       var handleFacade = handleFacadeFor(w);
       if (handleFacade) return handleFacade;
@@ -5547,7 +5608,11 @@
           for (var i = 0; i < list.length; i++) {
             var child = list[i];
             if (NativeString(i) === key || child.name === key) {
-              return judgeChild(child);
+              var context = stateGet(handleContexts, w);
+              return context
+                ? judgeHandleChild(child, facade, context.top,
+                    context.tabId, windowRealUrl)
+                : judgeChild(child);
             }
           }
         } catch (err) { /* no child stands */ }
@@ -5566,18 +5631,60 @@
        * to a sandboxed document. Unrestricted, the location setter
        * stands cross-origin as a browser's does. */
       function canNavigate() {
+        /* A handle child stands navigable only while it still
+         * stands in the tab the handle names: a held facade
+         * whose tab closed and whose element stands pooled or
+         * reused navigates nothing, and a sandboxed document
+         * navigates no frame of another tab, as it navigates
+         * no sibling. */
+        var context = stateGet(handleContexts, w);
+        if (context && sandboxRestrictions.length) return false;
         var node = w;
         for (var depth = 0; node && depth < 32; depth++) {
-          if (node === o) return true;
+          if (!context && node === o) return true;
+          if (context && context.tabId != null &&
+              NativeString(tabIdOfWindow(node)) ===
+                NativeString(context.tabId)) return true;
           var parent;
           try { parent = getParent(node); } catch (err) { break; }
           if (!parent || parent === node) break;
           node = parent;
         }
+        if (context) return false;
         if (w === tabTop && sandboxTopNavigationAllowed(false)) return true;
         return sandboxRestrictions.length === 0;
       }
-      function canRead() { return canReadWindow(w); }
+      /* The real address this facade answers and judges by: a
+       * frame of this tab decodes here, a handle child of
+       * another tab decodes host side, and a blank or srcdoc
+       * handle child stands on its parent document's address
+       * for the origin judgement, as it stands on that
+       * document's origin in a browser. */
+      function windowRealUrl() {
+        if (!stateGet(handleContexts, w)) return realUrlOf(w);
+        var host = hostRealUrlOf ? hostRealUrlOf(w) : null;
+        return host || 'about:blank';
+      }
+      function judgementUrl() {
+        var context = stateGet(handleContexts, w);
+        if (!context) return realUrlOf(w);
+        var host = hostRealUrlOf ? hostRealUrlOf(w) : null;
+        if (host) return host;
+        try {
+          if (context.parentRealUrl) {
+            return context.parentRealUrl() || 'about:blank';
+          }
+        } catch (err) { /* the blank standing judges */ }
+        return 'about:blank';
+      }
+      function canRead() {
+        return stateGet(handleContexts, w)
+          ? canReadWindow(w, judgementUrl()) : canReadWindow(w);
+      }
+      function navigationPrefix() {
+        return stateGet(handleContexts, w) && hostFramePrefixOf
+          ? hostFramePrefixOf(w) : null;
+      }
       /* A data: / blob: document a descendant frame is
        * navigated to by its location - assign, href, the
        * location itself, a descriptor setter - stands
@@ -5631,14 +5738,14 @@
         var abs = toAbsolute(value);
         if (!abs) return;
         try {
-          var cur = new NativeURL(realUrlOf(w));
+          var cur = new NativeURL(windowRealUrl());
           var next = new NativeURL(abs);
           if (next.hash && sameDocument(cur, next)) {
             if (bootSetHash) bootSetHash(w, next.hash);
             return;
           }
         } catch (err) { /* ignore */ }
-        navigateWindow(w, abs);
+        navigateWindow(w, abs, undefined, navigationPrefix());
       }
       function replace(value) {
         if (!canRead()) throw securityError();
@@ -5653,10 +5760,10 @@
         if (w === tabTop && shell) {
           try { callShell('replaceNext', [w]); } catch (err) { /* ignore */ }
         }
-        navigateWindow(w, abs);
+        navigateWindow(w, abs, undefined, navigationPrefix());
       }
       var loc = makeLocation(
-        function () { return realUrlOf(w); },
+        function () { return windowRealUrl(); },
         assign,
         replace,
         function () {
@@ -5687,12 +5794,15 @@
           }
         });
       var topGetter = facadeFunction(function () {
-        return judgeDirect(tabTop);
+        var context = stateGet(handleContexts, w);
+        return context ? context.top : judgeDirect(tabTop);
       }, 'get top');
       listForEach(['top', '$scramjet__top'], function (key) {
         defineFacadeGetter(facade, key, topGetter, false);
       });
       var parentGetter = facadeFunction(function () {
+        var context = stateGet(handleContexts, w);
+        if (context) return context.parent;
         if (w === tabTop) return judgeDirect(tabTop);
         try { return judgeDirect(getParent(w)); }
         catch (err) { return facade; }
@@ -5783,7 +5893,7 @@
           throw pageError(new NativeTypeError('targetOrigin must be a string'));
         }
         if (target && target !== '*') {
-          var real = realUrlOf(w);
+          var real = windowRealUrl();
           var want = null;
           try {
             want = target === '/'
@@ -5811,7 +5921,7 @@
             return 'null';
           }
         }
-        var real = realUrlOf(w);
+        var real = judgementUrl();
         return real === 'about:blank'
           ? (currentRealUrl() && currentRealUrl().origin) || 'null'
           : originOf(real) || 'null';
@@ -6768,10 +6878,52 @@
           return standing;
         }
       }
+      /* The tab's child frames stand enumerated as a frame
+       * facade enumerates its window's: length, indexed and
+       * named access answer the judged child, so a popup's
+       * frames stand reachable from its opener as a browser
+       * answers them. The tab window stands resolved at each
+       * read through the handle, and only while it still
+       * stands in the tab the handle names: a closed tab's
+       * pooled element, reused for another tab, enumerates
+       * nothing here, and neither does a tab standing on an
+       * internal page, whose frames are the shell's own. */
+      function handleChildren() {
+        try {
+          if (callHost(function () { return handle.closed; },
+              null, [])) return null;
+          if (!shellHref()) return null;
+          var fresh = handleWindowOf(handle);
+          if (!fresh || !fresh.win) return null;
+          if (fresh.tabId != null &&
+              NativeString(tabIdOfWindow(fresh.win)) !==
+                NativeString(fresh.tabId)) return null;
+          return { list: getFrames(fresh.win), tabId: fresh.tabId };
+        } catch (err) { return null; }
+      }
+      function childFrames() {
+        var found = handleChildren();
+        return found ? found.list : [];
+      }
+      function childWindow(key) {
+        try {
+          var found = handleChildren();
+          if (!found) return null;
+          var list = found.list;
+          for (var i = 0; i < list.length; i++) {
+            var child = list[i];
+            if (NativeString(i) === key || child.name === key) {
+              return judgeHandleChild(child, facade, facade,
+                found.tabId, shellHref);
+            }
+          }
+        } catch (err) { /* no child stands */ }
+        return null;
+      }
       var made = makeFacadeProxy(function () {
         try { return canReadUrl(shellHref()); }
         catch (err) { return false; }
-      }, null);
+      }, childWindow, childFrames);
       var facade = made.facade;
       function shellLocation() { return getLocation(handle); }
       function shellHref() {
@@ -6872,8 +7024,9 @@
             pair[1]);
         });
       defineFacadeGetter(facade, 'length',
-        facadeFunction(function () { return 0; }, 'get length'),
-        true);
+        facadeFunction(function () {
+          try { return childFrames().length; } catch (err) { return 0; }
+        }, 'get length'), true);
       facade.focus = facadeFunction(function () { callHost(handle.focus, handle, []); }, 'focus');
       facade.blur = facadeFunction(function () { callHost(handle.blur, handle, []); }, 'blur');
       facade.close = facadeFunction(function () { callHost(handle.close, handle, []); }, 'close');
@@ -21348,12 +21501,106 @@
                 ? nativeElementGetAttribute.call(el, 'data-tab-id')
                 : null;
             },
+            /* Whether the document in w stands sandbox-opaque:
+             * the client mark where this tab's plugin injected
+             * it, and for a frame of another tab - whose client
+             * stands in that tab's plugin, out of this one's
+             * reach - the sandbox lists on its frame elements
+             * up to the tab element, with the restrictions that
+             * tab itself inherited. A window standing in no tab
+             * answers opaque: nothing readable stands there. */
             isSandboxOpaque: function (w) {
               var target = clientsByWindow.get(w);
-              return !!(target && target.__yoroxySandboxOpaque);
+              if (target) return !!target.__yoroxySandboxOpaque;
+              var node = w;
+              for (var depth = 0; node && depth < 32; depth++) {
+                var el = frameElementOf(node);
+                if (el) {
+                  var sandbox = hostAttr(el, 'sandbox');
+                  if (sandbox !== null &&
+                      String(sandbox).toLowerCase().split(/\s+/)
+                        .filter(Boolean)
+                        .indexOf('allow-same-origin') === -1) {
+                    return true;
+                  }
+                  var tab = el.__yoroxyTab;
+                  if (tab) {
+                    var inherited = tab.sandboxRestrictions;
+                    return Array.isArray(inherited) &&
+                      inherited.some(function (list) {
+                        return Array.isArray(list) &&
+                          list.indexOf('allow-same-origin') === -1;
+                      });
+                  }
+                }
+                var parent = parentOf(node);
+                if (!parent || parent === node) break;
+                node = parent;
+              }
+              return true;
             },
             getFrames: function (w) {
               return nativeFramesGetter ? nativeFramesGetter.call(w) : w.frames;
+            },
+            /* The real address of a window in any tab: a
+             * document's own decoding reads only its tab's
+             * frame prefix, so the prefix stands derived from
+             * the window's own proxied path - the same three
+             * segments this tab's prefix stands in - and the
+             * codec reads the rest, as it reads this tab's.
+             * Null where no proxied web document stands there. */
+            realUrlOfWindow: function (w) {
+              try {
+                var here = new URL(w.location.href);
+                if (here.origin !== global.location.origin) return null;
+                var parts = here.pathname.split('/');
+                var own = String(frame.prefix || '').split('/');
+                if (parts.length < 5 || !parts[1] ||
+                    parts[1] !== own[1] || !parts[2] || !parts[3]) {
+                  return null;
+                }
+                var prefix = '/' + parts[1] + '/' + parts[2] + '/' +
+                  parts[3] + '/';
+                var decoded = Y.urlCodec.decode(
+                  here.pathname.slice(prefix.length));
+                var parsed = new URL(decoded);
+                if (parsed.protocol !== 'http:' &&
+                    parsed.protocol !== 'https:') return null;
+                var frag = here.hash ? here.hash.slice(1) : '';
+                var realFrag = frag.slice(0, 3) === '%7E'
+                  ? '~' + frag.slice(3)
+                  : /^%25(?:25)*7E/.test(frag)
+                    ? '%' + frag.slice(3) : frag;
+                return decoded + (here.hash ? '#' + realFrag : '');
+              } catch (err) {
+                return null;
+              }
+            },
+            /* The frame prefix of the tab a window stands in,
+             * from its own proxied path or an ancestor's - a
+             * blank or srcdoc frame stands under its tab's
+             * prefix all the same. Null where no ancestor
+             * stands on a proxied path. */
+            framePrefixOfWindow: function (w) {
+              var own = String(frame.prefix || '').split('/');
+              var node = w;
+              for (var depth = 0; node && depth < 32; depth++) {
+                try {
+                  var here = new URL(node.location.href);
+                  if (here.origin === global.location.origin) {
+                    var parts = here.pathname.split('/');
+                    if (parts.length >= 5 && parts[1] === own[1] &&
+                        parts[2] && parts[3]) {
+                      return '/' + parts[1] + '/' + parts[2] + '/' +
+                        parts[3] + '/';
+                    }
+                  }
+                } catch (err) { /* the ancestor stands */ }
+                var parent = parentOf(node);
+                if (!parent || parent === node) break;
+                node = parent;
+              }
+              return null;
             },
             nativePostMessage: function (w, message, target, transfer) {
               w.postMessage(message, target, transfer);

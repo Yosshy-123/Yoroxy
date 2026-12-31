@@ -28,8 +28,9 @@
  *          environment variables config.js reads, with the defaults
  *          readConfig({}) produces and the ranges it enforces, the
  *          harness operator list is those variables plus LOCAL, and
- *          start.js is the only production file that touches
- *          process.env (passing it whole to readConfig).
+ *          start.js (passing process.env whole to readConfig) and
+ *          net.js (reading only UV_THREADPOOL_SIZE) are the only
+ *          production files that touch process.env.
  * CONS-T9  The CI gate cannot be made green without running: the
  *          triggers, the read-only workflow token, each job's
  *          steps in order with no condition, shell, or working
@@ -705,13 +706,22 @@ describe('consistency', () => {
     // files: start.js passes it whole to readConfig, and net.js
     // reads only the runtime's UV_THREADPOOL_SIZE, which is not a
     // server variable the table lists. A further file reading it
-    // directly would be a variable the table cannot see.
-    // (Comment mentions of process.env are not reads; a read is
-    // process.env.NAME, process.env[...], or process.env passed or
-    // assigned as a value.)
+    // directly would be a variable the table cannot see. The
+    // touch is read as the process.env token itself, however it
+    // stands - read through (process.env?.NAME, process.env
+    // .NAME, process .env.NAME, process['env'].NAME), passed,
+    // or held as a value ({ e: process.env }, a ternary arm) -
+    // in comment-stripped text, so a comment mention is not a
+    // touch. A mention inside a string literal counts as one:
+    // that is the cost of the token reading, and it fails
+    // loudly for the string to be rewritten, where a narrower
+    // reading passed the forms above unseen. An alias for
+    // process itself ({ env } = process, const p = process) is
+    // not read here, as an alias is not followed elsewhere.
     const envTouchers = ['index.js', ...walk('src', (f) => f.endsWith('.js')),
       ...walk('scripts', (f) => f.endsWith('.mjs'))]
-      .filter((f) => /process\.env(?:\.[A-Za-z_$]|\[|\s*[,);])|=\s*process\.env\b/.test(withoutComments(read(f))));
+      .filter((f) => /\bprocess\s*(?:\??\.\s*env\b|\[\s*['"]env['"]\s*\])/
+        .test(withoutComments(read(f))));
     assert.deepEqual(
       envTouchers,
       ['src/server/start.js', 'src/server/wisp/server/net.js'],

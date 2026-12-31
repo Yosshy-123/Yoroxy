@@ -26,8 +26,14 @@
  * the placeholder rules, the solid buttons' text colour, and every
  * brightness() factor in the stylesheets - not a rendered page. A
  * colour used as text somewhere these pairs do not name (a transient
- * pressed tint, say) is not checked here; --color-accent and
- * --color-border are not text colours and are not checked either.
+ * pressed tint, say) is not checked here; --color-accent,
+ * --color-border, --color-glass-border, --focus-ring, and the
+ * shadow tokens are not text colours and are not checked either.
+ * The prefers-contrast and print blocks declare exactly the
+ * tokens read below plus those not-text tokens, each once: a
+ * further token overridden in either block (a text colour
+ * recoloured for contrast or print, say) fails here instead of
+ * standing unread beside the pairs that are computed.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -43,7 +49,7 @@ const css = Object.fromEntries(cssFiles.map((f) => [f, withoutComments(read(f))]
 // changed past the contrast line must fail here. The print
 // block stands last in the file, so nothing after it escapes
 // the reading; a declaration appended past it lands inside
-// the captured block and fails its one-declaration counts.
+// the captured block and fails the declared-set check below.
 const tokensCss = css['public/assets/css/tokens.css'];
 const printBlock = tokensCss.match(/@media print \{([\s\S]*)\}\s*$/);
 assert.ok(printBlock, 'tokens.css ends with the print palette');
@@ -328,12 +334,30 @@ describe('colour contrast', () => {
     const selected = tint('--color-selected');
     const textColors = ['text-primary', 'text-secondary', 'accent-strong', 'danger', 'warning', 'accent-text-on-tint'];
 
+    // A conditional block declares exactly the tokens stated
+    // for it, each once: the ones read below and the not-text
+    // ones the header names as not checked. A token outside
+    // the stated set would override its theme value in that
+    // block alone, where no pair below reads it.
+    const assertDeclaredSet = (declaredMap, names, block) => {
+      assert.deepEqual(
+        [...declaredMap].map(([name, values]) => [name, values.length]).sort(),
+        names.map((name) => [name, 1]).sort(),
+        `${block} declares exactly its stated tokens, each once`);
+    };
+
     // The prefers-contrast mixes, read as the percentages they
     // are: secondary text is that share of the primary colour
     // over the base background, and the hover/pressed washes
     // strengthen to their shares. Each is declared once in the
     // block, in the form read here; another form fails rather
-    // than passing unread.
+    // than passing unread. The block's other two declarations,
+    // --color-border and --focus-ring, are not text colours
+    // and are not read (header comment).
+    assertDeclaredSet(contrastDeclared, [
+      '--color-text-secondary', '--color-hover', '--color-pressed',
+      '--color-border', '--focus-ring',
+    ], 'the prefers-contrast block');
     const mixShare = (name, pattern) => {
       const values = contrastDeclared.get(name) ?? [];
       assert.equal(values.length, 1, `${name} is declared once under prefers-contrast`);
@@ -425,18 +449,34 @@ describe('colour contrast', () => {
       check(theme, 'tab-permission-badge text on warning-solid', badgeText, c['warning-solid']);
     }
 
-    // The print palette's text colours on its backgrounds, each
-    // declared once in the print block as the literal read here.
+    // The print palette's text colours on its backgrounds -
+    // the page backgrounds and the glass card background -
+    // and its solid fill under the solid-button text colour,
+    // each declared once in the print block as the literal
+    // read here. The block's other declarations (--color-accent,
+    // --color-glass-border, and the shadow tokens) are not
+    // text colours and are not read (header comment).
+    assertDeclaredSet(printDeclared, [
+      '--color-bg-base', '--color-bg-subtle', '--color-bg-elevated',
+      '--color-glass-bg', '--color-accent-solid',
+      ...textColors.map((name) => `--color-${name}`),
+      '--color-accent', '--color-glass-border',
+      '--shadow-soft', '--shadow-strong', '--shadow-pop',
+    ], 'the print block');
     const printColor = (name) => {
       const values = printDeclared.get(name) ?? [];
       assert.equal(values.length, 1, `${name} is declared once for print`);
       return parseColor(values[0], `print ${name}`);
     };
-    for (const bgName of ['bg-base', 'bg-subtle', 'bg-elevated']) {
+    for (const bgName of ['bg-base', 'bg-subtle', 'bg-elevated', 'glass-bg']) {
       for (const fgName of textColors) {
         check('print', `${fgName} on ${bgName}`,
           printColor(`--color-${fgName}`), printColor(`--color-${bgName}`));
       }
+    }
+    for (const fg of solidText) {
+      check('print', 'solid-button text on accent-solid',
+        fg, printColor('--color-accent-solid'));
     }
 
     // The Discord button's brand fills carry its text colour in both
