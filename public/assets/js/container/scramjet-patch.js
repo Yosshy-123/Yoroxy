@@ -5578,12 +5578,56 @@
         return sandboxRestrictions.length === 0;
       }
       function canRead() { return canReadWindow(w); }
+      /* A data: / blob: document a descendant frame is
+       * navigated to by its location - assign, href, the
+       * location itself, a descriptor setter - stands
+       * encoded whole under the frame prefix, as the
+       * rewriting encodes the same address in a frame's src
+       * (insertEncodedWhole judges the form): toAbsolute
+       * answers null for it, so without this the navigation
+       * stood dropped where a blank child's real window
+       * once took it through the vendor location hook.
+       * Only a descendant takes it: this document itself,
+       * an ancestor and the tab's top keep the refusal a
+       * data: / blob: tab stands under, and a form
+       * insertEncodedWhole refuses - a data: type but
+       * html/xhtml, a blob: naming no site or this app's
+       * origin - stands dropped as it did. Answers whether
+       * the value stood as such a document. */
+      function navigateEncodedWhole(value, replaceIt) {
+        var node = w;
+        var descendant = false;
+        for (var depth = 0; node && depth < 32; depth++) {
+          var parent;
+          try { parent = getParent(node); } catch (err) { break; }
+          if (!parent || parent === node) break;
+          if (parent === o) { descendant = true; break; }
+          node = parent;
+        }
+        if (!descendant || !insertEncodedWhole('src', value)) {
+          return false;
+        }
+        var origin = '';
+        try {
+          var appOrigin = getLocation(o).origin;
+          if (appOrigin && appOrigin !== 'null') origin = appOrigin;
+        } catch (err) { /* the path form stands */ }
+        var target = origin + framePrefix +
+          codecEncode(stringTrim(NativeString(value)));
+        try {
+          if (replaceIt && nativeReplace) nativeReplace(w, target);
+          else if (nativeAssign) nativeAssign(w, target);
+          else w.location.assign(target);
+        } catch (err) { /* ignore */ }
+        return true;
+      }
       function assign(value) {
         if (!canNavigate()) return;
         if (isAboutBlank(value)) {
           try { nativeAssign(w, 'about:blank'); } catch (err) { /* ignore */ }
           return;
         }
+        if (navigateEncodedWhole(value, false)) return;
         var abs = toAbsolute(value);
         if (!abs) return;
         try {
@@ -5603,6 +5647,7 @@
           assign(value);
           return;
         }
+        if (navigateEncodedWhole(value, true)) return;
         var abs = toAbsolute(value);
         if (!abs) return;
         if (w === tabTop && shell) {
