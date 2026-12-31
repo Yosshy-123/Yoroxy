@@ -89,12 +89,16 @@ describe('settings and internal pages', () => {
 
           // A saved session stands: a real web tab, saved by
           // the shell itself (a planted value races the
-          // shell's debounced save of the tabs open now).
+          // shell's debounced save of the tabs open now), in
+          // its own tab so opening Settings does not navigate
+          // it away and empty the session.
+          await page.click('#new-tab-btn');
           await loadFixturePath(page, fixtureBase, '/a');
           await page.waitForFunction(() => {
             const raw = localStorage.getItem('yoroxy:session');
             return raw && JSON.parse(raw).tabs.length === 1;
           }, null, { timeout: 15000, polling: 100 });
+          await page.click('#new-tab-btn');
 
           // Session restore is the one switch, on by default;
           // the lists that are always kept and the fixed tab
