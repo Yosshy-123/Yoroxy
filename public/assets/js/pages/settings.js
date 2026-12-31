@@ -2664,7 +2664,7 @@
   var SECTION_KEYWORDS = {
     appearance: 'theme dark light system color colour layout vertical horizontal tabs',
     search: 'engine google duckduckgo bing startpage brave yahoo query default',
-    features: 'save stored bookmarks closed session downloads restore privacy',
+    features: 'save stored session restore privacy',
     permissions: 'camera microphone location allow always grant site feature expiry content data delete cookies storage sites erase wipe',
     site: 'data delete cookies storage origin permissions content',
     share: 'link copy send invite goto',

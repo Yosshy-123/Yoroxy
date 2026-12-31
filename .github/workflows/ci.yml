@@ -40,10 +40,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
-      # engines allows every Node from 22 up, so the Node tests run on
-      # the oldest supported line and the newest LTS line. The browser
-      # jobs below run on 22; the server code they exercise is the same
-      # code this job covers on both lines.
+      # engines allows Node from 22.13.0 up, so the Node tests run on
+      # the current 22 line and the newest LTS line. The browser
+      # jobs below run on the 22.13.0 floor itself; the server code
+      # they exercise is the same code this job covers on both lines.
       fail-fast: false
       matrix:
         node: [22, 26]

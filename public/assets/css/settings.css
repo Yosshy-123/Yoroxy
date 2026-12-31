@@ -1124,24 +1124,6 @@ label.btn {
 
 /* ---- features ---- */
 
-.feature-block {
-  padding: 10px 0;
-  border-top: 1px solid var(--color-border);
-}
-
-.feature-block:first-of-type {
-  padding-top: 0;
-  border-top: 0;
-}
-
-.feature-block:last-of-type {
-  padding-bottom: 0;
-}
-
-.feature-block .row-desc {
-  margin-top: 2px;
-}
-
 #feature-status {
   margin-top: 10px;
 }
