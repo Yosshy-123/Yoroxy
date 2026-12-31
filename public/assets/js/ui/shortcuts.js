@@ -143,7 +143,25 @@
         deps[find]();
         return;
       }
-      if (ev.repeat) return;
+      /* F5 reloads the tab, not this interface document. Always
+       * claimed, as find is: a repeat, or a menu or prompt owning
+       * the keyboard, does not run the reload, and the host
+       * browser's own reload must not take the shell instead. */
+      if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+        ev.preventDefault();
+        if (ev.repeat || Y.ui.contextMenuOpen() ||
+            Y.ui.permissionPromptOpen()) return;
+        deps.reload();
+        return;
+      }
+      if (ev.repeat) {
+        /* A held Alt chord does not repeat its action, and its
+         * repeat is claimed the same way: Alt+Left standing
+         * unclaimed on a repeat would traverse the host
+         * browser's history behind the shell's back. */
+        if (Y.shortcutKeys.altAction(ev)) ev.preventDefault();
+        return;
+      }
       if (Y.ui.contextMenuOpen()) return;
       /* Plain Escape only: a modified Escape is another chord. */
       if (ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey &&
@@ -163,13 +181,6 @@
           (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
            target.isContentEditable);
         if (!editing && !otherField) deps.escape();
-        return;
-      }
-      /* F5 reloads the tab, not this interface document. */
-      if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
-        if (Y.ui.permissionPromptOpen()) return;
-        ev.preventDefault();
-        deps.reload();
         return;
       }
       var alt = Y.shortcutKeys.altAction(ev);

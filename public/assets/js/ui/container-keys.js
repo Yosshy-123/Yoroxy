@@ -70,7 +70,17 @@
       if (find !== 'find' || !ev.repeat) forward(find);
       return;
     }
-    if (ev.repeat) return;
+    if (ev.repeat) {
+      /* A held F5 or Alt chord does not repeat its action, and
+       * its repeat is claimed the same way, so the host
+       * browser's own reload or history traversal does not
+       * take the shell on the repeat. */
+      if ((ev.code === 'F5' && !ev.altKey && !ev.ctrlKey &&
+           !ev.metaKey) || altAction(ev)) {
+        ev.preventDefault();
+      }
+      return;
+    }
     if (ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey &&
         !ev.metaKey && !ev.shiftKey) {
       forward('escape');

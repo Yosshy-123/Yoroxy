@@ -138,10 +138,18 @@ const INPUT_METHODS = new Set(['press', 'type', 'insertText', 'click', 'dblclick
 function uiFrameOf(page) {
   const main = page.mainFrame();
   // The interface frame carries no name (a named frame is a navigation
-  // target); it is identified by the document it shows.
-  return page.frames().find(
-    (f) => f !== main && f.parentFrame() === main && f.url().includes('/shell-ui.html')
-  ) || null;
+  // target); it is identified by the document it shows, by exact
+  // path: a proxied tab frame's address carries the target's path
+  // inside it, so a site page named shell-ui.html would match a
+  // substring reading and be taken for the interface.
+  return page.frames().find((f) => {
+    if (f === main || f.parentFrame() !== main) return false;
+    try {
+      return new URL(f.url()).pathname === '/shell-ui.html';
+    } catch {
+      return false;
+    }
+  }) || null;
 }
 
 export function wrapShellPage(page) {

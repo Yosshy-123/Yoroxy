@@ -795,12 +795,13 @@
         m.action !== 'prevTab') return;
     /* The drawer is modal and the find bar and toasts bar are
      * inert under it, as in the interface's own chords
-     * (ui/shortcuts.js, ui/toast.js): a forwarded find or Alt+Z
-     * does not run then. The other actions keep their rules -
-     * several close the drawer as they run. */
+     * (ui/shortcuts.js, ui/toast.js): a forwarded find, print
+     * or Alt+Z does not run then. The other actions keep their
+     * rules - several close the drawer as they run. */
     if (drawerOpen() &&
         (m.action === 'find' || m.action === 'findNext' ||
-         m.action === 'findPrev' || m.action === 'toastAction')) return;
+         m.action === 'findPrev' || m.action === 'print' ||
+         m.action === 'toastAction')) return;
     if (m.action === 'activateAt') shortcutActions.activateAt(m.index);
     else if (shortcutActions[m.action]) shortcutActions[m.action]();
   }

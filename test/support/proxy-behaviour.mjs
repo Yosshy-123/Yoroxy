@@ -160,7 +160,10 @@ export const rawAttrEntries = async (page, context) => {
       const { node, ancestors } = templates.shift();
       walk(node, ancestors);
       if (!node.childNodeCount) continue;
-      const children = await new Promise((resolve) => {
+      // A failed expansion rejects: resolving with no children
+      // would drop the template's contents from the entries
+      // unseen, and a raw address standing there would pass.
+      const children = await new Promise((resolve, reject) => {
         const onChildNodes = (event) => {
           if (event.parentId !== node.nodeId) return;
           cdp.off('DOM.setChildNodes', onChildNodes);
@@ -169,9 +172,9 @@ export const rawAttrEntries = async (page, context) => {
         cdp.on('DOM.setChildNodes', onChildNodes);
         cdp.send('DOM.requestChildNodes',
           { nodeId: node.nodeId, depth: -1, pierce: true })
-          .catch(() => {
+          .catch((err) => {
             cdp.off('DOM.setChildNodes', onChildNodes);
-            resolve([]);
+            reject(err);
           });
       });
       for (const child of children) walk(child, ancestors);

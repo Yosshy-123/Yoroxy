@@ -286,22 +286,26 @@
       action = Y.shortcutKeys.zoomAction(ev) ||
         Y.shortcutKeys.interfaceZoomAction(ev) ||
         Y.shortcutKeys.findAction(ev);
-      if (action === 'find' && ev.repeat) return;
+      /* A held key whose action does not repeat - opening find,
+       * print, F5, an Alt chord - is claimed on its repeat the
+       * same way, so the host browser's own find, print, reload
+       * or history traversal does not take the shell instead. */
+      var claimOnly = action === 'find' && ev.repeat;
       if (!action) {
         if (ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey &&
             ev.code === 'KeyP') {
-          if (ev.repeat) return;
           action = 'print';
-        } else if (ev.repeat) {
-          return;
+          claimOnly = ev.repeat;
         } else if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey &&
             !ev.metaKey) {
           action = 'reload';
+          claimOnly = ev.repeat;
         } else {
           var alt = Y.shortcutKeys.altAction(ev);
           if (!alt) return;
           action = alt.action;
           index = alt.index;
+          claimOnly = ev.repeat;
         }
       }
       if (!action) return;
@@ -313,6 +317,11 @@
         var confirm = global.document &&
           global.document.getElementById('confirm-dialog');
         if (confirm && confirm.open) return;
+      }
+      if (claimOnly) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
       }
       if (forwardShortcut(action, index)) {
         ev.preventDefault();

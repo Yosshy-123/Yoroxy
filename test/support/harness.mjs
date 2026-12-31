@@ -110,6 +110,7 @@ function waitForHttp(url, { label, child, check, expectation, timeoutMs = 30000,
       settled = true;
       if (timer !== null) clearTimeout(timer);
       child.removeListener('exit', onExit);
+      child.removeListener('close', onExit);
       fn(value);
     };
     const onExit = (code, signal) => {
@@ -119,7 +120,12 @@ function waitForHttp(url, { label, child, check, expectation, timeoutMs = 30000,
       onExit(child.exitCode, child.signalCode);
       return;
     }
+    // 'close' beside 'exit': a child that could not spawn at
+    // all emits 'close' with no 'exit', and waiting on 'exit'
+    // alone would hold the start to the readiness timeout
+    // instead of failing on the spawn error the output names.
     child.once('exit', onExit);
+    child.once('close', onExit);
 
     const attempt = async () => {
       if (settled) return;
@@ -335,10 +341,17 @@ export function killAndWait(child, graceMs = 3000) {
     const escalate = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     }, graceMs);
-    child.once('exit', () => {
+    // 'close' beside 'exit', as in waitForHttp: a child that
+    // could not spawn emits only 'close', and a wait on 'exit'
+    // alone would never resolve for it.
+    const done = () => {
       clearTimeout(escalate);
+      child.removeListener('exit', done);
+      child.removeListener('close', done);
       resolve();
-    });
+    };
+    child.once('exit', done);
+    child.once('close', done);
     child.kill('SIGTERM');
   });
 }

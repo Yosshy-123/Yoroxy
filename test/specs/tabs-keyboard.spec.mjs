@@ -137,4 +137,32 @@ describe('tab keyboard navigation', () => {
       });
     });
   });
+
+  it('T-52c: F5 is claimed while a menu owns the keyboard and on a held-key repeat', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page) => {
+      await withFailureArtifacts('T-52c', page, async () => {
+        const dispatchF5 = (frame, repeat) => frame.evaluate((repeat) => {
+          const ev = new KeyboardEvent('keydown', {
+            code: 'F5', key: 'F5', repeat, bubbles: true, cancelable: true
+          });
+          (document.activeElement || document.body).dispatchEvent(ev);
+          return ev.defaultPrevented;
+        }, repeat);
+        // A held F5 does not repeat the reload, in the interface
+        // or the container, and its repeat is claimed so the host
+        // browser's own reload does not take the shell.
+        assert.equal(await dispatchF5(page.ui, true), true, 'interface F5 repeat claimed');
+        assert.equal(await dispatchF5(page.mainFrame(), true), true, 'container F5 repeat claimed');
+        // With a menu open the reload does not run, and the chord
+        // is still claimed the same way.
+        await page.click('.tab.is-active', { button: 'right' });
+        await page.ui.waitForFunction(
+          () => !document.getElementById('ctxmenu').hidden, null, { polling: 100 });
+        assert.equal(await dispatchF5(page.ui, false), true, 'interface F5 claimed under a menu');
+        assert.equal(
+          await page.ui.evaluate(() => !document.getElementById('ctxmenu').hidden),
+          true, 'the menu stays open');
+      });
+    });
+  });
 });

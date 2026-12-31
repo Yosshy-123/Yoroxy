@@ -79,8 +79,9 @@ function describeConfig(config) {
  *     (ordinary clients, and an ALLOWED_ORIGINS embedding page
  *     in either mode), those plus loopback and this host's own
  *     addresses for a same-site connection from this machine
- *     in public mode - where the HOST bind and the trusted-
- *     proxy setting admit such a connection at all - and every
+ *     in public mode - where the HOST bind admits such a
+ *     connection at all, and only with no trusted proxy,
+ *     which disables that grant outright - and every
  *     class for that connection in local mode. So in local
  *     mode a list only the same-site connection can use warns
  *     only when an embedding origin is configured to be left
@@ -139,25 +140,39 @@ function configWarnings(config) {
         );
       }
     } else if (!operatorReachable) {
-      const localGrantReachable = destination_cidrs_reachable(
+      const localGrantPolicyReachable = destination_cidrs_reachable(
         config.destinationCidrs,
         { ...operatorPolicy, loopback: true, ownAddress: true },
       );
-      warnings.push(localGrantReachable
-        ? 'ALLOWED_DESTINATION_CIDRS leaves no destination reachable for ' +
+      if (localGrantPolicyReachable && config.trustedProxy === 0) {
+        warnings.push(
+          'ALLOWED_DESTINATION_CIDRS leaves no destination reachable for ' +
           'ordinary clients: only a same-site connection from this machine ' +
           'over loopback can reach an address in its ranges, where the ' +
-          'HOST bind and the trusted-proxy setting admit one at all. ' +
-          'The ranges narrow reach and ' +
+          'HOST bind admits one at all. The ranges narrow reach and ' +
           'do not open a destination class; set the matching ' +
-          'ALLOW_*_DESTINATIONS flag if every client should reach them.'
-        : 'ALLOWED_DESTINATION_CIDRS allows no reachable destination: every ' +
+          'ALLOW_*_DESTINATIONS flag if every client should reach them.',
+        );
+      } else if (localGrantPolicyReachable) {
+        warnings.push(
+          'ALLOWED_DESTINATION_CIDRS allows no reachable destination: its ' +
+          'ranges are reachable only under the same-machine loopback ' +
+          'grant, which TRUSTED_PROXY disables. The ranges narrow reach ' +
+          'and do not open a destination class; every proxied connection ' +
+          'will be refused unless the matching ALLOW_*_DESTINATIONS flag ' +
+          'opens the class the ranges sit in.',
+        );
+      } else {
+        warnings.push(
+          'ALLOWED_DESTINATION_CIDRS allows no reachable destination: every ' +
           'address in its ranges is in a destination class that is not ' +
           'opened or is always refused (cloud metadata and platform ' +
           'endpoint addresses are refused whatever is opened). The ranges ' +
           'narrow reach and do not open a class; every proxied connection ' +
           'will be refused unless the matching ALLOW_*_DESTINATIONS flag ' +
-          'opens the class the ranges sit in.');
+          'opens the class the ranges sit in.',
+        );
+      }
     }
   }
   if (config.destinationPorts.allowed?.length === 0) {

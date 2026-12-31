@@ -19841,6 +19841,13 @@
         var action = null;
         var index = null;
         var key = null;
+        /* A held key whose action does not repeat - opening
+         * find, print, F5, an Alt chord - is claimed on its
+         * repeat the same way, so the host browser's own find,
+         * print, reload or history traversal does not take the
+         * shell instead. The repeat still reaches the page's
+         * own handlers, as it did standing unclaimed. */
+        var claimOnly = false;
         if (ev.ctrlKey && !ev.altKey && !ev.metaKey &&
             (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd' ||
              ev.key === '-' || ev.key === '_' ||
@@ -19875,19 +19882,18 @@
             (stringToLowerCase(ev.key) === 'f' && !ev.shiftKey ||
              stringToLowerCase(ev.key) === 'g')) {
           if (stringToLowerCase(ev.key) === 'f') {
-            if (ev.repeat) return;
             action = 'find';
+            claimOnly = ev.repeat;
           } else {
             action = ev.shiftKey ? 'findPrev' : 'findNext';
           }
         } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey &&
             ev.code === 'KeyP') {
-          if (ev.repeat) return;
           action = 'print';
-        } else if (ev.repeat) {
-          return;
+          claimOnly = ev.repeat;
         } else if (ev.code === 'F5' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
           action = 'reload';
+          claimOnly = ev.repeat;
         } else {
           if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
           if (ev.shiftKey && ev.code !== 'KeyT' && ev.code !== 'KeyB') return;
@@ -19911,11 +19917,23 @@
             index = NativeNumber(sliceOf(ev.code, 5));
             key = NativeString(index);
           }
+          claimOnly = ev.repeat;
         }
         if (!action || (key && hasAccesskey(key))) return;
+        if (claimOnly) {
+          ev.preventDefault();
+          return;
+        }
         if (forward(action, index)) {
           ev.preventDefault();
           ev.stopPropagation();
+        } else {
+          /* The shell did not take the chord (its interface is
+           * being replaced, say): the chord is still the
+           * shell's, claimed so the host browser's own handling
+           * does not take the shell, and the page's handlers
+           * still see it. */
+          ev.preventDefault();
         }
       }, true);
       /* Escape is the page's first: this listener runs in the

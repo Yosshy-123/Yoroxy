@@ -68,12 +68,16 @@
  *   http_client_error  a malformed request answered 400 (431
  *     for an oversized header block, or 429 with Retry-After
  *     past the refusal bucket, counted in
- *     http_refusal_rate_refused as well); one pipelined behind a
- *     response still in flight, or parsed only after the
- *     shutdown sweep ended its socket and the FIN is already
- *     sent, is counted here too but answered with nothing -
- *     its socket is destroyed so the bare status cannot
- *     overtake that response, or be written past the FIN
+ *     http_refusal_rate_refused as well); one that cannot be
+ *     answered on its socket is counted here too but gets no
+ *     bare status: behind an answer already closing the
+ *     connection, that answer is left to finish and then the
+ *     socket ends; behind a keep-alive response still in
+ *     flight, or parsed only after the shutdown sweep ended
+ *     its socket and the FIN is already sent, the socket is
+ *     destroyed so the bare status cannot overtake that
+ *     response or be written past the FIN; and a socket no
+ *     longer writable is destroyed as it is
  *     (error-handlers.js, create-server.js). A connection
  *     that simply dropped is not counted.
  *   wisp_upgrade_rejected_403_local / _403_origin  the two

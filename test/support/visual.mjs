@@ -118,8 +118,12 @@ function isShellFrame(page, frame) {
   } catch {
     return false;
   }
-  if (pathname.endsWith('/shell-ui.html')) return true;
-  return pathname.includes('/internal/') && !pathname.endsWith('/internal/controller-host.html');
+  // Exact paths, as in shell.mjs's interface-frame reading: a
+  // proxied tab frame's address carries the target's path
+  // inside it, so a site page under /internal/ or named
+  // shell-ui.html is not a shell frame by substring.
+  if (pathname === '/shell-ui.html') return true;
+  return pathname.startsWith('/internal/') && pathname !== '/internal/controller-host.html';
 }
 
 async function isVisibleFrame(page, frame) {
