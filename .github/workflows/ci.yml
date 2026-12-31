@@ -237,7 +237,7 @@ jobs:
       # page zoom, find in page, the Discord call to action,
       # settings (appearance, search engines, storage fallback),
       # the settings pages, and the internal pages, the English UI,
-      # address-bar resolution, and the security spec files
+      # address-bar resolution, and part of the security spec files
       # (CSP, site permissions in four files, reach paths, exposure,
       # UI isolation, top isolation, script integrity). The full suite runs on
       # Chromium above. The spec list is test/firefox-subset.txt,
