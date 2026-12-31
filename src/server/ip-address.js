@@ -38,9 +38,16 @@ function expandIpv6(text) {
   if (typeof text !== 'string') return null;
   let name = text.toLowerCase();
   // A zone id names a local interface, not part of the address
-  // identity; net.isIPv6 does not accept one, so strip it first.
+  // identity, so it is stripped before the groups are read. An
+  // empty or repeated zone names no interface: that spelling is
+  // not an address, and stripping it anyway would let it pass
+  // as the bare address (config.js refuses the same spellings
+  // in a bracketed HOST for this reason).
   const zone = name.indexOf('%');
-  if (zone !== -1) name = name.slice(0, zone);
+  if (zone !== -1) {
+    if (zone === name.length - 1 || name.includes('%', zone + 1)) return null;
+    name = name.slice(0, zone);
+  }
   if (!net.isIPv6(name)) return null;
   // An embedded IPv4 tail counts as two groups.
   const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(name);
@@ -48,7 +55,9 @@ function expandIpv6(text) {
   if (v4) {
     const bytes = v4[1].split('.').map(Number);
     tailGroups = [(bytes[0] << 8) | bytes[1], (bytes[2] << 8) | bytes[3]];
-    name = name.slice(0, name.length - v4[1].length).replace(/:$/, '');
+    // Drop the separator colon before the tail, but not half of a
+    // "::" compression: ::1.2.3.4 and 1::1.2.3.4 keep theirs.
+    name = name.slice(0, name.length - v4[1].length).replace(/([^:]):$/, '$1');
     if (name === '') name = '::';
   }
   const halves = name.split('::');
@@ -64,8 +73,8 @@ function expandIpv6(text) {
     : null;
 }
 
-/** The IPv4 bytes of an IPv4-mapped IPv6 address (::ffff:a.b.c.d and the
- * ::ffff:0:xxxx:xxxx spelling), or null. */
+/** The IPv4 bytes embedded in an IPv4-mapped (::ffff:a.b.c.d) or
+ * SIIT (::ffff:0:a.b.c.d) IPv6 address, or null. */
 function ipv4MappedBytes(groups) {
   if (!groups) return null;
   const [a, b, c, d, e, f, g, h] = groups;
@@ -78,6 +87,23 @@ function ipv4MappedBytes(groups) {
     return [g >> 8, g & 0xff, h >> 8, h & 0xff];
   }
   return null;
+}
+
+/*
+ * True for the deprecated IPv4-compatible form, ::/96 with an IPv4
+ * address in the last 32 bits, in any spelling. :: and ::1 are not
+ * embeddings - they are the unspecified and loopback addresses -
+ * so they are excluded. Judged on the expanded groups: ipaddr.js
+ * classifies the hex form (::7f00:1) as unicast and the dotted
+ * form (::127.0.0.1) as IPv4-mapped, so neither its range nor its
+ * normalized form names this range.
+ */
+export function isIpv4CompatibleAddress(text) {
+  if (typeof text !== 'string') return false;
+  const groups = expandIpv6(text.trim().replace(/^\[(.*)\]$/, '$1'));
+  if (!groups) return false;
+  if (!groups.slice(0, 6).every((v) => v === 0)) return false;
+  return !(groups[6] === 0 && (groups[7] === 0 || groups[7] === 1));
 }
 
 /** True for 127.0.0.0/8 and ::1 in any spelling, mapped forms included. */
@@ -103,7 +129,7 @@ export function isLoopbackAddress(text) {
 export function isIpAddress(text) {
   if (typeof text !== 'string') return false;
   const ip = text.trim().replace(/^\[(.*)\]$/, '$1');
-  return parseIpv4Loose(ip.replace(/%.*$/, '')) !== null || expandIpv6(ip) !== null;
+  return parseIpv4Loose(ip) !== null || expandIpv6(ip) !== null;
 }
 
 /*
@@ -116,7 +142,7 @@ export function isIpAddress(text) {
 export function normalizeIp(address) {
   if (!address) return 'unknown';
   const ip = String(address).trim().replace(/^\[(.*)\]$/, '$1');
-  const v4 = parseIpv4Loose(ip.replace(/%.*$/, ''));
+  const v4 = parseIpv4Loose(ip);
   if (v4) return v4.join('.');
   const groups = expandIpv6(ip);
   if (!groups) return 'unknown';
@@ -133,8 +159,8 @@ export function normalizeIp(address) {
  */
 export function normalizeIpExact(address) {
   if (!address) return 'unknown';
-  const ip = String(address).trim();
-  const v4 = parseIpv4Loose(ip.replace(/%.*$/, ''));
+  const ip = String(address).trim().replace(/^\[(.*)\]$/, '$1');
+  const v4 = parseIpv4Loose(ip);
   if (v4) return v4.join('.');
   const groups = expandIpv6(ip);
   if (!groups) return ip.toLowerCase();
@@ -146,29 +172,59 @@ export function normalizeIpExact(address) {
 /*
  * CIDR ranges, for operator-configured allow-lists (destination
  * addresses, trusted-proxy sources). A range is "address/prefix"
- * in either family; an IPv4-mapped IPv6 address is its IPv4
- * address, as everywhere else here, so ::ffff:10.0.0.0/120 and
- * 10.0.0.0/8 name the same range. Host bits below the prefix are
+ * in either family; an IPv4-mapped or SIIT IPv6 address is its
+ * embedded IPv4 address, as everywhere else here, so
+ * ::ffff:10.0.0.0/104, ::ffff:0:10.0.0.0/104 and 10.0.0.0/8
+ * name the same range (the prefix counts the 96 embedding bits
+ * first: /120 is the embedded /24). Host bits below the prefix are
  * masked off, not an error: 10.0.0.1/8 is the range an operator
  * means by it. parseCidr returns null for text that is not a
  * range, so configuration validation can refuse it by name.
+ *
+ * This is operator input, judged strictly where the loose
+ * spellings above are not: an IPv4 range is a dotted quad only
+ * (127.1, 0177.0.0.1 and 0x7f000001 are refused - an operator
+ * who typed one of those spellings into a range list almost
+ * certainly did not mean the address a resolver would make of
+ * it), a zone id is refused (fe80::1%eth0/64 names an interface
+ * of this machine, not a range that travels), and brackets are
+ * IPv6 spelling, so a bracketed IPv4 address is refused too.
+ * The prefix is one to three decimal digits (/08 is /8, /0008
+ * is refused), and whitespace is trimmed around the whole
+ * text and around the address but not between the slash and
+ * the prefix (8.8.8.8/ 24 is refused).
  */
+function parseIpv4Strict(text) {
+  const parts = text.split('.');
+  if (parts.length !== 4) return null;
+  const bytes = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255) return null;
+    bytes.push(Number(part));
+  }
+  return bytes;
+}
+
 export function parseCidr(text) {
   if (typeof text !== 'string') return null;
   const match = /^(.+)\/(\d{1,3})$/.exec(text.trim());
   if (!match) return null;
-  const address = match[1].trim().replace(/^\[(.*)\]$/, '$1');
+  const rawAddress = match[1].trim();
+  if (rawAddress.includes('%')) return null;
+  const bracketed = /^\[(.*)\]$/.test(rawAddress);
+  const address = rawAddress.replace(/^\[(.*)\]$/, '$1');
   let prefix = Number(match[2]);
-  const v4 = parseIpv4Loose(address.replace(/%.*$/, ''));
-  if (v4) {
-    if (prefix > 32) return null;
+  if (!address.includes(':')) {
+    if (bracketed) return null;
+    const v4 = parseIpv4Strict(address);
+    if (!v4 || prefix > 32) return null;
     return { family: 4, bytes: v4, prefix };
   }
   const groups = expandIpv6(address);
   if (!groups) return null;
   const mapped = ipv4MappedBytes(groups);
   if (mapped) {
-    // The mapped prefix counts the 96 mapped bits first.
+    // The prefix counts the 96 embedding bits first.
     if (prefix < 96 || prefix > 128) return null;
     prefix -= 96;
     return { family: 4, bytes: mapped, prefix };
@@ -179,28 +235,32 @@ export function parseCidr(text) {
   return { family: 6, bytes, prefix };
 }
 
-/** True when `address` (any spelling) lies in a parsed CIDR range. */
-function ipInCidr(address, cidr) {
-  if (typeof address !== 'string' || !cidr) return false;
+/*
+ * An address (any spelling) as { family, bytes } for CIDR
+ * membership, an IPv4-mapped or SIIT IPv6 address as its
+ * embedded IPv4 address, or null when the text is no address.
+ * Parsed once per ipInAnyCidr call, not once per range: the
+ * spelling work (loose IPv4, IPv6 expansion) is the same
+ * whatever range the address is then judged against.
+ */
+function addressBytes(address) {
+  if (typeof address !== 'string') return null;
   const text = address.trim().replace(/^\[(.*)\]$/, '$1');
-  let bytes;
-  const v4 = parseIpv4Loose(text.replace(/%.*$/, ''));
-  if (v4) {
-    if (cidr.family !== 4) return false;
-    bytes = v4;
-  } else {
-    const groups = expandIpv6(text);
-    if (!groups) return false;
-    const mapped = ipv4MappedBytes(groups);
-    if (mapped) {
-      if (cidr.family !== 4) return false;
-      bytes = mapped;
-    } else {
-      if (cidr.family !== 6) return false;
-      bytes = [];
-      for (const group of groups) bytes.push(group >> 8, group & 0xff);
-    }
-  }
+  const v4 = parseIpv4Loose(text);
+  if (v4) return { family: 4, bytes: v4 };
+  const groups = expandIpv6(text);
+  if (!groups) return null;
+  const mapped = ipv4MappedBytes(groups);
+  if (mapped) return { family: 4, bytes: mapped };
+  const bytes = [];
+  for (const group of groups) bytes.push(group >> 8, group & 0xff);
+  return { family: 6, bytes };
+}
+
+/** True when a parsed address lies in a parsed CIDR range. */
+function ipInCidr(parsed, cidr) {
+  if (!parsed || !cidr || parsed.family !== cidr.family) return false;
+  const { bytes } = parsed;
   const fullBytes = Math.floor(cidr.prefix / 8);
   for (let i = 0; i < fullBytes; i += 1) {
     if (bytes[i] !== cidr.bytes[i]) return false;
@@ -213,5 +273,48 @@ function ipInCidr(address, cidr) {
 
 /** True when `address` lies in any of the parsed CIDR ranges. */
 export function ipInAnyCidr(address, cidrs) {
-  return cidrs.some((cidr) => ipInCidr(address, cidr));
+  const parsed = addressBytes(address);
+  return cidrs.some((cidr) => ipInCidr(parsed, cidr));
 }
+
+/*
+ * A parsed CIDR range as a half-open interval [start, end) over
+ * its family's address space, host bits masked off (parseCidr
+ * keeps them; the range is the masked block). BigInt because an
+ * IPv6 interval does not fit a number. The start-up warnings
+ * (start.js) judge whole ranges with these - whether a list
+ * covers every address, whether any address in it is reachable
+ * (filter.js) - which per-address membership cannot answer.
+ */
+export function cidrInterval(cidr) {
+  const bits = cidr.family === 4 ? 32 : 128;
+  let value = 0n;
+  for (const byte of cidr.bytes) value = (value << 8n) | BigInt(byte);
+  const size = 1n << BigInt(bits - cidr.prefix);
+  const start = value - (value % size);
+  return [start, start + size];
+}
+
+/*
+ * True when the ranges together cover every address of one
+ * family: an IPv4 source (an IPv4-mapped or SIIT IPv6 source
+ * counts as its IPv4 address, ipInCidr above) is judged against the
+ * IPv4 ranges, a native IPv6 source against the IPv6 ones,
+ * so covering one family alone restricts nothing for sources
+ * of that family and still restricts the other. Judged on
+ * the union, so halves that meet (0.0.0.0/1 with 128.0.0.0/1)
+ * cover what neither covers alone.
+ */
+export function cidrsCoverAddressFamily(cidrs, family) {
+  const intervals = cidrs
+    .filter((cidr) => cidr.family === family)
+    .map(cidrInterval)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  let covered = 0n;
+  for (const [start, end] of intervals) {
+    if (start > covered) break;
+    if (end > covered) covered = end;
+  }
+  return covered >= (1n << BigInt(family === 4 ? 32 : 128));
+}
+

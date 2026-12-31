@@ -10,13 +10,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { covers } from '../../support/traceability.mjs';
 import { createServer } from '../../../src/server/create-server.js';
+import { listenLoopback, rawGet } from '../../support/in-process-server.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const checksums = JSON.parse(fs.readFileSync(path.join(root, 'vendor/scramjet/checksums.json'), 'utf8'));
@@ -36,27 +35,11 @@ function recordedWasm(name) {
 
 async function listen() {
   const app = createServer({ testOnly: { disableRateLimit: true } });
-  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
-  return { port: app.server.address().port, close: app.close };
-}
-
-/** Raw GET: fetch would decompress transparently and hide the encoding. */
-function rawGet(port, requestPath, headers = {}) {
-  return new Promise((resolve, reject) => {
-    const req = http
-      .get({ host: '127.0.0.1', port, path: requestPath, headers }, (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
-      });
-    req.setTimeout(30000, () => req.destroy(new Error(`GET ${requestPath} timed out`)));
-    req.on('error', reject);
-  });
+  return { port: await listenLoopback(app.server), close: app.close };
 }
 
 describe('server: wasm delivery', () => {
   it('WASM-T1: /scramjet/scramjet.wasm and /scramjet/libcurl.wasm serve the recorded modules', async () => {
-    covers('WASM-T1', ['SERVER-WASM-DELIVERY']);
     const app = await listen();
     try {
       for (const name of ['scramjet', 'libcurl']) {
@@ -72,7 +55,6 @@ describe('server: wasm delivery', () => {
   });
 
   it('WASM-T2: gzip and brotli delivery decode to the recorded module', async () => {
-    covers('WASM-T2', ['SERVER-WASM-DELIVERY']);
     const expected = recordedWasm('scramjet');
     const app = await listen();
     try {
@@ -103,9 +85,9 @@ describe('server: wasm delivery', () => {
     }
   });
 
-  it('WASM-T3: a corrupt module fails start-up; a missing module is a 404', async () => {
-    covers('WASM-T3', ['SERVER-WASM-DELIVERY']);
+  it('WASM-T3: a corrupt module fails start-up; a missing module is a 404', async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-wasm-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head><title>t</title></head><body></body></html>');
     fs.mkdirSync(path.join(dir, 'scramjet'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'scramjet/scramjet.wasm'), 'not a wasm module');
@@ -125,12 +107,35 @@ describe('server: wasm delivery', () => {
     );
     fs.rmSync(path.join(dir, 'scramjet/scramjet.wasm'));
     const app = createServer({ publicDir: dir, testOnly: { disableRateLimit: true } });
-    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    await listenLoopback(app.server);
     try {
       const res = await rawGet(app.server.address().port, '/scramjet/scramjet.wasm');
       assert.equal(res.status, 404);
     } finally {
       await app.close();
     }
+  });
+
+  it('WASM-T3b: a wasm path that exists but cannot be read fails start-up; only absence is a 404', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-wasm-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head><title>t</title></head><body></body></html>');
+    // A directory where the module belongs: present, not a
+    // regular file, and not the fixture-absence case. Named at
+    // start-up, as a FIFO there is, instead of read.
+    fs.mkdirSync(path.join(dir, 'scramjet/scramjet.wasm'), { recursive: true });
+    assert.throws(
+      () => createServer({ publicDir: dir, testOnly: { disableRateLimit: true } }),
+      /scramjet\/scramjet\.wasm is not a regular file/,
+      'a directory at the module path is a start-up error, not a silent 404'
+    );
+    // A file where the scramjet directory belongs.
+    fs.rmSync(path.join(dir, 'scramjet'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'scramjet'), 'not a directory');
+    assert.throws(
+      () => createServer({ publicDir: dir, testOnly: { disableRateLimit: true } }),
+      (err) => err.code === 'ENOTDIR',
+      'ENOTDIR is a start-up error, not a silent 404'
+    );
   });
 });

@@ -1,5 +1,7 @@
 /*
- * Site-permission prompt hardening, beyond the basic prompt / Always
+ * Site-permission prompt hardening, part 1 of 4 (the spec
+ * is split across four files so each fits the runner's
+ * per-file budget), beyond the basic prompt / Always
  * allow / Settings-removal flow in SEC-T7d:
  *
  *   PERM-T1  the features a getUserMedia call is judged on are the ones
@@ -21,84 +23,38 @@
  *            flipping getter or toString, and a Set sequence cannot
  *            name one request to the prompt and a wider one to the
  *            native call.
- *   PERM-T7  a detail past its caps is denied outright, never shown
- *            or stored in a truncated form.
+ *   PERM-T7  a detail at its caps prompts as asked; past its caps
+ *            it is denied outright, never shown or stored in a
+ *            truncated form.
  *   PERM-T8  a partial answer: unchecking one feature of a
  *            getUserMedia call captures only the allowed kind, and
  *            the unchecked feature takes the block cooldown.
  *   PERM-T9  Escape dismisses the prompt: the request is refused
  *            with no cooldown, so asking again prompts again.
- *   PERM-T10 enumerateDevices, one-time codes, and federated
- *            sign-in ask by name; gamepads ask only when one is
- *            connected.
- *   PERM-T11 an unknown-scheme link asks before it leaves for
- *            another app, with the same click guard as the prompt.
- *   PERM-T12 a blob download is announced, and web-share is
- *            delegated to the tab frame.
+ *   PERM-T10 enumerateDevices and one-time codes ask by name;
+ *            federated sign-in is refused without a prompt;
+ *            gamepads ask only when one is connected.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
-import { covers } from '../../support/traceability.mjs';
-import { decide, promptVisible, waitForPrompt } from '../../support/permission-dialog.mjs';
-
-/*
- * decide() with the prompt's state attached to any failure: whether the
- * backdrop is still up, whether the grant buttons still read
- * aria-disabled, and whether the interface document is visible at all
- * separates a withdrawn prompt, a guard that never lifted, and a page
- * whose timers are not running - three failures that otherwise look
- * identical from the timeout alone. Bringing the page to the front
- * first keeps a backgrounded window from throttling the interface's
- * timers while the prompt is answered.
- */
-async function decideChecked(page, choice) {
-  await page.bringToFront().catch(() => {});
-  try {
-    await decide(page, choice);
-  } catch (err) {
-    const state = await Promise.race([
-      page.ui.evaluate(() => ({
-        backdropHidden: document.getElementById('permission-backdrop')?.hidden,
-        allowAriaDisabled: document.getElementById('permission-allow')?.getAttribute('aria-disabled'),
-        alwaysAriaDisabled: document.getElementById('permission-always')?.getAttribute('aria-disabled'),
-        title: document.getElementById('permission-title')?.textContent,
-        visibility: document.visibilityState,
-        hasFocus: document.hasFocus(),
-      })).catch((e) => ({ evaluateError: String(e) })),
-      new Promise((resolve) => setTimeout(() => resolve({ evaluateError: 'timed out' }), 5000)),
-    ]);
-    err.message += `; prompt state at failure: ${JSON.stringify(state)}`;
-    throw err;
-  }
-}
-import { activeFrame, loadFixturePath, withShellTest } from '../../support/shell.mjs';
-
-const FAKE_MEDIA = ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'];
-
-/** Starts a getUserMedia call in the frame; outcome lands in window.__perm. */
-function askMedia(frame, constraintsSource) {
-  return frame.evaluate((src) => {
-    window.__perm = 'pending';
-    window.__constraints = eval(`(${src})`);
-    navigator.mediaDevices.getUserMedia(window.__constraints).then(
-      (stream) => {
-        window.__perm = 'granted:' + stream.getTracks().map((t) => t.kind).sort().join(',');
-        stream.getTracks().forEach((t) => t.stop());
-      },
-      (err) => { window.__perm = err && err.name; },
-    );
-  }, constraintsSource);
-}
-
-function waitPerm(frame, timeout = 15000) {
-  return frame.waitForFunction(() => window.__perm !== 'pending', null, { timeout, polling: 100 })
-    .then(() => frame.evaluate(() => window.__perm));
-}
+import {
+  decideChecked,
+  promptVisible,
+  waitForPrompt,
+  expectApi,
+  FAKE_MEDIA,
+  askMedia,
+  waitPerm,
+} from '../../support/permission-dialog.mjs';
+import {
+  activeFrame,
+  loadFixturePath,
+  withShellTest,
+} from '../../support/shell.mjs';
 
 describe('security: site permissions', () => {
   it('PERM-T1: mutating getUserMedia constraints during the prompt cannot add a feature', async () => {
-    covers('PERM-T1', ['SECURITY-SITE-PERMISSIONS']);
     await withShellTest({
       injected: true,
       browserArgs: FAKE_MEDIA,
@@ -124,7 +80,6 @@ describe('security: site permissions', () => {
   });
 
   it('PERM-T2: setSinkId runs without a prompt', async () => {
-    covers('PERM-T2', ['SECURITY-SITE-PERMISSIONS']);
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('PERM-T2', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
@@ -150,7 +105,6 @@ describe('security: site permissions', () => {
   });
 
   it('PERM-T3: permissions.query answers prompt for gated features, not the browser state', async () => {
-    covers('PERM-T3', ['SECURITY-SITE-PERMISSIONS']);
     await withShellTest({
       injected: true,
       contextOptions: {
@@ -187,6 +141,13 @@ describe('security: site permissions', () => {
           );
         });
         await waitForPrompt(page);
+        // Allowing here is not the last word: the browser's own
+        // prompt may still follow and refuse, and the dialog
+        // says so instead of reading as a grant by itself.
+        const consequences = await page.ui.evaluate(
+          () => document.getElementById('permission-consequences').textContent);
+        assert.match(consequences, /Your browser may also ask/,
+          'the prompt names the browser prompt that may follow');
         await decideChecked(page, 'always');
         assert.equal(await waitPerm(frame), 'granted');
         assert.equal(await query('geolocation'), 'prompt', 'http Always allow is not stored');
@@ -213,7 +174,6 @@ describe('security: site permissions', () => {
   });
 
   it('PERM-T4: after Block, the same feature is refused without a prompt during the cooldown', async () => {
-    covers('PERM-T4', ['SECURITY-SITE-PERMISSIONS']);
     await withShellTest({
       injected: true,
       browserArgs: FAKE_MEDIA,
@@ -253,7 +213,6 @@ describe('security: site permissions', () => {
   });
 
   it('PERM-T5: Allow clicked the moment the prompt appears does not answer it', async () => {
-    covers('PERM-T5', ['SECURITY-SITE-PERMISSIONS']);
     await withShellTest({
       injected: true,
       browserArgs: FAKE_MEDIA,
@@ -287,7 +246,6 @@ describe('security: site permissions', () => {
   });
 
   it('PERM-T6: class instances, flipping getters and toString, and Set sequences cannot widen a request', async () => {
-    covers('PERM-T6', ['SECURITY-SITE-PERMISSIONS']);
     await withShellTest({
       injected: true,
       browserArgs: FAKE_MEDIA,
@@ -349,7 +307,7 @@ describe('security: site permissions', () => {
 
         // MIDI: a sysex getter that flips on does not widen the
         // prompted form.
-        if (await present('navigator.requestMIDIAccess')) {
+        if (expectApi('navigator.requestMIDIAccess', await present('navigator.requestMIDIAccess'), ['chromium', 'firefox'])) {
           await ask(`navigator.requestMIDIAccess(${flipping('sysex', 'false', 'true')})`);
           await waitForPrompt(page);
           assert.ok((await desc()).includes('does not include MIDI system-exclusive'),
@@ -362,7 +320,7 @@ describe('security: site permissions', () => {
         // and the required features are a Set holding an object whose
         // toString flips to another feature. The prompt names the
         // immersive mode and the first feature, as converted once.
-        if (await present('navigator.xr')) {
+        if (expectApi('navigator.xr', await present('navigator.xr'), ['chromium'])) {
         await ask(
           'navigator.xr.requestSession(' +
           '{ calls: 0, toString() { this.calls++; return this.calls > 1 ? "inline" : "immersive-vr"; } }, ' +
@@ -376,11 +334,38 @@ describe('security: site permissions', () => {
         assert.ok(!xrDesc.includes('bounded-floor'), `no flipped feature: ${xrDesc}`);
         await decideChecked(page, 'block');
         assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+
+        // XR inline: a feature beyond viewer / local / dom-overlay
+        // is prompted on with the mode named, as an immersive
+        // session is; only those features run unprompted.
+        await ask(
+          'navigator.xr.requestSession("inline", ' +
+          '{ optionalFeatures: ["camera-access"] })');
+        await waitForPrompt(page);
+        const inlineDesc = await desc();
+        assert.ok(inlineDesc.includes('inline'),
+          `the prompt names the inline mode: ${inlineDesc}`);
+        assert.ok(inlineDesc.includes('camera-access'),
+          `the prompt names the feature: ${inlineDesc}`);
+        await decideChecked(page, 'block');
+        assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+        const inlineOutcome = await frame.evaluate(() =>
+          navigator.xr.requestSession('inline', {
+            optionalFeatures: ['viewer', 'local', 'dom-overlay'],
+          }).then(
+            (session) => session.end().then(() => 'resolved'),
+            (err) => 'error:' + err.name));
+        assert.ok(inlineOutcome === 'resolved' ||
+          inlineOutcome.startsWith('error:'),
+          'a harmless inline session reaches the native call: ' +
+            inlineOutcome);
+        assert.equal(await promptVisible(page), false,
+          'no prompt for a harmless inline session');
         }
 
         // File system handle: a mode whose toString flips from read
         // to readwrite is prompted (and denied) as read.
-        if (await present('navigator.storage && navigator.storage.getDirectory && window.FileSystemHandle && FileSystemHandle.prototype.requestPermission')) {
+        if (expectApi('FileSystemHandle.requestPermission', await present('navigator.storage && navigator.storage.getDirectory && window.FileSystemHandle && FileSystemHandle.prototype.requestPermission'), ['chromium'])) {
         await ask(
           '(async () => { const root = await navigator.storage.getDirectory(); ' +
           'return root.requestPermission({ mode: { calls: 0, toString() { ' +
@@ -404,8 +389,7 @@ describe('security: site permissions', () => {
     });
   });
 
-  it('PERM-T7: a detail past its caps is denied without a prompt, not truncated', async () => {
-    covers('PERM-T7', ['SECURITY-SITE-PERMISSIONS']);
+  it('PERM-T7: a detail at its caps prompts; past its caps it is denied without a prompt, not truncated', async () => {
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('PERM-T7', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
@@ -421,7 +405,7 @@ describe('security: site permissions', () => {
         // More required features than the detail list cap, and one
         // feature name past the item cap: both are refused as asked,
         // with no prompt naming a shortened list.
-        if (!await frame.evaluate(() => !!navigator.xr)) return;
+        if (!expectApi('navigator.xr', await frame.evaluate(() => !!navigator.xr), ['chromium'])) return;
         await askXr("Array.from({ length: 33 }, (_, i) => 'feature-' + i)");
         assert.equal(await waitPerm(frame), 'error:NotAllowedError');
         assert.equal(await promptVisible(page), false, 'no prompt for an over-long list');
@@ -429,11 +413,30 @@ describe('security: site permissions', () => {
         await askXr("['x'.repeat(101)]");
         assert.equal(await waitPerm(frame), 'error:NotAllowedError');
         assert.equal(await promptVisible(page), false, 'no prompt for an over-long item');
+
+        // Exactly at each cap the detail is accepted and prompts.
+        // Dismissing with Escape leaves no cooldown, so the second
+        // exact ask prompts too instead of being refused for the
+        // first one's answer.
+        await askXr("Array.from({ length: 32 }, (_, i) => 'feature-' + i)");
+        await waitForPrompt(page);
+        assert.equal(await promptVisible(page), true,
+          'a 32-feature detail prompts');
+        await page.keyboard.press('Escape');
+        assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+        assert.equal(await promptVisible(page), false);
+
+        await askXr("['x'.repeat(100)]");
+        await waitForPrompt(page);
+        assert.equal(await promptVisible(page), true,
+          'a 100-character feature prompts');
+        await page.keyboard.press('Escape');
+        assert.equal(await waitPerm(frame), 'error:NotAllowedError');
+        assert.equal(await promptVisible(page), false);
       });
     });
   });
   it('PERM-T8: unchecking one feature captures only the allowed kind', async () => {
-    covers('PERM-T8', ['SECURITY-SITE-PERMISSIONS']);
     await withShellTest({
       injected: true,
       browserArgs: FAKE_MEDIA,
@@ -458,7 +461,6 @@ describe('security: site permissions', () => {
   });
 
   it('PERM-T9: Escape dismisses without a cooldown', async () => {
-    covers('PERM-T9', ['SECURITY-SITE-PERMISSIONS']);
     await withShellTest({
       injected: true,
       browserArgs: FAKE_MEDIA,
@@ -483,8 +485,7 @@ describe('security: site permissions', () => {
     });
   });
 
-  it('PERM-T10: device list, one-time codes, and federated sign-in ask by name', async () => {
-    covers('PERM-T10', ['SECURITY-SITE-PERMISSIONS']);
+  it('PERM-T10: device list and one-time codes ask by name; federated sign-in is refused', async () => {
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('PERM-T10', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
@@ -503,9 +504,10 @@ describe('security: site permissions', () => {
         await decideChecked(page, 'block');
         assert.equal(await waitPerm(frame), 'devices:0', 'a blocked device list is empty');
 
-        // One-time codes, where the browser has the API at all.
+        // One-time codes: a Chromium API; its absence on Firefox is
+        // the expected state, asserted rather than skipped past.
         const hasOtp = await frame.evaluate(() => typeof window.OTPCredential !== 'undefined');
-        if (hasOtp) {
+        if (expectApi('OTPCredential', hasOtp, ['chromium'])) {
           await frame.evaluate(() => {
             window.__perm = 'pending';
             navigator.credentials.get({ otp: { transport: ['sms'] } }).then(
@@ -519,9 +521,11 @@ describe('security: site permissions', () => {
           assert.equal(await waitPerm(frame), 'NotAllowedError');
         }
 
-        // Federated sign-in, where the browser has the API at all.
+        // Federated sign-in: likewise Chromium-only. It cannot
+        // succeed under the proxy origin, so it is refused with
+        // the native error shape and no prompt is shown.
         const hasFedcm = await frame.evaluate(() => typeof window.IdentityCredential !== 'undefined');
-        if (hasFedcm) {
+        if (expectApi('IdentityCredential', hasFedcm, ['chromium'])) {
           await frame.evaluate(() => {
             window.__perm = 'pending';
             navigator.credentials.get({
@@ -533,10 +537,8 @@ describe('security: site permissions', () => {
               (err) => { window.__perm = err && err.name; },
             );
           });
-          title = await waitForPrompt(page);
-          assert.ok(title.includes('federated identity'), title);
-          await decideChecked(page, 'block');
-          assert.equal(await waitPerm(frame), 'NotAllowedError');
+          assert.equal(await waitPerm(frame), 'NetworkError');
+          assert.equal(await promptVisible(page), false, 'no prompt for a refused ceremony');
         }
 
         // No gamepad is connected here, so reading them asks nothing.
@@ -545,78 +547,6 @@ describe('security: site permissions', () => {
         );
         assert.equal(pads, 0);
         assert.equal(await promptVisible(page), false, 'no prompt without a gamepad');
-      });
-    });
-  });
-
-  it('PERM-T11: an unknown-scheme link asks before leaving for another app', async () => {
-    covers('PERM-T11', ['SECURITY-SITE-PERMISSIONS']);
-    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
-      await withFailureArtifacts('PERM-T11', page, async () => {
-        await loadFixturePath(page, fixtureBase, '/');
-        const frame = await activeFrame(page);
-        await frame.evaluate(() => {
-          const a = document.createElement('a');
-          a.id = 'ext-link';
-          a.href = 'unknownapp123://open';
-          a.textContent = 'open in app';
-          document.body.appendChild(a);
-        });
-        const clickLink = () => frame.evaluate(() => document.getElementById('ext-link').click());
-
-        // A scripted click never reaches the confirmation.
-        await clickLink();
-        await page.waitForTimeout(500);
-        assert.equal(await page.locator('#toasts .toast').count(), 0, 'no confirmation for a scripted click');
-
-        // A real click asks, naming the site and the scheme.
-        await frame.click('#ext-link');
-        await page.waitForSelector('#toasts .toast');
-        let toast = await page.textContent('#toasts');
-        assert.match(toast, /wants to open a unknownapp123: link in another app/);
-
-        // Answering inside the click guard does not confirm; the
-        // question is shown again.
-        await page.click('.toast-action');
-        await page.waitForTimeout(300);
-        toast = await page.textContent('#toasts');
-        assert.match(toast, /wants to open a unknownapp123: link/, 'the question returns');
-        assert.equal(await frame.evaluate(() => location.href.includes('unknownapp123')), false);
-
-        // Dismissing settles it: nothing opens, no tab appears.
-        await page.click('#toasts .toast .toast-close');
-        await page.ui.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0);
-        const tabs = await page.evaluate(() => window.Yoroxy.shell.tabs.getTabs().length);
-        assert.equal(tabs, 1, 'no tab was opened');
-      });
-    });
-  });
-
-  it('PERM-T12: a blob download is announced and web-share is delegated', async () => {
-    covers('PERM-T12', ['SECURITY-SITE-PERMISSIONS']);
-    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
-      await withFailureArtifacts('PERM-T12', page, async () => {
-        await loadFixturePath(page, fixtureBase, '/');
-        const frame = await activeFrame(page);
-        await frame.evaluate(() => {
-          const blob = new Blob(['hello'], { type: 'text/plain' });
-          const a = document.createElement('a');
-          a.id = 'dl-link';
-          a.href = URL.createObjectURL(blob);
-          a.download = 'greeting.txt';
-          a.textContent = 'download';
-          document.body.appendChild(a);
-        });
-        await frame.click('#dl-link');
-        await page.waitForSelector('#toasts .toast');
-        assert.match(await page.textContent('#toasts'), /Download started: greeting\.txt/);
-
-        const allow = await page.evaluate(() => {
-          const iframe = document.querySelector('iframe[data-tab-id]');
-          return iframe ? iframe.getAttribute('allow') : '';
-        });
-        assert.match(allow, /web-share 'self'/, 'web-share is delegated to the tab');
-        assert.match(allow, /gamepad 'self'/, 'gamepad is delegated to the tab');
       });
     });
   });

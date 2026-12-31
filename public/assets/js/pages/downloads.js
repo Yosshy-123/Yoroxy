@@ -1,7 +1,7 @@
 /*
  * Downloads page (yoroxy://downloads): downloads started in
- * Yoroxy, newest first, kept only while the download list is on
- * in Settings. An entry says when a download started and where
+ * Yoroxy, newest first. An entry says when a download started
+ * and where
  * it came from; the browser's own download progress is not
  * visible to Yoroxy, so no finished state is claimed.
  */
@@ -19,18 +19,21 @@
   P.initUndo();
 
   var query = '';
+  var queryText = '';
   var getQuery = P.initListSearch('download-search',
-    'download-search-clear', function (q) {
+    'download-search-clear', function (q, text) {
       query = q;
+      queryText = text;
       render();
     });
 
-  function status(message) {
-    P.showStatus($('downloads-status'), message);
+  function status(message, failed) {
+    P.showStatus($('downloads-status'), message, failed);
   }
 
   function downloadRow(item, index) {
     var row = el('div', 'saved-row');
+    row.__savedIdentity = item.id;
     var main = el('div', 'saved-main');
     main.appendChild(el('span', 'saved-title', item.filename));
     if (item.url) {
@@ -43,40 +46,37 @@
     row.appendChild(main);
 
     var actions = el('span', 'saved-actions');
-    function actionButton(label, ariaLabel, danger, run) {
-      var btn = el('button',
-        'btn btn-small' + (danger ? ' btn-danger' : ''), label);
-      btn.type = 'button';
-      btn.setAttribute('aria-label', ariaLabel);
-      btn.addEventListener('click', run);
-      actions.appendChild(btn);
-      return btn;
-    }
     if (item.url) {
-      actionButton('Download again',
-        'Download ' + item.filename + ' again', false, function () {
+      /* The name starts with the visible label, so it contains
+       * the text a voice-control user sees. */
+      P.actionButton(actions, 'Download again',
+        'Download again: ' + item.filename, false, function () {
           if (P.openAddress(item.url, true)) {
             status('Fetching ' + item.filename + ' again in a new tab.');
           } else {
-            status('That download could not be started from here.');
+            status('That download could not be started from here.', true);
           }
         });
-      actionButton('Copy address',
-        'Copy address of ' + item.filename, false, function () {
-          P.copyText(item.url).then(function (copied) {
-            status(copied
-              ? 'Address copied.'
-              : 'Copying was refused. The address is shown in the row.');
-          });
-        });
     }
-    actionButton('Remove', 'Remove ' + item.filename +
+    P.actionButton(actions, 'Remove', 'Remove ' + item.filename +
       ' from the download list', true, function () {
-      var snapshot = S.snapshotData();
-      S.removeDownload(item.id);
+      var blocked = P.listBlockedText('downloads');
+      if (blocked) {
+        status(blocked, true);
+        return;
+      }
+      var at = S.getDownloads().findIndex(function (d) {
+        return d.id === item.id;
+      });
+      var removed = S.removeDownload(item.id);
       P.showUndo('"' + item.filename +
-        '" removed from the download list.', function () {
-        S.restoreData(snapshot);
+        '" removed from the download list.' + (removed ? '' :
+          ' The removal could not be saved to storage, so it ' +
+          'may return when this window closes.'), function () {
+        if (!S.restoreDownload(item, at)) {
+          status('"' + item.filename +
+            '" could not be restored to the download list.', true);
+        }
       });
       P.focusAfterDelete($('download-list'), index, 'downloads');
     });
@@ -85,50 +85,45 @@
   }
 
   function render() {
+    P.renderStorageWarning();
     query = getQuery();
-    var features = S.getFeatures();
-    var downloads = features.downloads ? S.getDownloads() : [];
+    var downloads = S.getDownloads();
     var shown = downloads.filter(function (item) {
       return P.matchesQuery(query,
         [item.filename, item.url, item.source]);
     });
-    $('download-count').textContent = features.downloads
-      ? plural(downloads.length, 'download', 'downloads') + ' of ' +
-        S.limits.downloads + ' kept, newest first.' +
-        (query ? ' Showing ' + shown.length + ' matching.' : '')
-      : 'The download list is off; nothing is stored.';
 
     var listEl = $('download-list');
+    var capturedFocus = P.captureSavedFocus(listEl);
+    /* The non-row controls this render can hide or replace:
+     * Clear and the search box. */
+    var capturedControl = P.captureControlFocus([
+      [listEl.querySelector('.saved-empty button'), 'downloads'],
+      [$('download-clear'), 'downloads'],
+      [document.querySelector('.settings-search'), 'downloads']
+    ]);
     listEl.textContent = '';
     if (!shown.length) {
       var empty = el('div', 'saved-empty');
       empty.appendChild(el('p', 'row-desc',
         query && downloads.length
-          ? 'No download matches "' + query + '".'
-          : features.downloads
-            ? 'No downloads yet. Downloads you start appear here.'
-            : 'The download list is off. Turn it on to keep a list ' +
-              'of downloads you start.'));
-      if (!features.downloads && !query) {
-        var turnOn = el('button', 'btn btn-small',
-          'Turn on ' + P.FEATURE_NAMES.downloads);
-        turnOn.type = 'button';
-        turnOn.addEventListener('click', function () {
-          S.setFeature('downloads', true);
-          status(P.FEATURE_NAMES.downloads + ' is on.');
-        });
-        empty.appendChild(turnOn);
-      }
+          ? 'No download matches "' + queryText + '".'
+          : 'No downloads yet.'));
       listEl.appendChild(empty);
     } else {
       shown.forEach(function (item, index) {
         listEl.appendChild(downloadRow(item, index));
       });
     }
-    $('download-clear').disabled = !downloads.length;
+    P.restoreSavedFocus(listEl, capturedFocus);
+    $('download-clear').hidden = !downloads.length;
+    $('download-clear').parentElement.hidden = !downloads.length;
+    document.querySelector('.settings-search').hidden =
+      !downloads.length && !query;
     $('download-clear').textContent = downloads.length
       ? 'Clear download list (' + downloads.length + ')'
       : 'Clear download list';
+    P.restoreControlFocus(capturedControl);
   }
 
   $('download-clear').addEventListener('click', function () {
@@ -136,13 +131,17 @@
     if (!count) return;
     P.confirmClearAll({
       title: 'Clear the download list?',
-      text: 'Remove all ' + plural(count, 'download', 'downloads') +
-        ' from the list? The downloaded files themselves are not ' +
-        'deleted.',
+      text: function () {
+        return 'Remove all ' +
+          plural(S.getDownloads().length, 'download', 'downloads') +
+          ' from the list? The downloaded files themselves are not ' +
+          'deleted.';
+      },
       confirmLabel: 'Clear list',
       doneText: 'Download list cleared.',
       sectionId: 'downloads',
-      clear: function () { S.clearDownloads(); }
+      feature: 'downloads',
+      clear: function () { return S.clearDownloads(); }
     });
   });
 

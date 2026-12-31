@@ -5,8 +5,8 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
   tabsInfo,
   activeFrame,
@@ -18,9 +18,20 @@ import {
 } from '../support/shell.mjs';
 import { assertStable } from '../support/stable.mjs';
 
+/*
+ * No real browser page opened, judged over a window rather than
+ * at an instant: a real page opened by the click could still be
+ * on its way when the shell tab it should have been is already
+ * counted, so the flag must stay false while that window passes.
+ */
+const assertNoRealPage = (opened) => assertStable(opened, {
+  windowMs: 400,
+  expected: false,
+  message: 'no real browser tab/window should ever open',
+});
+
 describe('new-window: links', () => {
   it('T-19: target=_blank opens a real link in a foreground shell tab, right after the opener', async () => {
-    covers('T-19', ['FR-NEW-02']);
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase, context }) => {
       let realPageOpened = false;
       context.on('page', () => { realPageOpened = true; });
@@ -34,13 +45,12 @@ describe('new-window: links', () => {
         await waitForTabTitle(page, 'Page 2');
         tabs = await tabsInfo(page);
         assert.equal(tabs[1].url, fixtureBase + '/p2');
-        assert.equal(realPageOpened, false, 'no real browser tab/window should ever open');
+        await assertNoRealPage(() => realPageOpened);
       });
     });
   });
 
   it('T-20: Ctrl/Cmd-click and middle-click open a background tab, keeping the opener active', async () => {
-    covers('T-20', ['FR-NEW-02']);
     await withShellTest({ loadPath: '/' }, async (page, { context }) => {
       let realPageOpened = false;
       context.on('page', () => { realPageOpened = true; });
@@ -58,7 +68,7 @@ describe('new-window: links', () => {
         assert.ok(tabs[0].active);
         assert.equal(tabs[1].origin, 'link');
         assert.equal(tabs[2].origin, 'link');
-        assert.equal(realPageOpened, false);
+        await assertNoRealPage(() => realPageOpened);
 
         // opener content must be unaffected by either background open
         const openerFrame = await frameOf(page, tabs[0].id);
@@ -68,7 +78,6 @@ describe('new-window: links', () => {
   });
 
   it('T-21: Shift-click opens a foreground tab', async () => {
-    covers('T-21', ['FR-NEW-02']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-21', page, async () => {
         const frame = await activeFrame(page);
@@ -81,7 +90,6 @@ describe('new-window: links', () => {
   });
 
   it('T-25: a plain link with no target navigates the same tab', async () => {
-    covers('T-25', ['PROXY-LINK-SAME-TAB']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-25', page, async () => {
         const frame = await activeFrame(page);
@@ -93,7 +101,6 @@ describe('new-window: links', () => {
   });
 
   it('T-26: an in-page hash link scrolls without reloading or opening a tab', async () => {
-    covers('T-26', ['PROXY-FRAGMENT-NAV']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-26', page, async () => {
         const frame = await activeFrame(page);
@@ -102,7 +109,7 @@ describe('new-window: links', () => {
         // A hash-only navigation's scroll happens synchronously/near-
         // instantly in Chromium; polling for it directly is both faster
         // and more precise than a blind delay.
-        await frame.waitForFunction(() => scrollY > 50);
+        await frame.waitForFunction(() => scrollY > 50, null, { polling: 100 });
         const frameAfter = await activeFrame(page);
         assert.equal(await frameAfter.evaluate(() => window.__marker), 'same-doc');
         assert.ok(await frameAfter.evaluate(() => scrollY) > 50);
@@ -112,31 +119,46 @@ describe('new-window: links', () => {
   });
 
   it('T-27: download and mailto links are left to native handling (no tab opened)', async () => {
-    covers('T-27', ['PROXY-LINK-NATIVE']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-27', page, async () => {
         const frame = await activeFrame(page);
         const downloadPromise = page.waitForEvent('download', { timeout: 15000 });
+        downloadPromise.catch(() => {});
         await frame.click('#dl');
-        await downloadPromise;
+        const download = await downloadPromise;
+        // The saved file itself, byte for byte: a download event
+        // alone does not prove what landed on disk.
+        assert.equal(download.suggestedFilename(), 'file.txt');
+        const savedPath = await download.path();
+        assert.ok(savedPath, 'the download was saved to a file');
+        assert.deepEqual(fs.readFileSync(savedPath), Buffer.from('hi'),
+          'the saved download is exactly the fixture file bytes');
         assert.equal((await tabsInfo(page)).length, 1);
 
         // Confirming "no tab" for an unhandled scheme has no positive DOM
         // condition to wait on, so poll the tab count: it must stay at 1
         // for the whole window in which a tab would have appeared.
-        await frame.click('#mailto').catch(() => {});
+        // The click itself must land: swallowing its failure would
+        // let "no tab opened" pass on a click that never happened.
+        await frame.click('#mailto');
         await assertStable(async () => (await tabsInfo(page)).length, {
           windowMs: 300,
           expected: 1,
           message: 'a mailto link must not open a tab',
         });
         assert.equal((await tabsInfo(page)).length, 1);
+
+        // Positive control for the window above (an unproven
+        // constant, see support/stable.mjs): the same page's
+        // ordinary _blank link does open a tab, so the path the
+        // mailto click would have taken was alive in this session.
+        await frame.click('#blank');
+        await waitForTabCount(page, 2);
       });
     });
   });
 
   it('T-30: links created dynamically (createElement and innerHTML) are still caught', async () => {
-    covers('T-30', ['FR-NEW-03']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-30', page, async () => {
         let frame = await activeFrame(page);
@@ -154,8 +176,6 @@ describe('new-window: links', () => {
   });
 
   it('T-31 / T-72: named targets reuse the same tab, and a closed name is not stale-reused', async () => {
-    covers('T-31', ['FR-NEW-05']);
-    covers('T-72', ['FR-NEW-05']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-31_T-72', page, async () => {
         let frame = await activeFrame(page);
@@ -193,7 +213,6 @@ describe('new-window: links', () => {
   });
 
   it('T-31b: renaming a named tab moves the name; the new name reuses it and the old name opens fresh', async () => {
-    covers('T-31b', ['FR-NEW-05']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-31b', page, async () => {
         let frame = await activeFrame(page);
@@ -208,7 +227,7 @@ describe('new-window: links', () => {
         await page.waitForFunction(
           () => window.Yoroxy.shell.tabs.getTabs().some((t) => t.name === 'baz'),
           null,
-          { timeout: 15000 }
+          { timeout: 15000, polling: 100 }
         );
 
         // A link to the new name reuses that same tab.
@@ -250,7 +269,6 @@ describe('new-window: links', () => {
   });
 
   it('T-31c: a link targeting a named in-page iframe navigates that iframe, not a shell tab', async () => {
-    covers('T-31c', ['FR-NEW-05', 'PROXY-LINK-SAME-TAB']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-31c', page, async () => {
         const frame = await activeFrame(page);
@@ -267,14 +285,72 @@ describe('new-window: links', () => {
         });
         assert.equal(await frame.textContent('h1'), 'Target Home', 'the outer page did not navigate');
         assert.equal(await inner().textContent('h1'), 'Page 2');
+
+        // Positive control for the window above (an unproven
+        // constant, see support/stable.mjs): the same page's
+        // target=_blank link does open a shell tab, so the tab-open
+        // path was alive and the named target's silence was routing.
+        await frame.click('#blank');
+        await waitForTabCount(page, 2);
       });
     });
   });
 
-  it('T-82: setting handle.name after the tab closed does not claim the name', async () => {
-    covers('T-82', ['FR-NEW-05']);
+  it('T-31d: a Ctrl-click named link claims the name, and window.name is the claimed name', async () => {
     await withShellTest({ loadPath: '/' }, async (page) => {
-      await withFailureArtifacts('T-82', page, async () => {
+      await withFailureArtifacts('T-31d', page, async () => {
+        let frame = await activeFrame(page);
+        assert.equal(await frame.evaluate(() => window.name), '',
+          'an unclaimed tab reads an empty window.name, not the frame name');
+        await frame.click('#named', { modifiers: ['Control'] });
+        await waitForTabCount(page, 2);
+        let tabs = await tabsInfo(page);
+        assert.ok(tabs[0].active, 'the Ctrl-click tab stands in the background');
+        assert.equal(tabs[1].name, 'foo', 'the background tab claims the name');
+
+        // A plain click on the same named link reuses that tab.
+        await frame.click('#named');
+        await waitForTabTitle(page, 'Page 3');
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 400,
+          expected: 2,
+          message: 'the claimed tab is reused, not duplicated',
+        });
+        tabs = await tabsInfo(page);
+        assert.ok(tabs[1].active);
+        frame = await activeFrame(page);
+        assert.equal(await frame.evaluate(() => window.name), 'foo');
+
+        // The page renaming itself moves the claim at once, and
+        // the name survives a reload instead of becoming the
+        // controller frame's random name.
+        await frame.evaluate(() => {
+          window.name = 'bar2';
+          window.__marker = 'before-reload';
+        });
+        await page.waitForFunction(
+          () => window.Yoroxy.shell.tabs.getTabs().some((t) => t.name === 'bar2'),
+          null,
+          { timeout: 15000, polling: 100 }
+        );
+        await page.click('#reload-btn');
+        await frame.waitForFunction(
+          () => window.__marker === undefined &&
+            document.querySelector('h1')?.textContent === 'Page 3',
+          null,
+          { timeout: 15000, polling: 100 }
+        );
+        frame = await activeFrame(page);
+        assert.equal(await frame.evaluate(() => window.name), 'bar2');
+        tabs = await tabsInfo(page);
+        assert.equal(tabs[1].name, 'bar2');
+      });
+    });
+  });
+
+  it('T-104: setting handle.name after the tab closed does not claim the name', async () => {
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('T-104', page, async () => {
         let frame = await activeFrame(page);
         await frame.click('#open-ret'); // window.__w is the handle to the new tab
         await waitForTabCount(page, 2);
@@ -305,8 +381,70 @@ describe('new-window: links', () => {
     });
   });
 
+  it('T-31e: a name set before any opener group exists is claimed when the group is minted, and the opener facade is the full handle', async () => {
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('T-31e', page, async () => {
+        let frame = await activeFrame(page);
+        // The user-opened tab names itself before it belongs to
+        // any opener group, then opens a child: minting the
+        // group for the child must claim the standing name, so
+        // the child naming it reuses this tab.
+        await frame.evaluate(() => { window.name = 'openername'; });
+        await page.waitForFunction(
+          () => window.Yoroxy.shell.tabs.getTabs()
+            .some((t) => t.name === 'openername'),
+          null, { timeout: 15000, polling: 100 });
+        const openerId = (await tabsInfo(page))[0].id;
+        await frame.click('#open-ret');
+        await waitForTabCount(page, 2);
+        await waitForTabTitle(page, 'Page 2');
+        frame = await activeFrame(page);
+        // window.opener stands as the full handle facade:
+        // name readable, location/focus/close present, and a
+        // named reuse of the opener answers that same object.
+        const shape = await frame.evaluate(() => ({
+          name: window.opener && window.opener.name,
+          focus: typeof (window.opener && window.opener.focus),
+          close: typeof (window.opener && window.opener.close),
+          location: typeof (window.opener && window.opener.location),
+          postMessage: typeof (window.opener && window.opener.postMessage),
+        }));
+        assert.deepEqual(shape, {
+          name: 'openername', focus: 'function', close: 'function',
+          location: 'object', postMessage: 'function',
+        }, 'the opener facade carries the full handle shape');
+        await frame.evaluate(() => {
+          const b = document.createElement('button');
+          b.id = 'reuse-opener';
+          b.textContent = 'reuse';
+          b.onclick = () => {
+            window.__reuse = window.open('/p3', 'openername');
+            window.__reuseIsOpener = window.__reuse === window.opener;
+          };
+          document.body.appendChild(b);
+        });
+        await frame.click('#reuse-opener');
+        await waitForTabTitle(page, 'Page 3');
+        await assertStable(async () => (await tabsInfo(page)).length, {
+          windowMs: 400,
+          expected: 2,
+          message: 'naming the opener reuses its tab, not a duplicate',
+        });
+        const tabs = await tabsInfo(page);
+        assert.equal(tabs[0].id, openerId);
+        assert.ok(tabs[0].active, 'the reused opener tab came forward');
+        await page.click('.tab:nth-child(2)');
+        frame = await activeFrame(page);
+        assert.equal(await frame.evaluate(() => window.__reuseIsOpener),
+          true, 'the named reuse answers the opener facade itself');
+        assert.equal(await frame.evaluate(
+          () => typeof window.__reuse.focus), 'function',
+          'the reuse result is a full handle, not the thin opener');
+      });
+    });
+  });
+
   it('T-25b: a link whose click the page cancels with preventDefault opens nothing and navigates nowhere', async () => {
-    covers('T-25b', ['FR-NEW-02']);
     await withShellTest({ loadPath: '/' }, async (page, { context }) => {
       let realPageOpened = false;
       context.on('page', () => { realPageOpened = true; });
@@ -326,13 +464,12 @@ describe('new-window: links', () => {
         const tabs = await tabsInfo(page);
         assert.equal(tabs[0].title, 'Target Home', 'the opener did not navigate');
         assert.equal(await frame.textContent('h1'), 'Target Home');
-        assert.equal(realPageOpened, false, 'no real browser tab/window should ever open');
+        await assertNoRealPage(() => realPageOpened);
       });
     });
   });
 
   it('T-70: a page that sets a script-injected, HTML-tag-shaped title is shown as inert text', async () => {
-    covers('T-70', ['FR-TAB-15']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       let dialogFired = false;
       page.on('dialog', async (d) => {
@@ -351,7 +488,6 @@ describe('new-window: links', () => {
   });
 
   it('T-71: HTML-tag-shaped href/title attributes on a proxied page render as text, not markup', async () => {
-    covers('T-71', ['FR-TAB-15']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-71', page, async () => {
         await loadFixturePath(page, fixtureBase, '/xss-favicon');
@@ -366,7 +502,6 @@ describe('new-window: links', () => {
   });
 
   it('NEW-T18: data:/blob:/about: spelled with tabs, newlines or leading C0 controls stay blocked', async () => {
-    covers('NEW-T18', ['FR-NEW-02']);
     await withShellTest({ loadPath: '/' }, async (page, { context }) => {
       let realPageOpened = false;
       context.on('page', () => { realPageOpened = true; });
@@ -418,7 +553,7 @@ describe('new-window: links', () => {
           message: 'an obfuscated data:/blob:/about: link or form must not open a tab',
         });
         assert.equal(await frame.textContent('h1'), 'Target Home', 'the opener did not navigate');
-        assert.equal(realPageOpened, false, 'no real browser tab/window should ever open');
+        await assertNoRealPage(() => realPageOpened);
 
         // window.open reads the same spellings the same way: the
         // data: URL is refused, about:blank opens a blank shell tab.
@@ -428,7 +563,7 @@ describe('new-window: links', () => {
         assert.equal(await frame.evaluate(() => typeof window.__openBlank), 'object');
         const tabs = await tabsInfo(page);
         assert.ok(tabs.some((t) => t.kind === 'blank' || t.url === 'about:blank'));
-        assert.equal(realPageOpened, false, 'no real browser tab/window should ever open');
+        await assertNoRealPage(() => realPageOpened);
       });
     });
   });

@@ -9,7 +9,8 @@
  * are only ever written with textContent / attributes.
  *
  * Tabs are reordered by dragging, by Alt+Arrow keys on the focused tab, or
- * from the tab's context menu. The focused tab closes with Delete (the
+ * from the tab's context menu (right-click, or a touch / pen long
+ * press). The focused tab closes with Delete (the
  * close button is pointer-only; see buildTab), as well as Alt+W for the
  * active tab and the context menu's "Close tab".
  *
@@ -35,12 +36,34 @@
  *
  *   Y.ui.createTabBar(listEl, handlers)
  *     -> { render, updateTab, setLayout, setMenuOpen, hitElement }
+ *   Y.ui.droppedText(ev) / Y.ui.hasDroppedText(ev)
+ *     the text a drop carries (first non-comment line), and whether
+ *     a drag carries any: the one reading the strip, the address
+ *     bar and the shell's empty areas share.
  */
 (function (global) {
   'use strict';
 
   var Y = (global.Yoroxy = global.Yoroxy || {});
   Y.ui = Y.ui || {};
+
+  function droppedText(ev) {
+    if (!ev.dataTransfer) return '';
+    var text = ev.dataTransfer.getData('text/uri-list') ||
+      ev.dataTransfer.getData('text/plain');
+    return String(text || '').split(/\r?\n/).filter(function (line) {
+      return line && line.charAt(0) !== '#';
+    })[0] || '';
+  }
+
+  function hasDroppedText(ev) {
+    var types = ev.dataTransfer ? ev.dataTransfer.types : null;
+    return !!types && (types.indexOf('text/uri-list') !== -1 ||
+      types.indexOf('text/plain') !== -1);
+  }
+
+  Y.ui.droppedText = droppedText;
+  Y.ui.hasDroppedText = hasDroppedText;
 
   /*
    * handlers: { onActivate(id), onClose(id), onMove(id, index),
@@ -57,6 +80,11 @@
     var dragId = null;
     var lastScrolledId = null;
     var menuOpenId = null;
+    /* The tab holding the roving tabindex while the drawer is
+     * open: the focused one, not the active one (arrows move
+     * focus there without activating). Outside the drawer the
+     * active tab is the entry point, as render keeps it. */
+    var rovingId = null;
     var dropMark = null; // { el, cls } currently shown drop indicator
     var rectCache = Object.create(null); // tab id -> rect, during a drag
 
@@ -96,7 +124,7 @@
       hit.setAttribute('aria-controls', 'content');
       hit.setAttribute('aria-haspopup', 'menu');
       hit.setAttribute('aria-expanded', 'false');
-      hit.setAttribute('aria-keyshortcuts', moveKeys());
+      hit.setAttribute('aria-keyshortcuts', moveKeys(tab.pinned));
       el.appendChild(hit);
 
       var fav = document.createElement('span');
@@ -173,7 +201,76 @@
         ev.preventDefault();
       });
 
+      /* A touch or pen long press opens the tab menu, as a long
+       * press on Back / Forward opens the history list: the
+       * contextmenu event alone is not fired by every touch
+       * browser. The mouse keeps right-click and drag reorder,
+       * so it gets no timer. A press that opens the menu must
+       * not also activate the tab on release, and a contextmenu
+       * arriving after the timer must not open the menu twice;
+       * a contextmenu arriving first cancels the timer. */
+      var pressTimer = null;
+      var pressId = null;
+      var pressX = 0;
+      var pressY = 0;
+      var longPressed = false;
+      function cancelPress() {
+        if (pressTimer !== null) {
+          clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+        pressId = null;
+      }
+      el.addEventListener('pointerdown', function (ev) {
+        if (ev.pointerType === 'mouse' || ev.button !== 0) return;
+        /* The close and speaker buttons answer their own press. */
+        if (ev.target.closest && ev.target.closest('button')) return;
+        /* One press at a time: a second pointer neither restarts
+         * the timer at its own point nor, on release, cancels the
+         * first pointer's press. */
+        if (pressId !== null) return;
+        longPressed = false;
+        pressId = ev.pointerId;
+        pressX = ev.clientX;
+        pressY = ev.clientY;
+        pressTimer = setTimeout(function () {
+          pressTimer = null;
+          longPressed = true;
+          handlers.onContext(tab.id, pressX, pressY);
+        }, 500);
+      });
+      el.addEventListener('pointermove', function (ev) {
+        /* Moving off the press point is a scroll of the strip,
+         * not a long press. */
+        if (pressTimer !== null && ev.pointerId === pressId &&
+            (Math.abs(ev.clientX - pressX) > 10 ||
+             Math.abs(ev.clientY - pressY) > 10)) {
+          cancelPress();
+        }
+      });
+      /* A pen that leaves the tab while pressed is no longer
+       * pressing it (a touch pointer is captured, so its leave
+       * comes with its release). */
+      el.addEventListener('pointerleave', function (ev) {
+        if (ev.pointerId === pressId) cancelPress();
+      });
+      ['pointerup', 'pointercancel'].forEach(function (type) {
+        el.addEventListener(type, function (ev) {
+          if (ev.pointerId !== pressId) return;
+          cancelPress();
+          /* The flag belongs to this release: clear it after
+           * the click the release produces, so a release with
+           * no click cannot swallow the next genuine press. */
+          if (longPressed) {
+            setTimeout(function () { longPressed = false; }, 0);
+          }
+        });
+      });
       el.addEventListener('click', function () {
+        if (longPressed) {
+          longPressed = false;
+          return;
+        }
         /* A click focuses the tab it activates, so keyboard use
          * continues from the tab the pointer chose. */
         hit.focus();
@@ -191,6 +288,9 @@
       });
       el.addEventListener('contextmenu', function (ev) {
         ev.preventDefault();
+        /* The long-press timer already opened this menu. */
+        if (longPressed) return;
+        cancelPress();
         /* Keyboard invocation (Shift+F10 / Menu key) reports no pointer
          * position in some browsers; anchor the menu to the tab then. */
         if (ev.clientX || ev.clientY) {
@@ -201,12 +301,28 @@
         }
       });
       hit.addEventListener('keydown', function (ev) { onTabKey(ev, tab.id); });
+      hit.addEventListener('focus', function () {
+        rovingId = tab.id;
+        if (handlers.isDrawerOpen && handlers.isDrawerOpen()) {
+          Object.keys(elements).forEach(function (key) {
+            elements[key].tabHit.tabIndex = key === rovingId ? 0 : -1;
+          });
+        }
+      });
 
       el.addEventListener('dragstart', function (ev) {
+        cancelPress();
         dragId = tab.id;
         rectCache = Object.create(null);
         ev.dataTransfer.effectAllowed = 'move';
-        try { ev.dataTransfer.setData('text/plain', tab.id); } catch (err) { /* ignore */ }
+        /* A custom type, not text/plain: a tab dragged out of the
+         * shell must not hand its internal id to whatever receives
+         * the drop, and the shell's own text drop targets must not
+         * read a tab drag as dropped text. The reorder itself runs
+         * on dragId above, never on the drag data. */
+        try {
+          ev.dataTransfer.setData('application/x-yoroxy-tab', tab.id);
+        } catch (err) { /* ignore */ }
         el.classList.add('dragging');
       });
       el.addEventListener('dragend', function () {
@@ -227,7 +343,7 @@
     }
 
     function faviconNode(tab) {
-      if (tab.loading) {
+      if (tab.loadState === 'loading') {
         var s = document.createElement('span');
         s.className = 'spin';
         s.innerHTML = Y.icons.svg('spinner');
@@ -263,19 +379,30 @@
       var active = tab.id === activeId;
       el.tabPinned = !!tab.pinned;
       el.tabMuted = !!tab.muted;
+      /* Delete does not close a pinned tab, so it is not one of
+       * its shortcuts; pinning or unpinning re-marks it. */
+      hit.setAttribute('aria-keyshortcuts', moveKeys(tab.pinned));
       el.classList.toggle('is-active', active);
       el.classList.toggle('is-pinned', !!tab.pinned);
       el.classList.toggle('has-audio', !!tab.muted || !!tab.audible);
       hit.setAttribute('aria-selected', active ? 'true' : 'false');
-      hit.tabIndex = active ? 0 : -1;
+      if (handlers.isDrawerOpen && handlers.isDrawerOpen() && !rovingId) {
+        rovingId = activeId || tab.id;
+      }
+      /* In the drawer the focused tab keeps the one tab stop; an
+       * update naming the active tab must not take it back. */
+      hit.tabIndex = handlers.isDrawerOpen && handlers.isDrawerOpen()
+        ? (tab.id === rovingId ? 0 : -1)
+        : (active ? 0 : -1);
       var name = tab.title && tab.title.trim() ? tab.title : 'Untitled';
       /* The accessible name is stated outright on every update, not read
        * off the visible title: the title is truncated, may be replaced by
        * the loading spinner's tab, and says nothing about loading. */
       var waiting = tab.permissionWaiting || 0;
       var label = name + (tab.pinned ? ' (pinned)' : '') +
-        (tab.loading ? ' (loading)' : '') +
-        (tab.muted ? ' (muted)' : tab.audible ? ' (playing audio)' : '') +
+        (tab.loadState === 'loading' ? ' (loading)' : '') +
+        (tab.muted ? ' (muted)' : tab.audible ? ' (playing audio)'
+          : tab.audibleUnknown ? ' (audio state unknown)' : '') +
         (waiting ? ' (' + waiting + ' permission request' +
           (waiting === 1 ? '' : 's') + ' waiting)' : '');
       if (hit.getAttribute('aria-label') !== label) {
@@ -316,7 +443,7 @@
        * not only its id: a view can carry an id whose data has not arrived
        * (the fallback shows), and the same id with data must then replace
        * the fallback. */
-      var sig = tab.loading ? 'spin'
+      var sig = tab.loadState === 'loading' ? 'spin'
         : tab.faviconId ? (tab.favicon ? 'icon:' + tab.faviconId : 'missing:' + tab.faviconId)
         : 'globe';
       if (el.tabSig !== sig) {
@@ -328,6 +455,14 @@
 
     function render(tabs, activeId) {
       var seen = Object.create(null);
+      if (handlers.isDrawerOpen && handlers.isDrawerOpen()) {
+        if (!tabs.some(function (tab) { return tab.id === rovingId; })) {
+          rovingId = tabs.some(function (tab) { return tab.id === activeId; })
+            ? activeId : (tabs.length ? tabs[0].id : null);
+        }
+      } else {
+        rovingId = activeId;
+      }
       /* Remember a focused tab so reordering or removing tabs does not
        * drop focus to the document body. */
       var focusedId = null;
@@ -362,8 +497,10 @@
         }
       });
       /* With no active tab, the first tab is the tablist's entry point so
-       * it stays reachable by keyboard. */
-      if (!elements[activeId] && listEl.children.length) {
+       * it stays reachable by keyboard. In the drawer rovingId
+       * already names that tab (seeded above). */
+      if (!(handlers.isDrawerOpen && handlers.isDrawerOpen()) &&
+          !elements[activeId] && listEl.children.length) {
         listEl.children[0].tabHit.tabIndex = 0;
       }
       if (focusedId !== null && !listEl.contains(document.activeElement)) {
@@ -396,9 +533,9 @@
       bar.classList.toggle('has-overflow-after', !!after);
     }
 
-    function moveKeys() {
+    function moveKeys(pinned) {
       var move = layout === 'vertical' ? 'Alt+ArrowUp Alt+ArrowDown' : 'Alt+ArrowLeft Alt+ArrowRight';
-      return move + ' Delete Shift+F10';
+      return move + (pinned ? '' : ' Delete') + ' Shift+F10';
     }
 
     /* --- keyboard navigation (roving tabindex) --- */
@@ -410,14 +547,21 @@
       var vertical = layout === 'vertical';
       /* Delete closes the focused tab: the keyboard counterpart of its
        * pointer-only close button. */
-      if (ev.key === 'Delete' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+      if (ev.key === 'Delete' &&
+          !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
         ev.preventDefault();
         ev.stopPropagation();
         /* Delete does not close a pinned tab. */
         if (!elements[id].tabPinned) handlers.onClose(id);
         return;
       }
-      if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
+      /* Shift+F10 with Shift alone, and the Menu key with no
+       * modifier: a chord carrying Alt / Ctrl / Cmd (or Shift
+       * with the Menu key) is some other command, not this. */
+      if ((ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey &&
+            ev.key === 'F10') ||
+          (!ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey &&
+            ev.key === 'ContextMenu')) {
         ev.preventDefault();
         ev.stopPropagation();
         var r = elements[id].tabHit.getBoundingClientRect();
@@ -447,6 +591,10 @@
         handlers.onMove(id, to);
         return;
       }
+      /* Plain movement and activation are unmodified keys only:
+       * a modified arrow / Home / End / Enter / Space is a shell
+       * or browser chord, not tab-strip navigation. */
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
       var next = null;
       if (ev.key === (vertical ? 'ArrowDown' : 'ArrowRight')) next = ids[(i + 1) % ids.length];
       else if (ev.key === (vertical ? 'ArrowUp' : 'ArrowLeft')) next = ids[(i - 1 + ids.length) % ids.length];
@@ -548,9 +696,19 @@
 
     listEl.addEventListener('dragover', function (ev) {
       if (!dragId) {
-        if (hasDroppedText(ev) && handlers.onDropText) {
-          ev.preventDefault();
-          ev.dataTransfer.dropEffect = 'copy';
+        /* Dropped text does not navigate while a permission
+         * prompt is shown (shell-ui.js dropText refuses it too):
+         * the tab bar stays usable for switching tabs, not for
+         * sending the asking tab somewhere else. Reordering a
+         * tab by dragging it, below, is not navigation and
+         * still runs. */
+        if (hasDroppedText(ev)) {
+          if (handlers.onDropText && !Y.ui.permissionPromptOpen()) {
+            ev.preventDefault();
+            ev.dataTransfer.dropEffect = 'copy';
+          } else {
+            ev.dataTransfer.dropEffect = 'none';
+          }
         }
         return;
       }
@@ -586,21 +744,6 @@
     }
 
     /* --- the empty strip and dropped text --- */
-
-    function droppedText(ev) {
-      if (!ev.dataTransfer) return '';
-      var text = ev.dataTransfer.getData('text/uri-list') ||
-        ev.dataTransfer.getData('text/plain');
-      return String(text || '').split(/\r?\n/).filter(function (line) {
-        return line && line.charAt(0) !== '#';
-      })[0] || '';
-    }
-
-    function hasDroppedText(ev) {
-      var types = ev.dataTransfer ? ev.dataTransfer.types : null;
-      return !!types && (types.indexOf('text/uri-list') !== -1 ||
-        types.indexOf('text/plain') !== -1);
-    }
 
     listEl.addEventListener('dblclick', function (ev) {
       if (ev.target === listEl && handlers.onNewTab) handlers.onNewTab();
@@ -669,7 +812,7 @@
         updateOverflow();
         rectCache = Object.create(null);
         Object.keys(elements).forEach(function (key) {
-          elements[key].tabHit.setAttribute('aria-keyshortcuts', moveKeys());
+          elements[key].tabHit.setAttribute('aria-keyshortcuts', moveKeys(elements[key].tabPinned));
         });
       },
       /* aria-expanded on the tab whose context menu is open (or null). */

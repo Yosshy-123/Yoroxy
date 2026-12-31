@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { covers } from '../../support/traceability.mjs';
+import { fileURLToPath } from 'node:url';
 import { pollUntil } from '../../support/stable.mjs';
 
 const JS = new URL('../../../public/assets/js/', import.meta.url);
@@ -17,7 +17,7 @@ const JS = new URL('../../../public/assets/js/', import.meta.url);
 function load(...files) {
   const win = {};
   const context = vm.createContext({ window: win, console, URL, setTimeout, clearTimeout });
-  for (const f of files) vm.runInContext(fs.readFileSync(new URL(f, JS), 'utf8'), context, { filename: f });
+  for (const f of files) vm.runInContext(fs.readFileSync(new URL(f, JS), 'utf8'), context, { filename: fileURLToPath(new URL(f, JS)) });
   return win.Yoroxy;
 }
 
@@ -26,8 +26,7 @@ const ids = (reg) => Array.from(reg.list(), (t) => t.id); // an array of this re
 
 describe('tab registry', () => {
   it('R-UNIT-06: insertion position, lookups, window names, removal and moves', () => {
-    covers('R-UNIT-06', ['BROWSER-UNITS']);
-    const Y = load('container/tab-registry.js');
+    const Y = load('common/config.js', 'container/tab-registry.js');
     const reg = Y.tabRegistry.create();
     for (const id of ['a', 'b', 'c']) reg.insert({ id }, {});
     assert.deepEqual(ids(reg), ['a', 'b', 'c'], 'no options: appended');
@@ -103,7 +102,6 @@ describe('tab registry', () => {
   });
 
   it('R-UNIT-06: pinned tabs lead the list and no insert or move crosses the boundary', () => {
-    covers('R-UNIT-06c', ['BROWSER-UNITS', 'FR-TAB-17']);
     const Y = load('container/tab-registry.js');
     const reg = Y.tabRegistry.create();
     for (const id of ['a', 'b', 'c']) reg.insert({ id }, {});
@@ -130,7 +128,6 @@ describe('tab registry', () => {
   });
 
   it('R-UNIT-06: tabForWindow finds the tab of a nested frame and stops on odd parents', () => {
-    covers('R-UNIT-06b', ['BROWSER-UNITS']);
     const Y = load('container/tab-registry.js');
     const reg = Y.tabRegistry.create();
     const top1 = {};
@@ -166,12 +163,18 @@ describe('tab traversal', () => {
   }
 
   it('R-UNIT-07: a step to another document loads its URL; no step, or a closed tab, does nothing', () => {
-    covers('R-UNIT-07', ['BROWSER-UNITS']);
     const { calls, traversal, tab } = setup();
     assert.equal(traversal.traverse(tab, -1), false, 'empty history');
     tab.history.observe('https://a.test/', {});
     tab.history.observe('https://b.test/', {});
+    // A timed-out load still standing is superseded by the step:
+    // its record, replacement intent included, must not attach
+    // to a landing after the traversal.
+    tab.lateLoad = { url: 'https://b.test/', targetIndex: -1, replaceToken: 5 };
+    tab.replaceNavToken = 5;
     assert.equal(traversal.traverse(tab, -1), true);
+    assert.equal(tab.lateLoad, null, 'the step drops the late load');
+    assert.equal(tab.replaceNavToken, 0, 'and its replacement mark');
     assert.deepEqual(calls.navigate, [{ kind: 'web', url: 'https://a.test/', via: 'url' }]);
     assert.equal(traversal.traverse(tab, -1), false, 'already heading for the first entry');
     assert.equal(calls.navigate.length, 1);
@@ -179,13 +182,18 @@ describe('tab traversal', () => {
   });
 
   it('R-UNIT-07: a step inside the document goes through the browser; the URL is loaded only if that does not settle', async () => {
-    covers('R-UNIT-07b', ['BROWSER-UNITS']);
     const keys = [];
     const win = { navigation: { traverseTo: (k) => { keys.push(k); return { committed: Promise.resolve(), finished: Promise.resolve() }; } } };
     const first = setup(win);
     first.tab.history.observe('https://a.test/', { key: 'k1' });
     first.tab.history.observe('https://a.test/#x', { sameDocument: true, key: 'k2' });
+    // A native same-document step loads nothing through the
+    // shell, so it too drops a standing late load.
+    first.tab.lateLoad = { url: 'https://a.test/#x', targetIndex: -1, replaceToken: 5 };
+    first.tab.replaceNavToken = 5;
     assert.equal(first.traversal.traverse(first.tab, -1), true);
+    assert.equal(first.tab.lateLoad, null);
+    assert.equal(first.tab.replaceNavToken, 0);
     assert.deepEqual(keys, ['k1'], 'the entry is traversed natively');
     assert.deepEqual([first.calls.refresh, first.calls.update, first.calls.navigate.length], [1, 1, 0], 'nothing is loaded yet');
     // Fixed wait past the 400ms native-traversal deadline
@@ -216,7 +224,6 @@ describe('tab traversal', () => {
   });
 
   it('R-UNIT-07: without the Navigation API history.go is used, and with neither the URL is loaded', () => {
-    covers('R-UNIT-07c', ['BROWSER-UNITS']);
     const gone = [];
     const viaHistory = setup({ history: { go: (d) => gone.push(d) } });
     viaHistory.tab.history.observe('https://a.test/', {});
@@ -231,8 +238,88 @@ describe('tab traversal', () => {
     assert.deepEqual(neither.calls.navigate, [{ kind: 'web', url: 'https://a.test/', via: 'url' }]);
   });
 
+  it('R-UNIT-07: quick steps inside the document compose; an opposite step waits for the landing', async () => {
+    const gone = [];
+    const { calls, traversal, tab } = setup({ history: { go: (d) => gone.push(d) } });
+    tab.history.observe('https://a.test/', {});
+    tab.history.observe('https://a.test/#1', { sameDocument: true });
+    tab.history.observe('https://a.test/#2', { sameDocument: true });
+    tab.history.observe('https://a.test/#3', { sameDocument: true });
+    // Three Backs before any lands: each is queued on the
+    // browser's own history, none loads the URL.
+    traversal.traverse(tab, -1);
+    traversal.traverse(tab, -1);
+    traversal.traverse(tab, -1);
+    assert.deepEqual(gone, [-1, -1, -1]);
+    assert.equal(calls.navigate.length, 0);
+    // A Forward against the flight is held until it lands (the
+    // browser drops an opposite go issued mid-traversal), then
+    // issued as its own step.
+    traversal.traverse(tab, 1);
+    assert.deepEqual(gone, [-1, -1, -1], 'the opposite step is not issued yet');
+    tab.history.observe('https://a.test/', { type: 'traverse', sameDocument: true });
+    await pollUntil(() => gone.length, (n) => n === 4, {
+      timeoutMs: 5000,
+      message: 'the held Forward is issued once the flight lands',
+    });
+    assert.deepEqual(gone, [-1, -1, -1, 1]);
+    assert.equal(calls.navigate.length, 0);
+
+    // A document already known to traverse natively gets no
+    // fallback deadline: a slow landing is not reloaded over.
+    const known = setup({ history: { go: () => {} } });
+    known.tab.history.observe('https://a.test/', {});
+    known.tab.history.observe('https://a.test/#x', { sameDocument: true });
+    known.tab.nativeTraversalWorks = true;
+    known.traversal.traverse(known.tab, -1);
+    await sleep(500);
+    assert.equal(known.calls.navigate.length, 0);
+  });
+
+  it('R-UNIT-07: a same-document step the browser will not traverse moves in place, and later steps do not wait again', async () => {
+    const Y = load('common/config.js', 'common/url-utils.js', 'container/tab-history.js', 'container/tab-registry.js', 'container/tab-traversal.js');
+    const gone = [];
+    const moved = [];
+    const navigated = [];
+    const tab = {
+      closed: false,
+      history: Y.tabHistory.create(),
+      iframe: { contentWindow: { history: { go: (d) => gone.push(d) } } },
+    };
+    const traversal = Y.tabTraversal.create({
+      navigate: (_tab, desc) => navigated.push(desc.url),
+      refresh: () => {},
+      emitUpdate: () => {},
+      sameDocumentMove: (_tab, url) => {
+        moved.push(url);
+        tab.history.observe(url, { type: 'traverse', sameDocument: true });
+        return true;
+      },
+    });
+    tab.history.observe('https://a.test/', {});
+    tab.history.observe('https://a.test/#x', { sameDocument: true });
+    // The native step never lands (the launcher's about:blank
+    // window): the fallback moves the showing document in place
+    // instead of loading the entry's URL over the step, so the
+    // forward entry survives.
+    assert.equal(traversal.traverse(tab, -1), true);
+    await pollUntil(() => moved.length, (n) => n === 1, {
+      timeoutMs: 5000,
+      message: 'the fallback moves in place',
+    });
+    assert.deepEqual(moved, ['https://a.test/']);
+    assert.deepEqual(navigated, [], 'nothing is loaded');
+    assert.equal(tab.history.canGoForward(), true, 'forward survives');
+    assert.equal(tab.nativeTraversalFails, true);
+    // The next step in this document moves in place at once: no
+    // native attempt, no wait with the address bar behind.
+    assert.equal(traversal.traverse(tab, 1), true);
+    assert.deepEqual(moved, ['https://a.test/', 'https://a.test/#x']);
+    assert.deepEqual(gone, [-1], 'only the first step tried the browser');
+    assert.deepEqual(navigated, []);
+  });
+
   it('R-UNIT-07: describeUrl reopens web URLs as typed, and internal addresses as their page', () => {
-    covers('R-UNIT-07d', ['BROWSER-UNITS']);
     const { Y } = setup();
     assert.deepEqual(JSON.parse(JSON.stringify(Y.tabTraversal.describeUrl('https://a.test/p?q=1'))), { kind: 'web', url: 'https://a.test/p?q=1', via: 'url' });
     assert.equal(Y.tabTraversal.describeUrl('yoroxy://newtab').kind, 'internal');

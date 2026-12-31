@@ -17,12 +17,12 @@
   /*
    * els: { back, forward, reload, home, settings, menu?, tabs, form,
    *        input, tabCount, main, site?, bookmark?, suggestions?,
-   *        clear?, draft?, error?, warning?, toolbar?, zoom? }
+   *        clear?, error?, warning?, toolbar?, zoom? }
    * handlers: { onBack, onForward, onReload, onStop, onHome, onSettings,
    *             onMenu?, onTabsToggle, onSubmit(text, { newTab }),
    *             maxLength?, onSite?, onBookmark?, onZoom?,
    *             onHistory?(direction), onAddressInput?(text),
-   *             onSuggestion?(item) }
+   *             onSuggestion?(item, newTab) }
    * onSubmit may return false to reject the text (for example when it is too
    * long); the typed text and the editing state are then kept, so it can be
    * fixed and resent. An empty submission is not sent at all: the bar goes
@@ -34,17 +34,69 @@
     var loading = false;
     var maxLength = handlers.maxLength || 0;
 
+    /* The address bar's standing title, as the markup states it:
+     * setUrl adds the truncation warning to it, never replaces it. */
+    var addressTitle = els.input.title;
     var reloadIcon = els.reload.querySelector('[data-icon]');
     var loadingStatus = document.getElementById('loading-status');
 
+    /* The warning and error bars scroll past their height cap
+     * (shell.css), at a high interface zoom in particular.
+     * While a bar's text overflows it is a Tab stop, so a
+     * keyboard user can land on it and scroll it with the
+     * arrow keys, as the permission prompt's scrolling text
+     * is; when everything fits it is no stop at all. The
+     * judgement is remade when the text is set and when the
+     * bar's size changes (a window resize, an interface zoom
+     * step), which is when the overflow can start or end. */
+    function reflectBarFocusable(bar) {
+      if (bar) {
+        bar.tabIndex = bar.scrollHeight > bar.clientHeight ? 0 : -1;
+      }
+    }
+    function reflectBarsFocusable() {
+      reflectBarFocusable(els.warning);
+      reflectBarFocusable(els.error);
+    }
+    if (global.ResizeObserver) {
+      var barObserver = new global.ResizeObserver(reflectBarsFocusable);
+      if (els.warning) barObserver.observe(els.warning);
+      if (els.error) barObserver.observe(els.error);
+    }
+
     /* Set by a long press that opened the history list: the click
-     * that follows the release must not also step. */
+     * that follows the release must not also step. It belongs to
+     * that one release: pointerup / pointercancel anywhere
+     * schedules its clearing after the click that release
+     * produces, so a release off the button (which produces no
+     * click on it) cannot leave the next genuine press
+     * swallowed. */
     var suppressStep = { back: false, forward: false };
+    var suppressId = { back: null, forward: null };
+    ['pointerup', 'pointercancel'].forEach(function (type) {
+      document.addEventListener(type, function (ev) {
+        /* Only the long-pressing pointer's own release clears its
+         * flag: another pointer released first must not let the
+         * click that follows this release step as well. */
+        ['back', 'forward'].forEach(function (direction) {
+          if (!suppressStep[direction] ||
+              ev.pointerId !== suppressId[direction]) return;
+          setTimeout(function () {
+            suppressStep[direction] = false;
+            suppressId[direction] = null;
+          }, 0);
+        });
+      });
+    });
     /* Back / Forward are never disabled outright: with nowhere to
      * step they still open the history list (the way to the full
      * history), so they carry aria-disabled instead of disabled. */
     els.back.addEventListener('click', function () {
-      if (suppressStep.back) { suppressStep.back = false; return; }
+      if (suppressStep.back) {
+        suppressStep.back = false;
+        suppressId.back = null;
+        return;
+      }
       if (els.back.getAttribute('aria-disabled') === 'true') {
         if (handlers.onHistory) handlers.onHistory('back');
         return;
@@ -52,7 +104,11 @@
       handlers.onBack();
     });
     els.forward.addEventListener('click', function () {
-      if (suppressStep.forward) { suppressStep.forward = false; return; }
+      if (suppressStep.forward) {
+        suppressStep.forward = false;
+        suppressId.forward = null;
+        return;
+      }
       if (els.forward.getAttribute('aria-disabled') === 'true') {
         if (handlers.onHistory) handlers.onHistory('forward');
         return;
@@ -86,11 +142,13 @@
       var direction = pair[0];
       var btn = pair[1];
       var pressTimer = null;
+      var pressId = null;
       function cancelPress() {
         if (pressTimer !== null) {
           clearTimeout(pressTimer);
           pressTimer = null;
         }
+        pressId = null;
       }
       btn.addEventListener('contextmenu', function (ev) {
         if (!handlers.onHistory) return;
@@ -100,18 +158,28 @@
       });
       btn.addEventListener('pointerdown', function (ev) {
         if (!handlers.onHistory || ev.button !== 0) return;
-        cancelPress();
+        /* One press at a time, as on a tab: a second pointer
+         * neither restarts the timer nor, on release or leaving,
+         * cancels the first pointer's press. */
+        if (pressId !== null) return;
+        pressId = ev.pointerId;
         pressTimer = setTimeout(function () {
           pressTimer = null;
           suppressStep[direction] = true;
+          suppressId[direction] = pressId;
           handlers.onHistory(direction);
         }, 500);
       });
       ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (type) {
-        btn.addEventListener(type, cancelPress);
+        btn.addEventListener(type, function (ev) {
+          if (ev.pointerId === pressId) cancelPress();
+        });
       });
       btn.addEventListener('keydown', function (ev) {
-        if (handlers.onHistory && ev.altKey && ev.key === 'ArrowDown') {
+        /* Alt+ArrowDown exactly: Ctrl, Meta or Shift beside Alt
+         * is another chord, not this list. */
+        if (handlers.onHistory && ev.altKey && !ev.ctrlKey &&
+            !ev.metaKey && !ev.shiftKey && ev.key === 'ArrowDown') {
           ev.preventDefault();
           ev.stopPropagation();
           handlers.onHistory(direction);
@@ -144,115 +212,16 @@
       });
     }
 
-    /* --- address suggestions --- */
-    var suggestionItems = [];
-    var suggestionIndex = -1;
-
-    function hideSuggestions() {
-      suggestionItems = [];
-      suggestionIndex = -1;
-      if (els.suggestions) {
-        els.suggestions.hidden = true;
-        els.suggestions.textContent = '';
+    /* --- address suggestions (common/address-suggestions.js) --- */
+    var suggestions = Y.addressSuggestions.create({
+      input: els.input,
+      list: els.suggestions,
+      onChoose: function (item, newTab) {
+        if (handlers.onSuggestion) handlers.onSuggestion(item, newTab);
       }
-      els.input.removeAttribute('aria-activedescendant');
-      els.input.setAttribute('aria-expanded', 'false');
-    }
-
-    var SOURCE_ICONS = {
-      'Bookmark': 'star',
-      'Open tab history': 'clock',
-      'Closed tab': 'tabs'
-    };
-
-    /* The address as read at a glance: host first, then the path,
-     * so a long address truncates at its tail, not its host. */
-    function displayAddress(url) {
-      try {
-        var u = new URL(url);
-        return u.host + (u.pathname === '/' ? '' : u.pathname) +
-          u.search + u.hash;
-      } catch (err) {
-        return url;
-      }
-    }
-
-    function renderSuggestions(items, forText) {
-      if (!els.suggestions) return;
-      /* A list answering older input, or arriving after focus left
-       * the address bar, is not shown against the current text. */
-      if (forText !== undefined &&
-          (els.input.value.slice(0, 512) !== forText ||
-           document.activeElement !== els.input)) return;
-      suggestionItems = Array.isArray(items) ? items.slice(0, 8) : [];
-      suggestionIndex = -1;
-      els.suggestions.textContent = '';
-      els.input.removeAttribute('aria-activedescendant');
-      if (!suggestionItems.length) {
-        els.suggestions.hidden = true;
-        els.input.setAttribute('aria-expanded', 'false');
-        return;
-      }
-      suggestionItems.forEach(function (item, i) {
-        var row = document.createElement('div');
-        row.id = 'suggestion-' + i;
-        row.className = 'suggestion';
-        row.setAttribute('role', 'option');
-        row.setAttribute('aria-selected', 'false');
-        row.title = item.url;
-        var text = document.createElement('span');
-        text.className = 'suggestion-text';
-        var title = document.createElement('span');
-        title.className = 'suggestion-title';
-        title.textContent = item.title || displayAddress(item.url);
-        var url = document.createElement('span');
-        url.className = 'suggestion-url';
-        url.textContent = displayAddress(item.url);
-        text.appendChild(title);
-        text.appendChild(url);
-        var source = document.createElement('span');
-        source.className = 'suggestion-source';
-        if (Y.icons && SOURCE_ICONS[item.source]) {
-          var sourceIcon = document.createElement('span');
-          sourceIcon.className = 'suggestion-source-icon';
-          sourceIcon.setAttribute('aria-hidden', 'true');
-          sourceIcon.innerHTML = Y.icons.svg(SOURCE_ICONS[item.source]);
-          source.appendChild(sourceIcon);
-        }
-        source.appendChild(document.createTextNode(item.source || ''));
-        row.appendChild(text);
-        row.appendChild(source);
-        row.addEventListener('mousedown', function (ev) {
-          /* Keep the address bar's focus and draft handling; the
-           * choice itself is the click that follows, so touch and
-           * assistive-technology activation choose the same way. */
-          ev.preventDefault();
-        });
-        row.addEventListener('click', function () {
-          chooseSuggestion(i);
-        });
-        els.suggestions.appendChild(row);
-      });
-      els.suggestions.hidden = false;
-      els.input.setAttribute('aria-expanded', 'true');
-    }
-
-    function highlightSuggestion(index) {
-      suggestionIndex = index;
-      if (!els.suggestions) return;
-      Array.prototype.forEach.call(els.suggestions.children, function (row, i) {
-        row.classList.toggle('is-active', i === index);
-        row.setAttribute('aria-selected', i === index ? 'true' : 'false');
-      });
-      if (index >= 0) els.input.setAttribute('aria-activedescendant', 'suggestion-' + index);
-      else els.input.removeAttribute('aria-activedescendant');
-    }
-
-    function chooseSuggestion(index) {
-      var item = suggestionItems[index];
-      hideSuggestions();
-      if (item && handlers.onSuggestion) handlers.onSuggestion(item);
-    }
+    });
+    var hideSuggestions = suggestions.hide;
+    var renderSuggestions = suggestions.render;
 
     /* --- address bar --- */
     var downX = null;
@@ -314,17 +283,24 @@
           els.error.textContent = '';
         }
       }
+      reflectBarFocusable(els.error);
       reflectDraft();
     }
 
-    /* The draft state is visible: an Edited marker and a clear
-     * button while the bar holds typed text that is not the tab's
-     * address, and data-draft for the Escape layering. */
+    /* A clear button while the bar holds typed text, and
+     * data-draft for the Escape layering. */
     function reflectDraft() {
       var isDraft = editing && els.input.value !== currentUrl;
       els.input.setAttribute('data-draft', isDraft ? 'true' : 'false');
-      if (els.draft) els.draft.hidden = !isDraft;
-      if (els.clear) els.clear.hidden = !els.input.value;
+      if (els.clear) {
+        /* Hiding the clear button under the focus (the value
+         * emptied around it) would drop focus to the body: hand
+         * it to the address bar, as the zoom button does. */
+        var hadFocus = !els.input.value &&
+          document.activeElement === els.clear;
+        els.clear.hidden = !els.input.value;
+        if (hadFocus) els.input.focus();
+      }
     }
 
     if (els.clear) {
@@ -371,53 +347,21 @@
        * composition: Enter must not navigate and Escape must not revert
        * while text is being composed. */
       if (ev.isComposing || ev.keyCode === 229) return;
-      if (suggestionItems.length &&
-          (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
-        ev.preventDefault();
-        var step = ev.key === 'ArrowDown' ? 1 : -1;
-        /* The cycle includes the typed text itself (-1), so the
-         * user can always arrow back to what they typed. */
-        var next = suggestionIndex + step;
-        if (next < -1) next = suggestionItems.length - 1;
-        if (next >= suggestionItems.length) next = -1;
-        highlightSuggestion(next);
-        return;
-      }
-      if (suggestionItems.length && ev.key === 'Enter' && suggestionIndex >= 0) {
-        ev.preventDefault();
-        chooseSuggestion(suggestionIndex);
-        return;
-      }
-      if (ev.key === 'Escape' && suggestionItems.length) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        hideSuggestions();
-        return;
-      }
-      if (ev.key === 'Escape' && editing && els.input.value !== currentUrl) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        revert();
-        els.input.select();
-      } else if (ev.key === 'Enter') {
-        /* Take full manual control of Enter rather than relying on the
-         * input's native "submit the form" default action: Chromium does
-         * not perform that default action while Alt is held, so Alt+Enter
-         * would otherwise silently do nothing. Plain Enter is handled here
-         * too, for one consistent code path. Ctrl+Enter completes a
-         * single word to www.<word>.com (Shift: .net, Ctrl+Shift:
-         * .org), as in a browser's address bar; Alt still opens the
-         * result in a new tab. */
-        ev.preventDefault();
-        var word = els.input.value.trim();
-        if ((ev.ctrlKey || ev.shiftKey) && /^[a-z0-9-]+$/i.test(word)) {
-          var suffix = ev.ctrlKey && ev.shiftKey ? '.org'
-            : ev.shiftKey ? '.net' : '.com';
-          els.input.value = 'www.' + word + suffix;
-          editing = true;
+      /* A list answering text the bar no longer holds (the newer
+       * answer has not arrived) is not chosen from. */
+      suggestions.dropStale();
+      suggestions.handleKey(ev, {
+        onEscape: function () {
+          if (!editing || els.input.value === currentUrl) return false;
+          revert();
+          els.input.select();
+          return true;
+        },
+        onEnter: function (newTab, completed) {
+          if (completed) editing = true;
+          submit(newTab);
         }
-        submit(ev.altKey);
-      }
+      });
     });
 
     /* Dropping text or a link on the address bar opens it, as in a
@@ -428,9 +372,7 @@
     els.input.addEventListener('dragend', function () { internalDrag = false; });
     els.input.addEventListener('dragover', function (ev) {
       if (internalDrag) return;
-      var types = ev.dataTransfer ? ev.dataTransfer.types : [];
-      if (types && (types.indexOf('text/uri-list') !== -1 ||
-          types.indexOf('text/plain') !== -1)) {
+      if (Y.ui.hasDroppedText(ev)) {
         ev.preventDefault();
         ev.dataTransfer.dropEffect = 'copy';
       }
@@ -439,11 +381,7 @@
       /* Dragging the address bar's own selection within it moves
        * text; only a drop from elsewhere opens. */
       if (internalDrag || !ev.dataTransfer) return;
-      var text = ev.dataTransfer.getData('text/uri-list') ||
-        ev.dataTransfer.getData('text/plain');
-      text = String(text || '').split(/\r?\n/).filter(function (line) {
-        return line && line.charAt(0) !== '#';
-      })[0] || '';
+      var text = Y.ui.droppedText(ev);
       if (!text.trim()) return;
       ev.preventDefault();
       els.input.value = text.trim();
@@ -494,7 +432,8 @@
     }
 
     /* --- state setters --- */
-    function setUrl(url, force) {
+    function setUrl(url, force, truncatedAddress) {
+      if (force || (url || '') !== currentUrl) hideSuggestions();
       currentUrl = url || '';
       if (force) editing = false;
       if (!editing) setValue(currentUrl);
@@ -502,11 +441,14 @@
       /* The site button names the connection: a lock for https, an
        * open lock and a warning label for plain http, a globe for
        * internal pages. A truncated address says so. */
-      var truncated = currentUrl.length >= maxLength && maxLength > 0 &&
-        currentUrl.charAt(currentUrl.length - 1) === '\u2026';
+      /* The view says whether the address is the capped form of
+       * a longer one; its length and last character cannot - a
+       * whole address may end in an ellipsis, and a capped one
+       * with its password stripped is shorter than the cap. */
+      var truncated = !!truncatedAddress;
       els.input.title = truncated
-        ? 'This address is too long to show in full'
-        : '';
+        ? addressTitle + '; this address is too long to show in full'
+        : addressTitle;
       if (els.site) {
         var icon = 'globe';
         var label = 'Site information';
@@ -542,6 +484,7 @@
           }
           els.warning.textContent = warnings.join(' ');
           els.warning.hidden = !warnings.length;
+          reflectBarFocusable(els.warning);
         }
         els.site.classList.toggle('is-http', icon === 'unlock');
         els.site.classList.toggle('has-fragment', hasFragment);
@@ -566,9 +509,10 @@
     }
 
     var lastLoadState = 'idle';
-    function setLoading(value, loadState, silent) {
-      value = !!value;
-      var state = value ? 'loading' : (loadState || 'loaded');
+    /* The tab view's loadState is the one fact: 'loading' is
+     * loading, and how the last load ended otherwise. */
+    function setLoading(state, silent) {
+      var value = state === 'loading';
       if (value === loading && state === lastLoadState) return;
       var wasLoading = loading;
       loading = value;
@@ -587,10 +531,17 @@
        * failed one. A silent sync (a tab switch) only re-labels. */
       if (loadingStatus && !silent &&
           (loading || wasLoading || state === 'failed')) {
-        loadingStatus.textContent = loading ? 'Loading page'
+        /* Written only when it changes: the same outcome
+         * reported again (a load state that flips away and
+         * back without a load the user asked for) must not be
+         * announced a second time. */
+        var text = loading ? 'Loading page'
           : state === 'stopped' ? 'Loading stopped'
           : state === 'failed' ? 'Page failed to load'
           : 'Page loaded';
+        if (loadingStatus.textContent !== text) {
+          loadingStatus.textContent = text;
+        }
       }
     }
 
@@ -614,8 +565,19 @@
     function setZoom(percent) {
       if (!els.zoom) return;
       var shown = percent !== 100;
+      /* Hiding the button under the focus would drop focus to
+       * the body: hand it to the address bar instead. */
+      var hadFocus = !shown && document.activeElement === els.zoom;
       els.zoom.hidden = !shown;
-      if (!shown) return;
+      if (!shown) {
+        /* The name goes back to the level it now stands at, so
+         * a hidden button does not keep naming the level it
+         * last showed. */
+        els.zoom.setAttribute('aria-label', 'Zoom: 100%');
+        els.zoom.title = 'Zoom: 100%';
+        if (hadFocus) els.input.focus();
+        return;
+      }
       var label = 'Zoom: ' + percent + '%';
       els.zoom.setAttribute('aria-label', label);
       els.zoom.title = label;
@@ -649,6 +611,7 @@
     /* Show a tab's saved draft (or its address, for null) without taking
      * focus: the caller decides where focus goes after a tab switch. */
     function restoreDraft(text) {
+      hideSuggestions();
       if (text === null || text === undefined || text === currentUrl) {
         editing = false;
         setValue(currentUrl);

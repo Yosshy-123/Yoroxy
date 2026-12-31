@@ -1,8 +1,13 @@
 /*
  * The shell's context menu (#ctxmenu): a list of buttons positioned at the
  * pointer, closed by Escape, an outside click or window blur. While it is
- * open it owns the keyboard: focus stays inside it (Tab cycles through the
- * items) and shell shortcuts do not run, the zoom chords excepted
+ * open it owns the keyboard: focus stays inside it (Tab and Shift+Tab
+ * cycle through the items, rather than closing the menu and moving on
+ * as the ARIA menu pattern has it - the menu stands over the page
+ * slot, so Tab leaving it would land in the page or the toolbar
+ * behind a menu that is still open; Escape is the keyboard way out,
+ * and it returns focus to the control that opened the menu) and
+ * shell shortcuts do not run, the zoom chords excepted
  * (the find chords are claimed by the shortcut handler and do
  * not run either, so the browser's own find stays out).
  *
@@ -14,7 +19,9 @@
  *          percent, and minus / plus buttons that step the level
  *          without closing the menu; each button is a menu item
  *          of its own for the keyboard cycle.
- *          hint is the shortcut shown at the item's right edge;
+ *          hint is the shortcut shown at the item's right edge,
+ *          also carried as the item's aria-keyshortcuts so it is
+ *          not visual-only;
  *          checked marks the current choice (menuitemradio when
  *          radio is set, as for a list with one current entry,
  *          menuitemcheckbox otherwise); detail is a second line
@@ -56,6 +63,20 @@
   /* The open menu's zoom row, for updateContextZoom. */
   var menuZoom = null;
 
+  /* A hint names the shortcut as the menu prints it ('Ctrl+P',
+   * 'Alt+Left'); aria-keyshortcuts names the same chord by key
+   * value ('Control+P', 'Alt+ArrowLeft'). Only the tokens the
+   * shell's hints actually use are translated. */
+  var KEYSHORTCUT_TOKENS = {
+    Ctrl: 'Control', Up: 'ArrowUp', Down: 'ArrowDown',
+    Left: 'ArrowLeft', Right: 'ArrowRight'
+  };
+  function keyshortcutsOf(hint) {
+    return hint.split('+').map(function (token) {
+      return KEYSHORTCUT_TOKENS[token] || token;
+    }).join('+');
+  }
+
   function hideContextMenu(restoreFocus) {
     if (!menuCleanup && (!menuEl || menuEl.hidden)) return;
     if (menuCleanup) menuCleanup();
@@ -73,7 +94,14 @@
       menuEl.hidden = true;
       menuEl.textContent = '';
     }
-    if (restoreFocus && returnFocus && returnFocus.isConnected) {
+    /* A return target since disabled, or hidden by a [hidden] on
+     * itself or an ancestor, cannot take focus back: naming it
+     * would drop focus to the body all the same, so it counts as
+     * gone, as a disconnected one does. (Hiding by CSS alone,
+     * with no [hidden], is not seen here.) */
+    if (restoreFocus && returnFocus && returnFocus.isConnected &&
+        !returnFocus.disabled &&
+        !(returnFocus.closest && returnFocus.closest('[hidden]'))) {
       try { returnFocus.focus(); } catch (err) { /* ignore */ }
     }
     if (onClose) onClose();
@@ -88,6 +116,17 @@
    * the press that closes the menu however long the menu is. */
   function place() {
     if (!menuEl || !menuAnchor) return;
+    /* An anchored menu follows its control: the anchor point is
+     * read again, so a window resize or an interface zoom step
+     * (ui/shell-ui.js) does not leave the menu where the control
+     * stood when it opened, overflowing the edge it grew past. */
+    if (menuAlign && menuAnchorEl) {
+      var r = menuAnchorEl.getBoundingClientRect();
+      menuAnchor = {
+        x: menuAlign === 'right' ? r.right : r.left,
+        y: r.bottom + 4
+      };
+    }
     var w = menuEl.offsetWidth;
     var h = menuEl.offsetHeight;
     var x = menuAnchor.x;
@@ -112,7 +151,13 @@
   function showContextMenu(x, y, items, opts) {
     menuEl = menuEl || document.getElementById('ctxmenu');
     if (!menuEl) return;
-    hideContextMenu(false);
+    /* Closing the previous menu runs its onClose, which may open a
+     * menu of its own; that menu is the previous generation too,
+     * and this show replaces it rather than appending to it and
+     * orphaning its listeners and onClose. */
+    while (menuCleanup || (menuEl && !menuEl.hidden)) {
+      hideContextMenu(false);
+    }
     menuOnClose = opts && opts.onClose ? opts.onClose : null;
     menuReturnFocus = (opts && opts.returnFocus) || document.activeElement;
     menuAnchor = { x: x, y: y };
@@ -136,7 +181,7 @@
         var row = document.createElement('div');
         row.className = 'ctx-zoom';
         row.setAttribute('role', 'group');
-        row.setAttribute('aria-label', 'Zoom');
+        row.setAttribute('aria-label', 'Zoom, ' + item.zoom.percent + '%');
         var zoomMark = document.createElement('span');
         zoomMark.className = 'ctx-check';
         zoomMark.setAttribute('aria-hidden', 'true');
@@ -154,11 +199,21 @@
         row.appendChild(zoomLabel);
         var zoomPercent = document.createElement('span');
         zoomPercent.className = 'ctx-zoom-percent';
+        /* The percent is visual here: the group label names it,
+         * and stepping zoom (which keeps the menu open) announces
+         * the new level through the status region outside the
+         * menu (#zoom-status) - a live region inside role=menu
+         * is not a menu-owned child. */
+        zoomPercent.setAttribute('aria-hidden', 'true');
         zoomPercent.textContent = item.zoom.percent + '%';
         row.appendChild(zoomPercent);
         var zoomButtons = {};
-        [['out', -1, '\u2212', 'Zoom out', 'Zoom out (Ctrl+Minus)'],
-         ['in', 1, '+', 'Zoom in', 'Zoom in (Ctrl+Plus)']
+        /* The accessible name starts with the visible symbol, so
+         * the name contains the label a voice-control user sees. */
+        [['out', -1, '\u2212', '\u2212 Zoom out', 'Zoom out (Ctrl+Minus)',
+          'Control+-'],
+         ['in', 1, '+', '+ Zoom in', 'Zoom in (Ctrl+Plus)',
+          'Control++']
         ].forEach(function (spec) {
           var zb = document.createElement('button');
           zb.type = 'button';
@@ -168,6 +223,7 @@
           zb.setAttribute('aria-posinset', String(itemIndex));
           zb.setAttribute('aria-setsize', String(itemCount));
           zb.setAttribute('aria-label', spec[3]);
+          zb.setAttribute('aria-keyshortcuts', spec[5]);
           zb.title = spec[4];
           zb.textContent = spec[2];
           zb.disabled = spec[0] === 'out'
@@ -181,6 +237,7 @@
           zoomButtons[spec[0]] = zb;
         });
         menuZoom = {
+          row: row,
           percent: zoomPercent,
           out: zoomButtons.out,
           into: zoomButtons['in']
@@ -235,6 +292,9 @@
       }
       b.appendChild(text);
       if (item.hint) {
+        /* The printed hint is visual-only; the same chord rides
+         * on the item as aria-keyshortcuts. */
+        b.setAttribute('aria-keyshortcuts', keyshortcutsOf(item.hint));
         var hint = document.createElement('span');
         hint.className = 'ctx-hint';
         hint.setAttribute('aria-hidden', 'true');
@@ -286,18 +346,22 @@
     function onKey(ev) {
       if (ev.isComposing || ev.keyCode === 229) return;
       enabled = enabledButtons();
-      if (ev.key === 'Escape') {
+      /* Plain Escape only, as everywhere in the shell. */
+      if (ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey &&
+          !ev.metaKey && !ev.shiftKey) {
         ev.preventDefault();
         ev.stopPropagation();
         hideContextMenu(true);
         return;
       }
       /* A zoom chord runs while the menu is open (the menu's zoom
-       * row follows it) and a find chord is claimed without
+       * row follows it, and interface zoom enlarges the menu
+       * itself) and a find chord is claimed without
        * running; the shortcut handler does both. F3 carries no
        * modifier, so it is named here too. */
-      if (Y.zoomShortcutAction && Y.zoomShortcutAction(ev)) return;
-      if (Y.findShortcutAction && Y.findShortcutAction(ev)) return;
+      if (Y.zoomShortcutAction(ev)) return;
+      if (Y.interfaceZoomShortcutAction(ev)) return;
+      if (Y.findShortcutAction(ev)) return;
       /* Modified keys are shell shortcuts; none of them run while the
        * menu is open. */
       if (ev.altKey || ev.ctrlKey || ev.metaKey) {
@@ -324,8 +388,13 @@
        * next item whose label starts with it (wrapping), so a long
        * list - every open tab, say - is reachable by name. A pause
        * starts a new prefix; repeating one letter cycles through
-       * the items starting with it. */
-      if (ev.key.length === 1 && ev.key !== ' ') {
+       * the items starting with it. Space joins a prefix already
+       * started, so a label with a space in it ("Page 2") is
+       * reachable whole; with no prefix standing it keeps its
+       * menu meaning and activates the focused item. */
+      if (ev.key.length === 1 &&
+          (ev.key !== ' ' ||
+           (typeBuffer && performance.now() - typeAt <= 800))) {
         ev.preventDefault();
         var now = performance.now();
         if (now - typeAt > 800) typeBuffer = '';
@@ -338,7 +407,13 @@
         for (var offset = 1; offset <= enabled.length; offset++) {
           var candidate = enabled[(from + offset + enabled.length) % enabled.length];
           var text = candidate.querySelector('.ctx-label');
-          if (text && text.textContent.toLowerCase().indexOf(typeBuffer) === 0) {
+          /* The zoom buttons carry their name in aria-label, not
+           * a label span, and it starts with the visible symbol:
+           * past that symbol, "z" reaches Zoom out, then Zoom in. */
+          var name = text ? text.textContent
+            : (candidate.getAttribute('aria-label') || '')
+              .replace(/^[^\p{L}\p{N}]+/u, '');
+          if (name.toLowerCase().indexOf(typeBuffer) === 0) {
             candidate.focus();
             break;
           }
@@ -361,9 +436,13 @@
         enabled[enabled.length - 1].focus();
       } else if (ev.key === 'PageDown' || ev.key === 'PageUp') {
         ev.preventDefault();
-        var page = ev.key === 'PageDown' ? 10 : -10;
-        var pageFrom = i === -1 ? 0 : i;
-        var to = Math.max(0, Math.min(enabled.length - 1, pageFrom + page));
+        /* Focus outside the cycle enters at the end the direction
+         * implies, as the arrows do: PageUp to the last item,
+         * PageDown to the first. Inside, a page step clamps. */
+        var to = i === -1
+          ? (ev.key === 'PageDown' ? 0 : enabled.length - 1)
+          : Math.max(0, Math.min(enabled.length - 1,
+              i + (ev.key === 'PageDown' ? 10 : -10)));
         enabled[to].focus();
       }
     }
@@ -409,13 +488,20 @@
   }
 
   Y.ui.showContextMenu = showContextMenu;
+  /* Re-place the open menu (interface zoom changed its size). */
+  Y.ui.placeContextMenu = place;
   Y.ui.hideContextMenu = function () { hideContextMenu(true); };
   Y.ui.contextMenuKey = function () {
-    return menuEl && !menuEl.hidden ? menuKey : null;
+    return Y.ui.contextMenuOpen() ? menuKey : null;
   };
   Y.ui.updateContextZoom = function (percent, canOut, canIn) {
     if (!menuZoom || !menuEl || menuEl.hidden) return;
     menuZoom.percent.textContent = percent + '%';
+    menuZoom.row.setAttribute('aria-label', 'Zoom, ' + percent + '%');
+    /* Not announced here: the shell speaks the level a zoom
+     * the user asked for landed on (ui/shell-ui.js), and this
+     * row following it must not speak it a second time, nor
+     * repeat it on every state sync while the menu stands. */
     menuZoom.out.disabled = !canOut;
     menuZoom.into.disabled = !canIn;
     /* A button that disables under the focus hands it to the

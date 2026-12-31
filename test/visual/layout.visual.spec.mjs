@@ -7,21 +7,30 @@
  *     button centered on its row. These are deterministic and don't depend
  *     on font rendering. V-03 also injects deliberately broken CSS and
  *     checks that the same assertions detect the breakage.
- *   - Pixel screenshot diffing (visual.mjs) as a general safety net across
- *     the main screens/themes/layouts, catching anything the numeric
- *     checks don't specifically look for.
+ *   - Pixel screenshot diffing (visual.mjs) over exactly the screens
+ *     below, catching anything the numeric checks don't specifically
+ *     look for there: New Tab (horizontal, light and dark) and the
+ *     Version page (light and dark); the narrow vertical-layout
+ *     drawer, closed and open; many tabs and a pinned-plus-muted pair
+ *     on the horizontal strip; the two error pages; History,
+ *     Bookmarks, and Downloads; the main menu's Zoom row; and the
+ *     find bar. That is the whole screenshot scope - there is no
+ *     baseline for, among others, Settings, the vertical layout at
+ *     ordinary width, a dark theme for any screen but New Tab and
+ *     Version, dialogs, context menus, or toasts, so a layout break
+ *     confined to one of those is not caught here.
  *
  * Every context pins reducedMotion and deviceScaleFactor so screenshots
  * do not depend on the host's animation or display-scaling settings, and
  * scroll/drawer waits poll the resulting layout state instead of sleeping
  * for a fixed duration.
  */
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
+import { pollUntil } from '../support/stable.mjs';
 import { assertCentered, assertSymmetricPadding } from '../support/assert-layout.mjs';
-import { assertScreenshotMatches, pinFonts } from '../support/visual.mjs';
+import { assertScreenshotCoverage, assertScreenshotMatches, pinFonts } from '../support/visual.mjs';
 import { activeFrame, loadFixturePath, withShellTest } from '../support/shell.mjs';
 
 /** Context options that keep screenshots identical across hosts. */
@@ -36,12 +45,27 @@ const stableContext = (options = {}) => ({ ...options, reducedMotion: 'reduce', 
 const screenshot = (page, name) => assertScreenshotMatches(page, name);
 
 describe('visual regression', () => {
+  // The baselines on disk are exactly the screenshots this file
+  // took (support/visual.mjs): deleting a screenshot call, or
+  // every one of them, fails here instead of leaving an orphan
+  // baseline no check names.
+  after(() => assertScreenshotCoverage());
+
   it('V-01: New Tab, horizontal layout, light and dark', async () => {
-    covers('V-01', ['VISUAL-REGRESSION']);
-    for (const scheme of ['light', 'dark']) {
+    for (const { scheme, failureArtifact } of [
+      { scheme: 'light', failureArtifact: 'V-01-light' },
+      { scheme: 'dark', failureArtifact: 'V-01-dark' },
+    ]) {
       await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 }, colorScheme: scheme }) }, async (page) => {
-        await withFailureArtifacts(`V-01-${scheme}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           await page.click('#new-tab-btn');
+          // The click only starts the tab: wait for its page to
+          // finish loading, or the shot can catch the tab still
+          // blank under load and diff against the baseline for a
+          // reason that is timing, not layout.
+          await page.waitForFunction(
+            () => window.Yoroxy.shell.tabs.getActive().internalName === 'newtab' && window.Yoroxy.shell.tabs.getActive().loadState !== 'loading', null, { polling: 100 }
+          );
           await assertScreenshotMatches(page, `newtab-horizontal-${scheme}`);
         });
       });
@@ -49,15 +73,17 @@ describe('visual regression', () => {
   });
 
   it('V-02: Version page, light and dark', async () => {
-    covers('V-02', ['VISUAL-REGRESSION']);
-    for (const scheme of ['light', 'dark']) {
+    for (const { scheme, failureArtifact } of [
+      { scheme: 'light', failureArtifact: 'V-02-light' },
+      { scheme: 'dark', failureArtifact: 'V-02-dark' },
+    ]) {
       await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 }, colorScheme: scheme }) }, async (page) => {
-        await withFailureArtifacts(`V-02-${scheme}`, page, async () => {
+        await withFailureArtifacts(failureArtifact, page, async () => {
           await page.click('#address');
           await page.fill('#address', 'yoroxy://version');
           await page.press('#address', 'Enter');
           await page.waitForFunction(
-            () => window.Yoroxy.shell.tabs.getActive().internalName === 'version' && !window.Yoroxy.shell.tabs.getActive().loading
+            () => window.Yoroxy.shell.tabs.getActive().internalName === 'version' && window.Yoroxy.shell.tabs.getActive().loadState !== 'loading', null, { polling: 100 }
           );
           const frame = await activeFrame(page);
           // Pin the test fonts before scrolling: pinning swaps glyph
@@ -81,7 +107,7 @@ describe('visual regression', () => {
               scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1 &&
               document.getElementById('about-version').getBoundingClientRect().top < window.innerHeight
             );
-          });
+          }, null, { polling: 100 });
           await screenshot(page, `version-${scheme}`);
         });
       });
@@ -89,7 +115,6 @@ describe('visual regression', () => {
   });
 
   it('V-03: numeric layout checks pass on the shipped CSS and detect injected breakage', async () => {
-    covers('V-03', ['VISUAL-REGRESSION']);
     await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }) }, async (page) => {
       await withFailureArtifacts('V-03', page, async () => {
         // --- Sidebar padding: the vertical tab bar's left and right gaps
@@ -99,7 +124,7 @@ describe('visual regression', () => {
         // that broken rule must make this exact assertion fail, which is
         // what gives the check teeth.
         await page.evaluate(() => window.Yoroxy.settings.setTabLayout('vertical'));
-        await page.ui.waitForFunction(() => document.documentElement.getAttribute('data-tab-layout') === 'vertical');
+        await page.ui.waitForFunction(() => document.documentElement.getAttribute('data-tab-layout') === 'vertical', null, { polling: 100 });
 
         await assertSymmetricPadding(
           await page.$('#tabbar'),
@@ -112,13 +137,17 @@ describe('visual regression', () => {
         const brokenStyle = await page.ui.addStyleTag({
           content: 'html[data-tab-layout="vertical"] .tabbar { box-shadow: none !important; border-right: 1px solid rgba(0,0,0,0.3) !important; }',
         });
-        let breakageCaught = false;
+        let breakageError = null;
         try {
           await assertSymmetricPadding(await page.$('#tabbar'), await page.$('#new-tab-btn'), 'x', 0.5);
         } catch (err) {
-          breakageCaught = true;
+          breakageError = err;
         }
-        assert.ok(breakageCaught, 'injecting a border-right on the sidebar should break the symmetry check');
+        assert.ok(
+          breakageError instanceof assert.AssertionError
+            && /asymmetric .* padding/.test(breakageError.message),
+          `injecting a border-right on the sidebar should break the symmetry check, got: ${breakageError}`
+        );
         await brokenStyle.evaluate((el) => el.remove());
 
         // Removing the injected rule restores a passing state.
@@ -129,7 +158,7 @@ describe('visual regression', () => {
         // Injecting a vertical offset must fail the centering check.
         await page.click('#settings-btn');
         await page.waitForFunction(
-          () => window.Yoroxy.shell.tabs.getActive().internalName === 'settings' && !window.Yoroxy.shell.tabs.getActive().loading
+          () => window.Yoroxy.shell.tabs.getActive().internalName === 'settings' && window.Yoroxy.shell.tabs.getActive().loadState !== 'loading', null, { polling: 100 }
         );
         const frame = await activeFrame(page);
         const radio = await frame.$('#engine-list .engine:first-child input');
@@ -139,13 +168,17 @@ describe('visual regression', () => {
         const brokenStyle2 = await frame.addStyleTag({
           content: '.engine-main input { position: relative; top: -10px; }',
         });
-        let breakageCaught2 = false;
+        let breakageError2 = null;
         try {
           await assertCentered(radio, mainBox, 'y', 0.5);
         } catch (err) {
-          breakageCaught2 = true;
+          breakageError2 = err;
         }
-        assert.ok(breakageCaught2, 'a 10px vertical offset on the radio should fail the centering check');
+        assert.ok(
+          breakageError2 instanceof assert.AssertionError
+            && /centers differ on y-axis/.test(breakageError2.message),
+          `a 10px vertical offset on the radio should fail the centering check, got: ${breakageError2}`
+        );
         await brokenStyle2.evaluate((el) => el.remove());
         await assertCentered(radio, mainBox, 'y', 0.5);
       });
@@ -153,16 +186,15 @@ describe('visual regression', () => {
   });
 
   it('V-04: narrow (375px) vertical-layout drawer, closed and open', async () => {
-    covers('V-04', ['VISUAL-REGRESSION']);
     await withShellTest({ contextOptions: stableContext({ viewport: { width: 375, height: 700 } }), settingsOverrides: { tabLayout: 'vertical' } }, async (page) => {
       await withFailureArtifacts('V-04', page, async () => {
-        await page.ui.waitForFunction(() => document.documentElement.getAttribute('data-tab-layout') === 'vertical');
+        await page.ui.waitForFunction(() => document.documentElement.getAttribute('data-tab-layout') === 'vertical', null, { polling: 100 });
         // Closed state: no drawer attribute and the tab bar fully
         // off-screen, so the screenshot cannot catch it mid-slide.
         await page.ui.waitForFunction(() => {
           const rect = document.querySelector('.tabbar').getBoundingClientRect();
           return !document.documentElement.hasAttribute('data-drawer-open') && rect.right <= 0.5;
-        });
+        }, null, { polling: 100 });
         await screenshot(page, 'narrow-drawer-closed');
         await page.click('#tabs-btn');
         // Open state: the drawer attribute is set and the tab bar has
@@ -170,20 +202,23 @@ describe('visual regression', () => {
         await page.ui.waitForFunction(() => {
           const rect = document.querySelector('.tabbar').getBoundingClientRect();
           return document.documentElement.hasAttribute('data-drawer-open') && rect.left >= -0.5;
-        });
+        }, null, { polling: 100 });
         await assertScreenshotMatches(page, 'narrow-drawer-open');
       });
     });
   });
 
   it('V-05: many tabs (10+) on the horizontal strip stay legible (no overlap)', async () => {
-    covers('V-05', ['VISUAL-REGRESSION']);
     await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }) }, async (page) => {
       await withFailureArtifacts('V-05', page, async () => {
         for (let i = 0; i < 12; i++) await page.click('#new-tab-btn');
         const rects = await page.$$eval('.tab', (els) => els.map((e) => e.getBoundingClientRect()).map((r) => ({ left: r.left, right: r.right, top: r.top, bottom: r.bottom })));
+        assert.equal(rects.length, 13, 'the initial tab plus the 12 opened above');
         for (let i = 1; i < rects.length; i++) {
-          assert.ok(rects[i].left >= rects[i - 1].left, 'tabs must stay left-to-right ordered, not overlap/reorder visually');
+          assert.ok(
+            rects[i].left >= rects[i - 1].right,
+            `tab ${i} must not overlap tab ${i - 1}: left=${rects[i].left} previous right=${rects[i - 1].right}`
+          );
         }
         await screenshot(page, 'many-tabs-horizontal');
       });
@@ -191,25 +226,43 @@ describe('visual regression', () => {
   });
 
   it('V-06: the two error pages (not found, unsupported scheme)', async () => {
-    covers('V-06', ['VISUAL-REGRESSION']);
     await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }) }, async (page) => {
       await withFailureArtifacts('V-06', page, async () => {
         const cases = [
-          ['yoroxy://foo', 'error-not-found'],
-          ['javascript:alert(1)', 'error-unsupported-scheme'],
+          ['yoroxy://foo', 'error-not-found', 'yoroxy://foo'],
+          ['javascript:alert(1)', 'error-unsupported-scheme', 'javascript'],
         ];
-        for (const [input, name] of cases) {
+        for (const [input, name, shown] of cases) {
           await page.click('#address');
           await page.fill('#address', input);
           await page.press('#address', 'Enter');
-          await page.waitForFunction(() => window.Yoroxy.shell.tabs.getActive().kind === 'internal' && !window.Yoroxy.shell.tabs.getActive().loading);
+          // This case's error page, named by its tab URL and the
+          // text it shows: the previous case's error page (and the
+          // New Tab page before the first) is already an internal
+          // tab that is not loading.
+          await page.waitForFunction(() => {
+            const t = window.Yoroxy.shell.tabs.getActive();
+            return t.internalName === 'error' && t.loadState !== 'loading';
+          }, null, { polling: 100 });
+          await pollUntil(
+            async () => {
+              const frame = await activeFrame(page);
+              return frame.evaluate(() => document.body?.innerText ?? '')
+                .catch(() => '');
+            },
+            (text) => text.includes(shown),
+            {
+              timeoutMs: 15000,
+              pollMs: 250,
+              message: `error page for ${input} shows ${JSON.stringify(shown)}`,
+            },
+          );
           await screenshot(page, name);
         }
       });
     });
   });
   it('V-07: History, Bookmarks, and Downloads pages', async () => {
-    covers('V-07', ['VISUAL-REGRESSION']);
     await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }) }, async (page) => {
       await withFailureArtifacts('V-07', page, async () => {
         for (const name of ['history', 'bookmarks', 'downloads']) {
@@ -218,8 +271,8 @@ describe('visual regression', () => {
           await page.press('#address', 'Enter');
           await page.waitForFunction(
             (n) => window.Yoroxy.shell.tabs.getActive().internalName === n &&
-              !window.Yoroxy.shell.tabs.getActive().loading,
-            name,
+              window.Yoroxy.shell.tabs.getActive().loadState !== 'loading',
+            name, { polling: 100 },
           );
           await screenshot(page, `${name}-page`);
         }
@@ -228,7 +281,6 @@ describe('visual regression', () => {
   });
 
   it('V-08: a pinned tab and a muted tab on the horizontal strip', async () => {
-    covers('V-08', ['VISUAL-REGRESSION', 'FR-TAB-17', 'FR-TAB-18']);
     await withShellTest(
       {
         contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }),
@@ -250,14 +302,13 @@ describe('visual regression', () => {
           await page.click('#ctxmenu button:has-text("Mute site")');
           await page.ui.waitForFunction(() =>
             document.querySelector('.tab.is-pinned') &&
-            document.querySelector('.tab:nth-child(2) .tab-audio:not([hidden])'));
+            document.querySelector('.tab:nth-child(2) .tab-audio:not([hidden])'), null, { polling: 100 });
           await screenshot(page, 'pinned-and-muted-tabs');
         });
       }
     );
   });
   it('V-09: the main menu Zoom row and the address-bar zoom button at 125%', async () => {
-    covers('V-09', ['VISUAL-REGRESSION', 'FR-TAB-19']);
     await withShellTest(
       {
         contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }),
@@ -269,7 +320,7 @@ describe('visual regression', () => {
           await page.keyboard.press('Control+Equal');
           await page.keyboard.press('Control+Equal');
           await page.waitForFunction(
-            () => window.Yoroxy.shell.tabs.getActive().zoom === 125);
+            () => window.Yoroxy.shell.tabs.getActive().zoom === 125, null, { polling: 100 });
           // Pin the fonts before opening the menu: it is placed
           // for the width it has when it opens.
           await pinFonts(page);
@@ -278,14 +329,13 @@ describe('visual regression', () => {
             document.querySelector('#ctxmenu .ctx-zoom-percent') &&
             document.querySelector('#ctxmenu .ctx-zoom-percent')
               .textContent === '125%' &&
-            !document.getElementById('zoom-btn').hidden);
+            !document.getElementById('zoom-btn').hidden, null, { polling: 100 });
           await screenshot(page, 'main-menu-zoom');
         });
       }
     );
   });
   it('V-10: the find bar at the top right, with a count', async () => {
-    covers('V-10', ['VISUAL-REGRESSION', 'FR-TAB-20']);
     await withShellTest(
       {
         contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }),
@@ -298,7 +348,7 @@ describe('visual regression', () => {
           await page.keyboard.type('needle');
           await page.ui.waitForFunction(
             () => document.getElementById('find-count').textContent === '1/6' &&
-              !document.getElementById('find-bar').hidden);
+              !document.getElementById('find-bar').hidden, null, { polling: 100 });
           await pinFonts(page);
           await screenshot(page, 'find-bar');
         });

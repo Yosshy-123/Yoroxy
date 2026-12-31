@@ -24,18 +24,11 @@ h1 {
   color: var(--color-accent-strong);
 }
 
-.description,
 #message,
 #popup-blocked-notice,
 .destination {
   max-width: 34rem;
   overflow-wrap: anywhere;
-}
-
-.description {
-  margin: 0 0 16px;
-  color: var(--color-text-secondary);
-  line-height: 1.55;
 }
 
 .destination {
@@ -48,6 +41,10 @@ h1 {
 }
 
 .destination[hidden],
+#popup-blocked-notice.is-error {
+  color: var(--color-danger);
+}
+
 #popup-blocked-notice[hidden],
 button[hidden],
 .progress[hidden] {

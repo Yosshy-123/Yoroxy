@@ -16,15 +16,42 @@
  *     ensureFrame(tab): string|null    the tab frame's proxied-URL prefix,
  *                                      synchronously when possible (a POST
  *                                      form target cannot wait)
+ *     fetchProxied(path, signal): Promise|null
+ *                                      fetch a proxied address from the
+ *                                      host document, which the worker
+ *                                      controls (this document may not
+ *                                      be controlled); null when no host
+ *                                      can take it
  *     reconnect(): Promise<void>       discard the current host and
  *                                      build a fresh controller (the
  *                                      transport connection is gone:
  *                                      an idle timeout, a network
  *                                      change); pages already open keep
  *                                      showing and need a reload to use
- *                                      the new controller
+ *                                      the new controller, whose cookie
+ *                                      jar and interacted origins are
+ *                                      the discarded host's, handed
+ *                                      over below
+ *     snapshotSession(tab)             the tab's session-storage
+ *                                      entries, for a duplicate, a
+ *                                      window.open child or a reopen
+ *     adoptSession(tab, prefix)        write the tab's pending copied
+ *                                      entries, or move its entries
+ *                                      from its old frame prefix, into
+ *                                      the namespace `prefix` names
+ *     forgetSession(tab)               delete the tab's session-storage
+ *                                      entries (its element is being
+ *                                      released back to the pool)
  *     connectionState(): string        'ready' when a controller has
  *                                      started, 'none' otherwise
+ *     deleteCookies(host): Promise<number>
+ *                                      delete the host's cookies (or
+ *                                      every site's, with no host),
+ *                                      starting the controller first
+ *                                      when none has started, so the
+ *                                      deletion propagates to open
+ *                                      pages and other shell windows
+ *                                      either way
  *   }
  *
  * One budget governs a controller start, wherever it is spent: loading the
@@ -57,31 +84,18 @@
   /* How many hosts one call may go through when the host it waited on is
    * discarded under it. The deadline bounds the total either way. */
   var MAX_HOST_ATTEMPTS = 3;
-  /* Loading the transient document registerSW() registers through. */
-  var REGISTER_FRAME_TIMEOUT_MS = 10000;
-
   /*
    * No powerful feature for the shell's own hidden documents (the
    * controller host and the transient registration document): every
    * Permissions-Policy feature the tab delegation names
-   * (tab-manager.js TAB_ALLOW) is denied here, spelled out because the
-   * injected shell document has no Permissions-Policy header for these
-   * frames to inherit.
+   * (tab-model.js TAB_ALLOW_ENTRIES, loaded before this file in
+   * the container bundle) is denied here, spelled out because the
+   * injected shell document has no Permissions-Policy header for
+   * these frames to inherit.
    */
-  var DENY_ALLOW = [
-    'accelerometer', 'ambient-light-sensor', 'attribution-reporting',
-    'autoplay', 'bluetooth', 'browsing-topics', 'camera',
-    'clipboard-read', 'clipboard-write', 'compute-pressure',
-    'display-capture', 'encrypted-media', 'fullscreen', 'gamepad',
-    'geolocation', 'gyroscope', 'hid', 'identity-credentials-get',
-    'idle-detection', 'interest-cohort', 'join-ad-interest-group',
-    'keyboard-map', 'local-fonts', 'magnetometer', 'microphone', 'midi',
-    'otp-credentials', 'payment', 'picture-in-picture',
-    'publickey-credentials-create', 'publickey-credentials-get',
-    'run-ad-auction', 'screen-wake-lock', 'serial', 'shared-storage',
-    'shared-storage-select-url', 'speaker-selection', 'storage-access',
-    'usb', 'web-share', 'window-management', 'xr-spatial-tracking'
-  ].map(function (feature) { return feature + " 'none'"; }).join('; ');
+  var DENY_ALLOW = Y.tabModel.TAB_POLICY_FEATURES.map(function (feature) {
+    return feature + " 'none'";
+  }).join('; ');
 
   function remaining(deadline) {
     return deadline - performance.now();
@@ -90,12 +104,20 @@
   /* `promise`, rejected with `message` once `ms` passes. The timer is
    * cleared however the promise settles. */
   function withTimeout(promise, ms, message) {
-    if (!(ms > 0)) return Promise.reject(new Error(message));
+    if (!(ms > 0)) {
+      var err = new Error(message);
+      err.isTimeout = true;
+      return Promise.reject(err);
+    }
     var timer = null;
     return Promise.race([
       promise,
       new Promise(function (_resolve, reject) {
-        timer = setTimeout(function () { reject(new Error(message)); }, ms);
+        timer = setTimeout(function () {
+          var err = new Error(message);
+          err.isTimeout = true;
+          reject(err);
+        }, ms);
       })
     ]).then(function (value) {
       clearTimeout(timer);
@@ -108,7 +130,7 @@
 
   function create(deps) {
     /* The current host: { frame, promise, settled, resolve, reject,
-     * discarded, discardError, discard, timer, onLoad, onError }.
+     * discarded, discard, timer, onLoad, onError }.
      * `promise` settles with { api, frame, state } once the host document
      * has loaded; `discarded` rejects if the host is dropped while a call
      * is waiting on it, so no waiter is left pending on a dead document. */
@@ -116,6 +138,344 @@
     var hostGeneration = 0;
     var prefixes = new WeakMap(); // tab -> { prefix, generation }
     var registering = null; // shared registerSW() attempt
+    /* The discarded host's cookie jar and interacted origins,
+     * captured as it is dropped and seeded into the next host
+     * document as it loads: both live in the host document's
+     * memory, so a controller generation change - a reconnect, a
+     * poisoned host replaced - would otherwise sign every site
+     * out and forget every interaction without a word. Cleared
+     * once handed to a host, never replayed into a later one:
+     * that host's own capture is the newer state, deletions
+     * included. */
+    var pendingControllerState = null;
+
+    function captureControllerState(frame) {
+      try {
+        var api = frame.contentWindow &&
+          frame.contentWindow.__yoroxyControllerHost;
+        var state = api && api.dumpState && api.dumpState();
+        if (state) pendingControllerState = state;
+      } catch (err) { /* the state stands as it was captured before */ }
+    }
+
+    /*
+     * Session storage, bound to the tab's life. The vendor shim
+     * namespaces a tab's entries in this origin's session storage
+     * by the tab frame's prefix (origin + '@~s~' + prefix + '@' +
+     * key, vendor/scramjet/UPSTREAM.md), and a frame is bound to
+     * its pooled iframe element: left alone, a closed tab's
+     * entries resurrect in the unrelated tab that reuses the
+     * element, a duplicate or window.open child starts empty
+     * where a browser clones the entries, and a controller
+     * generation change strands them under the old prefix. The
+     * tab record therefore names the prefix its document stands
+     * under (tab.sessionPrefix), any entries that have not
+     * landed under it yet (tab.pendingSessionEntries: a copy
+     * from snapshotSession, or the remainder a quota-full store
+     * refused), and any earlier prefixes whose entries have
+     * not all landed yet either (tab.sessionStalePrefixes).
+     * A sandbox-restricted top tab's opaque storage namespace
+     * stands on its record too (tab.sandboxNamespace, minted
+     * by the patch plugin as its first restricted document
+     * starts, or here as a copied session lands): a copy's
+     * entries under the source tab's namespace are rewritten
+     * to the receiving tab's own namespace as they land, so
+     * the session clone arrives while the local storage
+     * keyed by that namespace stays the source tab's alone.
+     * adoptSession lands what is waiting as a load starts under
+     * a prefix, writing only what has not landed - an entry
+     * already standing under the destination is the document's
+     * own and is never written over - and forgetSession
+     * deletes every named namespace when the tab's element is
+     * released, a partial destination included.
+     */
+    function sessionStore() {
+      try { return global.sessionStorage || null; }
+      catch (err) { return null; }
+    }
+
+    function sessionMarker(prefix) {
+      return '@~s~' + prefix + '@';
+    }
+
+    /* The entries standing under `prefix`, as
+     * [namespace, key, value] triples: the namespace is the real
+     * origin, an opaque sandbox namespace, or the origin-less
+     * 'null@' + prefix form, which adoptSession rewrites to the
+     * prefix the entries land under. */
+    function sessionEntriesUnder(store, prefix) {
+      var marker = sessionMarker(prefix);
+      var entries = [];
+      for (var i = 0; i < store.length; i++) {
+        var key = store.key(i);
+        if (!key) continue;
+        var at = key.indexOf(marker);
+        if (at === -1) continue;
+        var value = store.getItem(key);
+        if (typeof value === 'string') {
+          entries.push([key.slice(0, at),
+            key.slice(at + marker.length), value]);
+        }
+      }
+      return entries;
+    }
+
+    /* A fresh opaque namespace in the plugin's form
+     * (scramjet-patch.js), for a tab receiving a copied
+     * session before its first restricted document mints
+     * one on the record. */
+    function mintSandboxNamespace() {
+      var bytes = new Uint8Array(16);
+      try {
+        global.crypto.getRandomValues(bytes);
+      } catch (err) {
+        for (var i = 0; i < bytes.length; i++) {
+          bytes[i] = Math.floor(Math.random() * 256);
+        }
+      }
+      return 'null@sandbox@' + Array.prototype.map.call(bytes,
+        function (byte) {
+          return ('0' + byte.toString(16)).slice(-2);
+        }).join('');
+    }
+
+    function sessionEntryId(namespace, key) {
+      return JSON.stringify([namespace, key]);
+    }
+
+    /* Entry groups in priority order, as one list standing
+     * under `prefix`: the first group naming an entry wins, so
+     * the standing document's entries beat a stale namespace's
+     * and both beat a pending copy's. The origin-less
+     * namespace is rewritten to `prefix` as entries move, and
+     * a group's sandbox namespace (its source tab's top
+     * document) to `sandboxNamespace`, the receiving tab's
+     * own, where one stands. */
+    function mergeSessionEntries(groups, prefix, sandboxNamespace) {
+      var seen = Object.create(null);
+      var entries = [];
+      groups.forEach(function (group) {
+        group.entries.forEach(function (entry) {
+          var namespace = entry[0] === 'null@' + group.fromPrefix
+            ? 'null@' + prefix
+            : group.sandboxNamespace &&
+                entry[0] === group.sandboxNamespace &&
+                sandboxNamespace
+              ? sandboxNamespace : entry[0];
+          var id = sessionEntryId(namespace, entry[1]);
+          if (seen[id]) return;
+          seen[id] = true;
+          entries.push([namespace, entry[1], entry[2]]);
+        });
+      });
+      return entries;
+    }
+
+    function snapshotSession(tab) {
+      if (!tab) return null;
+      var pending = tab.pendingSessionEntries || null;
+      var store = sessionStore();
+      if (!store) {
+        /* Nothing standing can be read; a pending copy is
+         * still the session a duplicate clones. */
+        return pending ? {
+          fromPrefix: pending.fromPrefix,
+          sandboxNamespace: pending.sandboxNamespace || null,
+          entries: pending.entries.map(
+            function (entry) { return entry.slice(); })
+        } : null;
+      }
+      try {
+        var groups = [];
+        if (tab.sessionPrefix) {
+          groups.push({ fromPrefix: tab.sessionPrefix,
+            sandboxNamespace: tab.sandboxNamespace || null,
+            entries: sessionEntriesUnder(store, tab.sessionPrefix) });
+        }
+        for (var i = tab.sessionStalePrefixes.length - 1; i >= 0; i--) {
+          var stale = tab.sessionStalePrefixes[i];
+          if (stale === tab.sessionPrefix) continue;
+          groups.push({ fromPrefix: stale,
+            sandboxNamespace: tab.sandboxNamespace || null,
+            entries: sessionEntriesUnder(store, stale) });
+        }
+        if (pending) groups.push(pending);
+        if (!groups.length) return null;
+        var prefix = tab.sessionPrefix || pending.fromPrefix;
+        var sandboxNamespace = tab.sandboxNamespace ||
+          (pending && pending.sandboxNamespace) || null;
+        return { fromPrefix: prefix,
+          sandboxNamespace: sandboxNamespace,
+          entries: mergeSessionEntries(groups, prefix,
+            sandboxNamespace) };
+      } catch (err) {
+        return pending ? {
+          fromPrefix: pending.fromPrefix,
+          sandboxNamespace: pending.sandboxNamespace || null,
+          entries: pending.entries.map(
+            function (entry) { return entry.slice(); })
+        } : null;
+      }
+    }
+
+    /* The entries that did not land. A quota-full store
+     * refuses partway - the namespaces of every tab share the
+     * one session-storage quota, so a copied session can fill
+     * it - and the entries that did land stand. Where the tab
+     * already stands under the destination (`skipPresent`),
+     * an entry standing there is the document's own - landed
+     * by an earlier adopt, updated or written since - and
+     * counts as landed without being written over. */
+    function writeSessionEntries(store, entries, prefix, skipPresent) {
+      var marker = sessionMarker(prefix);
+      var unlanded = [];
+      entries.forEach(function (entry) {
+        var key = entry[0] + marker + entry[1];
+        try {
+          if (skipPresent && typeof store.getItem(key) === 'string') {
+            return;
+          }
+          store.setItem(key, entry[2]);
+        } catch (err) { unlanded.push(entry); }
+      });
+      return unlanded;
+    }
+
+    function deleteSessionEntries(store, prefix, landed, destPrefix) {
+      var marker = sessionMarker(prefix);
+      var keys = [];
+      for (var i = 0; i < store.length; i++) {
+        var key = store.key(i);
+        if (!key) continue;
+        var at = key.indexOf(marker);
+        if (at === -1) continue;
+        if (landed) {
+          var namespace = key.slice(0, at);
+          var name = key.slice(at + marker.length);
+          if (!landed[sessionEntryId(namespace, name)] &&
+              !(namespace === 'null@' + prefix &&
+                landed[sessionEntryId('null@' + destPrefix, name)])) {
+            continue;
+          }
+        }
+        keys.push(key);
+      }
+      keys.forEach(function (key) {
+        try { store.removeItem(key); } catch (err) { /* denied */ }
+      });
+    }
+
+    function adoptSession(tab, prefix) {
+      if (!tab || !prefix) return;
+      var pending = tab.pendingSessionEntries || null;
+      var stale = tab.sessionStalePrefixes;
+      if (!pending && !stale.length && tab.sessionPrefix === prefix) {
+        return;
+      }
+      var store = sessionStore();
+      if (!store) {
+        /* No store to land in: what is waiting stays waiting
+         * for the next load's adopt rather than being dropped,
+         * the tab standing under this prefix meanwhile and
+         * the namespace it stood under named stale, so its
+         * entries are still the tab's to land or forget. */
+        if (tab.sessionPrefix && tab.sessionPrefix !== prefix &&
+            stale.indexOf(tab.sessionPrefix) === -1) {
+          stale.push(tab.sessionPrefix);
+        }
+        tab.sessionPrefix = prefix;
+        return;
+      }
+      try {
+        var groups = [];
+        var sources = [];
+        if (tab.sessionPrefix && tab.sessionPrefix !== prefix) {
+          groups.push({ fromPrefix: tab.sessionPrefix,
+            sandboxNamespace: tab.sandboxNamespace || null,
+            entries: sessionEntriesUnder(store, tab.sessionPrefix) });
+          sources.push(tab.sessionPrefix);
+        }
+        for (var i = stale.length - 1; i >= 0; i--) {
+          if (stale[i] === prefix || stale[i] === tab.sessionPrefix) {
+            continue;
+          }
+          groups.push({ fromPrefix: stale[i],
+            sandboxNamespace: tab.sandboxNamespace || null,
+            entries: sessionEntriesUnder(store, stale[i]) });
+          if (sources.indexOf(stale[i]) === -1) sources.push(stale[i]);
+        }
+        if (pending) groups.push(pending);
+        /* A copied session naming its source tab's sandbox
+         * namespace lands under this tab's own: minted here
+         * where the tab has none yet, so the plugin's first
+         * restricted document reads the clone under the
+         * namespace standing on the record, and the source
+         * tab's local storage under its namespace is never
+         * shared. */
+        if (!tab.sandboxNamespace && groups.some(function (group) {
+          return group.sandboxNamespace;
+        })) {
+          tab.sandboxNamespace = mintSandboxNamespace();
+        }
+        var entries = mergeSessionEntries(groups, prefix,
+          tab.sandboxNamespace || null);
+        var unlanded = writeSessionEntries(store, entries, prefix,
+          tab.sessionPrefix === prefix || stale.indexOf(prefix) !== -1);
+        var unlandedIds = Object.create(null);
+        unlanded.forEach(function (entry) {
+          unlandedIds[sessionEntryId(entry[0], entry[1])] = true;
+        });
+        var landed = Object.create(null);
+        entries.forEach(function (entry) {
+          var id = sessionEntryId(entry[0], entry[1]);
+          if (!unlandedIds[id]) landed[id] = true;
+        });
+        /* A source namespace comes off whole once everything
+         * landed; while a remainder waits, only its landed
+         * copies come off, so a value the document updated or
+         * deleted under the destination cannot resurface from
+         * the source, and the quota they held is freed for
+         * the retry. */
+        sources.forEach(function (source) {
+          deleteSessionEntries(store, source,
+            unlanded.length ? landed : null, prefix);
+        });
+        tab.sessionPrefix = prefix;
+        tab.sessionStalePrefixes = unlanded.length ? sources : [];
+        tab.pendingSessionEntries = unlanded.length
+          ? { fromPrefix: prefix,
+              sandboxNamespace: tab.sandboxNamespace || null,
+              entries: unlanded } : null;
+      } catch (err) {
+        /* Denied reading what is waiting: it stands where it
+         * is, named stale beside the prefix the tab now
+         * stands under, for the next adopt. */
+        if (tab.sessionPrefix && tab.sessionPrefix !== prefix &&
+            stale.indexOf(tab.sessionPrefix) === -1) {
+          stale.push(tab.sessionPrefix);
+        }
+        tab.sessionPrefix = prefix;
+      }
+    }
+
+    function forgetSession(tab) {
+      if (!tab) return;
+      tab.pendingSessionEntries = null;
+      var prefixes = [];
+      if (tab.sessionPrefix) prefixes.push(tab.sessionPrefix);
+      tab.sessionStalePrefixes.forEach(function (prefix) {
+        if (prefixes.indexOf(prefix) === -1) prefixes.push(prefix);
+      });
+      tab.sessionPrefix = null;
+      tab.sessionStalePrefixes = [];
+      tab.sandboxNamespace = null;
+      var store = sessionStore();
+      if (!store) return;
+      prefixes.forEach(function (prefix) {
+        try { deleteSessionEntries(store, prefix); }
+        catch (err) { /* denied: the entries stand */ }
+      });
+    }
 
     /* The host document is gone or being replaced: every cached prefix
      * belongs to its controller and must not be handed out again. The
@@ -132,12 +492,24 @@
       clearTimeout(state.timer);
       frame.removeEventListener('load', state.onLoad);
       frame.removeEventListener('error', state.onError);
+      /* Before the document goes: its cookie jar and interacted
+       * origins are handed to the next host (above). A host whose
+       * document was already replaced answers no state, and the
+       * capture standing from before it is kept. */
+      captureControllerState(frame);
       if (frame.parentNode) frame.parentNode.removeChild(frame);
+      /* The discard error is made here, not held on the state for
+       * the host's life: an Error kept standing keeps its stack
+       * frames, and with them the scope of the call that created
+       * the host - the first tab that navigated, and through its
+       * record that tab's document, for as long as the host
+       * stands. */
+      var discardError = new Error('Controller host was discarded');
       if (!state.settled) {
         state.settled = true;
-        state.reject(state.discardError);
+        state.reject(discardError);
       }
-      state.discard(state.discardError);
+      state.discard(discardError);
       if (state.controllerReady && !state.deliberateDrop && deps.onHostLost) {
         try { deps.onHostLost(); } catch (err) { /* the notice must not break the drop */ }
       }
@@ -154,8 +526,7 @@
       var state = {
         frame: frame,
         settled: false,
-        timer: null,
-        discardError: new Error('Controller host was discarded')
+        timer: null
       };
       state.promise = new Promise(function (resolve, reject) {
         state.resolve = resolve;
@@ -187,6 +558,16 @@
         try {
           var api = frame.contentWindow.__yoroxyControllerHost;
           if (!api) throw new Error('Controller host did not start');
+          /* The previous host's state, seeded before any ensure()
+           * can start this host's controller, so the first load
+           * through it already carries the cookies. Handed over
+           * once, as pendingControllerState's comment says. */
+          if (pendingControllerState) {
+            var carried = pendingControllerState;
+            pendingControllerState = null;
+            try { api.seedState(carried); }
+            catch (err) { /* the new controller starts empty */ }
+          }
           settle(state.resolve, { api: api, frame: frame, state: state });
         } catch (err) {
           settle(state.reject, err);
@@ -224,10 +605,8 @@
      * about:blank document, which has no service-worker client, so a
      * registration attempted from the shell document itself always fails
      * there. The window handed to the registrar is therefore the host
-     * document's when a host exists, this document's when the shell is
-     * the real container page, and otherwise a transient hidden New Tab
-     * document's (a real page whose policy allows registering), removed
-     * once the registration settles.
+     * document's when a host exists, and otherwise this document's; the
+     * only caller is the boot registration on the real container page.
      */
     function registerSW() {
       if (registering) return registering;
@@ -239,13 +618,7 @@
       } catch (err) {
         hostWin = null;
       }
-      if (hostWin) {
-        attempt = Y.sw.register(hostWin);
-      } else if (global.location.pathname === '/container.html') {
-        attempt = Y.sw.register(global);
-      } else {
-        attempt = registerViaTransientFrame();
-      }
+      attempt = Y.sw.register(hostWin || global);
       registering = attempt.then(function () {}, function (err) {
         registering = null;
         throw err;
@@ -254,54 +627,6 @@
        * registers again and re-checks the worker, as in sw-register.js. */
       registering.then(function () { registering = null; }, function () {});
       return registering;
-    }
-
-    function registerViaTransientFrame() {
-      return new Promise(function (resolve, reject) {
-        if (!document.body) {
-          reject(new Error('No document to register the service worker from'));
-          return;
-        }
-        var frame = document.createElement('iframe');
-        var settled = false;
-        var timer = setTimeout(function () {
-          settle(reject, new Error('Service worker registration document timed out'));
-        }, REGISTER_FRAME_TIMEOUT_MS);
-        function settle(fn, arg) {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          frame.removeEventListener('load', onLoad);
-          frame.removeEventListener('error', onError);
-          if (frame.parentNode) frame.parentNode.removeChild(frame);
-          fn(arg);
-        }
-        function onLoad() {
-          var win = null;
-          try { win = frame.contentWindow; } catch (err) { /* settle below */ }
-          if (!win) {
-            settle(reject, new Error('Service worker registration document failed'));
-            return;
-          }
-          /* The frame stays until the registration settles: removing its
-           * document first could take the registration's waiters with it. */
-          Y.sw.register(win).then(function () { settle(resolve); }, function (err) {
-            settle(reject, err);
-          });
-        }
-        function onError() {
-          settle(reject, new Error('Service worker registration document failed to load'));
-        }
-        frame.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;border:0;visibility:hidden';
-        frame.tabIndex = -1;
-        frame.title = 'Service worker registration';
-        frame.setAttribute('aria-hidden', 'true');
-        frame.setAttribute('allow', DENY_ALLOW);
-        frame.addEventListener('load', onLoad);
-        frame.addEventListener('error', onError);
-        frame.src = Y.url.abs('/internal/newtab.html');
-        document.body.appendChild(frame);
-      });
     }
 
     /*
@@ -325,13 +650,23 @@
         }
         var budget = remaining(deadline) - HOST_BUDGET_MARGIN_MS;
         if (budget <= 0) {
-          dropHost(hostRef.frame);
-          throw new Error('Controller start timed out');
+          /* This call's budget is spent; the host may be healthy
+           * or starting for another caller, and dropping it would
+           * strand every tab on it for one call's deadline. */
+          var spent = new Error('Controller start timed out');
+          spent.isTimeout = true;
+          throw spent;
         }
+        /* Callers sharing this host's start: one caller's
+         * deadline expiring must not discard the host under the
+         * others still waiting within theirs. */
+        hostRef.state.activeAttempts =
+          (hostRef.state.activeAttempts || 0) + 1;
         return withTimeout(
           Promise.race([work(hostRef, budget), hostRef.state.discarded]),
           remaining(deadline), 'Controller start timed out'
         ).then(function (value) {
+          hostRef.state.activeAttempts--;
           if (hostRef.state !== hostState) {
             /* Discarded after the work reported success: its controller
              * is gone, so the result cannot be trusted. Retry on the
@@ -341,15 +676,35 @@
             }
             throw new Error('Controller host was replaced while starting');
           }
-          hostRef.state.controllerReady = true;
+          /* Ready means a controller actually started: work that
+           * was superseded before ensuring one reports so and
+           * does not mark the host ready ahead of the fact. */
+          if (!value || value.controllerReady !== false) {
+            hostRef.state.controllerReady = true;
+          }
           return value;
         }, function (err) {
-          /* A host that failed to start is poisoned (its wasm modules
-           * cannot be retried in place), and a start that timed out has
-           * poisoned it the same way: discard the whole iframe. Only
-           * when it is still the current host; a newer host is not this
-           * failure's to drop. With attempts and budget left, the call
-           * retries on a fresh host instead of failing. */
+          hostRef.state.activeAttempts--;
+          /* Only a failure that condemns the host discards it: the
+           * host poisoned itself starting (its wasm modules cannot
+           * be retried in place), it was discarded under this call,
+           * or the call timed out with the host's state unknown.
+           * A failure belonging to the one navigation (its frame
+           * would not load) leaves the controller serving every
+           * other tab, and retrying it on a fresh host would only
+           * repeat the navigation. Only when it is still the
+           * current host; a newer host is not this failure's to
+           * drop. With attempts and budget left, a condemned host
+           * is retried on a fresh one within the same deadline. */
+          var poisoned;
+          try {
+            poisoned = !!(hostRef.api.isPoisoned &&
+              hostRef.api.isPoisoned());
+          } catch (ignore) { poisoned = true; }
+          var condemned = poisoned ||
+            ((err && err.isTimeout) && !hostRef.state.activeAttempts) ||
+            hostRef.state !== hostState;
+          if (!condemned) throw err;
           dropHost(hostRef.frame);
           if (attemptsLeft > 1 && remaining(deadline) > HOST_BUDGET_MARGIN_MS) {
             return attempt(deadline, attemptsLeft - 1, work);
@@ -374,19 +729,28 @@
       }).then(function () {});
     }
 
-    function navigate(tab, url, isValid) {
+    function navigate(tab, url, isValid, initiatorOrigin, referrer) {
       var deadline = performance.now() + CONTROLLER_TIMEOUT_MS;
       return attempt(deadline, MAX_HOST_ATTEMPTS, function (hostRef, budget) {
         var generation = hostGeneration;
         /* A navigation the caller has already superseded does not even
-         * wait for the controller, let alone load. */
-        if (isValid && !isValid()) return null;
-        return hostRef.api.navigate(tab.iframe, url, deps.getShell, isValid, budget)
-          .then(function () {
-            var prefix = hostRef.api.ensureFrame(tab.iframe, deps.getShell);
-            if (prefix && generation === hostGeneration) {
-              prefixes.set(tab, { prefix: prefix, generation: generation });
-            }
+         * wait for the controller, let alone load - and does not
+         * mark the host ready for a controller it never started. */
+        if (isValid && !isValid()) return { controllerReady: false };
+        return hostRef.api.navigate(tab.iframe, url, deps.getShell, isValid, budget, initiatorOrigin, referrer,
+          function (prefix) {
+            /* The load is about to start under this prefix: the
+             * tab's session entries move or land there first, so
+             * the document reads its own session storage, and
+             * the prefix is cached for ensureFrame. Bookkeeping
+             * around a load starting: its failure must not fail
+             * (or repeat) the navigation. */
+            try {
+              adoptSession(tab, prefix);
+              if (prefix && generation === hostGeneration) {
+                prefixes.set(tab, { prefix: prefix, generation: generation });
+              }
+            } catch (err) { /* ensureFrame re-derives it on use */ }
           });
       }).catch(function (err) {
         prefixes.delete(tab);
@@ -406,11 +770,12 @@
         api = null;
       }
       if (!api) {
-        /* The host document is gone or was replaced without a load event
-         * the shell saw: a cached prefix belongs to a dead controller
-         * and must not be handed out. Discard the host and report no
-         * prefix, so the caller abandons the load it was planning. */
-        if (known) dropHost(state.frame);
+        /* A host that had loaded and now offers no api is gone or
+         * was replaced without a load event the shell saw: discard
+         * it, cached prefix or not, and report no prefix, so the
+         * caller abandons the load it was planning. A host still
+         * loading has no api yet and is left to finish. */
+        if (state.settled || known) dropHost(state.frame);
         return null;
       }
       try {
@@ -427,16 +792,42 @@
          * not trusted on its own. */
         var prefix = api.ensureFrame(tab.iframe, deps.getShell);
         if (!prefix) {
-          /* No prefix from a host that already produced one means its
-           * controller is gone; without a cached prefix the controller
-           * may simply not be ready yet, which is not a failure. */
-          if (known) dropHost(state.frame);
+          /* No prefix from a host whose controller had started
+           * means the controller is gone; from one that has not,
+           * it may simply not be ready yet, which is not a
+           * failure. */
+          if (known || state.controllerReady) dropHost(state.frame);
           return null;
         }
         prefixes.set(tab, { prefix: prefix, generation: hostGeneration });
         return prefix;
       } catch (err) {
-        if (known) dropHost(state.frame);
+        /* The host answered with a throw: a loaded host that
+         * cannot be asked is dead, whatever was cached. */
+        if (state.settled || known) dropHost(state.frame);
+        return null;
+      }
+    }
+
+    /* Fetches a proxied address through the host document: the
+     * worker intercepts requests from documents it controls, and
+     * the host is one, where the shell document in the launcher's
+     * about:blank window is not. Null when no host stands. */
+    function fetchProxied(path, signal, credentials) {
+      var state = hostState;
+      if (!state) return null;
+      var api;
+      try {
+        api = state.frame.contentWindow &&
+          state.frame.contentWindow.__yoroxyControllerHost;
+      } catch (err) {
+        api = null;
+      }
+      if (!api || !api.fetchProxied) return null;
+      try {
+        if (api.isPoisoned && api.isPoisoned()) return null;
+        return api.fetchProxied(path, signal, credentials);
+      } catch (err) {
         return null;
       }
     }
@@ -449,11 +840,23 @@
       return ensure();
     }
 
+    function deleteCookies(host) {
+      /* Through attempt(), as ensure() is: a host that has not
+       * started is started, and one whose worker is gone is
+       * discarded and replaced, so the answer never depends on
+       * whether this shell happened to have navigated yet. */
+      var deadline = performance.now() + CONTROLLER_TIMEOUT_MS;
+      return attempt(deadline, MAX_HOST_ATTEMPTS,
+        function (hostRef) {
+          return hostRef.api.deleteCookies(host);
+        });
+    }
+
     function connectionState() {
       return hostState && hostState.controllerReady ? 'ready' : 'none';
     }
 
-    return { registerSW: registerSW, ensure: ensure, navigate: navigate, ensureFrame: ensureFrame, reconnect: reconnect, connectionState: connectionState };
+    return { registerSW: registerSW, ensure: ensure, navigate: navigate, ensureFrame: ensureFrame, fetchProxied: fetchProxied, reconnect: reconnect, connectionState: connectionState, deleteCookies: deleteCookies, snapshotSession: snapshotSession, adoptSession: adoptSession, forgetSession: forgetSession };
   }
 
   Y.containerScramjet = { create: create, CONTROLLER_TIMEOUT_MS: CONTROLLER_TIMEOUT_MS };

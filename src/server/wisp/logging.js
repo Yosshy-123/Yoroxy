@@ -1,36 +1,12 @@
-// Leveled logging for the vendored Wisp server.
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// Logging for the vendored Wisp server.
 //
-// Yoroxy patch: the gateway sets the level to WARN, so destinations -
-// the visitor's browsing history - are only ever logged at
-// info/debug, and the warning / error paths a client can trigger at
-// will go through the server-wide rate limiter (log-limit.js).
+// Destinations - the visitor's browsing history - are never logged.
+// Warning and error paths a client can trigger at will go through
+// the server-wide rate limiter (log-limit.js), which also formats
+// the timestamp and level every rate-limited line carries.
 import { warnLimited, errorLimited } from "../log-limit.js";
-
-export const DEBUG = 0;
-export const INFO = 1;
-export const WARN = 2;
-export const ERROR = 3;
-export const NONE = 4;
-let log_level = INFO;
-
-function timestamp() {
-  const [date, time] = new Date().toJSON().split("T");
-  return `[${date.replaceAll("-", "/")} - ${time.split(".")[0]}]`;
-}
-
-export function set_level(level) {
-  log_level = level;
-}
-
-export function debug(...messages) {
-  if (log_level > DEBUG) return;
-  console.debug(timestamp() + " debug:", ...messages);
-}
-
-export function info(...messages) {
-  if (log_level > INFO) return;
-  console.info(timestamp() + " info:", ...messages);
-}
 
 // Rate-limited warning and error for events a client can trigger at
 // will, through the one limiter the whole server shares
@@ -39,11 +15,17 @@ export function info(...messages) {
 // are limited too: a failing stream task per packet is still a
 // client-triggered log line.
 export function warn_limited(key, ...messages) {
-  if (log_level > WARN) return;
-  warnLimited(key, timestamp() + " warn:", ...messages);
+  warnLimited(key, ...messages);
 }
 
 export function error(...messages) {
-  if (log_level > ERROR) return;
-  errorLimited("wisp-error", timestamp() + " error:", ...messages);
+  errorLimited("wisp-error", ...messages);
+}
+
+// An error under its own limiter key, so one source's burst does
+// not suppress another's lines: the uncaught-error path in
+// server/http.js must not be silenced by stream-task errors
+// spending the shared "wisp-error" budget, or the other way round.
+export function error_limited(key, ...messages) {
+  errorLimited(key, ...messages);
 }

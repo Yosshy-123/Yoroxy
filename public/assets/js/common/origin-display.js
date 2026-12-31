@@ -13,7 +13,13 @@
    * prompt, the stored-grant list): an internationalised host
    * arrives in punycode ("xn--..."), so the decoded name is shown
    * for recognition with the exact origin after it, and a
-   * look-alike decoded name never stands alone.
+   * look-alike decoded name never stands alone. A label whose
+   * decoding carries a control, bidi-override or zero-width
+   * character (common/text.js stripControlBidi's set, which a
+   * page title is filtered by) or a dot-equivalent separator
+   * stands in punycode instead: a subdomain label is its owner's
+   * to choose, and a direction override decoded into the prompt
+   * would reorder the exact origin beside it.
    */
   function punycodeDecode(input) {
     var output = [];
@@ -74,10 +80,14 @@
     var url;
     try { url = new URL(origin); } catch (err) { return origin; }
     if (url.hostname.indexOf('xn--') === -1) return origin;
+    var strip = Y.text && Y.text.stripControlBidi;
     var labels = url.hostname.split('.').map(function (label) {
       if (label.indexOf('xn--') !== 0) return label;
       var decoded = punycodeDecode(label.slice(4));
-      return decoded === null || decoded === '' ? label : decoded;
+      if (decoded === null || decoded === '' || !strip ||
+          strip(decoded) !== decoded ||
+          /[\u3002\uff0e\uff61]/.test(decoded)) return label;
+      return decoded;
     });
     var shown = url.protocol + '//' + labels.join('.') +
       (url.port ? ':' + url.port : '');

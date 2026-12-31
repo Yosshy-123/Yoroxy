@@ -11,6 +11,7 @@
  *   an unrelated site guessing the name cannot reuse the tab.
  *   registry.tabForWindow(win)    the tab whose iframe contains `win`
  *   registry.insert(tab, opts)    at opts.index, after the opener's tabs, or last
+ *   registry.claimName(tab)       claim the tab's standing name in its group
  *   registry.remove(id)           -> the index it had, or -1
  *   registry.move(id, toIndex)    -> true when the tab exists
  *   registry.setPinned(id, pinned) -> true when the state changed
@@ -30,9 +31,66 @@
     try { return tab.iframe.contentWindow; } catch (err) { return null; }
   }
 
+  /* The shell's own frame walks read the real windows and
+   * documents: the vendor traps answer a page the judged window
+   * (a facade, or null for a cross-origin or sandboxed child),
+   * so a walk that must reach every document in a tab - find,
+   * audio, focus, permission currency - reads through the
+   * native getters of this realm, which answer for any frame
+   * element or window in the tab. */
+  function nativeGetter(obj, prop) {
+    var desc = obj && Object.getOwnPropertyDescriptor(obj, prop);
+    return desc && desc.get ? desc.get : null;
+  }
+  var nativeParentGetter = nativeGetter(global, 'parent');
+  var nativeFrameElementGetter = nativeGetter(global, 'frameElement');
+  var nativeContentGetters = {};
+  ['HTMLIFrameElement', 'HTMLFrameElement', 'HTMLObjectElement',
+   'HTMLEmbedElement'].forEach(function (name) {
+    var ctor = global[name];
+    if (!ctor) return;
+    var windowDesc = Object.getOwnPropertyDescriptor(
+      ctor.prototype, 'contentWindow');
+    var documentDesc = Object.getOwnPropertyDescriptor(
+      ctor.prototype, 'contentDocument');
+    nativeContentGetters[name] = {
+      window: windowDesc ? windowDesc.get : null,
+      document: documentDesc ? documentDesc.get : null
+    };
+  });
+  function contentGetter(el, kind) {
+    var getters = el && el.constructor &&
+      nativeContentGetters[el.constructor.name];
+    return getters ? getters[kind] : null;
+  }
+  Y.frameAccess = {
+    parent: function (win) {
+      try {
+        return nativeParentGetter ? nativeParentGetter.call(win) : win.parent;
+      } catch (err) { return win; }
+    },
+    frameElement: function (win) {
+      try {
+        return nativeFrameElementGetter
+          ? nativeFrameElementGetter.call(win) : win.frameElement;
+      } catch (err) { return null; }
+    },
+    contentWindow: function (el) {
+      var get = contentGetter(el, 'window');
+      try { return get ? get.call(el) : null; }
+      catch (err) { return null; }
+    },
+    contentDocument: function (el) {
+      var get = contentGetter(el, 'document');
+      try { return get ? get.call(el) : null; }
+      catch (err) { return null; }
+    }
+  };
+
   function create() {
     var tabs = [];
     var names = Object.create(null); // groupId + '\0' + window-name -> tab id
+    var nameSeq = 0; // claim order of a name, for promotion (below)
 
     function nameKey(name, groupId) {
       return (groupId || '') + '\0' + name;
@@ -63,7 +121,14 @@
     }
     function findInternal(name) {
       for (var i = 0; i < tabs.length; i++) {
-        if (tabs[i].kind === 'internal' && tabs[i].internalName === name) return tabs[i];
+        /* The page a tab is heading to counts, and the page it is
+         * leaving does not: two quick requests for one internal
+         * page must find the tab already on its way there, and a
+         * tab navigating away from it must not be reused as if it
+         * were still showing it. */
+        var effective = tabs[i].pending ? tabs[i].pendingInternal
+          : (tabs[i].kind === 'internal' ? tabs[i].internalName : null);
+        if (effective === name) return tabs[i];
       }
       return null;
     }
@@ -77,8 +142,7 @@
             if (tabs[i].iframe.contentWindow === w) return tabs[i];
           } catch (err) { /* ignore */ }
         }
-        var p;
-        try { p = w.parent; } catch (err) { break; }
+        var p = Y.frameAccess.parent(w);
         if (!p || p === w) break;
         w = p;
       }
@@ -123,15 +187,20 @@
       if (!tab.name || !tab.groupId || tab.closed || find(tab.id) !== tab) return;
       var holderId = names[nameKey(tab.name, tab.groupId)];
       var holder = holderId ? find(holderId) : null;
-      if (!holder || holder.closed || holder === tab) {
-        names[nameKey(tab.name, tab.groupId)] = tab.id;
-      }
+      if (holder && !holder.closed && holder !== tab) return;
+      if (holder && holder !== tab) delete names[nameKey(tab.name, tab.groupId)];
+      /* A free name goes to the earliest bearer still waiting for
+       * it, not to whichever tab happens to claim next: a later
+       * bearer must not jump the queue when the holder went away
+       * without the promotion running. */
+      promoteName(tab.name, tab.groupId);
     }
 
     /* o: { index, openerId, groupId } as given to createTab */
     function insert(tab, o) {
       o = o || {};
       if (o.groupId) tab.groupId = o.groupId;
+      if (tab.name && !tab.nameClaimSeq) tab.nameClaimSeq = ++nameSeq;
       tabs.splice(insertIndex(tab, o), 0, tab);
       claimName(tab);
     }
@@ -141,19 +210,23 @@
      * mapping over instead of the name going dead while a bearer remains. */
     function promoteName(name, groupId) {
       if (!name || !groupId || names[nameKey(name, groupId)]) return;
+      /* The earliest claim wins, wherever the tabs now sit in the
+       * bar: moving a tab must not change whose name it is. */
+      var best = null;
       for (var i = 0; i < tabs.length; i++) {
         if (tabs[i].name === name && tabs[i].groupId === groupId && !tabs[i].closed) {
-          names[nameKey(name, groupId)] = tabs[i].id;
-          return;
+          if (!best || (tabs[i].nameClaimSeq || 0) < (best.nameClaimSeq || 0)) {
+            best = tabs[i];
+          }
         }
       }
+      if (best) names[nameKey(name, groupId)] = best.id;
     }
 
     /* The tab's window name changed (w.name = ...): keep the scoped
      * mapping in step. A name already taken in the group keeps pointing
      * at its first tab. Names are capped at config MAX_WINDOW_NAME, the
-     * same cap the bridge applies to window.open / target names (the
-     * fallback repeats it for a load without config.js). A tab that is
+     * same cap the bridge applies to window.open / target names. A tab that is
      * closed or no longer in the registry cannot rename: claiming a
      * name for it would leave the mapping pointing at a dead tab. */
     function rename(tab, name) {
@@ -163,10 +236,14 @@
       if (oldName && groupId && names[nameKey(oldName, groupId)] === tab.id) {
         delete names[nameKey(oldName, groupId)];
       }
-      var cap = (Y.config && Y.config.MAX_WINDOW_NAME) || 200;
+      var cap = Y.config.MAX_WINDOW_NAME;
       tab.name = name ? String(name).slice(0, cap) : null;
-      claimName(tab);
+      if (tab.name && tab.name !== oldName) tab.nameClaimSeq = ++nameSeq;
+      /* The name given up is promoted before the new one is
+       * claimed, so a waiting bearer of the old name is settled
+       * first and the claim order of the two names never mixes. */
       if (oldName && oldName !== tab.name) promoteName(oldName, groupId);
+      claimName(tab);
     }
 
     function remove(id) {
@@ -209,6 +286,7 @@
       tabForWindow: tabForWindow,
       insert: insert,
       rename: rename,
+      claimName: claimName,
       remove: remove,
       move: move,
       setPinned: setPinned,

@@ -37,7 +37,14 @@ export function connectPacket(streamId, hostname, port, streamType = WISP.TCP) {
  * send it. Resolves { status: 101, ws } when the upgrade is accepted, or
  * { status, headers } with the refusal the gateway answered.
  */
-export function wispAttempt(port, { host = `127.0.0.1:${port}`, headers = {}, path = '/wisp/' } = {}) {
+export function wispAttempt(port, { host = `127.0.0.1:${port}`, headers = {}, path = '/wisp/', ...unknownOptions } = {}) {
+  // An option not read here is a typo, not a no-op: a mistyped
+  // host/headers/path would silently attempt the default upgrade
+  // and a refusal test would pass (or fail) for the wrong reason.
+  const unknown = Object.keys(unknownOptions);
+  if (unknown.length > 0) {
+    throw new Error(`unknown wispAttempt option(s): ${unknown.join(', ')}`);
+  }
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers: { Host: host, ...headers } });
     const timer = setTimeout(() => {
@@ -76,23 +83,31 @@ export class PacketCollector {
     this.closed = false;
     ws.on('message', (data) => {
       const packet = Buffer.from(data);
-      const parsed = {
-        type: packet[0],
-        streamId: packet.readUInt32LE(1),
-        payload: packet.subarray(5),
-        closeReason: packet[0] === WISP.CLOSE ? packet[5] : null,
-      };
+      // A packet shorter than the 5-byte header is recorded as
+      // malformed for the test to assert on, not thrown inside
+      // this handler, where it would crash the worker instead of
+      // failing the test that received it.
+      const parsed = packet.length < 5
+        ? { type: packet[0] ?? null, streamId: null, payload: packet, closeReason: null, malformed: true }
+        : {
+            type: packet[0],
+            streamId: packet.readUInt32LE(1),
+            payload: packet.subarray(5),
+            closeReason: packet[0] === WISP.CLOSE ? (packet[5] ?? null) : null,
+          };
       this.packets.push(parsed);
-      this.waiters = this.waiters.filter(({ predicate, resolve }) => {
-        if (!predicate(parsed)) return true;
-        resolve(parsed);
+      this.waiters = this.waiters.filter((waiter) => {
+        if (!waiter.predicate(parsed)) return true;
+        clearTimeout(waiter.timer);
+        waiter.resolve(parsed);
         return false;
       });
     });
     ws.once('close', () => {
       this.closed = true;
-      for (const { reject } of this.waiters.splice(0)) {
-        reject(new Error('the Wisp connection closed while waiting for a packet'));
+      for (const waiter of this.waiters.splice(0)) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error('the Wisp connection closed while waiting for a packet'));
       }
     });
   }
@@ -102,15 +117,16 @@ export class PacketCollector {
     if (found) return Promise.resolve(found);
     if (this.closed) return Promise.reject(new Error('the Wisp connection is already closed'));
     return new Promise((resolve, reject) => {
-      const waiter = { predicate, resolve, reject };
-      this.waiters.push(waiter);
-      setTimeout(() => {
+      const waiter = { predicate, resolve, reject, timer: null };
+      waiter.timer = setTimeout(() => {
         const index = this.waiters.indexOf(waiter);
         if (index !== -1) {
           this.waiters.splice(index, 1);
           reject(new Error('timed out waiting for a Wisp packet'));
         }
-      }, timeoutMs).unref();
+      }, timeoutMs);
+      waiter.timer.unref();
+      this.waiters.push(waiter);
     });
   }
 }
@@ -140,23 +156,32 @@ export async function wispFetch(port, hostname, targetPort, options = {}) {
   const ws = attempt.ws;
   try {
     return await new Promise((resolve, reject) => {
-      let body = '';
-      const timer = setTimeout(() => reject(new Error(`Wisp stream to ${hostname}:${targetPort} never answered (body so far: ${JSON.stringify(body)})`)), 5000);
+      // DATA payloads are collected as bytes and decoded once, at
+      // the end: a multi-byte UTF-8 character split across packets
+      // would decode to replacement characters packet by packet.
+      const chunks = [];
+      const bodySoFar = () => Buffer.concat(chunks).toString('utf8');
+      const timer = setTimeout(() => reject(new Error(`Wisp stream to ${hostname}:${targetPort} never answered (body so far: ${JSON.stringify(bodySoFar())})`)), 5000);
       const done = (closeReason) => {
         clearTimeout(timer);
-        resolve({ body, closeReason });
+        resolve({ body: bodySoFar(), closeReason });
       };
       ws.on('message', (data) => {
         const packet = Buffer.from(data);
+        if (packet.length < 5) {
+          clearTimeout(timer);
+          reject(new Error(`malformed Wisp packet of ${packet.length} bytes from the server`));
+          return;
+        }
         const type = packet[0];
         const streamId = packet.readUInt32LE(1);
         if (type === WISP.CONTINUE && streamId === 0) {
           // the server's opening CONTINUE; the CONNECT below is already sent
         } else if (type === WISP.DATA && streamId === 1) {
-          body += packet.subarray(5).toString();
-          if (body.includes('hello')) done(null);
+          chunks.push(packet.subarray(5));
+          if (Buffer.concat(chunks).includes('hello')) done(null);
         } else if (type === WISP.CLOSE && streamId === 1) {
-          done(packet[5]);
+          done(packet[5] ?? null);
         }
       });
       ws.once('error', (err) => {

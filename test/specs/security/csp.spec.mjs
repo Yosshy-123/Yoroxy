@@ -1,11 +1,14 @@
 /*
  * SEC-T2 / SEC-T7: the Content-Security-Policy on the app's own pages.
  *
- * SEC-T2  Even a page that has reached the shell (residual risk R1) must not
- *         be able to run code in it: Function(), string timers,
- *         inline <script> and inline event handlers are all refused. The
- *         same attack with the CSP bypassed is the positive control - without
- *         it, "nothing ran" could simply mean the probe never reached the shell.
+ * SEC-T2  A page trying the descriptor route to the shell reaches only
+ *         itself, so its Function(), string-timer, inline <script> and
+ *         inline-handler attempts run in its own realm and set no flag
+ *         on the shell, with the CSP bypassed or enforced alike; the
+ *         flags landing on the page itself are the positive control that
+ *         the attempts ran. Code injected into the shell document
+ *         directly is the CSP control: it runs with the policy bypassed
+ *         and is refused with it enforced.
  * SEC-T7  Every HTML page carries the policy and the other security headers,
  *         and the shell that the launcher injects into an about:blank window
  *         (which inherits the launcher's policy) is covered too.
@@ -19,88 +22,184 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ensureServers } from '../../support/ensure-servers.mjs';
-import { browserEngineName, launchBrowser, launchBrowserStrictCsp } from '../../support/browser.mjs';
+import { browserEngineName, launchBrowser, launchBrowserStrictCsp, withBrowser } from '../../support/browser.mjs';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
-import { covers } from '../../support/traceability.mjs';
-import { activeFrame, loadFixturePath, openShell, withShellTest, wrapShellPage, waitForInterface } from '../../support/shell.mjs';
+import { activeFrame, guardPageErrors, loadFixturePath, openShell, withShellTest, wrapShellPage, waitForInterface } from '../../support/shell.mjs';
 import { appPages } from '../../support/pages.mjs';
-import { decide, waitForPrompt } from '../../support/permission-dialog.mjs';
-
-/*
- * decide() with the prompt's state attached to any failure: whether the
- * backdrop is still up, whether the grant buttons still read
- * aria-disabled, and whether the interface document is visible at all
- * separates a withdrawn prompt, a guard that never lifted, and a page
- * whose timers are not running - three failures that otherwise look
- * identical from the timeout alone. Bringing the page to the front
- * first keeps a backgrounded window from throttling the interface's
- * timers while the prompt is answered.
- */
-async function decideChecked(page, choice) {
-  await page.bringToFront().catch(() => {});
-  try {
-    await decide(page, choice);
-  } catch (err) {
-    const state = await Promise.race([
-      page.ui.evaluate(() => ({
-        backdropHidden: document.getElementById('permission-backdrop')?.hidden,
-        allowAriaDisabled: document.getElementById('permission-allow')?.getAttribute('aria-disabled'),
-        alwaysAriaDisabled: document.getElementById('permission-always')?.getAttribute('aria-disabled'),
-        title: document.getElementById('permission-title')?.textContent,
-        visibility: document.visibilityState,
-        hasFocus: document.hasFocus(),
-      })).catch((e) => ({ evaluateError: String(e) })),
-      new Promise((resolve) => setTimeout(() => resolve({ evaluateError: 'timed out' }), 5000)),
-    ]);
-    err.message += `; prompt state at failure: ${JSON.stringify(state)}`;
-    throw err;
-  }
-}
+import { decideChecked, waitForPrompt } from '../../support/permission-dialog.mjs';
 
 const FLAGS = ['__csp_fn', '__csp_timer', '__csp_inline', '__csp_onerror'];
 
-/** Runs the attack from /csp-probe and returns which flags the shell ended up with. */
-async function attackShell(launch, { appBase, fixtureBase }, name) {
-  const browser = await launch();
-  try {
+/** Runs the attack from /csp-probe; returns the flags on the shell, on the page, and from direct shell injection. */
+async function attackShell(launch, { appBase, fixtureBase }, { failureArtifact }) {
+  return withBrowser(launch(), async (browser) => {
     const context = await browser.newContext();
+    // The probe catches its own synchronous attempts and the CSP
+    // refusals are console violations, so no pageerror is expected
+    // from the attack itself in either run.
+    const pageErrors = guardPageErrors(context);
     const { page } = await openShell(context, appBase, '/container.html', { viaDom: true });
-    return await withFailureArtifacts(name, page, async () => {
+    return await withFailureArtifacts(failureArtifact, page, async () => {
       await page.click('#address');
       await page.fill('#address', fixtureBase + '/csp-probe');
       await page.press('#address', 'Enter');
       await page.waitForSelector('.tab.is-active .tab-title:text-is("CSP Probe Done")', { timeout: 15000 });
-      return page.evaluate((names) => Object.fromEntries(names.map((n) => [n, window[n] === 1])), FLAGS);
+      const shell = await page.evaluate((names) => Object.fromEntries(names.map((n) => [n, window[n] === 1])), FLAGS);
+      const frame = await activeFrame(page);
+      const own = await frame.evaluate((names) => Object.fromEntries(names.map((n) => [n, window[n] === 1])), FLAGS);
+      // Direct injection into the shell document: an inline script
+      // element and a string timer, the mechanisms the policy refuses.
+      const direct = await page.evaluate(async () => {
+        const s = document.createElement('script');
+        s.textContent = 'window.__csp_direct_inline = 1';
+        document.body.appendChild(s);
+        try { setTimeout('window.__csp_direct_timer = 1', 0); } catch { /* refused */ }
+        // Both flags landing is the positive condition and ends
+        // the wait as soon as it holds (the control run, where
+        // the policy is bypassed, is that positive control).
+        // The refused side has no arrival to poll for, so it
+        // stands on the window alone: an injection slower than
+        // the window would false-pass there, which the control
+        // run bounds only by showing both mechanisms land
+        // promptly in the same session shape.
+        const deadline = Date.now() + 300;
+        while (!(window.__csp_direct_inline === 1 &&
+            window.__csp_direct_timer === 1) &&
+            Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        return {
+          inline: window.__csp_direct_inline === 1,
+          timer: window.__csp_direct_timer === 1,
+        };
+      });
+      pageErrors.assertNoUnexpectedPageErrors();
+      return { shell, own, direct };
     });
-  } finally {
-    await browser.close();
+  });
+}
+
+/*
+ * A CSP parsed into directive -> source list, so each directive is
+ * judged on its own list: a token appearing somewhere in the
+ * policy (in another directive, or in the meta copy) satisfies
+ * nothing here. A duplicated directive is an error, not a merge.
+ */
+function parseCsp(csp, where) {
+  const directives = new Map();
+  for (const part of csp.split(';')) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const [name, ...sources] = tokens;
+    assert.ok(!directives.has(name), `${where}: duplicate directive ${name}`);
+    directives.set(name, sources);
   }
+  return directives;
+}
+
+/*
+ * The Permissions-Policy inventory every document carries, feature
+ * by feature: the sensor/topics and other unpromptable features
+ * denied everywhere, the prompted/delegated features allowed to
+ * this origin on the container (so its tab frames can be
+ * delegated them) and denied on every other document except the
+ * three ordinary shell actions. Spelled out in full so a feature
+ * dropped from, or added to, the header fails here.
+ */
+const DENIED_EVERYWHERE = [
+  'accelerometer', 'ambient-light-sensor', 'aria-notify',
+  'attribution-reporting', 'battery', 'browsing-topics',
+  'captured-surface-control', 'ch-device-memory', 'ch-downlink', 'ch-dpr',
+  'ch-ect', 'ch-prefers-color-scheme', 'ch-prefers-reduced-motion',
+  'ch-prefers-reduced-transparency', 'ch-rtt', 'ch-save-data', 'ch-ua',
+  'ch-ua-arch', 'ch-ua-bitness', 'ch-ua-form-factors',
+  'ch-ua-full-version', 'ch-ua-full-version-list',
+  'ch-ua-high-entropy-values', 'ch-ua-mobile', 'ch-ua-model',
+  'ch-ua-platform', 'ch-ua-platform-version', 'ch-ua-wow64',
+  'ch-viewport-height', 'ch-viewport-width', 'ch-width',
+  'compute-pressure', 'cross-origin-isolated', 'deferred-fetch',
+  'deferred-fetch-minimal', 'digital-credentials-create',
+  'digital-credentials-get', 'document-domain',
+  'focus-without-user-activation', 'gyroscope', 'interest-cohort',
+  'join-ad-interest-group', 'keyboard-map', 'language-detector',
+  'language-model', 'local-network', 'local-network-access',
+  'loopback-network', 'magnetometer',
+  'navigation-override', 'on-device-speech-recognition',
+  'private-aggregation', 'private-state-token-issuance',
+  'private-state-token-redemption', 'proofreader',
+  'rewriter', 'run-ad-auction', 'shared-autofill', 'shared-storage',
+  'shared-storage-select-url', 'summarizer', 'sync-xhr', 'translator',
+  'unload', 'vertical-scroll', 'web-app-installation', 'writer',
+];
+const DELEGATED = [
+  'autoplay', 'bluetooth', 'camera', 'clipboard-read', 'clipboard-write',
+  'display-capture', 'encrypted-media', 'fullscreen', 'gamepad',
+  'geolocation', 'hid', 'identity-credentials-get', 'idle-detection',
+  'local-fonts', 'media-playback-while-not-visible', 'microphone',
+  'midi', 'otp-credentials', 'payment',
+  'picture-in-picture', 'publickey-credentials-create',
+  'publickey-credentials-get', 'screen-wake-lock', 'serial',
+  'speaker-selection', 'storage-access', 'usb', 'web-share',
+  'window-management', 'xr-spatial-tracking',
+];
+const PAGE_ALLOWED = ['clipboard-write', 'fullscreen', 'picture-in-picture'];
+
+function expectedPermissionsPolicy(container) {
+  const expected = {};
+  for (const feature of DENIED_EVERYWHERE) expected[feature] = '()';
+  for (const feature of DELEGATED) {
+    expected[feature] = container || PAGE_ALLOWED.includes(feature) ? '(self)' : '()';
+  }
+  return expected;
+}
+
+function parsePermissionsPolicy(header, where) {
+  const parsed = {};
+  for (const part of header.split(',')) {
+    const match = /^\s*([a-z0-9-]+)=(\(self\)|\(\))\s*$/.exec(part);
+    assert.ok(match, `${where}: Permissions-Policy entry ${JSON.stringify(part)}`);
+    assert.ok(!(match[1] in parsed), `${where}: duplicate feature ${match[1]}`);
+    parsed[match[1]] = match[2];
+  }
+  return parsed;
 }
 
 describe('security: Content-Security-Policy', () => {
-  it('SEC-T2: a page that reaches the shell cannot run code in it', async () => {
-    covers('SEC-T2', ['SECURITY-CSP']);
+  it('SEC-T2: a page cannot run code in the shell; the shell CSP refuses direct injection', async () => {
     const env = await ensureServers();
+    const none = Object.fromEntries(FLAGS.map((n) => [n, false]));
+    const all = Object.fromEntries(FLAGS.map((n) => [n, true]));
 
-    const control = await attackShell(launchBrowser, env, 'SEC-T2-control');
-    assert.deepEqual(
-      control,
-      Object.fromEntries(FLAGS.map((n) => [n, true])),
-      'positive control: without the CSP every attack must work, or the probe proves nothing'
-    );
+    const control = await attackShell(launchBrowser, env, { failureArtifact: 'SEC-T2-control' });
+    assert.deepEqual(control.shell, none, 'the descriptor route reaches the page itself, not the shell');
+    assert.deepEqual(control.own, all, 'positive control: every attempt ran in the page realm');
+    assert.deepEqual(control.direct, { inline: true, timer: true },
+      'positive control: without the CSP direct injection runs in the shell');
 
-    const enforced = await attackShell(launchBrowserStrictCsp, env, 'SEC-T2');
-    assert.deepEqual(enforced, Object.fromEntries(FLAGS.map((n) => [n, false])), 'with the CSP nothing may run');
+    const enforced = await attackShell(launchBrowserStrictCsp, env, { failureArtifact: 'SEC-T2' });
+    assert.deepEqual(enforced.shell, none, 'no flag reaches the shell with the CSP enforced');
+    assert.deepEqual(enforced.own, all, 'the attempts still ran in the page realm');
+    assert.deepEqual(enforced.direct, { inline: false, timer: false },
+      'with the CSP direct injection is refused');
   });
 
   it('SEC-T7: every HTML page has the CSP and the other security headers', async () => {
-    covers('SEC-T7', ['SECURITY-HEADERS', 'SECURITY-CSP-PAGES']);
     const { appBase } = await ensureServers();
     // Every page under public/ (test/support/pages.mjs walks the tree the
     // way the server's page registry does), so a new page cannot slip in
     // without a policy. index.html is also served at '/'.
     const pages = appPages();
     assert.ok(pages.some((p) => p.kind === 'controller-host'), 'controller-host.html is in the page list');
+    // Which pages register the service worker, and which embed
+    // same-origin frames: the only pages whose worker-src /
+    // frame-src may name this origin instead of 'none'. A page not
+    // listed gets the restrictive default, so a new page that
+    // needs either must be listed here on purpose.
+    const WORKER_PAGES = new Set([
+      'index.html', 'container.html',
+      'internal/controller-host.html', 'internal/newtab.html',
+    ]);
+    const FRAME_PAGES = new Set(['index.html', 'container.html']);
     const policies = {};
     for (const { rel, urlPath, kind, framed } of pages) {
       for (const p of rel === 'index.html' ? ['/', urlPath] : [urlPath]) {
@@ -109,78 +208,142 @@ describe('security: Content-Security-Policy', () => {
         const csp = res.headers.get('content-security-policy');
         assert.ok(csp, `${p}: Content-Security-Policy`);
         policies[p] = csp;
+        const body = await res.text();
 
-        const directive = (name) =>
-          csp.split(';').map((d) => d.trim()).find((d) => d === name || d.startsWith(name + ' '));
-        const scriptSrc = directive('script-src');
+        // This origin is spelled 'self' plus the explicit origin the
+        // page was requested from: the shell document the launcher
+        // writes into about:blank does not match 'self' in Firefox.
+        const self = ["'self'", appBase];
+        const directives = parseCsp(csp, p);
+        const scriptSrc = directives.get('script-src');
         assert.ok(scriptSrc, `${p}: script-src`);
         // Hashes only. 'wasm-unsafe-eval' compiles WebAssembly from bytes
         // (it does not permit eval() or inline scripts) and belongs to the
         // controller host alone: it is the only page that runs the
         // Scramjet core and the libcurl transport.
-        // This origin is spelled 'self' plus the explicit origin the
-        // page was requested from: the shell document the launcher
-        // writes into about:blank does not match 'self' in Firefox.
-        const self = `'self' ${appBase}`;
-        if (kind === 'controller-host') {
-          assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+ 'wasm-unsafe-eval'$/, `${p}: hashes plus wasm-unsafe-eval`);
-          assert.equal(directive('connect-src'), `connect-src ${self}`, `${p}: the transport fetches its wasm from the same origin`);
-        } else {
-          assert.match(scriptSrc, /^script-src( 'sha256-[A-Za-z0-9+/=]+')+$/, `${p}: script-src lists hashes only`);
-          assert.ok(!csp.includes('wasm-unsafe-eval'), `${p}: no wasm allowance on a page that compiles no wasm`);
-          if (kind === 'sandboxed-ui') {
-            assert.equal(directive('connect-src'), "connect-src 'none'", `${p}: the interface has no network`);
-          } else {
-            assert.equal(directive('connect-src'), `connect-src ${self}`, `${p}: same-origin connect-src only`);
-          }
+        const hashes = scriptSrc.filter((t) => t.startsWith("'sha256-"));
+        assert.ok(hashes.length > 0, `${p}: script-src lists hashes`);
+        for (const hash of hashes) {
+          assert.match(hash, /^'sha256-[A-Za-z0-9+/=]+'$/, `${p}: hash form ${hash}`);
         }
-        assert.doesNotMatch(csp, /'unsafe-eval'|unsafe-hashes|\*/, `${p}: no unsafe-eval / wildcards`);
-        assert.doesNotMatch(scriptSrc, /unsafe-inline|'self'/, `${p}: scripts are not allowed by 'self' or inline`);
-        assert.ok(csp.includes("object-src 'none'"), `${p}: object-src 'none'`);
-        assert.equal(
-          directive('frame-ancestors'),
-          framed ? `frame-ancestors ${self}` : "frame-ancestors 'none'",
-          `${p}: only the shell may frame its own pages; the launcher and shell may not be framed at all`
+        assert.deepEqual(
+          scriptSrc,
+          kind === 'controller-host' ? [...hashes, "'wasm-unsafe-eval'"] : hashes,
+          `${p}: script-src is exactly its hashes${kind === 'controller-host' ? ' plus wasm-unsafe-eval' : ''}`,
         );
-        if (kind !== 'sandboxed-ui') {
-          for (const d of [`default-src ${self}`, `base-uri ${self}`]) {
-            assert.ok(csp.includes(d), `${p}: ${d}`);
-          }
-        }
-        const permissionsPolicy = res.headers.get('permissions-policy');
-        assert.ok(permissionsPolicy, `${p}: Permissions-Policy`);
-        if (rel === 'container.html') {
-          // The container delegates the prompted features to its tab
-          // frames; the sensor/topics features stay denied.
-          for (const f of ['camera', 'microphone', 'geolocation', 'payment', 'display-capture']) {
-            assert.ok(permissionsPolicy.includes(`${f}=(self)`), `${p}: ${f} delegated to tab frames`);
-          }
-          for (const f of ['accelerometer', 'gyroscope', 'magnetometer', 'browsing-topics', 'interest-cohort']) {
-            assert.ok(permissionsPolicy.includes(`${f}=()`), `${p}: ${f} denied`);
-          }
-        } else {
-          for (const f of ['camera', 'microphone', 'geolocation', 'payment', 'display-capture']) {
-            assert.ok(permissionsPolicy.includes(`${f}=()`), `${p}: ${f} denied outside the container`);
-          }
-        }
+
+        // The whole directive set, each with its exact source list:
+        // a directive added, dropped, or widened fails here, not
+        // only the ones a substring check happened to name.
+        const expected = kind === 'sandboxed-ui'
+          ? {
+              'default-src': ["'none'"],
+              'script-src': scriptSrc,
+              'style-src': self,
+              'img-src': ['blob:', 'data:'],
+              'connect-src': ["'none'"],
+              'frame-src': ["'none'"],
+              'worker-src': ["'none'"],
+              'object-src': ["'none'"],
+              'base-uri': ["'none'"],
+              'form-action': ["'none'"],
+              'frame-ancestors': self,
+            }
+          : {
+              'default-src': self,
+              'script-src': scriptSrc,
+              'style-src': self,
+              'img-src': [...self, 'data:', 'blob:'],
+              'connect-src': self,
+              'frame-src': FRAME_PAGES.has(rel) ? self : ["'none'"],
+              'worker-src': WORKER_PAGES.has(rel) ? self : ["'none'"],
+              'object-src': ["'none'"],
+              'base-uri': self,
+              'form-action': self,
+              'frame-ancestors': framed ? self : ["'none'"],
+            };
+        assert.deepEqual(
+          Object.fromEntries(directives),
+          expected,
+          `${p}: the exact CSP directives`,
+        );
+
+        // The meta copy inside the page: exactly one, carrying the
+        // header policy without frame-ancestors (which a meta
+        // policy ignores) and otherwise identical, directive by
+        // directive. This is the policy that travels into the
+        // launcher's about:blank shell.
+        const metas = [...body.matchAll(
+          /<meta http-equiv="Content-Security-Policy" content="([^"]*)" \/>/g,
+        )];
+        assert.equal(metas.length, 1, `${p}: exactly one meta CSP`);
+        const metaDirectives = parseCsp(metas[0][1], `${p} meta`);
+        const headerWithoutAncestors = { ...expected };
+        delete headerWithoutAncestors['frame-ancestors'];
+        assert.deepEqual(
+          Object.fromEntries(metaDirectives),
+          headerWithoutAncestors,
+          `${p}: meta CSP is the header CSP without frame-ancestors`,
+        );
+
+        assert.deepEqual(
+          parsePermissionsPolicy(res.headers.get('permissions-policy') ?? '', p),
+          expectedPermissionsPolicy(rel === 'container.html'),
+          `${p}: the full Permissions-Policy inventory`,
+        );
         assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
         assert.equal(res.headers.get('referrer-policy'), 'no-referrer', p);
-        assert.match(res.headers.get('cache-control'), /no-cache/, p);
+        // The header twin of frame-ancestors, for browsers that
+        // honour only X-Frame-Options.
+        assert.equal(
+          res.headers.get('x-frame-options'),
+          framed ? 'SAMEORIGIN' : 'DENY',
+          `${p}: X-Frame-Options`,
+        );
+        assert.equal(
+          res.headers.get('cross-origin-opener-policy'),
+          'same-origin-allow-popups',
+          `${p}: COOP`,
+        );
+        assert.equal(
+          res.headers.get('cross-origin-resource-policy'),
+          'same-origin',
+          `${p}: CORP`,
+        );
+        // A page spells the requested origin into its body and CSP,
+        // so a shared cache must not store it: private, and
+        // revalidated before reuse.
+        assert.equal(res.headers.get('cache-control'), 'private, no-cache', p);
       }
     }
 
-    // The launcher's policy must also admit the shell it injects (see INJECTED_PAGES).
-    const hashes = (csp) => csp.match(/'sha256-[^']+'/g);
-    for (const h of hashes(policies['/container.html'])) {
-      assert.ok(hashes(policies['/']).includes(h), `the launcher's CSP is missing a shell script hash ${h}`);
+    // The launcher's script-src must also admit the shell it injects
+    // (see INJECTED_PAGES): every container hash, in script-src
+    // itself, not merely somewhere in the policy text.
+    const scriptHashes = (csp) =>
+      parseCsp(csp, 'policy').get('script-src').filter((t) => t.startsWith("'sha256-"));
+    for (const h of scriptHashes(policies['/container.html'])) {
+      assert.ok(scriptHashes(policies['/']).includes(h),
+        `the launcher's script-src is missing a shell script hash ${h}`);
     }
 
     // Assets and errors carry nosniff and CORP; the document-only
-    // headers (Referrer-Policy, Permissions-Policy, COOP) stay on pages.
-    for (const p of ['/assets/dist/container.js', '/scramjet/scramjet.js', '/sw.js', '/nope']) {
+    // headers (CSP, X-Frame-Options, Referrer-Policy,
+    // Permissions-Policy, COOP) stay on pages. A stylesheet is the
+    // one CORP exception: the sandboxed interface document fetches
+    // it cross-origin by construction.
+    for (const [p, corp] of [
+      ['/assets/dist/container.js', 'same-origin'],
+      ['/assets/dist/container.css', 'cross-origin'],
+      ['/scramjet/scramjet.js', 'same-origin'],
+      ['/sw.js', 'same-origin'],
+      ['/nope', 'same-origin'],
+    ]) {
       const res = await fetch(appBase + p);
       assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
-      assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin', p);
+      assert.equal(res.headers.get('cross-origin-resource-policy'), corp, p);
+      assert.equal(res.headers.get('content-security-policy'), null, p);
+      assert.equal(res.headers.get('x-frame-options'), null, p);
       assert.equal(res.headers.get('referrer-policy'), null, p);
       assert.equal(res.headers.get('permissions-policy'), null, p);
       assert.equal(res.headers.get('cross-origin-opener-policy'), null, p);
@@ -188,13 +351,13 @@ describe('security: Content-Security-Policy', () => {
   });
 
   it('SEC-T7: the shell injected into about:blank by the launcher enforces the CSP as well', async () => {
-    covers('SEC-T7b', ['SECURITY-HEADERS']);
     const { appBase } = await ensureServers();
-    const browser = await launchBrowserStrictCsp({ blockExternalNetwork: true });
-    try {
+    await withBrowser(launchBrowserStrictCsp({ blockExternalNetwork: true }), async (browser) => {
       const context = await browser.newContext();
+      const pageErrors = guardPageErrors(context);
       const original = await context.newPage();
       const popupPromise = context.waitForEvent('page');
+      popupPromise.catch(() => {});
       await original.goto(appBase + '/');
       const shell = wrapShellPage(await popupPromise);
       // The shell booting at all proves its scripts pass the inherited policy and SRI.
@@ -230,13 +393,11 @@ describe('security: Content-Security-Policy', () => {
       assert.deepEqual(outcome.ran, [false, false], 'injected code must not run in the launcher-opened shell');
       assert.ok(outcome.violations.some((d) => d.startsWith('script-src-elem')), `inline script reported: ${outcome.violations}`);
       assert.ok(outcome.violations.some((d) => d.startsWith('script-src-attr')), `inline handler reported: ${outcome.violations}`);
-    } finally {
-      await browser.close();
-    }
+      pageErrors.assertNoUnexpectedPageErrors();
+    });
   });
 
   it('SEC-T7c: powerful features are delegated to tab frames for the permission prompt', async () => {
-    covers('SEC-T7c', ['SECURITY-HEADERS']);
     // The tab iframe delegates the prompted features to this origin, so
     // the browser does not refuse them before the page can ask; whether
     // a site may use one is decided by the shell's permission prompt
@@ -286,7 +447,6 @@ describe('security: Content-Security-Policy', () => {
   });
 
   it('SEC-T7d: a site permission request prompts per site; Always allow on an http site is not stored', async () => {
-    covers('SEC-T7d', ['SECURITY-HEADERS']);
     await withShellTest({
       injected: true,
       contextOptions: {

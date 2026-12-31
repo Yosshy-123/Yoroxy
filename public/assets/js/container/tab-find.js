@@ -37,7 +37,6 @@
  *   find.setActive(tab)                 only the active tab's
  *                                       page is watched for changes
  *   find.prune(tabs)                    forget closed tabs
- *   find.isOpen(tab) -> boolean
  *   result: { query, current, total, capped, seeded }
  *     current is 1-based, 0 when there are no matches; capped
  *     says the count is a lower bound (the match cap, or a scan
@@ -67,7 +66,7 @@
  * Bounds, so a huge page cannot freeze the shell: at most
  * MAX_FIND_MATCHES matches (common/config.js), and one search
  * scans at most MAX_TEXT characters of text, MAX_NODES nodes and
- * MAX_DOCUMENTS documents. Past a bound the count is reported
+ * MAX_FIND_DOCUMENTS documents. Past a bound the count is reported
  * capped, as a lower bound.
  *
  * Highlighting uses the CSS Highlight API where the browser has
@@ -86,9 +85,17 @@
 
   var MAX_TEXT = 1000000;
   var MAX_NODES = 100000;
-  var MAX_DOCUMENTS = 32;
+  var MAX_FIND_DOCUMENTS = 32;
   var MAX_DEPTH = 32; // frame and shadow nesting, together
   var MUTATION_DEBOUNCE_MS = 300;
+  /* The least time between two mutation-driven re-searches. The
+   * debounce alone lets a page that churns a watched attribute
+   * (a class or style flipped by an animation, say) re-search
+   * every debounce interval for as long as the bar is open; the
+   * floor bounds that to one search per interval, at the price
+   * of matches lagging a changing page by up to the interval.
+   * A design choice, like the debounce itself. */
+  var MUTATION_MIN_INTERVAL_MS = 1000;
 
   /* Subtrees that never render as page text. A frame's fallback
    * content is in this list too: the frame document is searched
@@ -350,7 +357,12 @@
       var docs = [];
       var seenDocs = new Set();
       var truncated = false;
+      /* Children cut by the node budget: the count is capped, but
+       * the nodes already queued are still searched - cutting a
+       * wide child list must not stop the walk before them. */
+      var cut = false;
       var nodeCount = 0;
+      var queued = 0; // node entries waiting on the stack
       var styleCache = new Map();
 
       function pushSpace(node, offset) {
@@ -417,6 +429,7 @@
         seenDocs.add(top);
         docs.push(top);
         stack.push({ node: topRoot, hidden: false, depth: 0 });
+        queued++;
       }
 
       /* One node of the walk. It runs under a catch in the loop
@@ -460,15 +473,15 @@
          * fallback content never. A frame the shell cannot reach
          * (an opaque-origin sandbox, say) is skipped. */
         if (tag === 'IFRAME' || tag === 'FRAME') {
-          var frameDoc = null;
-          try { frameDoc = el.contentDocument; } catch (err) { /* unreachable */ }
+          var frameDoc = Y.frameAccess.contentDocument(el);
           if (frameDoc && frameDoc.documentElement &&
               !seenDocs.has(frameDoc) && entry.depth < MAX_DEPTH &&
-              docs.length < MAX_DOCUMENTS) {
+              docs.length < MAX_FIND_DOCUMENTS) {
             seenDocs.add(frameDoc);
             docs.push(frameDoc);
             stack.push({ separator: true });
             stack.push({ node: frameDoc.documentElement, hidden: hidden, depth: entry.depth + 1 });
+            queued++;
             stack.push({ separator: true });
           } else if (frameDoc && !seenDocs.has(frameDoc)) {
             truncated = true;
@@ -481,21 +494,38 @@
          * <details> shows only its summary. */
         var children = [];
         var childDepth = entry.depth;
+        /* The node budget is spent before children are queued, not
+         * as they are visited: a node with a million children must
+         * not queue a million stack entries first. Only the first
+         * `budget` children (in order) are taken, from whichever
+         * tree they render from - light DOM, shadow tree, or a
+         * slot's assigned nodes. */
+        var budget = Math.max(0, MAX_NODES - nodeCount - queued);
+        function take(list) {
+          var n = Math.min(list.length, budget);
+          if (list.length > n) cut = true;
+          for (var t = 0; t < n; t++) children.push(list[t]);
+        }
         try {
           if (el && el.shadowRoot) {
-            children = Array.prototype.slice.call(el.shadowRoot.childNodes);
             childDepth = entry.depth + 1;
-            if (childDepth > MAX_DEPTH) children = [];
+            if (childDepth > MAX_DEPTH) {
+              if (el.shadowRoot.childNodes.length) cut = true;
+            } else {
+              take(el.shadowRoot.childNodes);
+            }
           } else if (tag === 'SLOT' && el.assignedNodes) {
-            children = el.assignedNodes({ flatten: true });
+            take(el.assignedNodes({ flatten: true }));
           } else if (tag === 'DETAILS' && !el.open) {
-            for (var d = 0; d < el.childNodes.length; d++) {
-              if (el.childNodes[d].tagName === 'SUMMARY') {
-                children.push(el.childNodes[d]);
+            var scanned = Math.min(node.childNodes.length, budget);
+            if (node.childNodes.length > scanned) cut = true;
+            for (var d = 0; d < scanned; d++) {
+              if (node.childNodes[d].tagName === 'SUMMARY') {
+                children.push(node.childNodes[d]);
               }
             }
           } else {
-            children = Array.prototype.slice.call(node.childNodes);
+            take(node.childNodes);
           }
         } catch (err) {
           children = [];
@@ -503,6 +533,7 @@
         if (block) stack.push({ separator: true });
         for (var i = children.length - 1; i >= 0; i--) {
           stack.push({ node: children[i], hidden: hidden, depth: childDepth });
+          queued++;
         }
         if (block) stack.push({ separator: true });
       }
@@ -514,6 +545,7 @@
           pushSpace(null, null);
           continue;
         }
+        queued--;
         try { visit(entry); } catch (err) { /* the node's subtree is skipped */ }
       }
 
@@ -524,7 +556,7 @@
         endNode: endNode,
         endOffset: endOffset,
         docs: docs,
-        truncated: truncated
+        truncated: truncated || cut
       };
     }
 
@@ -601,6 +633,7 @@
     /* -------------------------------------------------- page watching */
 
     function unwatch(state) {
+      state.watchGeneration = (state.watchGeneration || 0) + 1;
       state.observers.forEach(function (observer) {
         try { observer.disconnect(); } catch (err) { /* ignore */ }
       });
@@ -628,11 +661,24 @@
     function watch(state, tab) {
       unwatch(state);
       if (!isActive(tab) || tab.closed) return;
+      /* Each watch is a generation: a callback queued by an
+       * earlier one (a load event already dispatching when its
+       * listener was removed, say) must not schedule a search
+       * against the state a newer search left. */
+      var generation = (state.watchGeneration || 0) + 1;
+      state.watchGeneration = generation;
       function schedule() {
+        if (state.watchGeneration !== generation) return;
         if (state.timer !== null) return;
+        var sinceSearch = performance.now() -
+          (state.lastMutationSearchAt || 0);
+        var delay = Math.max(MUTATION_DEBOUNCE_MS,
+          MUTATION_MIN_INTERVAL_MS - sinceSearch);
         state.timer = setTimeout(function () {
           state.timer = null;
-          if (states[tab.id] !== state || tab.closed ||
+          state.lastMutationSearchAt = performance.now();
+          if (state.watchGeneration !== generation ||
+              states[tab.id] !== state || tab.closed ||
               !isActive(tab)) return;
           var keep = state.current;
           runSearch(state, tab);
@@ -652,13 +698,19 @@
           }
           paint(state);
           onResult(tab, resultOf(state));
-        }, MUTATION_DEBOUNCE_MS);
+        }, delay);
       }
       state.docs.forEach(function (doc) {
         try {
           var observer = new MutationObserver(schedule);
+          /* Attributes that change what renders - a class or style
+           * hiding or showing text, hidden, a details opening -
+           * re-search too; other attributes do not change the
+           * rendered text and are not watched. */
           observer.observe(doc, {
-            childList: true, subtree: true, characterData: true
+            childList: true, subtree: true, characterData: true,
+            attributes: true,
+            attributeFilter: ['class', 'style', 'hidden', 'open']
           });
           state.observers.push(observer);
         } catch (err) { /* a document going away */ }
@@ -684,9 +736,10 @@
       };
       var win = match.win;
       var guard = 0;
-      while (win && win !== stopWin && win.frameElement &&
+      while (win && win !== stopWin &&
+             Y.frameAccess.frameElement(win) &&
              guard++ < MAX_DEPTH) {
-        var frameEl = win.frameElement;
+        var frameEl = Y.frameAccess.frameElement(win);
         var frameRect = frameEl.getBoundingClientRect();
         var scaleX = frameEl.offsetWidth
           ? frameRect.width / frameEl.offsetWidth : 1;
@@ -766,8 +819,9 @@
           } else {
             revealIn(win, viewportRect(match, win), win.innerWidth, win.innerHeight);
           }
-          win = win.frameElement
-            ? win.frameElement.ownerDocument.defaultView : null;
+          var winFrameEl = Y.frameAccess.frameElement(win);
+          win = winFrameEl
+            ? winFrameEl.ownerDocument.defaultView : null;
         }
       } catch (err) { /* the page is going away */ }
     }
@@ -876,12 +930,12 @@
       var top = topDocument(tab);
       if (top) docs.push(top);
       /* Nested frames, breadth-first, within the document cap. */
-      for (var i = 0; i < docs.length && docs.length < MAX_DOCUMENTS; i++) {
+      for (var i = 0; i < docs.length && docs.length < MAX_FIND_DOCUMENTS; i++) {
         try {
           var frames = docs[i].querySelectorAll('iframe, frame');
           for (var f = 0; f < frames.length &&
-               docs.length < MAX_DOCUMENTS; f++) {
-            var doc = frames[f].contentDocument;
+               docs.length < MAX_FIND_DOCUMENTS; f++) {
+            var doc = Y.frameAccess.contentDocument(frames[f]);
             if (doc && docs.indexOf(doc) === -1) docs.push(doc);
           }
         } catch (err) { /* a document going away */ }
@@ -952,11 +1006,6 @@
       });
     }
 
-    function isOpen(tab) {
-      var state = states[tab.id];
-      return !!state && state.tab === tab;
-    }
-
     return {
       search: search,
       step: step,
@@ -965,8 +1014,7 @@
       closeAll: closeAll,
       prune: prune,
       refresh: refresh,
-      setActive: setActive,
-      isOpen: isOpen
+      setActive: setActive
     };
   }
 

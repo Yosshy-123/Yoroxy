@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>New Tab</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/newtab.css?v=daa9d2b59cb2" />
+  <link rel="stylesheet" href="/assets/dist/newtab.css?v=e7e79473befe" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -13,15 +13,8 @@
     <main class="layout">
       <section class="center-panel">
         <div class="card" role="region" aria-labelledby="brand-title">
-          <header class="card-header">
-            <h1 class="brand" id="brand-title">Yoroxy</h1>
-            <nav class="page-nav" aria-label="Yoroxy pages">
-              <a class="nav-link" data-internal="history" href="/internal/history.html">History</a>
-              <a class="nav-link" data-internal="bookmarks" href="/internal/bookmarks.html">Bookmarks</a>
-              <a class="nav-link" data-internal="downloads" href="/internal/downloads.html">Downloads</a>
-              <a class="nav-link" data-internal="settings" href="/internal/settings.html">Settings</a>
-            </nav>
-          </header>
+
+          <h1 class="brand" id="brand-title">Yoroxy</h1>
 
           <div class="search-area">
             <form id="search-form" class="searchbar" role="search" autocomplete="off">
@@ -34,6 +27,7 @@
                 class="search-input"
                 autocapitalize="off"
                 autocomplete="off"
+                spellcheck="false"
                 enterkeyhint="search"
                 role="combobox"
                 aria-label="Search"
@@ -45,13 +39,17 @@
                 placeholder="Search or enter address"
               />
             </form>
-            <p class="engine-line">
-              <span id="engine-chip" class="engine-chip" role="status"></span>
-              <span class="engine-hint">Alt+Enter opens in a new tab</span>
-            </p>
             <p id="search-error" class="search-error" role="alert" hidden></p>
             <div id="suggestions" class="suggestions" role="listbox" aria-label="Address suggestions" hidden></div>
           </div>
+
+          <nav class="page-nav" aria-label="Yoroxy pages">
+            <a class="nav-link" data-internal="history" href="/internal/history.html">History</a>
+            <a class="nav-link" data-internal="bookmarks" href="/internal/bookmarks.html">Bookmarks</a>
+            <a class="nav-link" data-internal="downloads" href="/internal/downloads.html">Downloads</a>
+            <a class="nav-link" data-internal="settings" href="/internal/settings.html">Settings</a>
+          </nav>
+
           <div id="saved" class="saved"></div>
         </div>
       </section>
@@ -64,6 +62,6 @@
     </footer>
   </div>
 
-  <script src="/assets/dist/newtab.js?v=f5082ba04ee9"></script>
+  <script src="/assets/dist/newtab.js?v=9cff10dba31f"></script>
 </body>
 </html>

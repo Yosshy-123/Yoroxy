@@ -6,8 +6,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
+  activeFrame,
   loadFixturePath,
   tabsInfo,
   waitForActiveTab,
@@ -17,7 +17,6 @@ import {
 
 describe('shell interface', () => {
   it('SHELL-UI-01: Alt+Arrow on a tab moves the tab, not history', async () => {
-    covers('SHELL-UI-01', ['FR-TAB-14', 'FR-TAB-16']);
     await withShellTest({ extraTabs: 1 }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('SHELL-UI-01', page, async () => {
         await page.keyboard.press('Alt+1');
@@ -41,7 +40,6 @@ describe('shell interface', () => {
   });
 
   it('SHELL-UI-02: the main menu toggles and carries the page actions', async () => {
-    covers('SHELL-UI-02', ['FR-BROWSER-CHROME']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('SHELL-UI-02', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
@@ -74,16 +72,15 @@ describe('shell interface', () => {
   });
 
   it('SHELL-UI-03: address suggestions are a combobox cycling through the typed text', async () => {
-    covers('SHELL-UI-03', ['FR-BROWSER-CHROME', 'FR-SAVED-PAGES']);
     await withShellTest(
-      { settingsOverrides: { features: { bookmarks: true } } },
+      {},
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('SHELL-UI-03', page, async () => {
           await loadFixturePath(page, fixtureBase, '/');
           await page.click('#bookmark-btn');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn')
-              .getAttribute('aria-pressed') === 'true');
+              .getAttribute('aria-pressed') === 'true', null, { polling: 100 });
           assert.equal(await page.getAttribute('#address', 'role'), 'combobox');
           await page.click('#address');
           await page.fill('#address', 'Target');
@@ -102,17 +99,16 @@ describe('shell interface', () => {
           assert.equal(
             await page.getAttribute('#address', 'aria-activedescendant'),
             null, 'the cycle returns to the typed text');
-          assert.equal(await page.isVisible('#address-draft'), true,
-            'the draft state is visible');
+          assert.equal(await page.isVisible('#address-clear'), true,
+            'the draft clear button is visible');
           await page.locator('#suggestions .suggestion').first().click();
           await waitForActiveTab(page,
-            (t) => t.title === 'Target Home' && !t.loading);
+            (t) => t.title === 'Target Home' && t.loadState !== 'loading');
         });
       });
   });
 
   it('SHELL-UI-04: the site panel warns in text, returns focus, and closes on a tab switch', async () => {
-    covers('SHELL-UI-04', ['FR-BROWSER-CHROME']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('SHELL-UI-04', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
@@ -130,15 +126,14 @@ describe('shell interface', () => {
         await page.keyboard.press('Alt+t');
         await waitForTabCount(page, 2);
         await page.ui.waitForFunction(
-          () => document.getElementById('site-panel').hidden);
+          () => document.getElementById('site-panel').hidden, null, { polling: 100 });
       });
     });
   });
 
   it('SHELL-UI-05: Alt+Shift+B bookmarks and removes, Alt+Z undoes the removal', async () => {
-    covers('SHELL-UI-05', ['FR-TAB-16', 'FR-SAVED-PAGES']);
     await withShellTest(
-      { settingsOverrides: { features: { bookmarks: true } } },
+      {},
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('SHELL-UI-05', page, async () => {
           await loadFixturePath(page, fixtureBase, '/');
@@ -146,25 +141,24 @@ describe('shell interface', () => {
           await page.keyboard.press('Alt+Shift+b');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn')
-              .getAttribute('aria-pressed') === 'true');
+              .getAttribute('aria-pressed') === 'true', null, { polling: 100 });
           assert.equal(await page.getAttribute('#bookmark-btn', 'aria-label'),
             'Remove bookmark');
           await page.keyboard.press('Alt+Shift+b');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn')
-              .getAttribute('aria-pressed') === 'false');
+              .getAttribute('aria-pressed') === 'false', null, { polling: 100 });
           assert.match(await page.textContent('#toasts'),
             /Bookmark removed/);
           await page.keyboard.press('Alt+z');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn')
-              .getAttribute('aria-pressed') === 'true');
+              .getAttribute('aria-pressed') === 'true', null, { polling: 100 });
         });
       });
   });
 
   it('SHELL-UI-06: drawer arrows move focus only, Enter chooses', async () => {
-    covers('SHELL-UI-06', ['FR-TAB-14']);
     await withShellTest({
       contextOptions: { viewport: { width: 500, height: 800 } },
       settingsOverrides: { tabLayout: 'vertical' },
@@ -172,7 +166,7 @@ describe('shell interface', () => {
       await withFailureArtifacts('SHELL-UI-06', page, async () => {
         await page.ui.waitForFunction(
           () => document.documentElement.getAttribute('data-tab-layout') ===
-            'vertical');
+            'vertical', null, { polling: 100 });
         await page.keyboard.press('Alt+t');
         await page.keyboard.press('Alt+t');
         await waitForTabCount(page, 3);
@@ -180,13 +174,13 @@ describe('shell interface', () => {
         assert.ok(before[2].active);
         await page.click('#tabs-btn');
         await page.ui.waitForFunction(
-          () => document.documentElement.hasAttribute('data-drawer-open'));
+          () => document.documentElement.hasAttribute('data-drawer-open'), null, { polling: 100 });
         await page.keyboard.press('ArrowUp');
         let tabs = await tabsInfo(page);
         assert.ok(tabs[2].active, 'arrowing in the drawer does not activate');
         await page.keyboard.press('Enter');
         await page.ui.waitForFunction(
-          () => !document.documentElement.hasAttribute('data-drawer-open'));
+          () => !document.documentElement.hasAttribute('data-drawer-open'), null, { polling: 100 });
         tabs = await tabsInfo(page);
         assert.ok(tabs[1].active, 'Enter activates the focused tab');
       });
@@ -194,7 +188,6 @@ describe('shell interface', () => {
   });
 
   it('SHELL-UI-07: Back with nowhere to step still opens the history list', async () => {
-    covers('SHELL-UI-07', ['FR-BROWSER-CHROME']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('SHELL-UI-07', page, async () => {
         assert.equal(await page.getAttribute('#back-btn', 'aria-disabled'),
@@ -205,10 +198,144 @@ describe('shell interface', () => {
           /Show full history/);
         await page.click('#back-btn', { force: true });
         await page.ui.waitForFunction(
-          () => document.getElementById('ctxmenu').hidden);
+          () => document.getElementById('ctxmenu').hidden, null, { polling: 100 });
         assert.equal(await page.getAttribute('#back-btn', 'aria-expanded'),
           'false');
       });
     });
+  });
+
+  it('SHELL-UI-08: tab-list type-ahead reaches a title containing a space', async () => {
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('SHELL-UI-08', page, async () => {
+        const frame = await activeFrame(page);
+        await frame.click('#blank');
+        await waitForTabCount(page, 2);
+        await waitForActiveTab(page, (t) => t.title === 'Page 2' && t.loadState !== 'loading');
+        await page.click('.tab:nth-child(1)');
+        await page.click('#tabs-btn');
+        await page.waitForSelector('#ctxmenu:not([hidden])');
+        await page.keyboard.type('Page 2');
+        assert.ok(
+          (await page.ui.evaluate(() => document.activeElement.textContent))
+            .startsWith('Page 2'),
+          'the space joins the type-ahead instead of activating an item');
+        assert.equal(
+          await page.ui.evaluate(() => document.getElementById('ctxmenu').hidden),
+          false, 'the menu stays open');
+        await page.keyboard.press('Enter');
+        await waitForActiveTab(page, (t) => t.title === 'Page 2');
+      });
+    });
+  });
+
+  it('SHELL-UI-09: Alt+Plus zooms the interface, from a proxied page too, and shortcuts survive dropped focus', async () => {
+    await withShellTest({ loadPath: '/p2' }, async (page) => {
+      await withFailureArtifacts('SHELL-UI-09', page, async () => {
+        const rootSize = () => page.ui.evaluate(
+          () => document.documentElement.style.fontSize);
+        // Focus inside the proxied page: the patch forwards
+        // the interface chord as it does the page-zoom chord.
+        const frame = await activeFrame(page);
+        await frame.locator('body').click();
+        await page.keyboard.press('Alt+Equal');
+        await page.ui.waitForFunction(
+          () => document.documentElement.style.fontSize === '110%',
+          null, { polling: 100 });
+        await page.keyboard.press('Alt+Minus');
+        await page.ui.waitForFunction(
+          () => document.documentElement.style.fontSize === '100%',
+          null, { polling: 100 });
+        await page.keyboard.press('Alt+Equal');
+        await page.ui.waitForFunction(
+          () => document.documentElement.style.fontSize === '110%',
+          null, { polling: 100 });
+        await page.click('#address');
+        await page.keyboard.press('Alt+Equal');
+        await page.ui.waitForFunction(
+          () => document.documentElement.style.fontSize === '125%',
+          null, { polling: 100 });
+        assert.equal(
+          await page.ui.evaluate(
+            () => document.getElementById('zoom-status').textContent),
+          'Interface zoom 125%');
+        // The page zoom is untouched by the interface chord.
+        assert.equal((await tabsInfo(page))[0].zoom, 100);
+        // The chord also runs while a menu is open, enlarging it.
+        await page.click('#menu-btn');
+        await page.waitForSelector('#ctxmenu:not([hidden])');
+        await page.keyboard.press('Alt+Equal');
+        await page.ui.waitForFunction(
+          () => document.documentElement.style.fontSize === '150%',
+          null, { polling: 100 });
+        assert.equal(
+          await page.ui.evaluate(
+            () => document.getElementById('ctxmenu').hidden),
+          false, 'the menu stays open');
+        await page.keyboard.press('Escape');
+        await page.keyboard.press('Alt+0');
+        await page.ui.waitForFunction(
+          () => document.documentElement.style.fontSize === '100%',
+          null, { polling: 100 });
+        assert.equal(await rootSize(), '100%');
+        // Focus dropped to the container document: Alt+L still
+        // reaches the address bar instead of dying there.
+        await page.evaluate(() => {
+          if (document.activeElement) document.activeElement.blur();
+        });
+        await page.keyboard.press('Alt+L');
+        await page.ui.waitForFunction(
+          () => document.activeElement.id === 'address',
+          null, { polling: 100 });
+      });
+    });
+  });
+
+  it('SHELL-UI-10: forced colors fades disabled menu items and placeholders', async () => {
+    await withShellTest(
+      { contextOptions: { forcedColors: 'active', colorScheme: 'dark' } },
+      async (page) => {
+        await withFailureArtifacts('SHELL-UI-10', page, async () => {
+          await page.click('#menu-btn');
+          await page.waitForSelector('#ctxmenu:not([hidden])');
+          const seen = await page.ui.evaluate(() => {
+            const reference = document.createElement('div');
+            reference.style.color = 'GrayText';
+            document.body.appendChild(reference);
+            const grayText = getComputedStyle(reference).color;
+            reference.remove();
+            const disabled = document.querySelector(
+              '#ctxmenu button:disabled');
+            const enabled = document.querySelector(
+              '#ctxmenu button:not(:disabled)');
+            const address = document.querySelector('.address');
+            const back = document.getElementById('back-btn');
+            return {
+              grayText,
+              disabledColor: getComputedStyle(disabled).color,
+              disabledOpacity: getComputedStyle(disabled).opacity,
+              enabledOpacity: getComputedStyle(enabled).opacity,
+              placeholderColor:
+                getComputedStyle(address, '::placeholder').color,
+              placeholderOpacity:
+                getComputedStyle(address, '::placeholder').opacity,
+              backColor: getComputedStyle(back).color,
+              backOpacity: getComputedStyle(back).opacity,
+            };
+          });
+          // Disabled and placeholder text take the system disabled
+          // colour, faded so neither stands out over the enabled
+          // items and entered text beside them; Back, with nowhere
+          // to step, is already faded further.
+          assert.equal(seen.disabledColor, seen.grayText);
+          assert.equal(seen.disabledOpacity, '0.6');
+          assert.equal(seen.enabledOpacity, '1');
+          assert.equal(seen.placeholderColor, seen.grayText);
+          assert.equal(seen.placeholderOpacity, '0.6');
+          assert.equal(seen.backColor, seen.grayText);
+          assert.equal(seen.backOpacity, '0.35');
+        });
+      },
+    );
   });
 });

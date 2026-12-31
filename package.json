@@ -5,7 +5,7 @@
   "description": "Web Proxy",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "start": "node index.js",
@@ -13,20 +13,24 @@
     "pretest": "npm run verify:vendor",
     "test": "node test/run-all.mjs",
     "lint": "eslint .",
-    "test:node": "node --test 'test/specs/server/*.spec.mjs' 'test/specs/static/*.spec.mjs' 'test/specs/unit/*.spec.mjs'",
+    "test:node": "node scripts/test-node.mjs",
     "build": "node scripts/build-assets.mjs",
     "verify:vendor": "node scripts/verify-vendor.mjs",
     "check": "npm run lint && npm run verify:vendor && npm run test:node",
     "audit": "npm audit --audit-level=moderate"
   },
   "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yosshy-123/Yoroxy.git"
+  },
   "dependencies": {
     "ipaddr.js": "^2.5.0",
     "ws": "^8.23.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
-    "@eslint/js": "^9.0.0",
+    "@eslint/js": "^10.0.0",
     "esbuild": "0.28.2",
     "eslint": "^10.16.0",
     "globals": "^17.15.0",

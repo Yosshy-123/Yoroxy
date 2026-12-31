@@ -6,7 +6,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
   tabsInfo,
   activeFrame,
@@ -17,20 +16,16 @@ import { assertStable } from '../support/stable.mjs';
 
 describe('new-window: pop-up blocking', () => {
   it('T-23: a script-initiated open with no user activation is blocked, with a recoverable toast', async () => {
-    covers('T-23', ['FR-NEW-21', 'FR-NEW-22']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-23', page, async () => {
         const frame = await activeFrame(page);
-        // Stub navigator.userActivation.isActive to false for exactly this
-        // one call, then restore it: in a headless harness, activation from
-        // the Enter keypress that navigated the tab can otherwise still
-        // read as "active" here, unlike a real idle browsing session.
+        // No gesture has stood in this document (the Enter
+        // keypress that navigated the tab stood in the shell),
+        // so a script open here has no activation to claim and
+        // is blocked, whatever transient activation the shell
+        // still holds.
         await frame.evaluate(() => {
-          const proto = Object.getPrototypeOf(navigator.userActivation);
-          const original = Object.getOwnPropertyDescriptor(proto, 'isActive');
-          Object.defineProperty(proto, 'isActive', { get: () => false, configurable: true });
           window.__r = window.open('/p2');
-          Object.defineProperty(proto, 'isActive', original);
         });
         // The blocked pop-up's toast is the positive signal the rejection
         // happened; after it, the tab count must stay at 1 (no tab sneaks
@@ -55,7 +50,6 @@ describe('new-window: pop-up blocking', () => {
   });
 
   it('T-24: 50 window.open() calls from a single click still only open one tab', async () => {
-    covers('T-24', ['FR-NEW-21']);
     await withShellTest({ loadPath: '/' }, async (page) => {
       await withFailureArtifacts('T-24', page, async () => {
         const frame = await activeFrame(page);

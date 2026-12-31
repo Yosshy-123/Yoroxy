@@ -24,7 +24,11 @@
  * for the next open on that tab. Typing searches at once; Enter
  * steps to the next match, Shift+Enter to the previous, and
  * Escape closes the bar (the container returns focus to the
- * page). A result for older input is never shown against newer
+ * page - to the address bar on the New Tab page, which takes
+ * no keyboard input of its own; the element the page had
+ * focused before the bar opened is the page document's to
+ * restore, and this document cannot name it). A result for
+ * older input is never shown against newer
  * input: the container echoes the query it searched, and only a
  * result naming the query the bar now holds updates the count,
  * apart from a seeded result on open, which names the selection
@@ -66,13 +70,28 @@
       if (!open) return;
       if (els.input.value !== state.query) els.input.value = state.query;
       var noMatch = state.query !== '' && state.total === 0;
-      els.count.textContent = state.query === '' ? ''
+      /* The count is a live region: writing the same text again
+       * (each keystroke of a query that still matches nothing,
+       * say) would announce it again, so it is written only
+       * when it changes. */
+      var countText = state.query === '' ? ''
         : state.current + '/' + state.total + (state.capped ? '+' : '');
+      if (els.count.textContent !== countText) {
+        els.count.textContent = countText;
+      }
       els.count.classList.toggle('is-none', noMatch);
       els.input.classList.toggle('is-none', noMatch);
       els.input.setAttribute('aria-invalid', noMatch ? 'true' : 'false');
+      /* Both step buttons disable together when nothing
+       * matches: one disabling under the focus hands it to the
+       * query field, as the zoom button hands it to the address
+       * bar, instead of dropping it to the body. */
+      var stepHadFocus = state.total === 0 &&
+        (document.activeElement === els.prev ||
+          document.activeElement === els.next);
       els.prev.disabled = state.total === 0;
       els.next.disabled = state.total === 0;
+      if (stepHadFocus) focusInput(false);
     }
 
     function focusInput(select) {
@@ -205,11 +224,16 @@
     });
     els.input.addEventListener('keydown', function (ev) {
       if (ev.isComposing || ev.keyCode === 229) return;
-      if (ev.key === 'Enter') {
+      /* Enter and Shift+Enter step, plain Escape closes: any
+       * other modifier beside them is another chord (Ctrl+Enter
+       * in a text field, say), not the find bar's. */
+      if (ev.key === 'Enter' && !ev.altKey && !ev.ctrlKey &&
+          !ev.metaKey) {
         ev.preventDefault();
         var state = activeState();
         if (state) handlers.onStep(ev.shiftKey ? -1 : 1, state.query);
-      } else if (ev.key === 'Escape') {
+      } else if (ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey &&
+          !ev.metaKey && !ev.shiftKey) {
         ev.preventDefault();
         ev.stopPropagation();
         close();

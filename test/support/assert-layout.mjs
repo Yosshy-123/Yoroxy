@@ -25,6 +25,26 @@ async function rectOf(target, selector) {
   });
 }
 
+// An axis other than 'x' or 'y' is a caller bug, not a third axis:
+// silently treating it as one of the two would assert the wrong
+// geometry and pass or fail for the wrong reason.
+function checkAxis(axis) {
+  if (axis !== 'x' && axis !== 'y') {
+    throw new Error(`axis must be 'x' or 'y', got ${JSON.stringify(axis)}`);
+  }
+}
+
+// A tolerance that is not a finite, non-negative number is a
+// caller bug of the same kind: Infinity (or a string the
+// comparison coerces) passes every geometry, and a negative
+// or NaN tolerance fails every one, each for the wrong reason.
+function checkTolerance(tolerance) {
+  if (!Number.isFinite(tolerance) || tolerance < 0) {
+    throw new Error(
+      `tolerance must be a finite non-negative number, got ${JSON.stringify(tolerance)}`);
+  }
+}
+
 function centerY(r) {
   return (r.top + r.bottom) / 2;
 }
@@ -34,6 +54,8 @@ function centerX(r) {
 
 /** Asserts two elements' centers line up on the given axis, within `tolerance` px. */
 export async function assertCentered(a, b, axis = 'y', tolerance = 0.5, message = '') {
+  checkAxis(axis);
+  checkTolerance(tolerance);
   const ra = await rectOf(a);
   const rb = await rectOf(b);
   const fn = axis === 'y' ? centerY : centerX;
@@ -49,6 +71,8 @@ export async function assertCentered(a, b, axis = 'y', tolerance = 0.5, message 
  * equal, within `tolerance` px. Use axis 'x' for left/right, 'y' for top/bottom.
  */
 export async function assertSymmetricPadding(container, child, axis = 'x', tolerance = 0, message = '') {
+  checkAxis(axis);
+  checkTolerance(tolerance);
   const rc = await rectOf(container);
   const rch = await rectOf(child);
   const [gapStart, gapEnd] =

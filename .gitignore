@@ -1,4 +1,24 @@
-node_modules/
+node_modules
+test/reports/
+# An npm pack tarball is a build artifact, not source.
+*.tgz
+
+# Secrets and keys: never commit an environment file, an npm
+# config (which can carry a registry token), or a private key,
+# including an SSH key under its default file name. (.env.example
+# is not excepted; this project has none, and a template that
+# appears later is added deliberately, with its exception. A
+# token-free .npmrc the project ever wants is added the same way.)
+.env*
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
 
 # OS / editor files
 .DS_Store

@@ -1,21 +1,21 @@
 {
   "note": "Baseline of the vendored Scramjet / Wisp files (see vendor/scramjet/UPSTREAM.md). Regenerate with: node scripts/verify-vendor.mjs --update",
   "files": {
-    "public/scramjet/controller.api.js": "f9848f5e3e54a602a2351c086c885aa241115e9ce7cdd2723595c6065c73a843",
-    "public/scramjet/controller.inject.js": "60d8a75989eb42cb78a59d1cd4fffef9f3eb384bd5a28e1b646e4f36365e2422",
-    "public/scramjet/controller.sw.js": "2062cef65bd2961780fc888d7a62c46b8240a6cbb9a70c1203d6808ed4f977db",
-    "public/scramjet/libcurl.js": "b45e1e8f5f26f411ab9928c5d64c53cda919d1b4fd79282c4032b506daf457f7",
+    "public/scramjet/controller.api.js": "2d7ed2c65c040434c2f02554afadfc12d55643bbfcddb97d1f128430a21cdf9b",
+    "public/scramjet/controller.inject.js": "91b5fae7d513d48099c4e6285ebaae3762178a38c6104af7766d9251d90c1157",
+    "public/scramjet/controller.sw.js": "5b11489e7170927634d55388802b0004e792e626e74efe19b3960b498dadcf35",
+    "public/scramjet/libcurl.js": "1ff53807c2bba1d3e4d068c4f173e1877e4930ba4cfa6120347fce98c8c1d115",
     "public/scramjet/libcurl.wasm": "6a7d769e903e65d93d0f6103fd4632a11368d3ab1868aa3d0abcef47a117030a",
-    "public/scramjet/scramjet.js": "318a68c33bb0ada9b35f89c965fdecb499e29bc43947ede6a8383225a64eb1b9",
+    "public/scramjet/scramjet.js": "7161a069219a15f82fcb3e3ba63a5b084ae183f83db1b1e5a417c25b4c6ce861",
     "public/scramjet/scramjet.wasm": "eebfdac7435e8f4939c9109e3834fb7f3a67e7c3780f46a3ff61f7a68ddc01cd",
-    "public/scramjet/sw.js": "8ed2204298d49bcfdd81a327dbd70506330792405e5cbbdd5f06964bb80e11f9",
-    "src/server/wisp/logging.js": "25e7254fc4fffee6e74f7ed86c529837abf06da2fc88cd3b4e0bdd3ba5f8ed01",
-    "src/server/wisp/packet.js": "dadb84af1d0d7d3e658f72bdffa96f3fedd9d8e578fc926591222a2ef3bc3b83",
-    "src/server/wisp/server/connection.js": "ac02294bdab1e8332f4f5ef146584ddc5cc3f6d0e80e414d267f2f0f3b826a4e",
-    "src/server/wisp/server/filter.js": "1948268d67b004c24b3f6bb3046de94af4cce0cbc8ff6b04023f0cabfde02ad5",
-    "src/server/wisp/server/http.js": "16f235d835974c01f0f56a74ff331c0f73309085c615e1a8232c280e902de9ce",
-    "src/server/wisp/server/net.js": "6f7b4bc4613f50bafe73c66c74d185b2f59b3c51d8476e1c1bd65cec967a5c7e",
-    "src/server/wisp/server/options.js": "7134a48e2236247ebc82adcc10a97c2f7b901057b63194adb2e456cbf7523aad",
-    "src/server/wisp/websocket.js": "1877139660c0173f5b71aa6637e18469112b187927c4836b26d555c05fcab379"
+    "public/scramjet/sw.js": "b9f9c43422b908e25ea6d0dc091d7ea0b2dd9ffc2ad53fd6995d5b75d01d81ae",
+    "src/server/wisp/logging.js": "838f7704032282265b8686ad061a3c6ed3277cb9a18bb4a1f43f902df9702dc7",
+    "src/server/wisp/packet.js": "9bdf88dfcdcf8db902a3cb5e34c85c88674975fdd2b6951b62b577b4cc1c6dfe",
+    "src/server/wisp/server/connection.js": "266179e46e1e3b0be82b8cb24552b6dc828e13276bb29da584df68fb75cea24a",
+    "src/server/wisp/server/filter.js": "4fff1220cacdc239454715c6c8f227bc604e420bcc9b134694db417beae2ca38",
+    "src/server/wisp/server/http.js": "016c69e5ad36e2ffdb46bfbafc6c483140a8cf64f82f0c9cfacd08058582e5c7",
+    "src/server/wisp/server/net.js": "73deaad007e871145d8522fb451357d909cf8f9901e1034e168041784d83466a",
+    "src/server/wisp/server/options.js": "8b5cf9762ec7c3462da2b6557e08a0c2a866d13ad9a736034538f052df8c3f9c",
+    "src/server/wisp/websocket.js": "45e88c4a97c5383b8945a5c5e6a8d816c5a6db8a2e631d747aa27af75e79ea6c"
   }
 }

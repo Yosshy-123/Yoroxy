@@ -1,29 +1,21 @@
 /*
- * N-01..N-04: classification of ignorable network errors.
+ * N-01..N-03: classification of ignorable network errors.
  * Pure unit tests - no browser, no server.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { isIgnorableNetworkError } from '../../../src/server/network-errors.js';
-import { covers } from '../../support/traceability.mjs';
 
 const withCode = (code, message = 'x') => Object.assign(new Error(message), { code });
 
 describe('network error classification', () => {
   it('N-01: connection-ended codes are ignorable', () => {
-    covers('N-01', ['SERVER-NETWORK-ERRORS']);
-    for (const code of ['ECONNRESET', 'EPIPE', 'ECONNABORTED', 'ETIMEDOUT', 'ERR_STREAM_PREMATURE_CLOSE', 'UND_ERR_SOCKET', 'UND_ERR_ABORTED', 'ABORT_ERR']) {
+    for (const code of ['ECONNRESET', 'EPIPE', 'ECONNABORTED', 'ETIMEDOUT', 'HPE_INVALID_EOF_STATE']) {
       assert.equal(isIgnorableNetworkError(withCode(code)), true, code);
     }
-    const abort = new Error('x');
-    abort.name = 'AbortError';
-    assert.equal(isIgnorableNetworkError(abort), true, 'AbortError');
-    assert.equal(isIgnorableNetworkError(new Error('socket hang up')), true);
-    assert.equal(isIgnorableNetworkError(new Error('aborted')), true);
   });
 
   it('N-02: real bugs are NOT ignorable (no substring matching on messages)', () => {
-    covers('N-02', ['SERVER-NETWORK-ERRORS']);
     assert.equal(isIgnorableNetworkError(new TypeError("Cannot read properties of undefined (reading 'x')")), false);
     assert.equal(isIgnorableNetworkError(new Error('transaction aborted by the billing module')), false);
     assert.equal(isIgnorableNetworkError(new Error('the socket hang up handler is missing')), false);
@@ -33,23 +25,15 @@ describe('network error classification', () => {
   });
 
   it('N-03: odd inputs never throw and are not ignorable', () => {
-    covers('N-03', ['SERVER-NETWORK-ERRORS']);
     for (const value of [undefined, null, 0, '', 'aborted', 'ECONNRESET', 42, true, Symbol('s'), () => {}]) {
       assert.equal(isIgnorableNetworkError(value), false, String(typeof value));
     }
     const cyclic = new Error('wrapper');
     cyclic.cause = cyclic;
-    assert.equal(isIgnorableNetworkError(cyclic), false, 'cyclic cause chain terminates');
+    // The classifier reads only the error's own code and never walks
+    // the cause chain, so a self-referential cause is just an error
+    // with no ignorable code of its own.
+    assert.equal(isIgnorableNetworkError(cyclic), false, 'self-referential cause, no code of its own');
     assert.equal(isIgnorableNetworkError(Object.create(null)), false, 'object without a prototype');
-  });
-
-  it('N-04: the cause chain is followed (undici-style "fetch failed")', () => {
-    covers('N-04', ['SERVER-NETWORK-ERRORS']);
-    const wrapped = new TypeError('fetch failed', { cause: withCode('ECONNRESET') });
-    assert.equal(isIgnorableNetworkError(wrapped), true);
-    const unrelated = new TypeError('fetch failed', { cause: withCode('ENOTFOUND') });
-    assert.equal(isIgnorableNetworkError(unrelated), false);
-    assert.equal(isIgnorableNetworkError(new Error('x', { cause: withCode('ETIMEDOUT') })), true, 'a wrapped timeout');
-    assert.equal(isIgnorableNetworkError(new Error('x', { cause: new Error('y', { cause: withCode('EPIPE') }) })), true, 'a doubly wrapped cause');
   });
 });

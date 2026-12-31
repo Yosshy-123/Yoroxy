@@ -1,25 +1,22 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="system">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/container.css?v=a934c1d1ed52" />
-  <!-- The interface document, fetched while this page's own bundle loads
-       instead of only once container.js sets the frame's src. Its script is
-       inlined into the document by the server, so prefetching the document
-       prefetches the bundle; there is no hashed asset URL to keep in sync
-       and no integrity attribute a document fetch could carry. The
-       container CSP's default-src 'self' covers the prefetch. Its
-       stylesheet is a separate hashed asset, prefetched alongside. -->
-  <link rel="prefetch" href="/shell-ui.html" />
-  <link rel="prefetch" href="/assets/dist/shell-ui.css?v=120bf29ee49a" />
+  <link rel="stylesheet" href="/assets/dist/container.css?v=cdf741e0b163" />
+  <!-- The interface document's stylesheet, fetched while this page's own
+       bundle loads instead of only once the interface document asks for
+       it: the hashed URL is the one that document links, so the prefetch
+       is the load it reuses. The document itself is not prefetched: its
+       URL carries the per-load token container.js puts in the query, so a
+       prefetch of the bare URL would be a second full fetch nothing
+       reuses. The container CSP's default-src 'self' covers the
+       prefetch. -->
+  <link rel="prefetch" href="/assets/dist/shell-ui.css?v=1bf8f6f965ac" />
 </head>
 <body>
-  <!-- The tab pages (proxied sites, same origin). Placed by container.js over the hole the interface leaves. -->
-  <div id="content" class="content"></div>
-
   <!-- The browser interface. sandbox without allow-same-origin: an opaque origin that no page of this app's
        origin can reach into (see SECURITY.md). Everything it shows or does goes through postMessage.
        It has no src here on purpose: container.js loads it (/shell-ui.html) once it is listening, because
@@ -28,8 +25,14 @@
        Permissions-Policy header for this frame to inherit, and the interface needs none of them.
        The frame has no name: a named frame is a navigation target any page can aim at, and this
        frame must only ever show the interface document container.js loads into it. -->
-  <iframe id="ui" class="ui-frame" title="Browser interface" sandbox="allow-scripts" allow="accelerometer 'none'; ambient-light-sensor 'none'; attribution-reporting 'none'; autoplay 'none'; bluetooth 'none'; browsing-topics 'none'; camera 'none'; clipboard-read 'none'; clipboard-write 'none'; compute-pressure 'none'; display-capture 'none'; encrypted-media 'none'; fullscreen 'none'; gamepad 'none'; geolocation 'none'; gyroscope 'none'; hid 'none'; identity-credentials-get 'none'; idle-detection 'none'; interest-cohort 'none'; join-ad-interest-group 'none'; keyboard-map 'none'; local-fonts 'none'; magnetometer 'none'; microphone 'none'; midi 'none'; otp-credentials 'none'; payment 'none'; picture-in-picture 'none'; publickey-credentials-create 'none'; publickey-credentials-get 'none'; run-ad-auction 'none'; screen-wake-lock 'none'; serial 'none'; shared-storage 'none'; shared-storage-select-url 'none'; speaker-selection 'none'; storage-access 'none'; usb 'none'; web-share 'none'; window-management 'none'; xr-spatial-tracking 'none'"></iframe>
+  <iframe id="ui" class="ui-frame" title="Browser interface" sandbox="allow-scripts" allow="accelerometer 'none'; ambient-light-sensor 'none'; aria-notify 'none'; attribution-reporting 'none'; autoplay 'none'; battery 'none'; bluetooth 'none'; browsing-topics 'none'; camera 'none'; captured-surface-control 'none'; ch-device-memory 'none'; ch-downlink 'none'; ch-dpr 'none'; ch-ect 'none'; ch-prefers-color-scheme 'none'; ch-prefers-reduced-motion 'none'; ch-prefers-reduced-transparency 'none'; ch-rtt 'none'; ch-save-data 'none'; ch-ua 'none'; ch-ua-arch 'none'; ch-ua-bitness 'none'; ch-ua-form-factors 'none'; ch-ua-full-version 'none'; ch-ua-full-version-list 'none'; ch-ua-high-entropy-values 'none'; ch-ua-mobile 'none'; ch-ua-model 'none'; ch-ua-platform 'none'; ch-ua-platform-version 'none'; ch-ua-wow64 'none'; ch-viewport-height 'none'; ch-viewport-width 'none'; ch-width 'none'; clipboard-read 'none'; clipboard-write 'none'; compute-pressure 'none'; cross-origin-isolated 'none'; deferred-fetch 'none'; deferred-fetch-minimal 'none'; digital-credentials-create 'none'; digital-credentials-get 'none'; display-capture 'none'; document-domain 'none'; encrypted-media 'none'; focus-without-user-activation 'none'; fullscreen 'none'; gamepad 'none'; geolocation 'none'; gyroscope 'none'; hid 'none'; identity-credentials-get 'none'; idle-detection 'none'; interest-cohort 'none'; join-ad-interest-group 'none'; keyboard-map 'none'; language-detector 'none'; language-model 'none'; local-fonts 'none'; local-network 'none'; local-network-access 'none'; loopback-network 'none'; magnetometer 'none'; media-playback-while-not-visible 'none'; microphone 'none'; midi 'none'; navigation-override 'none'; on-device-speech-recognition 'none'; otp-credentials 'none'; payment 'none'; picture-in-picture 'none'; private-aggregation 'none'; private-state-token-issuance 'none'; private-state-token-redemption 'none'; proofreader 'none'; publickey-credentials-create 'none'; publickey-credentials-get 'none'; rewriter 'none'; run-ad-auction 'none'; screen-wake-lock 'none'; serial 'none'; shared-autofill 'none'; shared-storage 'none'; shared-storage-select-url 'none'; speaker-selection 'none'; storage-access 'none'; summarizer 'none'; sync-xhr 'none'; translator 'none'; unload 'none'; usb 'none'; vertical-scroll 'none'; web-app-installation 'none'; web-share 'none'; window-management 'none'; writer 'none'; xr-spatial-tracking 'none'"></iframe>
 
-  <script src="/assets/dist/container.js?v=c3bf11680a1d"></script>
+  <!-- The tab pages (proxied sites, same origin), after the interface in
+       the document so keyboard Tab reaches the browser chrome before the
+       page, as in a browser; container.css stacks them over the hole the
+       interface leaves by z-index, not by document order. -->
+  <div id="content" class="content"></div>
+
+  <script src="/assets/dist/container.js?v=0ef0bc3dd401"></script>
 </body>
 </html>

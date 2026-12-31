@@ -1,39 +1,76 @@
 /*
  * Address-bar input resolution rules: search vs URL vs internal page vs
- * error, plus the boundary cases (T-60 .. T-67).
+ * error, plus the boundary cases (T-60 .. T-67, T-81 .. T-82, T-106).
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
+import { pollUntil } from '../support/stable.mjs';
 import {
   tabsInfo,
   typeAddress,
   activeFrame,
   waitForActiveTab,
+  watchNextWebNavigation,
   withShellTest,
 } from '../support/shell.mjs';
 
+/*
+ * Waits for the error page for one specific input: the tab URL
+ * names the error page, and the detail or destination line must
+ * name this input's scheme, so neither the New Tab page showing
+ * before the navigation nor the previous case's error page can
+ * satisfy it.
+ */
+async function waitForSchemeError(page, scheme) {
+  await page.waitForFunction(
+    () => {
+      const t = window.Yoroxy.shell.tabs.getActive();
+      return t && t.kind === 'internal' && t.loadState !== 'loading' &&
+        (t.url === 'yoroxy://error' || t.url.startsWith('yoroxy://error?'));
+    },
+    null,
+    { timeout: 15000, polling: 100 },
+  );
+  await pollUntil(
+    async () => {
+      const frame = await activeFrame(page);
+      return frame.evaluate(() =>
+        (document.getElementById('detail')?.textContent ?? '') + ' ' +
+        (document.getElementById('destination')?.textContent ?? ''))
+        .catch(() => '');
+    },
+    (detail) => detail.includes(scheme),
+    {
+      timeoutMs: 15000,
+      pollMs: 250,
+      message: `error detail names ${scheme}`,
+    },
+  );
+  return activeFrame(page);
+}
+
 describe('address bar resolution', () => {
   it('T-03: plain text with no dots/scheme resolves via the default search engine', async () => {
-    covers('T-03', ['URL-RULE-8']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-03', page, async () => {
+        // The generated search URL, recorded as the navigation
+        // starts: whether Startpage answers, redirects, or cannot
+        // be reached does not change what the default engine
+        // generated (watchNextWebNavigation).
+        const startedUrl = await watchNextWebNavigation(page);
         await typeAddress(page, 'cats and dogs');
-        await waitForActiveTab(page, (t) => t.kind === 'web');
-        const tabs = await tabsInfo(page);
-        assert.equal(tabs[0].url, 'https://www.startpage.com/sp/search?query=cats%20and%20dogs');
+        assert.equal(await startedUrl(),
+          'https://www.startpage.com/sp/search?query=cats%20and%20dogs');
       });
     });
   });
 
   it('T-04: javascript: is rejected as an unsupported scheme', async () => {
-    covers('T-04', ['URL-RULE-6']);
     await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-04', page, async () => {
         await typeAddress(page, 'javascript:alert(1)');
-        await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
-        const frame = await activeFrame(page);
+        const frame = await waitForSchemeError(page, 'javascript');
         assert.match(await frame.textContent('h1'), /can.t be opened/);
         assert.match(await frame.textContent('#detail'), /javascript/);
       });
@@ -41,30 +78,45 @@ describe('address bar resolution', () => {
   });
 
   it('T-05: yoroxy://foo (unknown internal page) shows a not-found error', async () => {
-    covers('T-05', ['FR-URL-UNKNOWN-INTERNAL']);
     await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-05', page, async () => {
         await typeAddress(page, 'yoroxy://foo');
-        await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
-        const frame = await activeFrame(page);
+        const frame = await waitForSchemeError(page, 'yoroxy://foo');
         assert.match(await frame.textContent('h1'), /doesn.t exist/);
-        assert.match(await frame.textContent('#detail'), /yoroxy:\/\/foo/);
+        assert.match(await frame.textContent('#destination'), /yoroxy:\/\/foo/);
+      });
+    });
+  });
+
+  it('T-05b: yoroxy:settings opens Settings, its query stands, bare yoroxy://error explains itself', async () => {
+    await withShellTest({}, async (page) => {
+      await withFailureArtifacts('T-05b', page, async () => {
+        await typeAddress(page, 'yoroxy:settings');
+        await waitForActiveTab(page,
+          (t) => t.url === 'yoroxy://settings' && t.loadState !== 'loading');
+        await typeAddress(page, 'yoroxy://settings?x=1');
+        await waitForActiveTab(page,
+          (t) => t.url === 'yoroxy://settings?x=1' && t.loadState !== 'loading');
+        await typeAddress(page, 'yoroxy://error');
+        await waitForActiveTab(page,
+          (t) => t.url === 'yoroxy://error' && t.loadState !== 'loading');
+        const frame = await activeFrame(page);
+        assert.match(await frame.textContent('h1'), /No error to show/);
       });
     });
   });
 
   it('T-60: re-entering the exact same URL reloads the tab', async () => {
-    covers('T-60', ['FR-URL-03']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-60', page, async () => {
         await typeAddress(page, fixtureBase + '/p2');
-        await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Page 2' && t.loadState !== 'loading');
         const frame1 = await activeFrame(page);
         await frame1.evaluate(() => { window.__marker = 'alive'; });
         await typeAddress(page, fixtureBase + '/p2');
         // Wait on the marker itself: loading is already false before the
         // reload starts, so it cannot tell the two documents apart.
-        await frame1.waitForFunction(() => window.__marker === undefined, null, { timeout: 15000 });
+        await frame1.waitForFunction(() => window.__marker === undefined, null, { timeout: 15000, polling: 100 });
         const frame2 = await activeFrame(page);
         assert.equal(await frame2.evaluate(() => window.__marker), undefined);
       });
@@ -72,7 +124,6 @@ describe('address bar resolution', () => {
   });
 
   it('T-61: typing about:blank shows a blank Untitled tab', async () => {
-    covers('T-61', ['FR-URL-01']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-61', page, async () => {
         await typeAddress(page, 'about:blank');
@@ -84,11 +135,10 @@ describe('address bar resolution', () => {
   });
 
   it('T-62: Escape while editing discards the change and restores the shown URL', async () => {
-    covers('T-62', ['FR-URL-02']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-62', page, async () => {
         await typeAddress(page, fixtureBase + '/p2');
-        await waitForActiveTab(page, (t) => t.title === 'Page 2' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Page 2' && t.loadState !== 'loading');
         await page.click('#address');
         await page.fill('#address', 'this should be discarded');
         await page.press('#address', 'Escape');
@@ -101,7 +151,6 @@ describe('address bar resolution', () => {
   });
 
   it('T-65: every listed unsupported scheme is rejected with the right scheme name shown', async () => {
-    covers('T-65', ['URL-RULE-6']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-65', page, async () => {
         const cases = [
@@ -114,8 +163,7 @@ describe('address bar resolution', () => {
         ];
         for (const [input, scheme] of cases) {
           await typeAddress(page, input);
-          await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
-          const frame = await activeFrame(page);
+          const frame = await waitForSchemeError(page, scheme);
           const detail = await frame.textContent('#detail');
           assert.match(detail, new RegExp(scheme), `expected scheme "${scheme}" in error detail: ${detail}`);
         }
@@ -124,14 +172,13 @@ describe('address bar resolution', () => {
   });
 
   it('T-66: search terms are inserted literally, not interpreted as replace() patterns', async () => {
-    covers('T-66', ['URL-RULE-8']);
     await withShellTest({ settingsOverrides: ({ fixtureBase }) => ({
       search: { defaultEngineId: 'ddg', customEngines: [{ id: 'custom-aaaaaaaa', name: 'Local', template: fixtureBase + '/search?q=%s' }] },
     }) }, async (page) => {
       await withFailureArtifacts('T-66', page, async () => {
         await page.evaluate(() => window.Yoroxy.settings.setDefaultEngine('custom-aaaaaaaa'));
         await typeAddress(page, 'a$&b');
-        await waitForActiveTab(page, (t) => t.kind === 'web' && !t.loading);
+        await waitForActiveTab(page, (t) => t.kind === 'web' && t.loadState !== 'loading');
         const frame = await activeFrame(page);
         assert.equal(await frame.textContent('#q'), 'a$&b');
       });
@@ -139,7 +186,6 @@ describe('address bar resolution', () => {
   });
 
   it('T-67: a template with two %s placeholders substitutes both', async () => {
-    covers('T-67', ['URL-RULE-8']);
     await withShellTest({ settingsOverrides: ({ fixtureBase }) => ({
       search: {
         defaultEngineId: 'custom-bbbbbbbb',
@@ -148,7 +194,7 @@ describe('address bar resolution', () => {
     }) }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-67', page, async () => {
         await typeAddress(page, 'zed');
-        await waitForActiveTab(page, (t) => t.kind === 'web' && !t.loading);
+        await waitForActiveTab(page, (t) => t.kind === 'web' && t.loadState !== 'loading');
         const tabs = await tabsInfo(page);
         assert.equal(tabs[0].url, fixtureBase + '/search?q=zed&r=zed');
       });
@@ -156,7 +202,6 @@ describe('address bar resolution', () => {
   });
 
   it('T-81: credential-shaped input is an address or an error, never a search', async () => {
-    covers('T-81', ['URL-CREDENTIALS']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-81', page, async () => {
         const host = new URL(fixtureBase).host;
@@ -165,7 +210,7 @@ describe('address bar resolution', () => {
         // the credentials error. Either way it is never a search, so the
         // password cannot reach a search engine in a query string.
         await typeAddress(page, `alice:s3cret@${host}/p2`);
-        await waitForActiveTab(page, (t) => !t.loading && (t.kind === 'web' || t.url.startsWith('yoroxy://error')));
+        await waitForActiveTab(page, (t) => t.loadState !== 'loading' && (t.kind === 'web' || t.url.startsWith('yoroxy://error')));
         let tabs = await tabsInfo(page);
         assert.ok(!tabs[0].url.includes('query='), `the password must not reach a search engine: ${tabs[0].url}`);
         if (tabs[0].kind === 'web') {
@@ -177,10 +222,86 @@ describe('address bar resolution', () => {
         // Credential-shaped but unusable as an address: an error page, and
         // still no search navigation carrying the password.
         await typeAddress(page, 'alice:s3cret@');
-        await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
+        await waitForSchemeError(page, 'password');
         tabs = await tabsInfo(page);
         assert.ok(tabs[0].url.startsWith('yoroxy://error'), `expected an error page, got ${tabs[0].url}`);
         assert.ok(!tabs[0].url.includes('s3cret'), 'the error page URL must not carry the password');
+      });
+    });
+  });
+
+  it('T-82: this shell\'s own proxied address pasted into the address bar opens the page it names', async () => {
+    await withShellTest({ loadPath: '/p2' },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('T-82', page, async () => {
+          // The address the browser's Copy link address hands
+          // over from inside a proxied page: this app's origin
+          // and the /sj/ form. Pasted back into the same shell
+          // it opens the real page, not a second proxying of it.
+          const frame = await activeFrame(page);
+          const proxied = frame.url();
+          assert.ok(proxied.includes('/sj/'),
+            `the tab stands on a proxied address: ${proxied}`);
+          await typeAddress(page, proxied);
+          await waitForActiveTab(page,
+            (t) => t.url.endsWith('/p2') && !t.url.includes('/sj/') &&
+              t.loadState !== 'loading',
+            { timeout: 15000 });
+          assert.equal((await tabsInfo(page))[0].url,
+            `${fixtureBase}/p2`);
+          // The same /sj/ shape on another origin is that
+          // site's address as written, never decoded here.
+          await typeAddress(page, `${fixtureBase}/sj/aa/bb/not-a-page`);
+          await waitForActiveTab(page,
+            (t) => t.url.endsWith('/sj/aa/bb/not-a-page') &&
+              t.loadState !== 'loading',
+            { timeout: 15000 });
+          assert.equal((await tabsInfo(page))[0].url,
+            `${fixtureBase}/sj/aa/bb/not-a-page`);
+        });
+      });
+  });
+
+  it('T-106: a backslash path separator reads as the address it parses as, never a search', async () => {
+    await withShellTest({}, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('T-106', page, async () => {
+        const host = new URL(fixtureBase).host;
+        // The URL parser reads a backslash as a slash in a
+        // special scheme, so each of these names a host and a
+        // path: resolving one as a search would hand the host
+        // and path to the search engine, and resolving
+        // "localhost:8080\path" as a scheme would refuse an
+        // address the slash spelling opens.
+        const cases = [
+          ['example.com\\path', 'https://example.com/path'],
+          ['example.com\\@evil.example/', 'https://example.com/@evil.example/'],
+          ['localhost:8080\\path', 'http://localhost:8080/path'],
+          ['nas:5000\\path', 'http://nas:5000/path'],
+          ['user:pass@example.com\\path',
+            'https://user:pass@example.com/path'],
+          ['[::1]:8080\\path', 'http://[::1]:8080/path'],
+          ['\\\\example.com/path', 'https://example.com/path'],
+          ['\\/example.com/path', 'https://example.com/path'],
+          ['/\\example.com/path', 'https://example.com/path'],
+          ['\\\\user:pass@example.com/path',
+            'https://user:pass@example.com/path'],
+        ];
+        const resolved = await page.evaluate((inputs) =>
+          inputs.map((input) => {
+            const r = window.Yoroxy.url.resolve(input);
+            return [r.kind, r.url || r.type || ''];
+          }), cases.map(([input]) => input));
+        assert.deepEqual(resolved,
+          cases.map(([, url]) => ['web', url]));
+        // End to end: the fixture address with a backslash
+        // before its path opens that page.
+        await typeAddress(page, host + '\\p2');
+        await waitForActiveTab(page,
+          (t) => t.url.endsWith('/p2') && t.title === 'Page 2' &&
+            t.loadState !== 'loading',
+          { timeout: 15000 });
+        assert.equal((await tabsInfo(page))[0].url,
+          fixtureBase + '/p2');
       });
     });
   });

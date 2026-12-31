@@ -27,8 +27,9 @@ export function isUnderStaticRoot(rel) {
 
 /*
  * The content-hash version a servable body is referenced by: the first
- * 12 hex digits of its SHA-256, written into the pages as `?v=<hash>`
- * by scripts/build-assets.mjs. Only a request whose `v` equals this
+ * 12 hex digits of its SHA-256, written as `?v=<hash>` into the pages
+ * and the generated vendored-URL source by scripts/build-assets.mjs.
+ * Only a request whose `v` equals this
  * hash may pin the body in a cache for a year (see static-routes.js),
  * so the two sides must compute it the same way.
  */

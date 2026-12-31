@@ -33,7 +33,16 @@ export function handleHome(res) {
 }
 
 export function handleSlow(res, query) {
-  const ms = Math.min(Number(query.get('ms')) || 3000, 30000);
+  // The delay a spec asks for, as the icon/title sizes are
+  // read: absent is the default, digits within the cap are the
+  // delay, and anything else - a negative, a fraction, a word,
+  // a delay past the cap - is refused rather than clamped or
+  // defaulted into a page claiming it waited a time it did not.
+  const raw = query.get('ms');
+  if (raw !== null && (!/^\d+$/.test(raw) || Number(raw) > 30000)) {
+    return send(res, 400, page('Bad delay', '<h1>Bad delay</h1>'));
+  }
+  const ms = raw === null ? 3000 : Number(raw);
   const timer = setTimeout(() => {
     send(res, 200, page('Slow Page', `<h1>Slow Page</h1><p id="waited">${ms}</p>`));
   }, ms);

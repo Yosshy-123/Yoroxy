@@ -5,25 +5,18 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import { assertSymmetricPadding, rectOf } from '../support/assert-layout.mjs';
 import {
   openShell,
   tabsInfo,
   activeFrame,
-  waitForActiveTab,
   loadFixturePath,
+  openSettings,
   withShellTest,
 } from '../support/shell.mjs';
 
-async function openSettings(page) {
-  await page.click('#settings-btn');
-  await waitForActiveTab(page, (t) => t.kind === 'internal' && !t.loading);
-}
-
 describe('settings: appearance', () => {
   it('T-11: the gear icon opens Settings once, reusing the existing tab on a second click', async () => {
-    covers('T-11', ['FR-INT-02', 'FR-INT-03']);
     await withShellTest({ injected: true }, async (page) => {
       await withFailureArtifacts('T-11', page, async () => {
         await openSettings(page);
@@ -43,7 +36,6 @@ describe('settings: appearance', () => {
   });
 
   it('T-12: switching to vertical applies instantly, without reloading tabs, and syncs to another window', async () => {
-    covers('T-12', ['FR-SET-10', 'FR-UI-04', 'FR-UI-05', 'FR-SET-43']);
     await withShellTest({}, async (page1, { context, appBase, fixtureBase }) => {
       const { page: page2 } = await openShell(context, appBase);
       await withFailureArtifacts('T-12', page1, async () => {

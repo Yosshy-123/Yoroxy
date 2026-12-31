@@ -8,60 +8,40 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { covers } from '../../support/traceability.mjs';
+import { execFileSync } from 'node:child_process';
 import { createServer } from '../../../src/server/create-server.js';
+import { createRequestHandler } from '../../../src/server/static-routes.js';
+import { appPages } from '../../support/pages.mjs';
+import { listenLoopback, makeSite as makeScratchSite, rawGetText as rawGet } from '../../support/in-process-server.mjs';
 
 const realPublic = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../public');
 
 async function listen(publicDir) {
   const app = createServer({ publicDir, testOnly: { disableRateLimit: true } });
-  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
-  return { port: app.server.address().port, close: app.close };
+  return { port: await listenLoopback(app.server), close: app.close };
 }
 
-/* Raw request line: no client-side normalisation of ".." or "%2e". */
-function rawGet(port, requestPath) {
-  return new Promise((resolve, reject) => {
-    const req = http
-      .get({ host: '127.0.0.1', port, path: requestPath }, (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
-      });
-    req.setTimeout(30000, () => req.destroy(new Error(`GET ${requestPath} timed out`)));
-    req.on('error', reject);
-  });
-}
-
-function makeSite() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-static-'));
-  const put = (rel, text) => {
-    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
-    fs.writeFileSync(path.join(dir, rel), text);
-  };
-  put('index.html', '<!doctype html><html><head><title>t</title></head><body></body></html>');
-  put('secret.txt', 'TOP-SECRET');
-  put('.env', 'TOP-SECRET');
-  put('private/data.json', 'TOP-SECRET');
-  put('assets/dist/a.js', 'var a = 1;');
-  put('assets/js/a.js', 'TOP-SECRET');
-  put('assets/css/a.css', 'TOP-SECRET');
-  put('assets/.hidden', 'TOP-SECRET');
-  put('scramjet/b.js', 'var b = 2;');
-  put('scramjet/sw.js', 'var sw = 3;');
-  put('other/c.js', 'TOP-SECRET');
-  return { dir, put };
-}
+/* The scratch tree: served files beside ones that must stay secret. */
+const makeSite = (t) => makeScratchSite(t, {
+  'secret.txt': 'TOP-SECRET',
+  '.env': 'TOP-SECRET',
+  'private/data.json': 'TOP-SECRET',
+  'assets/dist/a.js': 'var a = 1;',
+  'assets/js/a.js': 'TOP-SECRET',
+  'assets/css/a.css': 'TOP-SECRET',
+  'assets/.hidden': 'TOP-SECRET',
+  'scramjet/b.js': 'var b = 2;',
+  'scramjet/sw.js': 'var sw = 3;',
+  'other/c.js': 'TOP-SECRET',
+});
 
 describe('static files', () => {
-  it('R-SEC-01: only /assets/dist and /scramjet are served; nothing else under public/, whatever its name', async () => {
-    covers('R-SEC-01', ['STATIC-ALLOWLIST']);
-    const site = makeSite();
+  it('R-SEC-01: only /assets/dist and /scramjet are served; nothing else under public/, whatever its name', async (t) => {
+    const site = makeSite(t);
     const app = await listen(site.dir);
     try {
       for (const p of ['/secret.txt', '/.env', '/private/data.json', '/assets/.hidden', '/assets/', '/assets/js/a.js', '/assets/css/a.css', '/scramjet/', '/other/c.js', '/wisp/', '/bare/']) {
@@ -90,17 +70,163 @@ describe('static files', () => {
     }
   });
 
-  it('R-SEC-01: the server refuses to start when assets/ or scramjet/ holds an HTML file', () => {
-    covers('R-SEC-01b', ['STATIC-ALLOWLIST']);
+  it('R-SEC-01: the server refuses to start when assets/ or scramjet/ holds an HTML file', (t) => {
     for (const where of ['assets/x.html', 'scramjet/y.html', 'assets/deep/z.HTML']) {
-      const site = makeSite();
+      const site = makeSite(t);
       site.put(where, '<!doctype html><html><head></head><body></body></html>');
       assert.throws(() => createServer({ publicDir: site.dir }), /not allowed under assets\/ or scramjet\//, where);
     }
   });
 
+  it('R-SEC-01c: a symlink inside a served directory fails start-up instead of publishing its target', async (t) => {
+    // A symlinked file, a symlinked directory, and a served
+    // directory that is itself a symlink: each would publish a
+    // tree outside the allow-list under a served URL, so each is
+    // a start-up error naming the symlink, never silently
+    // skipped or followed.
+    {
+      const site = makeSite(t);
+      fs.symlinkSync(path.join(site.dir, 'secret.txt'), path.join(site.dir, 'assets/dist/link.js'));
+      assert.throws(() => createServer({ publicDir: site.dir }), /is a symlink/, 'symlinked file');
+    }
+    {
+      const site = makeSite(t);
+      fs.symlinkSync(path.join(site.dir, 'private'), path.join(site.dir, 'scramjet/linked'));
+      assert.throws(() => createServer({ publicDir: site.dir }), /is a symlink/, 'symlinked directory');
+    }
+    {
+      const site = makeSite(t);
+      fs.rmSync(path.join(site.dir, 'scramjet'), { recursive: true });
+      fs.symlinkSync(path.join(site.dir, 'private'), path.join(site.dir, 'scramjet'));
+      assert.throws(() => createServer({ publicDir: site.dir }), /is a symlink/, 'served directory itself');
+    }
+    // A dot entry is skipped before the symlink check, as on
+    // the page side: a dot symlink is never served, so it
+    // publishes nothing and is not a start-up error.
+    {
+      const site = makeSite(t);
+      fs.symlinkSync(path.join(site.dir, 'secret.txt'), path.join(site.dir, 'assets/dist/.hidden.js'));
+      const app = await listen(site.dir);
+      try {
+        assert.equal((await rawGet(app.port, '/assets/dist/.hidden.js')).status, 404);
+        assert.equal((await rawGet(app.port, '/assets/dist/a.js')).status, 200);
+      } finally {
+        await app.close();
+      }
+    }
+    // The parent component is the symlink: assets/ points
+    // outside public/, so assets/dist is a real directory in
+    // the wrong tree and no entry inside it is a link to catch.
+    // Through createServer the page listing names assets itself
+    // first; the static side's own judgement - the served
+    // directory resolving outside public/ - is pinned through
+    // the handler directly, where it is the guard.
+    {
+      const site = makeSite(t);
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'yoroxy-outside-'));
+      t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+      fs.mkdirSync(path.join(outside, 'dist'));
+      fs.writeFileSync(path.join(outside, 'dist', 'evil.js'), 'TOP-SECRET');
+      fs.rmSync(path.join(site.dir, 'assets'), { recursive: true });
+      fs.symlinkSync(outside, path.join(site.dir, 'assets'));
+      assert.throws(() => createServer({ publicDir: site.dir }), /assets is a symlink/,
+        'served directory reached through a symlinked parent');
+      assert.throws(
+        () => createRequestHandler({
+          publicDir: site.dir,
+          pages: { pages: new Map(), routes: new Map() },
+        }),
+        /resolves outside the public directory/,
+        'the static side judges the resolution itself',
+      );
+    }
+    // The public directory itself may be a symlink: where the
+    // tree lives is the operator's choice, and the served
+    // directories still resolve inside it.
+    {
+      const site = makeSite(t);
+      const link = `${site.dir}-link`;
+      t.after(() => fs.rmSync(link, { force: true }));
+      fs.symlinkSync(site.dir, link);
+      const app = await listen(link);
+      try {
+        assert.equal((await rawGet(app.port, '/assets/dist/a.js')).status, 200);
+        assert.equal((await rawGet(app.port, '/scramjet/b.js')).status, 200);
+      } finally {
+        await app.close();
+      }
+    }
+    // A missing served directory is still just empty (fixture
+    // trees): start-up succeeds and the routes are absent.
+    {
+      const site = makeSite(t);
+      fs.rmSync(path.join(site.dir, 'assets'), { recursive: true });
+      fs.rmSync(path.join(site.dir, 'scramjet'), { recursive: true });
+      const app = await listen(site.dir);
+      try {
+        assert.equal((await rawGet(app.port, '/assets/dist/a.js')).status, 404);
+        assert.equal((await rawGet(app.port, '/scramjet/b.js')).status, 404);
+      } finally {
+        await app.close();
+      }
+    }
+  });
+
+  it('R-SEC-01d: a special file the start-up reads fails it by name instead of hanging it', (t) => {
+    // A FIFO in a served directory: reading it for the preload
+    // would block forever with no writer, and skipping it would
+    // leave a route missing with nothing naming why. The same
+    // start-up error a symlink gets, in either served directory.
+    for (const where of ['assets/dist/fifo.js', 'scramjet/fifo.js']) {
+      const site = makeSite(t);
+      execFileSync('mkfifo', [path.join(site.dir, where)]);
+      assert.throws(() => createServer({ publicDir: site.dir }),
+        /not a regular file or directory/, where);
+    }
+    // A FIFO in a wasm module's place, judged by the wasm loader
+    // itself (it runs before the served-tree listing): named,
+    // not read. The pages stub is enough - the loader throws
+    // before any page is routed.
+    {
+      const site = makeSite(t);
+      execFileSync('mkfifo', [path.join(site.dir, 'scramjet/scramjet.wasm')]);
+      assert.throws(
+        () => createRequestHandler({
+          publicDir: site.dir,
+          pages: { pages: new Map(), routes: new Map() },
+        }),
+        /scramjet\/scramjet\.wasm is not a regular file/,
+        'FIFO wasm module',
+      );
+    }
+    // A FIFO script a page references from a dot directory, which
+    // the page listing skips whole: the script read itself names
+    // it instead of blocking on it.
+    {
+      const site = makeSite(t);
+      fs.mkdirSync(path.join(site.dir, '.hidden'));
+      execFileSync('mkfifo', [path.join(site.dir, '.hidden/a.js')]);
+      site.put('index.html',
+        '<!doctype html><html><head><title>t</title></head>' +
+        '<body><script src="/.hidden/a.js"></script></body></html>');
+      assert.throws(() => createServer({ publicDir: site.dir }),
+        /script "\/\.hidden\/a\.js" is not a regular file/, 'FIFO script');
+    }
+    // A symlinked page directory fails start-up too, rather than
+    // silently taking the internal pages under it out of the
+    // route table: the page side and the static side judge a
+    // symlink the same way.
+    {
+      const site = makeSite(t);
+      site.put('real-internal/newtab.html',
+        '<!doctype html><html><head><title>t</title></head><body></body></html>');
+      fs.symlinkSync(path.join(site.dir, 'real-internal'), path.join(site.dir, 'internal'));
+      assert.throws(() => createServer({ publicDir: site.dir }),
+        /internal is a symlink; symlinks under public\/ are not allowed/, 'symlinked page directory');
+    }
+  });
+
   it('R-SEC-02: no page allows inline styles; the <meta> policy is the header policy minus frame-ancestors', async () => {
-    covers('R-SEC-02', ['CSP-STYLE-POLICY']);
     const app = await listen(realPublic);
     try {
       const pages = [];
@@ -111,7 +237,15 @@ describe('static files', () => {
         }
       };
       walk(realPublic);
-      assert.ok(pages.length >= 6);
+      // The walked pages are exactly the page registry's: an HTML
+      // file under assets/ or scramjet/ (which the registry excludes
+      // and the server refuses) or a page either walk misses fails
+      // here instead of silently shrinking the CSP coverage.
+      assert.deepEqual(
+        [...pages].sort(),
+        appPages().map((page) => page.urlPath).sort(),
+        'the walked HTML pages are exactly the registered pages'
+      );
       for (const p of pages) {
         const res = await rawGet(app.port, p);
         assert.equal(res.status, 200, p);

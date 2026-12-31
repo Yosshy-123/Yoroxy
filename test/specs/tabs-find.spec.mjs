@@ -10,7 +10,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
+import { assertStable } from '../support/stable.mjs';
+import { browserEngineName } from '../support/browser.mjs';
 import {
   activeFrame,
   loadFixturePath,
@@ -25,7 +26,7 @@ async function waitCount(page, text) {
   await page.ui.waitForFunction(
     (want) => document.getElementById('find-count').textContent === want,
     text,
-    { timeout: 15000, polling: 50 }
+    { timeout: 15000, polling: 100 }
   );
   assert.equal(await page.locator('#find-count').textContent(), text);
 }
@@ -34,7 +35,7 @@ async function waitBar(page, open) {
   await page.ui.waitForFunction(
     (want) => document.getElementById('find-bar').hidden === !want,
     open,
-    { timeout: 15000, polling: 50 }
+    { timeout: 15000, polling: 100 }
   );
 }
 
@@ -75,7 +76,6 @@ function highlightInfo(frame) {
 
 describe('find in page', () => {
   it('T-99: Ctrl+F from the page, typing, count, highlights, stepping, no match, Escape', async () => {
-    covers('T-99', ['FR-TAB-20', 'FR-TAB-16']);
     await withShellTest({ loadPath: '/find' }, async (page) => {
       await withFailureArtifacts('T-99', page, async () => {
         const frame = await activeFrame(page);
@@ -87,9 +87,11 @@ describe('find in page', () => {
             key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true,
           }));
         });
-        await page.waitForTimeout(300);
-        assert.equal(await page.locator('#find-bar').isVisible(), false,
-          'a page-dispatched Ctrl+F does not open the bar');
+        await assertStable(() => page.locator('#find-bar').isVisible(), {
+          windowMs: 300,
+          expected: false,
+          message: 'a page-dispatched Ctrl+F does not open the bar',
+        });
 
         await page.keyboard.press('Control+f');
         await waitBar(page, true);
@@ -104,20 +106,25 @@ describe('find in page', () => {
         await page.keyboard.type('needle');
         await waitCount(page, '1/6');
         let info = await highlightInfo(frame);
-        if (info.api) {
-          assert.deepEqual(info.all.map((t) => t.toLowerCase()),
-            ['needle', 'needle', 'needle', 'needle', 'needle'],
-            'the top document holds five of the six matches');
-        }
+        // Both engines ship the Highlight API (measured on
+        // Chromium and Firefox), so its absence is a failure to
+        // state, not a reason to skip the all-matches judgement:
+        // if an engine drops it, this fails and the selection
+        // fallback becomes the judged path on purpose.
+        assert.equal(info.api, true,
+          `the Highlight API is present on ${browserEngineName()}`);
+        assert.deepEqual(info.all.map((t) => t.toLowerCase()),
+          ['needle', 'needle', 'needle', 'needle', 'needle'],
+          'the top document holds five of the six matches');
         assert.equal(info.current.toLowerCase(), 'needle');
         assert.equal(info.currentInView, true, 'the first match is in view');
         const inner = frame.childFrames()[0];
         assert.ok(inner, 'the nested frame is there');
         const innerInfo = await highlightInfo(inner);
-        if (innerInfo.api) {
-          assert.deepEqual(innerInfo.all, ['needle'],
-            'the nested frame match is highlighted in its document');
-        }
+        assert.equal(innerInfo.api, true,
+          `the Highlight API is present in the nested frame on ${browserEngineName()}`);
+        assert.deepEqual(innerInfo.all, ['needle'],
+          'the nested frame match is highlighted in its document');
         // The page DOM is not rewritten to highlight: no <mark>.
         assert.equal(await frame.evaluate(
           () => document.querySelectorAll('mark').length), 0);
@@ -199,8 +206,48 @@ describe('find in page', () => {
     });
   });
 
+  it('T-99b: Escape from inside the page closes the bar, unless the page claims it', async () => {
+    await withShellTest({ loadPath: '/find' }, async (page) => {
+      await withFailureArtifacts('T-99b', page, async () => {
+        const frame = await activeFrame(page);
+        await frame.locator('#m1').click();
+        await page.keyboard.press('Control+f');
+        await waitBar(page, true);
+        await page.keyboard.type('needle');
+        await waitCount(page, '1/6');
+
+        // Focus back in the page: Escape still closes the bar.
+        await frame.locator('#m1').click();
+        await page.keyboard.press('Escape');
+        await waitBar(page, false);
+
+        // A page handler that claims Escape keeps it: the bar
+        // stays open.
+        await frame.evaluate(() => {
+          window.__claimEscape = (ev) => {
+            if (ev.key === 'Escape') ev.preventDefault();
+          };
+          document.addEventListener('keydown', window.__claimEscape);
+        });
+        await page.keyboard.press('Control+f');
+        await waitBar(page, true);
+        await frame.locator('#m1').click();
+        await page.keyboard.press('Escape');
+        await assertStable(() => page.locator('#find-bar').isVisible(), {
+          windowMs: 400,
+          expected: true,
+          message: 'a page-claimed Escape does not close the bar',
+        });
+        await frame.evaluate(() => {
+          document.removeEventListener('keydown', window.__claimEscape);
+        });
+        await page.keyboard.press('Escape');
+        await waitBar(page, false);
+      });
+    });
+  });
+
   it('T-100: the bar state is per tab, navigation and reload re-search, internal pages search', async () => {
-    covers('T-100', ['FR-TAB-20', 'FR-INTERNAL-PAGES']);
     await withShellTest({ loadPath: '/find' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-100', page, async () => {
         await page.click('#address');
@@ -228,7 +275,7 @@ describe('find in page', () => {
         await page.locator('.tab:nth-child(1)').click();
         await page.ui.waitForFunction(
           () => document.getElementById('find-input').value === 'needle',
-          null, { timeout: 15000, polling: 50 });
+          null, { timeout: 15000, polling: 100 });
         await waitBar(page, true);
         await waitCount(page, '2/6');
 
@@ -237,41 +284,49 @@ describe('find in page', () => {
         await loadFixturePath(page, fixtureBase, '/p2');
         await waitCount(page, '0/0');
         await page.click('#back-btn');
-        await waitForActiveTab(page, (t) => t.title === 'Find fixture' && !t.loading);
+        await waitForActiveTab(page, (t) => t.title === 'Find fixture' && t.loadState !== 'loading');
         /* The fresh search lands on the first match at or below
          * the restored scroll position, which differs by engine. */
         await page.ui.waitForFunction(
           () => /^[12]\/6$/.test(
             document.getElementById('find-count').textContent),
-          null, { timeout: 15000, polling: 50 });
+          null, { timeout: 15000, polling: 100 });
+        // Reload: mark the document first, because "not loading"
+        // and the find count are both already true of the page
+        // before the reload, and only a fresh document proves the
+        // re-search ran on the reloaded page.
+        const beforeReload = await activeFrame(page);
+        await beforeReload.evaluate(() => { window.__beforeReload = true; });
         await page.click('#reload-btn');
-        await waitForActiveTab(page, (t) => !t.loading);
+        await beforeReload.waitForFunction(
+          () => window.__beforeReload === undefined,
+          null, { timeout: 15000, polling: 100 });
         await page.ui.waitForFunction(
           () => /^[12]\/6$/.test(
             document.getElementById('find-count').textContent),
-          null, { timeout: 15000, polling: 50 });
+          null, { timeout: 15000, polling: 100 });
 
         // An internal page searches too, from inside the page.
         await typeAddress(page, 'yoroxy://settings/shortcuts');
         await waitForActiveTab(page,
-          (t) => t.internalName === 'settings' && !t.loading);
+          (t) => t.internalName === 'settings' && t.loadState !== 'loading');
         const frame = await activeFrame(page);
         await frame.locator('body').click();
-        await frame.waitForFunction(() => document.hasFocus());
+        await frame.waitForFunction(() => document.hasFocus(), null, { polling: 100 });
         await page.keyboard.press('Control+f');
         await waitBar(page, true);
         await page.fill('#find-input', 'Ctrl+F');
         await page.ui.waitForFunction(
           () => /^[1-9]\d*\/[1-9]\d*$/.test(
             document.getElementById('find-count').textContent),
-          null, { timeout: 15000, polling: 50 });
+          null, { timeout: 15000, polling: 100 });
         /* Escape returns focus to the internal page, and Ctrl+G
          * from inside it reopens the bar on the retained query. */
         await page.keyboard.press('Escape');
         await waitBar(page, false);
         await page.waitForFunction(
           () => document.activeElement &&
-            document.activeElement.classList.contains('tab-frame'));
+            document.activeElement.classList.contains('tab-frame'), null, { polling: 100 });
         await page.keyboard.press('Control+g');
         await waitBar(page, true);
         assert.equal(await page.locator('#find-input').inputValue(),
@@ -285,7 +340,6 @@ describe('find in page', () => {
   });
 
   it('T-101: selection seeding, a page that changes, the match cap, zoomed stepping', async () => {
-    covers('T-101', ['FR-TAB-20', 'FR-TAB-19']);
     await withShellTest({ loadPath: '/find' }, async (page) => {
       await withFailureArtifacts('T-101', page, async () => {
         const frame = await activeFrame(page);
@@ -338,7 +392,20 @@ describe('find in page', () => {
         await page.ui.waitForFunction(
           () => /^\d+\/1000\+$/.test(
             document.getElementById('find-count').textContent),
-          null, { timeout: 15000, polling: 50 });
+          null, { timeout: 15000, polling: 100 });
+
+        // Exactly at the cap there is no +: a word occurring
+        // exactly 1000 times counts 1/1000.
+        await frame.evaluate(() => {
+          const host = document.getElementById('added');
+          for (let i = 0; i < 1000; i++) {
+            const span = document.createElement('span');
+            span.textContent = 'capmatch ';
+            host.appendChild(span);
+          }
+        });
+        await page.fill('#find-input', 'capmatch');
+        await waitCount(page, '1/1000');
 
         // At 200% zoom stepping still scrolls the match in view.
         await page.fill('#find-input', 'alpha');
@@ -346,12 +413,12 @@ describe('find in page', () => {
         for (let i = 0; i < 5; i++) await page.keyboard.press('Control+Equal');
         await page.waitForFunction(
           () => window.Yoroxy.shell.tabs.getActive().zoom === 200,
-          null, { timeout: 15000, polling: 50 });
+          null, { timeout: 15000, polling: 100 });
         await page.fill('#find-input', 'needle');
         await page.ui.waitForFunction(
           () => document.getElementById('find-count').textContent
             .startsWith('1/'),
-          null, { timeout: 15000, polling: 50 });
+          null, { timeout: 15000, polling: 100 });
         await page.keyboard.press('Enter');
         const info = await highlightInfo(frame);
         assert.equal(info.currentInView, true,

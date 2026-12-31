@@ -16,6 +16,24 @@
  *     X-Content-Type-Options and Cross-Origin-Resource-Policy, the two
  *     that apply to a subresource response.
  *
+ * HSTS is in neither set by kind: it rides on every response this
+ * server sends itself, document or not, when the request arrived
+ * over HTTPS (directly, or through a trusted proxy that says so) -
+ * except the three answers no caller here can put it on: the
+ * successful WebSocket upgrade (101), which the ws library writes;
+ * a parser-level client error, answered before any request was
+ * parsed to judge the scheme from, on a socket this plain-HTTP
+ * server knows is not encrypted; and Node's bare 503 for a
+ * complete request dropped past the per-socket request cap,
+ * which Node queues itself.
+ * This server itself speaks plain HTTP, browsers ignore the header
+ * there, and pinning a host that was only ever reached over HTTP
+ * would be a promise the deployment may not keep. No
+ * includeSubDomains: this origin does not speak for its subdomains.
+ * Each caller passes the secure judgement it already makes
+ * (request-guard.js isSecureRequest); a bare refusal with no parsed
+ * request behind it can claim only an encrypted socket.
+ *
  * Cross-Origin-Opener-Policy keeps this origin's windows out of other
  * sites' window graphs. same-origin-allow-popups, not same-origin: the
  * launcher opens the shell in an about:blank popup and writes into it,
@@ -60,24 +78,71 @@
 const DENIED_FEATURES = [
   'accelerometer',
   'ambient-light-sensor',
+  'aria-notify',
   'attribution-reporting',
   'battery',
   'browsing-topics',
+  'captured-surface-control',
+  'ch-device-memory',
+  'ch-downlink',
+  'ch-dpr',
+  'ch-ect',
+  'ch-prefers-color-scheme',
+  'ch-prefers-reduced-motion',
+  'ch-prefers-reduced-transparency',
+  'ch-rtt',
+  'ch-save-data',
+  'ch-ua',
+  'ch-ua-arch',
+  'ch-ua-bitness',
+  'ch-ua-form-factors',
+  'ch-ua-full-version',
+  'ch-ua-full-version-list',
+  'ch-ua-high-entropy-values',
+  'ch-ua-mobile',
+  'ch-ua-model',
+  'ch-ua-platform',
+  'ch-ua-platform-version',
+  'ch-ua-wow64',
+  'ch-viewport-height',
+  'ch-viewport-width',
+  'ch-width',
   'compute-pressure',
+  'cross-origin-isolated',
+  'deferred-fetch',
+  'deferred-fetch-minimal',
+  'digital-credentials-create',
+  'digital-credentials-get',
   'document-domain',
+  'focus-without-user-activation',
   'gyroscope',
   'interest-cohort',
   'join-ad-interest-group',
   'keyboard-map',
+  'language-detector',
+  'language-model',
+  'local-network',
+  'local-network-access',
+  'loopback-network',
   'magnetometer',
   'navigation-override',
+  'on-device-speech-recognition',
+  'private-aggregation',
+  'private-state-token-issuance',
+  'private-state-token-redemption',
+  'proofreader',
+  'rewriter',
   'run-ad-auction',
   'shared-autofill',
   'shared-storage',
   'shared-storage-select-url',
+  'summarizer',
   'sync-xhr',
+  'translator',
   'unload',
   'vertical-scroll',
+  'web-app-installation',
+  'writer',
 ];
 
 /* Features a tab frame may be delegated, for the container document. */
@@ -96,6 +161,7 @@ const DELEGATED_FEATURES = [
   'identity-credentials-get',
   'idle-detection',
   'local-fonts',
+  'media-playback-while-not-visible',
   'microphone',
   'midi',
   'otp-credentials',
@@ -127,19 +193,11 @@ const PAGE_PERMISSIONS_POLICY = [
   .concat(['clipboard-write=(self)', 'fullscreen=(self)', 'picture-in-picture=(self)'])
   .sort().join(', ');
 
-/*
- * The full set, for an HTML document response. HSTS is added only
- * when the request arrived over HTTPS (directly, or through a
- * trusted proxy that says so): this server itself speaks plain
- * HTTP, browsers ignore the header there, and pinning a host that
- * was only ever reached over HTTP would be a promise the deployment
- * may not keep. No includeSubDomains: this origin does not speak
- * for its subdomains.
- */
+const HSTS_VALUE = 'max-age=31536000';
+
+/* The full set, for an HTML document response. */
 export function applyPageHeaders(res, { container = false, secure = false } = {}) {
-  if (secure) {
-    res.setHeader('Strict-Transport-Security', 'max-age=31536000');
-  }
+  if (secure) res.setHeader('Strict-Transport-Security', HSTS_VALUE);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader(
@@ -151,15 +209,17 @@ export function applyPageHeaders(res, { container = false, secure = false } = {}
 }
 
 /** The subresource set, for a static asset or an error body. */
-export function applyAssetHeaders(res, { stylesheet = false } = {}) {
+export function applyAssetHeaders(res, { stylesheet = false, secure = false } = {}) {
+  if (secure) res.setHeader('Strict-Transport-Security', HSTS_VALUE);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cross-Origin-Resource-Policy', stylesheet ? 'cross-origin' : 'same-origin');
 }
 
 /** The subresource set as raw lines, for responses written to a bare socket. */
-export function securityHeaderLines() {
+export function securityHeaderLines({ stylesheet = false, secure = false } = {}) {
   return [
+    ...(secure ? [`Strict-Transport-Security: ${HSTS_VALUE}`] : []),
     'X-Content-Type-Options: nosniff',
-    'Cross-Origin-Resource-Policy: same-origin',
+    `Cross-Origin-Resource-Policy: ${stylesheet ? 'cross-origin' : 'same-origin'}`,
   ];
 }

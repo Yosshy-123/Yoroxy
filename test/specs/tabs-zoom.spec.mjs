@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { browserEngineName } from '../support/browser.mjs';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
+import { assertStable } from '../support/stable.mjs';
 import {
   activeFrame,
   frameOf,
@@ -30,14 +30,13 @@ async function waitZoom(page, percent) {
   await page.waitForFunction(
     (want) => window.Yoroxy.shell.tabs.getActive().zoom === want,
     percent,
-    { timeout: 15000, polling: 50 }
+    { timeout: 15000, polling: 100 }
   );
   assert.equal(await activeZoom(page), percent);
 }
 
 describe('page zoom', () => {
   it('T-96: Ctrl chords, the menu Zoom row and the address-bar button step and reset the level', async () => {
-    covers('T-96', ['FR-TAB-19', 'FR-TAB-16']);
     await withShellTest({ loadPath: '/p2' }, async (page) => {
       await withFailureArtifacts('T-96', page, async () => {
         assert.equal(await activeZoom(page), 100);
@@ -69,9 +68,11 @@ describe('page zoom', () => {
             key: '+', code: 'Equal', ctrlKey: true, bubbles: true,
           }));
         });
-        await page.waitForTimeout(300);
-        assert.equal(await activeZoom(page), 110,
-          'a page-dispatched chord does not zoom');
+        await assertStable(() => activeZoom(page), {
+          windowMs: 300,
+          expected: 110,
+          message: 'a page-dispatched chord does not zoom',
+        });
         await page.keyboard.press('Control+Alt+Equal');
         assert.equal(await activeZoom(page), 110,
           'Alt beside Ctrl is not a zoom chord');
@@ -151,7 +152,6 @@ describe('page zoom', () => {
   });
 
   it('T-97: the level belongs to the site: copies, new tabs, leaving and returning, pin and mute intact', async () => {
-    covers('T-97', ['FR-TAB-19', 'FR-TAB-17', 'FR-TAB-18']);
     await withShellTest({ loadPath: '/p2' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-97', page, async () => {
         await page.click('#address');
@@ -204,6 +204,61 @@ describe('page zoom', () => {
         await page.locator('.tab:nth-child(3)').click();
         await waitZoom(page, 150);
 
+        // A background tab's document reads hidden, as a
+        // browser tab's does: tab 1 is in the background now,
+        // tab 3 in front, and switching fires visibilitychange
+        // on the document that leaves and the one that returns.
+        tabs = await tabsInfo(page);
+        const backFrame = await frameOf(page, tabs[0].id);
+        const frontFrame = await frameOf(page, tabs[2].id);
+        assert.deepEqual(await backFrame.evaluate(() => ({
+          hidden: document.hidden,
+          state: document.visibilityState,
+          focus: document.hasFocus(),
+        })), { hidden: true, state: 'hidden', focus: false },
+          'the background tab reads hidden and unfocused');
+        assert.deepEqual(await frontFrame.evaluate(() => ({
+          hidden: document.hidden,
+          state: document.visibilityState,
+        })), { hidden: false, state: 'visible' },
+          'the front tab reads visible');
+        // A dialog in the background tab is suppressed, not
+        // shown over the front tab.
+        assert.equal(await backFrame.evaluate(() => {
+          alert('background');
+          return confirm('background');
+        }), false, 'a background dialog is suppressed');
+        await frontFrame.evaluate(() => {
+          window.__visibilityEvents = [];
+          // The shell window's own visibilitychange reaches
+          // the page as a trusted event of its own; the tab
+          // switch is the synthetic one judged here.
+          document.addEventListener('visibilitychange', (ev) => {
+            if (!ev.isTrusted) {
+              window.__visibilityEvents.push(document.visibilityState);
+            }
+          });
+        });
+        await page.click('#address');
+        await page.keyboard.press('Alt+1');
+        await waitForActiveTab(page, (t) => t.pinned);
+        await frontFrame.waitForFunction(
+          () => window.__visibilityEvents.length >= 1,
+          null, { timeout: 10000, polling: 100 });
+        assert.deepEqual(await frontFrame.evaluate(
+          () => window.__visibilityEvents), ['hidden'],
+          'leaving fires visibilitychange to hidden');
+        assert.equal(await backFrame.evaluate(
+          () => document.visibilityState), 'visible',
+          'the returning tab reads visible');
+        await page.locator('.tab:nth-child(3)').click();
+        await frontFrame.waitForFunction(
+          () => window.__visibilityEvents.length >= 2,
+          null, { timeout: 10000, polling: 100 });
+        assert.deepEqual(await frontFrame.evaluate(
+          () => window.__visibilityEvents), ['hidden', 'visible'],
+          'returning fires visibilitychange to visible');
+
         // Nothing about zoom is stored: no storage key names it
         // and the saved settings do not carry it.
         const stored = await page.evaluate(() => ({
@@ -219,7 +274,6 @@ describe('page zoom', () => {
   });
 
   it('T-98: internal pages zoom per page, from inside the page too', async () => {
-    covers('T-98', ['FR-TAB-19', 'FR-INTERNAL-PAGES']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-98', page, async () => {
         // The New Tab page has a level of its own.
@@ -231,7 +285,7 @@ describe('page zoom', () => {
         // inside the internal page.
         await typeAddress(page, 'yoroxy://settings');
         await waitForActiveTab(page,
-          (t) => t.internalName === 'settings' && !t.loading);
+          (t) => t.internalName === 'settings' && t.loadState !== 'loading');
         assert.equal(await activeZoom(page), 100, 'Settings has its own level');
         const frame = await activeFrame(page);
         await frame.locator('#settings-search').click();
@@ -244,19 +298,19 @@ describe('page zoom', () => {
         // internal page and the New Tab page keep theirs.
         await typeAddress(page, 'yoroxy://settings/shortcuts');
         await waitForActiveTab(page,
-          (t) => t.internalName === 'settings' && !t.loading);
+          (t) => t.internalName === 'settings' && t.loadState !== 'loading');
         assert.equal(await activeZoom(page), 125, 'sections share the level');
         await typeAddress(page, 'yoroxy://history');
         await waitForActiveTab(page,
-          (t) => t.internalName === 'history' && !t.loading);
+          (t) => t.internalName === 'history' && t.loadState !== 'loading');
         assert.equal(await activeZoom(page), 100, 'History has its own level');
         await typeAddress(page, 'yoroxy://newtab');
         await waitForActiveTab(page,
-          (t) => t.internalName === 'newtab' && !t.loading);
+          (t) => t.internalName === 'newtab' && t.loadState !== 'loading');
         assert.equal(await activeZoom(page), 110, 'the New Tab level stands');
         await typeAddress(page, 'yoroxy://settings');
         await waitForActiveTab(page,
-          (t) => t.internalName === 'settings' && !t.loading);
+          (t) => t.internalName === 'settings' && t.loadState !== 'loading');
         assert.equal(await activeZoom(page), 125, 'the Settings level stands');
       });
     });

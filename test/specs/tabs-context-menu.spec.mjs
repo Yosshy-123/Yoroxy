@@ -5,12 +5,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { covers } from '../support/traceability.mjs';
 import {
+  contextMenuOpen,
+  dispatchPointer,
   tabsInfo,
   waitForTabCount,
   withShellTest,
 } from '../support/shell.mjs';
+import { assertStable, pollUntil } from '../support/stable.mjs';
 
 async function openMenuOn(page, nth) {
   const tab = page.locator(`.tab:nth-child(${nth})`);
@@ -21,7 +23,6 @@ async function openMenuOn(page, nth) {
 
 describe('tab context menu', () => {
   it('T-43: Reload reloads only the clicked tab', async () => {
-    covers('T-43', ['FR-TAB-13']);
     await withShellTest({ loadPath: '/p2', extraTabs: 3 }, async (page) => {
       await withFailureArtifacts('T-43', page, async () => {
         const tabs = await tabsInfo(page);
@@ -46,7 +47,6 @@ describe('tab context menu', () => {
   });
 
   it('T-44: Duplicate opens a copy of the same URL, active, next to the source tab', async () => {
-    covers('T-44', ['FR-TAB-13']);
     await withShellTest({ loadPath: '/p2', extraTabs: 3 }, async (page) => {
       await withFailureArtifacts('T-44', page, async () => {
         const before = await tabsInfo(page);
@@ -61,7 +61,6 @@ describe('tab context menu', () => {
   });
 
   it('T-45: Close other tabs leaves only the clicked tab', async () => {
-    covers('T-45', ['FR-TAB-13']);
     await withShellTest({ loadPath: '/p2', extraTabs: 3 }, async (page) => {
       await withFailureArtifacts('T-45', page, async () => {
         const before = await tabsInfo(page);
@@ -77,7 +76,6 @@ describe('tab context menu', () => {
   });
 
   it('T-46: Close tabs to the right is disabled on the last tab, and closes only the right side otherwise', async () => {
-    covers('T-46', ['FR-TAB-13']);
     await withShellTest({ loadPath: '/p2', extraTabs: 3 }, async (page) => {
       await withFailureArtifacts('T-46', page, async () => {
         // On the rightmost tab (D), the action must be disabled.
@@ -98,12 +96,99 @@ describe('tab context menu', () => {
     });
   });
 
+  it('T-105: Close other tabs waits for the beforeunload answer before fronting the kept tab', async () => {
+    await withShellTest({ loadPath: '/p2', extraTabs: 2 }, async (page) => {
+      await withFailureArtifacts('T-105', page, async () => {
+        const before = await tabsInfo(page);
+        const keptId = before[1].id;
+        const activeId = before.find((t) => t.active).id;
+        assert.notEqual(activeId, keptId);
+        // The first tab may hold unsaved work, so closing the
+        // others asks first; while the question stands the
+        // kept tab is not brought forward or focused.
+        await page.evaluate(() => {
+          window.Yoroxy.shell.tabs.getTabs()[0].beforeUnload = true;
+        });
+        await openMenuOn(page, 2);
+        await page.click('#ctxmenu button:has-text("Close other tabs")');
+        await page.waitForSelector('#toasts .toast-action');
+        assert.match(await page.textContent('#toasts'),
+          /may have unsaved changes/);
+        const during = await tabsInfo(page);
+        assert.equal(during.length, 3, 'no tab closed yet');
+        assert.equal(during.find((t) => t.active).id, activeId,
+          'the active tab stands while the answer is pending');
+        await page.click('#toasts .toast-action');
+        await waitForTabCount(page, 1);
+        const after = await tabsInfo(page);
+        assert.equal(after[0].id, keptId);
+        assert.ok(after[0].active,
+          'the kept tab fronts once the others actually close');
+      });
+    });
+  });
+
+  it('LP-T1: a tab long press opens the menu only while the pressing pointer stays', async () => {
+    await withShellTest({ loadPath: '/p2', extraTabs: 1 }, async (page) => {
+      await withFailureArtifacts('LP-T1', page, async () => {
+        const tab = '.tab:nth-child(1)';
+        const activeBefore = (await tabsInfo(page)).findIndex((t) => t.active);
+        // A pen that leaves the tab while pressed does not open
+        // the menu when the long-press time runs out. The
+        // window runs past the 500ms long-press timer
+        // (tab-bar.js); the margin past it is the sleep this
+        // check waited before, an unproven constant in
+        // stable.mjs's sense.
+        await dispatchPointer(page, tab, 'pointerdown',
+          { pointerId: 1, pointerType: 'pen' });
+        await dispatchPointer(page, tab, 'pointerleave',
+          { pointerId: 1, pointerType: 'pen' });
+        await assertStable(() => contextMenuOpen(page), {
+          windowMs: 700,
+          expected: false,
+          message: 'a pen that left the tab opens no menu',
+        });
+        // A second pointer neither restarts the press nor cancels
+        // it by releasing: the menu opens on the first pointer's
+        // hold, and not at once.
+        await dispatchPointer(page, tab, 'pointerdown', { pointerId: 2 });
+        await dispatchPointer(page, tab, 'pointerdown', { pointerId: 3 });
+        await dispatchPointer(page, tab, 'pointerup', { pointerId: 3 });
+        // 150ms is well inside the 500ms long-press timer: the
+        // menu must stay shut for the whole of it, then the
+        // poll below is the positive control that the same
+        // hold does open it.
+        await assertStable(() => contextMenuOpen(page), {
+          windowMs: 150,
+          expected: false,
+          message: 'the menu does not open on a short hold',
+        });
+        await pollUntil(() => contextMenuOpen(page), (open) => open,
+          { timeoutMs: 5000, message: 'the long press opens the tab menu' });
+        /* The release and the click it produces, in one task as
+         * the browser delivers them: the suppression flag is
+         * cleared after that click, not before it. */
+        await page.ui.evaluate((sel) => {
+          const el = document.querySelector(sel);
+          const r = el.getBoundingClientRect();
+          el.dispatchEvent(new PointerEvent('pointerup', {
+            bubbles: true, pointerId: 2, pointerType: 'touch',
+            button: 0, clientX: r.left + 5, clientY: r.top + 5,
+          }));
+          el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        }, tab);
+        assert.equal((await tabsInfo(page)).findIndex((t) => t.active),
+          activeBefore,
+          'releasing a long press does not also activate the tab');
+      });
+    });
+  });
+
   it('T-46b: in vertical layout the label reads "Close tabs below"', async () => {
-    covers('T-46b', ['FR-TAB-13', 'FR-UI-04']);
     await withShellTest({ loadPath: '/p2', extraTabs: 3 }, async (page) => {
       await withFailureArtifacts('T-46b', page, async () => {
         await page.evaluate(() => window.Yoroxy.settings.setTabLayout('vertical'));
-        await page.ui.waitForFunction(() => document.documentElement.getAttribute('data-tab-layout') === 'vertical');
+        await page.ui.waitForFunction(() => document.documentElement.getAttribute('data-tab-layout') === 'vertical', null, { polling: 100 });
         await openMenuOn(page, 2);
         assert.ok(await page.$('#ctxmenu button:has-text("Close tabs below")'));
         assert.equal(await page.$('#ctxmenu button:has-text("Close tabs to the right")'), null);

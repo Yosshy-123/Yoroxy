@@ -9,19 +9,27 @@
  * SEC-T3   no namespace, and a bridge with exactly the functions the
  *          Scramjet patch needs (BRIDGE_FUNCTIONS below), that cannot be
  *          replaced
- * SEC-T4   the object window.open() returns holds nothing of the shell
+ * SEC-T3b  no internal frame name, injected script, or previous site
+ *          leaks to a page or the next destination
+ * SEC-T4   the object window.open() returns holds nothing of the shell:
+ *          no window, document, element, or foreign-realm function is
+ *          reachable through its own and inherited properties
+ *          (prototype chain and symbol keys included). Closures are
+ *          not inspectable from the page, so what a facade method
+ *          captures is outside this walk's reach by construction.
  * SEC-T11  internal page -> shell messages: valid ones work, forged or
- *          malformed ones are dropped and never navigate anything
+ *          malformed ones are dropped and never navigate anything; a
+ *          flood of forged deleteCookies messages queued across a
+ *          same-tab move to Settings deletes no cookie
  */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { ensureServers } from '../../support/ensure-servers.mjs';
 import { startProdApp } from '../../support/prod-app.mjs';
-import { launchBrowserStrictCsp } from '../../support/browser.mjs';
+import { launchBrowserStrictCsp, withBrowser } from '../../support/browser.mjs';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
-import { covers } from '../../support/traceability.mjs';
-import { openShell } from '../../support/shell.mjs';
-import { assertStable } from '../../support/stable.mjs';
+import { guardPageErrors, openShell } from '../../support/shell.mjs';
+import { assertStable, pollUntil } from '../../support/stable.mjs';
 
 let app;
 let fixtureBase;
@@ -36,14 +44,14 @@ after(async () => {
 
 /** Fresh strict-CSP browser with the shell open on the production-style app. */
 async function withProdShell(fn) {
-  const browser = await launchBrowserStrictCsp();
-  try {
+  return withBrowser(launchBrowserStrictCsp(), async (browser) => {
     const context = await browser.newContext();
-    const { page, logs } = await openShell(context, app.base, '/container.html', { viaDom: true });
-    return await fn(page, { context, logs });
-  } finally {
-    await browser.close();
-  }
+    const pageErrors = guardPageErrors(context);
+    const { page } = await openShell(context, app.base, '/container.html', { viaDom: true });
+    const result = await fn(page, { context, logs: pageErrors.logs });
+    pageErrors.assertNoUnexpectedPageErrors();
+    return result;
+  });
 }
 
 const activeTitle = (page) => page.locator('.tab.is-active .tab-title').textContent();
@@ -65,8 +73,7 @@ async function activeFrame(page) {
 
 describe('security: what is exposed', () => {
   it('SEC-T3: no Yoroxy namespace; the bridge has exactly the listed functions and cannot be replaced', async () => {
-    covers('SEC-T3', ['SECURITY-EXPOSURE']);
-    await withProdShell(async (page, { logs }) => {
+    await withProdShell(async (page) => {
       await withFailureArtifacts('SEC-T3', page, async () => {
         assert.equal(await page.evaluate(() => typeof window.Yoroxy), 'undefined', 'shell document');
         const newtab = await activeFrame(page);
@@ -82,30 +89,118 @@ describe('security: what is exposed', () => {
           'closeTabOf',
           'confirmAction',
           'consumeNativeTraverse',
+          'historyLength',
+          'initialHistoryState',
+          'noteBeforeUnload',
           'noteHistory',
+          'noteNavigationDownload',
+          'noteNavigationNoContent',
           'noteTempWindowName',
           'notify',
           'openTab',
           'openerHandle',
           'permissionState',
           'prepareFormTarget',
+          'renameWindow',
           'replaceNext',
           'requestPermission',
+          'saveDownload',
           'shortcut',
           'traverse',
+          'windowName',
         ];
         assert.equal(seen.namespace, 'undefined');
-        assert.deepEqual([...seen.keys].sort(), allowed);
-        assert.deepEqual(seen.names, allowed, 'no hidden members such as version or submit');
-        assert.equal(seen.replaced, false, 'the bridge must not be replaceable');
-        assert.equal(seen.frozen, true);
-        assert.deepEqual(logs.filter((l) => l.startsWith('pageerror')), [], 'starting without the namespace must not break any page');
+        assert.equal(seen.topIsSelf, true, 'the descriptor route answers the page itself');
+        assert.equal(seen.bridgeReachable, false, 'no bridge is reachable from a page');
+        // The bridge surface itself, read in the shell realm: the
+        // complete list, frozen, and not replaceable.
+        const bridge = await page.evaluate(() => {
+          const shell = window.__yoroxyShell;
+          try { window.__yoroxyShell = { fake: true }; } catch { /* refused */ }
+          const replaced = !!(window.__yoroxyShell && window.__yoroxyShell.fake);
+          return {
+            keys: Object.keys(shell),
+            names: Object.getOwnPropertyNames(shell).sort(),
+            frozen: Object.isFrozen(shell),
+            replaced,
+          };
+        });
+        assert.deepEqual([...bridge.keys].sort(), allowed);
+        assert.deepEqual(bridge.names, allowed, 'no hidden members such as version or submit');
+        assert.equal(bridge.replaced, false, 'the bridge must not be replaceable');
+        assert.equal(bridge.frozen, true);
+        // Starting without the namespace breaking a page is the
+        // pageerror gate in withProdShell, over every page.
+      });
+    });
+  });
+
+  it('SEC-T3b: no internal frame name, injected script, or previous site leaks to a page', async () => {
+    await withProdShell(async (page) => {
+      await withFailureArtifacts('SEC-T3b', page, async () => {
+        // The fixture home embeds a named nested frame: minting
+        // internal names for frames must not rename the tab, and
+        // the nested frame reads the name the page gave it.
+        await go(page, fixtureBase + '/', 'Target Home');
+        const frame = await activeFrame(page);
+        const seen = await frame.evaluate(async () => {
+          const stack = (() => {
+            try { throw new Error('probe'); } catch (err) { return err.stack; }
+          })();
+          const sensors = {};
+          for (const name of ['accelerometer', 'gyroscope', 'magnetometer']) {
+            sensors[name] = (await navigator.permissions.query({ name })).state;
+          }
+          return {
+            name: window.name,
+            nestedName: document.getElementById('innerframe').contentWindow.name,
+            entries: performance.getEntriesByType('resource').map((e) => e.name),
+            stack,
+            sensors,
+          };
+        });
+        assert.equal(seen.name, '', 'an unclaimed tab reads an empty window.name');
+        assert.equal(seen.nestedName, 'inner', 'a nested frame reads its given name');
+        for (const entry of seen.entries) {
+          assert.ok(!entry.includes('/scramjet/') && !entry.includes('scramjet.wasm.js'),
+            `injected script in resource timing: ${entry}`);
+        }
+        assert.ok(!seen.stack.includes('/sj/'),
+          `proxied address in stack trace: ${seen.stack}`);
+        assert.deepEqual(seen.sensors, {
+          accelerometer: 'denied', gyroscope: 'denied', magnetometer: 'denied',
+        });
+        // An address-bar navigation to another site names no
+        // referrer: the destination sees neither the site the tab
+        // is leaving nor an Origin, as a browser's own address
+        // bar sends neither.
+        const other = fixtureBase.replace('127.0.0.1', 'localhost');
+        await page.click('#address');
+        await page.fill('#address', other + '/compat-headers');
+        await page.press('#address', 'Enter');
+        // The header echo landing is a positive condition, so
+        // it is polled for rather than sampled after a fixed
+        // sleep; the bound is the one the attempt loop carried.
+        const headers = await pollUntil(async () => {
+          const current = await activeFrame(page);
+          const text = await current.evaluate(
+            () => document.body ? document.body.innerText : '').catch(() => '');
+          try { return JSON.parse(text).headers ?? null; } catch { return null; }
+        }, (seen) => seen !== null, {
+          timeoutMs: 10000, pollMs: 200,
+          message: 'the header echo landed',
+        });
+        assert.equal(headers.referer, undefined, 'no Referer from the previous site');
+        assert.equal(headers.origin, undefined, 'no Origin on a navigation GET');
+        assert.equal(headers['sec-fetch-site'], 'none');
+        const landed = await activeFrame(page);
+        assert.equal(await landed.evaluate(() => window.name), '',
+          'window.name is still empty on the next site');
       });
     });
   });
 
   it('SEC-T4: the window.open() handle contains nothing of the shell', async () => {
-    covers('SEC-T4', ['SECURITY-EXPOSURE']);
     await withProdShell(async (page) => {
       await withFailureArtifacts('SEC-T4', page, async () => {
         await go(page, fixtureBase + '/', 'Target Home');
@@ -117,30 +212,94 @@ describe('security: what is exposed', () => {
         await page.ui.waitForFunction(() => document.querySelectorAll('.tab').length === 2, null, { timeout: 15000, polling: 100 });
         const report = await frame.evaluate(() => {
           const w = window.__w;
-          // A DOM node, a window or a document found anywhere reachable from the handle.
-          const isHostObject = (v) =>
-            !!v && typeof v === 'object' && (typeof v.nodeType === 'number' || (v.document !== undefined && typeof v.setTimeout === 'function'));
+          // A DOM node, a window or a document found anywhere reachable
+          // from the handle, and any function from another realm: a
+          // shell-realm function reachable here would hand the page
+          // the shell's Function constructor, which is the leak the
+          // page-realm facade exists to prevent. The walk follows
+          // own and inherited properties - the prototype chain is
+          // walked as a child, symbol keys included - through data
+          // descriptors and accessor results, to a bounded depth.
+          const isHostObject = (v) => {
+            if (!v || typeof v !== 'object') return false;
+            // A prototype object of a DOM interface answers
+            // nodeType with an Illegal invocation: reaching one
+            // is reaching the host realm's DOM, and counts.
+            let nodeType;
+            try { nodeType = v.nodeType; } catch { return true; }
+            if (typeof nodeType === 'number') return true;
+            // A cross-origin window answers document with a
+            // SecurityError; the facade's document getter does the
+            // same, and that refusal is not a reachable document.
+            let doc;
+            try { doc = v.document; } catch { return false; }
+            return doc !== undefined && typeof v.setTimeout === 'function';
+          };
           const found = [];
-          const seen = new Set();
+          const foreign = [];
+          // The handle's opener is this document's own window, as
+          // a browser answers it: the walk seeds what the page
+          // already holds, so what it reports is only what the
+          // handle newly makes reachable. A shell window or
+          // document is a different object and still reports.
+          const seen = new Set([window, document]);
           const walk = (value, path, depth) => {
-            if (value === null || (typeof value !== 'object' && typeof value !== 'function') || seen.has(value) || depth > 4) return;
+            if (value === null || (typeof value !== 'object' && typeof value !== 'function') || seen.has(value) || depth > 8) return;
             seen.add(value);
             if (isHostObject(value)) found.push(path);
-            let names;
-            try { names = Object.getOwnPropertyNames(value); } catch (e) { return; }
-            for (const name of names) {
-              let child;
-              try { child = value[name]; } catch (e) { continue; }
-              walk(child, path + '.' + name, depth + 1);
+            // Function.prototype itself is not an instance of
+            // Function, in any realm; reaching this realm's own
+            // is not a leak. A foreign realm's Function.prototype
+            // is still caught: it is not this realm's, and the
+            // functions leading to it are not instances either.
+            if (typeof value === 'function' && value !== Function.prototype &&
+                !(value instanceof Function)) foreign.push(path);
+            let keys;
+            try {
+              keys = [...Object.getOwnPropertyNames(value), ...Object.getOwnPropertySymbols(value)];
+            } catch (e) { return; }
+            for (const key of keys) {
+              const label = typeof key === 'symbol' ? `[${String(key)}]` : '.' + key;
+              let descriptor;
+              try { descriptor = Object.getOwnPropertyDescriptor(value, key); } catch (e) { continue; }
+              if (!descriptor) continue;
+              if ('value' in descriptor) {
+                walk(descriptor.value, path + label, depth + 1);
+              } else {
+                // The accessor functions themselves, and what the
+                // getter answers (w.location, w.top, ...). A getter
+                // that throws (a poisoned arguments/caller) answers
+                // nothing reachable.
+                if (descriptor.get) walk(descriptor.get, path + label + '<get>', depth + 1);
+                if (descriptor.set) walk(descriptor.set, path + label + '<set>', depth + 1);
+                let child;
+                try { child = value[key]; } catch (e) { continue; }
+                walk(child, path + label, depth + 1);
+              }
             }
+            let proto = null;
+            try { proto = Object.getPrototypeOf(value); } catch (e) { /* a proxy that refuses */ }
+            if (proto !== null) walk(proto, path + '.[[Prototype]]', depth + 1);
           };
           walk(w, 'w', 0);
-          return { type: typeof w, document: typeof w.document, found, names: Object.getOwnPropertyNames(w).sort() };
+          let documentAccess = 'readable';
+          try { void w.document; } catch (e) { documentAccess = e.name; }
+          return {
+            type: typeof w,
+            openerIsSelf: w.opener === window,
+            document: documentAccess,
+            found,
+            foreign,
+            names: Object.getOwnPropertyNames(w).sort(),
+          };
         });
         assert.equal(report.type, 'object', 'the handle itself exists');
-        assert.equal(report.document, 'undefined', 'no document on the handle');
+        assert.equal(report.openerIsSelf, true,
+          'the handle opener is the opening document itself, as a browser answers it');
+        assert.equal(report.document, 'SecurityError', 'the handle document access throws, as cross-origin does');
         assert.deepEqual(report.found, [], 'nothing reachable from the handle may be a window, document or element');
-        assert.ok(!report.names.includes('document') && !report.names.includes('contentDocument'));
+        assert.deepEqual(report.foreign, [], 'no shell-realm function may be reachable from the handle');
+        assert.ok(!report.names.includes('contentDocument'));
       });
     });
   });
@@ -148,7 +307,6 @@ describe('security: what is exposed', () => {
 
 describe('security: pop-up gate', () => {
   it('SEC-T4: a page claiming userActivated:true without a real user gesture is blocked', async () => {
-    covers('SEC-T4b', ['SECURITY-EXPOSURE']);
     await withProdShell(async (page) => {
       await withFailureArtifacts('SEC-T4b', page, async () => {
         await go(page, fixtureBase + '/', 'Target Home');
@@ -199,7 +357,6 @@ describe('security: messages from internal pages (SEC-T11)', () => {
   ];
 
   it('SEC-T11: New Tab search and Error "New tab" work (control)', async () => {
-    covers('SEC-T11a', ['SECURITY-INTERNAL-MESSAGES']);
     await withProdShell(async (page) => {
       await withFailureArtifacts('SEC-T11a', page, async () => {
         const newtab = await activeFrame(page);
@@ -218,7 +375,6 @@ describe('security: messages from internal pages (SEC-T11)', () => {
   });
 
   it('SEC-T11: a proxied page cannot forge them', async () => {
-    covers('SEC-T11b', ['SECURITY-INTERNAL-MESSAGES']);
     await withProdShell(async (page) => {
       await withFailureArtifacts('SEC-T11b', page, async () => {
         await page.click('#new-tab-btn'); // a second tab: the probe runs in it, the first (New Tab) is a bystander
@@ -240,7 +396,6 @@ describe('security: messages from internal pages (SEC-T11)', () => {
   });
 
   it('SEC-T11: messages from about:blank, from nested frames of an internal page, and malformed ones are dropped', async () => {
-    covers('SEC-T11c', ['SECURITY-INTERNAL-MESSAGES']);
     await withProdShell(async (page) => {
       await withFailureArtifacts('SEC-T11c', page, async () => {
         const target = fixtureBase + '/p3';
@@ -277,6 +432,63 @@ describe('security: messages from internal pages (SEC-T11)', () => {
         assert.equal(tabs.length, 2, 'no tab was opened');
         assert.equal(tabs.some((t) => t.includes('/p3')), false, 'no tab navigated to the target');
         assert.equal(await activeTitle(page), 'New Tab');
+      });
+    });
+  });
+
+  it('SEC-T11: a deleteCookies flood across a move to Settings deletes no cookie', async () => {
+    await withProdShell(async (page) => {
+      await withFailureArtifacts('SEC-T11d', page, async () => {
+        await go(page, fixtureBase + '/', 'Target Home');
+        const frame = await activeFrame(page);
+        await frame.evaluate(() => {
+          document.cookie = 'c1=keep; path=/';
+        });
+        assert.match(await frame.evaluate(() => document.cookie),
+          /c1=keep/, 'the cookie stands before the flood');
+        // Count deliveries in the shell, so the check below
+        // waits for the queued flood to drain instead of
+        // guessing a window for it.
+        await page.evaluate(() => {
+          window.__deleteCookiesDelivered = 0;
+          window.addEventListener('message', (ev) => {
+            if (ev.data && ev.data.type === 'yoroxy:deleteCookies') {
+              window.__deleteCookiesDelivered++;
+            }
+          });
+        });
+        // The forged shape Settings alone may send, flooded in
+        // chunks so a backlog stands queued in the shell while
+        // the tab moves to Settings: a message judged by the
+        // page showing at delivery, rather than by its sender,
+        // would delete every cookie once Settings stands.
+        await frame.evaluate(() => {
+          let sent = 0;
+          const chunk = () => {
+            for (let k = 0; k < 500 && sent < 30000; k++) {
+              sent++;
+              window.parent.postMessage(
+                { type: 'yoroxy:deleteCookies', id: 'req-' + sent, host: '' },
+                '*');
+            }
+            if (sent < 30000) setTimeout(chunk, 0);
+          };
+          chunk();
+        });
+        await go(page, 'yoroxy://settings', 'Settings');
+        const delivered = await assertStable(
+          () => page.evaluate(() => window.__deleteCookiesDelivered),
+          {
+            windowMs: 1000,
+            message: 'the queued flood drains',
+          });
+        assert.ok(delivered > 1000,
+          'the flood reached the shell: ' + delivered);
+        await go(page, fixtureBase + '/', 'Target Home');
+        const back = await activeFrame(page);
+        assert.match(await back.evaluate(() => document.cookie),
+          /c1=keep/,
+          'no queued forged message deleted the cookie');
       });
     });
   });

@@ -20,7 +20,6 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { ensureServers } from '../../support/ensure-servers.mjs';
 import { withFailureArtifacts } from '../../support/failure-artifacts.mjs';
-import { covers } from '../../support/traceability.mjs';
 import { loadFixturePath, waitForInterface, withShellTest } from '../../support/shell.mjs';
 import { assertStable } from '../../support/stable.mjs';
 
@@ -48,7 +47,6 @@ const interfaceState = (page) =>
 
 describe('security: interface isolation', () => {
   it('SEC-T10: the interface frame is sandboxed with an opaque origin and has nothing to steal', async () => {
-    covers('SEC-T10b', ['SECURITY-UI-ISOLATION']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('SEC-T10b', page, async () => {
         const frameElement = await page.evaluate(() => {
@@ -77,7 +75,6 @@ describe('security: interface isolation', () => {
   });
 
   it('SEC-T10: shell-ui.html has the strict policy, and every inline script is hashed in it', async () => {
-    covers('SEC-T10c', ['SECURITY-UI-ISOLATION']);
     const { appBase } = await ensureServers();
     const res = await fetch(appBase + '/shell-ui.html');
     const csp = res.headers.get('content-security-policy');
@@ -102,7 +99,6 @@ describe('security: interface isolation', () => {
   });
 
   it('SEC-T10: forged messages from a proxied page are ignored by both ends', async () => {
-    covers('SEC-T10d', ['SECURITY-UI-ISOLATION']);
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('SEC-T10d', page, async () => {
         const containerBefore = await containerState(page);
@@ -139,7 +135,6 @@ describe('security: interface isolation', () => {
   });
 
   it('SEC-T10: malformed or out-of-range messages from the genuine interface do nothing; a valid one works', async () => {
-    covers('SEC-T10e', ['SECURITY-UI-ISOLATION']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('SEC-T10e', page, async () => {
         const before = await containerState(page);
@@ -204,7 +199,6 @@ describe('security: interface isolation', () => {
 
 
   it('SEC-T10: swapping the interface frame document is detected and the interface restored', async () => {
-    covers('SEC-T10g', ['SECURITY-UI-ISOLATION']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('SEC-T10g', page, async () => {
         const before = await containerState(page);
@@ -241,14 +235,13 @@ describe('security: interface isolation', () => {
   });
 
   it('SEC-T10: the validator accepts what the tables describe and nothing more', async () => {
-    covers('SEC-T10f', ['SECURITY-UI-ISOLATION']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('SEC-T10f', page, async () => {
         const verdicts = await page.evaluate(() => {
           const Y = window.Yoroxy;
           const U = { validate: Y.validators.validate, FROM_UI: Y.uiMessages.FROM_UI, FROM_CONTAINER: Y.uiMessages.FROM_CONTAINER };
           const ok = (table, m) => U.validate(table, m) !== null;
-          const tab = { id: 'tab-1', url: 'https://a/', title: 't', favicon: null, faviconId: null, loading: false, canGoBack: false, canGoForward: true, address: 'https://a/', bookmarked: false, loadState: 'idle', permissionWaiting: 0, pinned: false, muted: false, audible: false, zoom: 100 };
+          const tab = { id: 'tab-1', url: 'https://a/', title: 't', favicon: null, faviconId: null, canGoBack: false, canGoForward: true, address: 'https://a/', bookmarked: false, loadState: 'idle', permissionWaiting: 0, pinned: false, muted: false, audible: false, audibleUnknown: false, zoom: 100, truncated: false };
           const iconTab = { ...tab, id: 'tab-2', favicon: 'data:image/png;base64,AAAA', faviconId: '4-abc' };
           const original = { type: 'ui:submit', text: 'x', newTab: false };
           const copy = U.validate(U.FROM_UI, original);
@@ -259,11 +252,11 @@ describe('security: interface isolation', () => {
             blobIcon: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, favicon: 'blob:http://x/1' }, activeId: null }),
             scriptIcon: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, favicon: 'javascript:alert(1)' }, activeId: null }),
             tooLongTitle: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, title: 'x'.repeat(513) }, activeId: null }),
-            tooManyTabs: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: Array.from({ length: 31 }, () => tab), activeId: null, reopenCount: 0 }),
+            tooManyTabs: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: Array.from({ length: 101 }, (_, i) => ({ ...tab, id: 'tab-' + i })), activeId: null, reopenCount: 0 }),
             duplicateTabIds: ok(U.FROM_CONTAINER, { type: 'ui:tabs', tabs: [tab, tab], activeId: 'tab-1', reopenCount: 0 }),
             tabExtraField: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { ...tab, extra: 1 }, activeId: null }),
             tabMissingField: ok(U.FROM_CONTAINER, { type: 'ui:update', tab: { id: 'tab-1' }, activeId: null }),
-            badLayout: ok(U.FROM_CONTAINER, { type: 'ui:layout', layout: 'diagonal' }),
+            badLayout: ok(U.FROM_CONTAINER, { type: 'ui:layout', layout: 'diagonal', theme: 'system' }),
             wrongDirection: ok(U.FROM_CONTAINER, { type: 'ui:new' }),
             wrongDirection2: ok(U.FROM_UI, { type: 'ui:tabs', tabs: [], activeId: null, reopenCount: 0 }),
             isCopy: copy !== null && copy !== original && copy.text === 'x',
@@ -282,7 +275,6 @@ describe('security: interface isolation', () => {
   });
 
   it('SEC-T10: a second or wrong-token ui:ready is a replacement, and the interface is restored', async () => {
-    covers('SEC-T10h', ['SECURITY-UI-ISOLATION']);
     await withShellTest({}, async (page) => {
       await withFailureArtifacts('SEC-T10h', page, async () => {
         const before = await containerState(page);
