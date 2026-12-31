@@ -8,6 +8,7 @@
  *   SRV-T8b a CIDR list with no reachable address, and source ranges covering everything
  *   SRV-T9  byte-rate bucket and metrics counters
  *   SRV-T10 static requests are rate-limited per client
+ *   SRV-T10b static bodies spend their own byte bucket
  *   SRV-T11 ALLOWED_ORIGINS admits an embedding origin's upgrade
  *   SRV-T12 the byte rate caps a real transfer
  */
@@ -152,6 +153,20 @@ describe('server: operator configuration', () => {
     ]) {
       assert.throws(() => readConfig(env), JSON.stringify(env));
     }
+
+    // Spellings the URL parser normalizes as it does an
+    // Origin header are accepted and stored in the parser's
+    // spelling: case, a spelled-out default port, a Unicode
+    // IDN name (stored as punycode) and a loose IPv4 form.
+    assert.deepEqual(
+      readConfig({ ALLOWED_ORIGINS: 'https://münchen.example' }).allowedOrigins,
+      ['https://xn--mnchen-3ya.example'], 'a Unicode IDN entry is stored as punycode');
+    assert.deepEqual(
+      readConfig({ ALLOWED_ORIGINS: 'http://127.1' }).allowedOrigins,
+      ['http://127.0.0.1'], 'a loose IPv4 entry is stored as the address it names');
+    assert.deepEqual(
+      readConfig({ ALLOWED_ORIGINS: 'http://0x7f000001' }).allowedOrigins,
+      ['http://127.0.0.1'], 'a hex IPv4 entry likewise');
 
     // The Wisp caps' ranges have one definition (limits.js):
     // the environment variables accept exactly its boundaries,
@@ -809,6 +824,27 @@ describe('server: operator configuration', () => {
       'the floor debt and the delivered chunk behind it refill');
     discarded.dispose();
 
+    // A static body is served whole while its bucket is at
+    // or above zero and charged down to the burst floor; in
+    // debt it is refused whole with the seconds until the
+    // bucket clears, and the refusal charges nothing.
+    let staticNow = 0;
+    const staticLimiter = createByteRateLimiter({
+      bytesPerSecond: 1000, burstBytes: 2000, now: () => staticNow,
+    });
+    assert.equal(staticLimiter.chargeStatic('a', 100000), 0,
+      'one fixed body is servable at any rate');
+    assert.equal(staticLimiter.chargeStatic('a', 1000), 2,
+      'in floor debt, the next body waits out the burst');
+    assert.equal(staticLimiter.chargeStatic('a', 1000), 2,
+      'a refused body charges nothing further');
+    staticNow = 2000;
+    assert.equal(staticLimiter.chargeStatic('a', 1500), 0,
+      'once the debt clears, a body serves again');
+    assert.equal(staticLimiter.chargeStatic('b', 1000), 0,
+      'another client has its own static bucket');
+    staticLimiter.dispose();
+
     resetMetrics();
     count('wisp_upgrade_accepted');
     count('wisp_upgrade_accepted');
@@ -903,6 +939,43 @@ describe('server: operator configuration', () => {
       assert.ok(limited > 0, 'past the burst, static requests are refused with 429');
     } finally {
       agent.destroy();
+      await app.close();
+    }
+  });
+
+  it('SRV-T10b: static bodies spend their own byte bucket at the proxied rate', async () => {
+    // A rate far below one body: the first body still serves
+    // whole (the charge stops at one burst of debt), the
+    // next is refused whole with Retry-After, and a HEAD and
+    // a 304 - no body either - are not charged and answer
+    // while the bucket is in debt.
+    const app = createServer({ clientBytesPerSecond: 1024 });
+    const port = await listenLoopback(app.server);
+    const request = (method, headers = {}) => new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: '127.0.0.1', port, path: '/sw.js', method, headers },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res));
+        });
+      req.on('error', reject);
+      req.end();
+    });
+    try {
+      const first = await request('GET');
+      assert.equal(first.statusCode, 200, 'the first body serves whole');
+      const refused = await request('GET');
+      assert.equal(refused.statusCode, 429,
+        'the next body is refused while the bucket is in debt');
+      assert.ok(Number(refused.headers['retry-after']) >= 1,
+        'the refusal names when to retry');
+      const head = await request('HEAD');
+      assert.equal(head.statusCode, 200, 'a HEAD carries no body to charge');
+      const notModified = await request('GET',
+        { 'If-None-Match': first.headers.etag });
+      assert.equal(notModified.statusCode, 304,
+        'a 304 carries no body to charge');
+    } finally {
       await app.close();
     }
   });

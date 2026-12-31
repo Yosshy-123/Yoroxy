@@ -117,7 +117,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequestHandler } from './static-routes.js';
 import { buildShellPages } from './pages/page-registry.js';
-import { createRateLimiter } from './rate-limit.js';
+import { createByteRateLimiter, createRateLimiter } from './rate-limit.js';
 import { isIgnorableNetworkError } from './network-errors.js';
 import { warnLimited, errorLimited } from './log-limit.js';
 import { WISP_PATH } from './wisp-path.js';
@@ -473,23 +473,34 @@ export function createServer({
   // the intervals are disposed before the error propagates,
   // not left running in a process that has no server.
   let staticLimiter = null;
+  let staticByteLimiter = null;
   let handleRequest;
   let limiter = null;
   let refusalLimiter = null;
   try {
     staticLimiter = disableRateLimit || local ? null : createRateLimiter(staticRateLimit);
+    // Page and static bodies spend their own byte bucket at
+    // the proxied rate (rate-limit.js chargeStatic), separate
+    // from the gateway's bucket so neither spends the other's;
+    // off with the other rate limits and at a configured 0.
+    staticByteLimiter = disableRateLimit || local ||
+        !(clientBytesPerSecond > 0)
+      ? null
+      : createByteRateLimiter({ bytesPerSecond: clientBytesPerSecond });
     handleRequest = createRequestHandler({
       publicDir: root,
       pages,
       trustedProxy,
       trustedProxySources,
       staticLimiter,
+      staticByteLimiter,
       local,
     });
     limiter = disableRateLimit || local ? null : createRateLimiter(rateLimit);
     refusalLimiter = disableRateLimit || local ? null : createRateLimiter(refusalRateLimit);
   } catch (err) {
     staticLimiter?.dispose();
+    staticByteLimiter?.dispose();
     limiter?.dispose();
     refusalLimiter?.dispose();
     throw err;
@@ -2730,6 +2741,7 @@ export function createServer({
         }
         if (!gateway && limiter) limiter.dispose();
         if (staticLimiter) staticLimiter.dispose();
+        if (staticByteLimiter) staticByteLimiter.dispose();
         // The refusal bucket is this server's, shared with the
         // gateway but not owned by it: disposed here, not in
         // the gateway's close.

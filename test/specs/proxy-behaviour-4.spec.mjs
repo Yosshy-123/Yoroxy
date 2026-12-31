@@ -32,6 +32,9 @@
  *            noreferrer; a cross-origin pushState /
  *            replaceState throws SecurityError
  *   NEW-T108 CacheStorage.match does not recreate a cache
+ *   NEW-T123 a 204 / 205 navigation settles its tab at once,
+ *            the page standing, instead of loading to the
+ *            shell's timeout
  *            deleted after its keys were listed
  *   NEW-T66  Cache API string, URL and Request keys name one
  *            entry under the real URL, a Request key's method
@@ -923,6 +926,23 @@ describe('proxied-page behaviour', () => {
             keys: await caches.keys(),
           };
           await caches.delete('t108');
+          // Two caches holding one address: the storage match
+          // reads the first-created cache's entry, a named
+          // cache reads that cache's, and ignoreSearch stands.
+          const first = await caches.open('t108-first');
+          await first.put('/t108-x?q=1', new Response('first'));
+          const second = await caches.open('t108-second');
+          await second.put('/t108-x?q=1', new Response('second'));
+          result.firstMatch = await (await caches.match('/t108-x?q=1')).text();
+          result.namedMatch = await (await caches.match('/t108-x?q=1',
+            { cacheName: 't108-second' })).text();
+          result.ignoreSearch = await (await caches.match('/t108-x?q=2',
+            { ignoreSearch: true })).text();
+          result.missingNamed = !!(await caches.match('/t108-x?q=1',
+            { cacheName: 't108-absent' }));
+          result.absentCreated = await caches.has('t108-absent');
+          await caches.delete('t108-first');
+          await caches.delete('t108-second');
           return result;
         });
         assert.equal(out.hit, false, 'the deleted entry does not match');
@@ -930,8 +950,45 @@ describe('proxied-page behaviour', () => {
           'the match did not recreate the cache');
         assert.ok(!out.keys.includes('t108'),
           'the cache stays deleted: ' + out.keys);
+        assert.equal(out.firstMatch, 'first',
+          'the storage match reads the first-created cache');
+        assert.equal(out.namedMatch, 'second',
+          'a named cache reads that cache');
+        assert.equal(out.ignoreSearch, 'first',
+          'ignoreSearch stands through the storage match');
+        assert.equal(out.missingNamed, false,
+          'an absent named cache matches nothing');
+        assert.equal(out.absentCreated, false,
+          'and is not created by the match');
       });
     });
+  });
+
+  it('NEW-T123: a 204 / 205 navigation settles its tab, the page standing', async () => {
+    await withShellTest({ loadPath: '/' },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('NEW-T123', page, async () => {
+          for (const path of ['/no-content', '/reset-content']) {
+            await typeAddress(page, fixtureBase + path);
+            // The settle is the download settle's one-second
+            // wait, not the 45-second loading timeout: the
+            // tab leaves loading well inside this bound, and
+            // the page it stood on is still there.
+            await page.waitForFunction(
+              () => window.Yoroxy.shell.tabs.getActive()
+                .loadState !== 'loading',
+              null, { timeout: 10000, polling: 100 });
+            const frame = await activeFrame(page);
+            assert.ok(await frame.textContent('body'),
+              path + ': the standing page remains');
+            await typeAddress(page, fixtureBase + '/');
+            await page.waitForFunction(
+              () => window.Yoroxy.shell.tabs.getActive()
+                .loadState === 'loaded',
+              null, { timeout: 20000, polling: 100 });
+          }
+        });
+      });
   });
 
   it('NEW-T95: session storage is cloned for a duplicate and a window.open child, deleted on close, restored on reopen', async () => {

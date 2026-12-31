@@ -70,11 +70,16 @@
  *                  and then arrives in one piece rather than
  *                  paced out, and the client's other streams
  *                  queue behind the same debt. Page and static
- *                  bodies are not proxied bytes and are not
- *                  charged to this rate, so lowering it does
- *                  not slow static delivery; their flushed
- *                  body bytes are counted apart, as
- *                  http_static_bytes_sent (metrics.js).
+ *                  bodies are charged to their own bucket at
+ *                  this same rate, separate from the proxied
+ *                  bucket: served whole while it is at or
+ *                  above zero, charged down to one burst of
+ *                  debt, and refused whole with a 429 and
+ *                  Retry-After while it is in debt; a HEAD
+ *                  and a 304 carry no body and are not
+ *                  charged. Their flushed body bytes are
+ *                  counted apart, as http_static_bytes_sent
+ *                  (metrics.js).
  *   ALLOWED_ORIGINS
  *                  comma-separated origins (scheme://host[:port])
  *                  whose pages may open Wisp connections in

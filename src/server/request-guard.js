@@ -110,8 +110,12 @@ const CHAIN_FALLBACKS = Object.freeze({
  *                    count (or an empty entry): not believed
  *   'untrusted-source' the connection is outside
  *                    TRUSTED_PROXY_SOURCES: no chain is believed
- *   'invalid-entry'  the trusted X-Forwarded-For entry is not an
- *                    address: the socket address is used instead
+ *   'invalid-entry'  the trusted entry is not a form its chain
+ *                    is read as - an address for
+ *                    X-Forwarded-For, a host for
+ *                    X-Forwarded-Host, http or https for
+ *                    X-Forwarded-Proto: that chain falls back
+ *                    as its fallback names
  */
 const CHAIN_NAMES = Object.freeze({
   'x-forwarded-for': 'X-Forwarded-For',
@@ -146,6 +150,14 @@ function chainAdvice(chain, status) {
       return "Check TRUSTED_PROXY_SOURCES names the reverse proxies' own address ranges and " +
         'traffic actually arrives through one of them; do not widen it to client ranges.';
     case 'invalid-entry':
+      if (chain === 'x-forwarded-host') {
+        return 'Configure the trusted proxy to append the requested host itself to ' +
+          'X-Forwarded-Host, as a host name or address with an optional port.';
+      }
+      if (chain === 'x-forwarded-proto') {
+        return 'Configure the trusted proxy to append the scheme it terminated to ' +
+          'X-Forwarded-Proto, http or https.';
+      }
       return 'Configure the trusted proxy to append the client IP address itself to ' +
         'X-Forwarded-For, not a host name or a placeholder.';
   }
@@ -188,8 +200,21 @@ export function forwardedChainStatus(req, trustedProxy = 0, trustedProxySources 
       issues.push(chainIssue(chain, 'short', CHAIN_FALLBACKS[chain]));
       continue;
     }
-    if (chain === 'x-forwarded-for' &&
-        !isIpAddress(entries[entries.length - trustedProxy])) {
+    // The trusted entry in a form its chain is not read as:
+    // the same judgements the readers make - an address for
+    // identity (clientIp), a host for the requested host
+    // (splitHost, through requestOrigin), http or https for
+    // the scheme (isSecureRequest reads it lowercased, so
+    // either case is the form it reads). A percent-spelled
+    // host is a host here, as splitHost judges it; it spells
+    // no origin, which is a different judgement.
+    const trusted = entries[entries.length - trustedProxy];
+    const invalid = chain === 'x-forwarded-for'
+      ? !isIpAddress(trusted)
+      : chain === 'x-forwarded-host'
+        ? splitHost(trusted) === null
+        : !['http', 'https'].includes(trusted.toLowerCase());
+    if (invalid) {
       issues.push(chainIssue(chain, 'invalid-entry', CHAIN_FALLBACKS[chain]));
     }
   }

@@ -339,8 +339,6 @@
     var NativeCSSUnparsedValue = o.CSSUnparsedValue;
     var NativeCSSStyleValue = o.CSSStyleValue;
     var NativeMouseEvent = o.MouseEvent;
-    var NativeSpeechRecognitionErrorEvent =
-      o.SpeechRecognitionErrorEvent;
     var NativeSpeechSynthesisErrorEvent =
       o.SpeechSynthesisErrorEvent;
     var NativePasswordCredential = o.PasswordCredential;
@@ -357,7 +355,6 @@
     var NativeElement = o.Element;
     var NativeScreenOrientation = o.ScreenOrientation;
     var NativeFileSystemHandle = o.FileSystemHandle;
-    var NativeSpeechGrammarList = o.SpeechGrammarList;
     var NativePermissions = o.Permissions;
     var NativeHTMLMediaElement = o.HTMLMediaElement;
     var NativeDocument = o.Document;
@@ -7501,7 +7498,7 @@
        * only hold sockets the server refuses, so the connect is
        * refused here in the same shape as a failed handshake. */
       var MAX_RELAY_SOCKETS = 256;
-      function relay(port) {
+      function relay(port, revive) {
         var sockets = objectCreate(null);
         var count = 0;
         var closed = false;
@@ -7519,22 +7516,57 @@
          * sockets it carried with word to the worker, and
          * relays the next socket through a creating document
          * that is still there instead of posting it into a
-         * dead port. A pagehide into the back/forward cache
-         * is not an ending - the document may come back with
-         * its relay - so that one stands; a document taken
-         * from the cache without a further pagehide leaves
-         * its candidate standing, and the next socket is
-         * posted to a port nobody answers. */
+         * dead port. A shared worker outlives this document
+         * in the back/forward cache, and a document taken
+         * from the cache without a further pagehide would
+         * leave its candidate standing with the next socket
+         * posted to a port nobody answers, so a shared relay
+         * closes on a persisted pagehide - its sockets close
+         * with it, as they do when the creating document
+         * goes - and registers a fresh relay when the
+         * document is restored. A dedicated worker is tied
+         * to this document, so its relay stands through the
+         * cache as the document does. */
+        var suspended = false;
         var onPageHide = function (ev) {
-          if (ev && ev.persisted) return;
+          if (ev && ev.persisted && revive) {
+            suspended = true;
+            closeAll(true);
+            return;
+          }
           closeAll();
         };
-        function closeAll() {
-          if (closed) return;
+        var onPageShow = function (ev) {
+          if (!suspended || !(ev && ev.persisted)) return;
+          suspended = false;
+          try {
+            callFn(nativeRemoveEventListener, o, 'pageshow',
+              onPageShow);
+          } catch (err) { /* ignore */ }
+          revive();
+        };
+        function closeAll(suspend) {
+          if (closed) {
+            if (!suspend) {
+              suspended = false;
+              try {
+                callFn(nativeRemoveEventListener, o, 'pageshow',
+                  onPageShow);
+              } catch (err) { /* ignore */ }
+            }
+            return;
+          }
           closed = true;
           try {
             callFn(nativeRemoveEventListener, o, 'pagehide', onPageHide);
           } catch (err) { /* ignore */ }
+          if (!suspend) {
+            suspended = false;
+            try {
+              callFn(nativeRemoveEventListener, o, 'pageshow',
+                onPageShow);
+            } catch (err) { /* ignore */ }
+          }
           try { portPost(port, { type: 'relayGone' }); }
           catch (err) { /* the port is gone */ }
           listForEach(objectKeys(sockets), function (id) {
@@ -7623,6 +7655,9 @@
         portStart(port);
         try {
           callFn(nativeAddEventListener, o, 'pagehide', onPageHide);
+          if (revive) {
+            callFn(nativeAddEventListener, o, 'pageshow', onPageShow);
+          }
         } catch (err) { /* the relay ends with the document unheard */ }
         return closeAll;
       }
@@ -7878,29 +7913,35 @@
             }
             if (delegated) return worker;
             try {
-              var channel = new NativeMessageChannel();
-              var port1 = callFn(nativeChannelPort1, channel);
-              var port2 = callFn(nativeChannelPort2, channel);
-              var closeRelay = relay(port1);
-              var message = {
-                __yoroxyWorkerTransport: boot.workerTransportToken || null
-              };
-              if (shared) {
-                var sharedPort = callFn(nativeSharedPort, worker);
-                portPost(sharedPort, message, [port2]);
-                registerRelay(sharedPort, closeRelay,
-                  nativePortProto, 'close');
-              } else {
-                if (boot.nativeWorkerPostMessage) {
-                  callHost(boot.nativeWorkerPostMessage, null,
-                    [worker, message, [port2]]);
+              var sharedPort = shared
+                ? callFn(nativeSharedPort, worker) : null;
+              var startRelay = function () {
+                var channel = new NativeMessageChannel();
+                var port1 = callFn(nativeChannelPort1, channel);
+                var port2 = callFn(nativeChannelPort2, channel);
+                var closeRelay = relay(port1,
+                  shared ? startRelay : null);
+                var message = {
+                  __yoroxyWorkerTransport:
+                    boot.workerTransportToken || null
+                };
+                if (shared) {
+                  portPost(sharedPort, message, [port2]);
+                  registerRelay(sharedPort, closeRelay,
+                    nativePortProto, 'close');
                 } else {
-                  callFn(nativeWorkerPostMessage, worker, message,
-                    [port2]);
+                  if (boot.nativeWorkerPostMessage) {
+                    callHost(boot.nativeWorkerPostMessage, null,
+                      [worker, message, [port2]]);
+                  } else {
+                    callFn(nativeWorkerPostMessage, worker, message,
+                      [port2]);
+                  }
+                  registerRelay(worker, closeRelay,
+                    nativeWorkerProto, 'terminate');
                 }
-                registerRelay(worker, closeRelay,
-                  nativeWorkerProto, 'terminate');
-              }
+              };
+              startRelay();
             } catch (err) { /* the worker runs without the relay */ }
             /* A worker error's filename is the address the
              * browser holds the worker script under - the
@@ -11108,7 +11149,7 @@
     });
 
     /*
-     * Four APIs are removed outright rather than gated, as
+     * Nine APIs are removed outright rather than gated, as
      * IdleDetector stands removed in a proxied document.
      *
      * XSLTProcessor: the browser itself fetches a stylesheet's
@@ -11146,6 +11187,19 @@
      * the price is that a colour picker built on it does not
      * work in a proxied page where the browser has it.
      *
+     * SpeechRecognition (and its webkit-prefixed form, with
+     * SpeechGrammar / SpeechGrammarList): recognition is not
+     * a load the proxy can carry - the browser's own speech
+     * service receives the microphone audio directly, outside
+     * the proxy and naming no site in any shell prompt, so a
+     * gated start would still hand the audio to the browser
+     * vendor's service for a site the user only allowed the
+     * microphone for. It is absent in Firefox, so feature
+     * detection reads as it does there; the price is that
+     * voice input built on it does not work in a proxied
+     * page. getUserMedia microphone access itself stands,
+     * gated by the shell prompt as before.
+     *
      * FileSystemObserver: observe() reports changes to a
      * file or directory handle with no shell prompt naming
      * the site, and there is no permission feature in the
@@ -11157,7 +11211,10 @@
      */
     install(function () {
       listForEach(['XSLTProcessor', 'NDEFReader', 'EyeDropper',
-        'FileSystemObserver'], function (name) {
+        'FileSystemObserver', 'SpeechRecognition',
+        'webkitSpeechRecognition', 'SpeechGrammar',
+        'webkitSpeechGrammar', 'SpeechGrammarList',
+        'webkitSpeechGrammarList'], function (name) {
         removeMember(o, name);
       });
     });
@@ -12040,206 +12097,6 @@
             args[0].mode = stringPosition(args[0].mode);
           }
         });
-      });
-    });
-
-    /* Speech recognition is microphone access with a start/stop shape:
-     * start asks, a denial is the not-allowed error event, and a
-     * stop / abort while the prompt is up cancels the pending start. */
-    install(function () {
-      var speechCtors = [];
-      listForEach([o.SpeechRecognition, o.webkitSpeechRecognition], function (ctor) {
-        if (typeof ctor === 'function' && indexOfOf(speechCtors, ctor) === -1) {
-          pushItem(speechCtors, ctor);
-        }
-      });
-      listForEach(speechCtors, function (ctor) {
-        install(function () {
-          var proto = ctor.prototype;
-          if (!proto || typeof proto.start !== 'function') return;
-          var nativeStart = proto.start;
-          var nativeStop = proto.stop;
-          var nativeAbort = proto.abort;
-          /* instance -> { cancelled, running }: a start stands
-           * from the call until its denial, its cancellation, or
-           * the recognition's own end event, so a second start
-           * while the prompt is up and while recognition runs
-           * alike throws InvalidStateError synchronously, as the
-           * native call does, instead of asking again and
-           * reporting the native throw as an error event. */
-          var speechStarts = new NativeWeakMap();
-          var fireSpeech = function (instance, type, errorName) {
-            var ev;
-            if (type === 'error') {
-              try {
-                ev = new NativeSpeechRecognitionErrorEvent('error',
-                  { error: errorName, message: 'The request to use microphone was denied.' });
-              } catch (err) {
-                ev = new NativeEvent('error');
-                objectDefineProperty(ev, 'error', { value: errorName });
-                objectDefineProperty(ev, 'message',
-                  { value: 'The request to use microphone was denied.' });
-              }
-            } else {
-              ev = new NativeEvent(type);
-            }
-            try { callFn(nativeDispatchEvent, instance, ev); }
-            catch (err) { /* ignore */ }
-          };
-          installWrapper(proto, 'start', function () {
-            if (!isInstance(this, ctor)) throw new NativeTypeError('Illegal invocation');
-            if (stateHas(speechStarts, this)) {
-              throw deniedError('InvalidStateError', 'Speech recognition has already started.');
-            }
-            var self = this;
-            var args = callFn(arraySlice, arguments);
-            var state = { cancelled: false, running: false };
-            stateSet(speechStarts, this, state);
-            confirmAll(['microphone'], function (allowed) {
-              if (state.cancelled) return;
-              if (!allowed) {
-                if (stateGet(speechStarts, self) === state) {
-                  stateDelete(speechStarts, self);
-                }
-                fireSpeech(self, 'error', 'not-allowed');
-                fireSpeech(self, 'end');
-                return;
-              }
-              /* The recognition's own end event ends the start:
-               * a synthetic one the page dispatches does not stop
-               * recognition and must not free a second start (nor
-               * spend the listener the real end needs). */
-              var onEnd = function (ev) {
-                if (!ev.isTrusted) return;
-                callFn(nativeRemoveEventListener, self, 'end', onEnd);
-                if (stateGet(speechStarts, self) === state) {
-                  stateDelete(speechStarts, self);
-                }
-              };
-              callFn(nativeAddEventListener, self, 'end', onEnd);
-              try {
-                applyFn(nativeStart, self, args);
-                state.running = true;
-              } catch (err) {
-                callFn(nativeRemoveEventListener, self, 'end', onEnd);
-                if (stateGet(speechStarts, self) === state) {
-                  stateDelete(speechStarts, self);
-                }
-                fireSpeech(self, 'error', 'service-not-allowed');
-                fireSpeech(self, 'end');
-              }
-            });
-          }, function () {
-            if (!isInstance(this, ctor)) throw new NativeTypeError('Illegal invocation');
-            var self = this;
-            callFn(nativeSetTimeout, o, function () {
-              fireSpeech(self, 'error', 'not-allowed');
-              fireSpeech(self, 'end');
-            }, 0);
-          });
-          if (typeof nativeStop === 'function') {
-            installWrapper(proto, 'stop', function () {
-              var state = stateGet(speechStarts, this);
-              if (state && !state.running) {
-                state.cancelled = true;
-                stateDelete(speechStarts, this);
-                var self = this;
-                callFn(nativeSetTimeout, o, function () { fireSpeech(self, 'end'); }, 0);
-                return;
-              }
-              return applyFn(nativeStop, this, arguments);
-            });
-          }
-          if (typeof nativeAbort === 'function') {
-            installWrapper(proto, 'abort', function () {
-              var state = stateGet(speechStarts, this);
-              if (state && !state.running) {
-                state.cancelled = true;
-                stateDelete(speechStarts, this);
-                var self = this;
-                callFn(nativeSetTimeout, o, function () {
-                  fireSpeech(self, 'error', 'aborted');
-                  fireSpeech(self, 'end');
-                }, 0);
-                return;
-              }
-              return applyFn(nativeAbort, this, arguments);
-            });
-          }
-        });
-      });
-    });
-
-    /* A grammar address is a load destination the browser's
-     * speech service is handed as written, so an http(s) address
-     * named through addFromUri or a SpeechGrammar src assignment
-     * stands in proxied form, as a destination attribute does,
-     * and reads back as the real address. A relative address
-     * resolves against the site, as the native call resolves it
-     * against the document. Another scheme (the data: address
-     * addFromString makes included) stands as written. */
-    install(function () {
-      var grammarProxied = function (text) {
-        if (typeof text !== 'string') return null;
-        if (framePrefix && indexOfOf(text, framePrefix) === 0) {
-          return text;
-        }
-        try {
-          if (decodeProxied(text)) return text;
-        } catch (err) { /* not a proxied address */ }
-        var abs = toAbsolute(text);
-        return abs ? proxiedTarget(abs) : null;
-      };
-      var listProto = o.SpeechGrammarList &&
-        o.SpeechGrammarList.prototype;
-      if (listProto && typeof listProto.addFromUri === 'function') {
-        var nativeAddFromUri = listProto.addFromUri;
-        installWrapper(listProto, 'addFromUri', function (uri, weight) {
-          if (!isInstance(this, NativeSpeechGrammarList)) {
-            throw new NativeTypeError('Illegal invocation');
-          }
-          if (!arguments.length || typeof uri === 'symbol') {
-            return applyFn(nativeAddFromUri, this, arguments);
-          }
-          var text = stringPosition(uri);
-          var converted = grammarProxied(text);
-          return arguments.length === 1
-            ? callFn(nativeAddFromUri, this, converted === null ? text : converted)
-            : callFn(nativeAddFromUri, this, converted === null ? text : converted, weight);
-        });
-      }
-      var grammarProto = o.SpeechGrammar && o.SpeechGrammar.prototype;
-      var desc = grammarProto &&
-        objectGetOwnPropertyDescriptor(grammarProto, 'src');
-      if (!desc || typeof desc.get !== 'function' ||
-          typeof desc.set !== 'function' || !desc.configurable) {
-        return;
-      }
-      var nativeGet = desc.get;
-      var nativeSet = desc.set;
-      objectDefineProperty(grammarProto, 'src', {
-        configurable: true,
-        enumerable: desc.enumerable,
-        get: function () {
-          var value = callFn(nativeGet, this);
-          if (typeof value !== 'string' || !value) return value;
-          try {
-            var real = decodeProxied(value);
-            return real ? real.href : value;
-          } catch (err) {
-            return value;
-          }
-        },
-        set: function (value) {
-          if (typeof value === 'symbol') {
-            callFn(nativeSet, this, value);
-            return;
-          }
-          var text = stringPosition(value);
-          var converted = text === undefined
-            ? null : grammarProxied(text);
-          callFn(nativeSet, this, converted === null ? text : converted);
-        }
       });
     });
 
@@ -20791,6 +20648,24 @@
             if (parsed.destination !== 'document' &&
                 parsed.destination !== 'iframe' &&
                 parsed.destination !== 'frame') return;
+            if (response.status === 204 || response.status === 205) {
+              /* A 204 / 205 navigation keeps the standing
+               * document and fires no load event in either
+               * browser, measured: the shell settles the tab
+               * instead of leaving it loading to the timeout
+               * (bridge-proxy.js noteNavigationNoContent). */
+              var noContentShell = getShell();
+              if (noContentShell &&
+                  typeof noContentShell.noteNavigationNoContent ===
+                    'function' && frame.element) {
+                noContentShell.noteNavigationNoContent({
+                  opener: contentWindowOf(frame.element),
+                  url: parsed.url && parsed.url.href,
+                  subframe: parsed.isIframe === true
+                });
+              }
+              return;
+            }
             if (!(response.status >= 200 && response.status < 300)) return;
             var disposition = (response.headers &&
               response.headers.get('content-disposition')) || '';

@@ -4024,6 +4024,14 @@ describe('server: /wisp/ guard', () => {
       ['x-forwarded-host:short'], 'an empty host entry voids its chain');
     assert.deepEqual(chains({ ...complete, 'x-forwarded-for': 'not-an-ip, 198.51.100.2' }, 2),
       ['x-forwarded-for:invalid-entry'], 'the trusted for entry is still judged as an address');
+    assert.deepEqual(chains({ ...complete, 'x-forwarded-host': 'not a host, inner.example' }, 2),
+      ['x-forwarded-host:invalid-entry'], 'the trusted host entry is judged as a host');
+    assert.deepEqual(chains({ ...complete, 'x-forwarded-proto': 'gopher, http' }, 2),
+      ['x-forwarded-proto:invalid-entry'], 'the trusted proto entry is judged as a scheme');
+    assert.deepEqual(chains({ ...complete, 'x-forwarded-proto': 'HTTPS, http' }, 2),
+      [], 'the scheme is read lowercased, so either case is believed');
+    assert.deepEqual(chains({ ...complete, 'x-forwarded-host': 'exam%70le.com, inner.example' }, 2),
+      [], 'a percent-spelled host is a host, though it spells no origin');
     assert.deepEqual(chains({}, 2),
       ['x-forwarded-for:missing', 'x-forwarded-host:missing', 'x-forwarded-proto:missing'],
       'every missing chain is named, not just the first');
@@ -4061,6 +4069,12 @@ describe('server: /wisp/ guard', () => {
     assert.match(adviceOf({ ...complete, 'x-forwarded-for': 'not-an-ip, 198.51.100.2' }, 2),
       /append the client IP address itself/,
       'invalid-entry: the trusted entry must be an address');
+    assert.match(adviceOf({ ...complete, 'x-forwarded-host': 'not a host, inner.example' }, 2),
+      /append the requested host itself to X-Forwarded-Host/,
+      'invalid-entry host: append the requested host');
+    assert.match(adviceOf({ ...complete, 'x-forwarded-proto': 'gopher, http' }, 2),
+      /append the scheme it terminated to X-Forwarded-Proto, http or https/,
+      'invalid-entry proto: append http or https');
 
     // The gateway log says the same, per chain: a missing host
     // chain must not be reported as an identity fallback.

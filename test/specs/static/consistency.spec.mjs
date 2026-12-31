@@ -504,12 +504,14 @@ describe('consistency', () => {
       'README.md tab cap'
     );
     const pkg = JSON.parse(read('package.json'));
-    const nodeFloor = matchOne(pkg.engines.node, />=(\d+)/, 'engines floor')[1];
+    const nodeFloor = matchOne(pkg.engines.node, />=([\d.]+)/, 'engines floor')[1]
+      .replace(/\.0$/, '');
     assert.ok(readme.includes(`Requires Node.js ${nodeFloor} or later.`),
       'README.md Node floor matches engines');
-    // The development floor README.md states is narrower than the
-    // server's: the lint toolchain's engines range sets it, with
-    // the a11y scan's floor just under it. Neither range stands
+    // The development floor README.md states is the server's
+    // floor in the 22 line: the lint toolchain's engines range
+    // sets it, with the a11y scan's floor just under it.
+    // Neither range stands
     // in package.json, so a bump moving either would leave the
     // stated floor stale green; both are pinned as the lockfile
     // records them, so such a bump fails here until rechecked.
@@ -594,7 +596,8 @@ describe('consistency', () => {
 
     // The stored-address cap is restated where the page realm
     // cannot read config: both patch checks must restate the
-    // config value, and both bridge download checks must read it
+    // config value, and the bridge download and no-content
+    // checks must read it
     // from config rather than restating it.
     const maxStoredUrl = configValue('MAX_STORED_URL');
     const patchCaps = codeMatches(
@@ -604,8 +607,8 @@ describe('consistency', () => {
     assert.deepEqual(patchCaps, [maxStoredUrl, maxStoredUrl],
       'scramjet-patch.js restates MAX_STORED_URL in both external-address checks');
     assert.equal(
-      codeMatches(bridgeProxy, /req\.url\.length <= C\.MAX_STORED_URL/g).length, 2,
-      'both bridge download checks cap the address at C.MAX_STORED_URL');
+      codeMatches(bridgeProxy, /req\.url\.length <= C\.MAX_STORED_URL/g).length, 3,
+      'the bridge download and no-content checks cap the address at C.MAX_STORED_URL');
     assert.ok(
       !new RegExp(`\\b${maxStoredUrl}\\b`).test(withoutComments(bridgeProxy)),
       'bridge-proxy.js restates no stored-address cap literal');
@@ -1025,8 +1028,11 @@ describe('consistency', () => {
           assert.deepEqual(inputs, jobId === 'audit'
             ? { 'node-version': '22' }
             : {
+              // The browser jobs stand at the engines floor
+              // itself, so a floor the suite cannot run on
+              // fails there; the lint matrix names lines.
               'node-version': jobId === 'lint-node'
-                ? '${{ matrix.node }}' : '22',
+                ? '${{ matrix.node }}' : '22.13.0',
               cache: 'npm',
               'cache-dependency-path': 'package-lock.json',
             }, `${jobId} setup-node inputs`);

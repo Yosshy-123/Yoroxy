@@ -170,6 +170,15 @@ export function createSummary(files = []) {
   };
 }
 
+/**
+ * A failure of the run itself (the run-all inactivity
+ * watchdog), tallied like a test failure so the summary and
+ * JUnit report carry it and the run exits non-zero.
+ */
+export function recordRunFailure(summary, { name, file, error }) {
+  recordFailure(summary, { name, file, error });
+}
+
 function recordFailure(summary, { name, file, error, durationMs, stack }) {
   summary.fail++;
   // The stack, where the event carried one, stands beside the

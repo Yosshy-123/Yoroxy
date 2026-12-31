@@ -155,6 +155,17 @@
  *                                 (a subframe's download settles
  *                                 nothing). Called by the patch
  *                                 plugin's fetch hook, not by a page.
+ *   noteNavigationNoContent({ opener, url, subframe })
+ *                                 -> boolean
+ *                                 a tab navigation's response is
+ *                                 204 or 205, so the browser keeps
+ *                                 the standing document and fires
+ *                                 no load event: the shell ends
+ *                                 the tab's loading instead of
+ *                                 leaving it pending to the load
+ *                                 timeout (a subframe's settles
+ *                                 nothing). Called by the patch
+ *                                 plugin's fetch hook, not by a page.
  *   noteBeforeUnload({ opener, present }) -> boolean
  *                                 the tab's top document gained or lost
  *                                 a beforeunload handler, so closing
@@ -1400,6 +1411,45 @@
       return true;
     }
 
+    /* A navigation answered 204 / 205 (see the header): the
+     * browser keeps the standing document, so nothing records
+     * or announces - this only settles the tab the navigation
+     * was loading, as a navigation download's settling does,
+     * with the same wait and the same generation guard: the
+     * fetch hook runs before the response reaches the browser,
+     * and stopping the frame in that moment could cancel more
+     * than the navigation the browser is already abandoning.
+     * A fresh tab stands on its blank document, loaded, as a
+     * browser tab opened on such a response does. */
+    function noteNavigationNoContent(req) {
+      req = req || {};
+      var tab = req.opener ? topTabOf(req.opener) : null;
+      if (!tab || tab.closed) return false;
+      var url = null;
+      if (typeof req.url === 'string' &&
+          req.url.length <= C.MAX_STORED_URL) {
+        try {
+          var parsed = new URL(req.url);
+          if (parsed.protocol === 'http:' ||
+              parsed.protocol === 'https:') {
+            url = parsed;
+          }
+        } catch (err) { /* no address */ }
+      }
+      if (!url) return false;
+      if (req.subframe === true) return true;
+      var navTokenAt = tab.navToken;
+      var loadStartedAt = tab.loadStarted;
+      setTimeout(function () {
+        if (tab.closed || tab.navToken !== navTokenAt ||
+            tab.loadStarted !== loadStartedAt) return;
+        if (tab.loadState === 'loading') {
+          tabs.stop(tab, 'loaded');
+        }
+      }, 1000);
+      return true;
+    }
+
     /* The tab's top document has (or no longer has) a beforeunload
      * handler. Only the top document reports: a handler in a nested
      * frame does not hold the tab's close. */
@@ -1419,7 +1469,7 @@
       return true;
     }
 
-    var bridge = { openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, initialHistoryState: initialHistoryState, historyLength: historyLength, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, windowName: windowName, renameWindow: renameWindow, requestPermission: requestPermission, permissionState: permissionState, confirmAction: confirmAction, shortcut: shortcut, notify: notify, saveDownload: saveDownload, noteNavigationDownload: noteNavigationDownload, noteBeforeUnload: noteBeforeUnload, openerHandle: openerHandle };
+    var bridge = { openTab: openTab, closeTabOf: closeTabOf, traverse: traverse, replaceNext: replaceNext, consumeNativeTraverse: consumeNativeTraverse, noteHistory: noteHistory, initialHistoryState: initialHistoryState, historyLength: historyLength, prepareFormTarget: prepareFormTarget, noteTempWindowName: noteTempWindowName, windowName: windowName, renameWindow: renameWindow, requestPermission: requestPermission, permissionState: permissionState, confirmAction: confirmAction, shortcut: shortcut, notify: notify, saveDownload: saveDownload, noteNavigationDownload: noteNavigationDownload, noteNavigationNoContent: noteNavigationNoContent, noteBeforeUnload: noteBeforeUnload, openerHandle: openerHandle };
     /* The functions are frozen with the object: a property hung on
      * one would widen the bridge surface past the pinned keys. */
     Object.keys(bridge).forEach(function (name) {

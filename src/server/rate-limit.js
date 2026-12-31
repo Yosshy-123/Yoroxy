@@ -191,6 +191,24 @@ export function createRateLimiter({ capacity, refillPerSecond, ...tableOptions }
  * how fast a client can present them. A bucket already below
  * the floor on delivered debt is left exactly there:
  * discarded bytes neither deepen nor forgive that debt.
+ *
+ * chargeStatic(key, bytes) is the static body's charge, on
+ * its own bucket at the same rate (create-server.js): a
+ * body is served whole or refused whole, never paced, so a
+ * bucket in debt refuses with the seconds until it reaches
+ * zero again and charges nothing, and a bucket at or above
+ * zero serves and charges the body down to the same
+ * -burstBytes floor discarded bytes use. The floor is what
+ * keeps one fixed body - the largest is a wasm module -
+ * servable at any configured rate: charging it in full
+ * would park the client in debt proportional to the body
+ * over the rate, and refusing until the bucket held the
+ * whole body would refuse it forever at a rate whose burst
+ * is smaller. The cost is that static delivery past the
+ * burst is one body per refill of the floor debt, whatever
+ * the body's size, so the aggregate static rate of small
+ * bodies can pass the configured rate; the request token
+ * bucket still bounds how often bodies are asked for.
  */
 export function createByteRateLimiter({
   bytesPerSecond,
@@ -222,5 +240,15 @@ export function createByteRateLimiter({
     b.tokens = Math.max(-burstBytes, b.tokens - bytes);
   }
 
-  return { waitMs, chargeDiscarded, dispose: table.dispose };
+  function chargeStatic(key, bytes) {
+    if (!(bytes > 0)) return 0;
+    const b = table.bucketFor(key, now());
+    if (b.tokens < 0) {
+      return Math.max(1, Math.ceil(-b.tokens / bytesPerSecond));
+    }
+    b.tokens = Math.max(-burstBytes, b.tokens - bytes);
+    return 0;
+  }
+
+  return { waitMs, chargeDiscarded, chargeStatic, dispose: table.dispose };
 }

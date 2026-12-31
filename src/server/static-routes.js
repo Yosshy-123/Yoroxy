@@ -635,15 +635,17 @@ function reserveBodyWrite(socket) {
  * what settles its accounting (create-server.js).
  */
 /*
- * Page and static body bytes are not proxied bytes, so the
- * per-client byte rate (MAX_CLIENT_BYTES_PER_SECOND) does not
- * charge them; they are counted here instead, as each write
- * flushes, so the volume that rate does not govern is still
- * visible in the metrics snapshot (metrics.js
+ * Page and static body bytes are charged to their own byte
+ * bucket at the per-client byte rate
+ * (MAX_CLIENT_BYTES_PER_SECOND, rate-limit.js chargeStatic),
+ * separate from the proxied bucket so neither spends the
+ * other's; they are also counted here, as each write
+ * flushes, in the metrics snapshot (metrics.js
  * http_static_bytes_sent). A slice whose write fails - the
  * reader went away before it flushed - counts nothing, the
  * same flushed-only rule bytes_to_client follows for proxied
- * bytes (connection.js).
+ * bytes (connection.js); its charge stands, as a proxied
+ * chunk's does once charged.
  */
 function countStaticBytes(err, bytes) {
   if (!err && bytes > 0) count('http_static_bytes_sent', bytes);
@@ -679,20 +681,20 @@ async function writeBody(res, body) {
   if (!res.destroyed && !res.writableEnded) res.end();
 }
 
-async function sendEntry(req, res, entryOrFactory, version, secure, varyHeaders) {
+async function sendEntry(req, res, entryOrFactory, version, secure, varyHeaders, chargeStaticBody = null) {
   // Reserve this response's body-write slot in request order
   // (reserveBodyWrite above); released however this response
   // answers, so a refusal or a throw cannot wedge the socket's
   // later responses behind a slot nobody will write from.
   const { previous, release } = reserveBodyWrite(req.socket);
   try {
-    await sendEntryReserved(req, res, entryOrFactory, version, secure, varyHeaders, previous);
+    await sendEntryReserved(req, res, entryOrFactory, version, secure, varyHeaders, previous, chargeStaticBody);
   } finally {
     release();
   }
 }
 
-async function sendEntryReserved(req, res, entryOrFactory, version, secure, varyHeaders, previousBodyWrite) {
+async function sendEntryReserved(req, res, entryOrFactory, version, secure, varyHeaders, previousBodyWrite, chargeStaticBody) {
   // A page entry arrives as a factory and is materialised
   // only at this response's turn to write (reserveBodyWrite
   // above), so a pipelined page response waiting behind an
@@ -896,6 +898,23 @@ async function sendEntryReserved(req, res, entryOrFactory, version, secure, vary
   // answers; every body, one slice or many, holds the slot
   // until it has flushed (writeBody).
   await previousBodyWrite;
+  // The static byte charge (countStaticBytes above): a GET
+  // body only - a HEAD carries none, and a 304, 406, 412 or
+  // 503 answered above carries none either, so none of them
+  // is charged. Judged at this response's write turn, in
+  // request order on the socket, against the body actually
+  // served (the selected encoding's length). A bucket in
+  // debt refuses the whole body with the seconds until it
+  // clears, counted as the request-rate refusal is.
+  if (chargeStaticBody && req.method !== 'HEAD') {
+    const retryAfter = chargeStaticBody(req, body.length);
+    if (retryAfter > 0) {
+      count('http_rate_refused');
+      res.setHeader('Retry-After', String(retryAfter));
+      sendEntryError(429, 'too many requests');
+      return;
+    }
+  }
   applyHeaders(encoding);
   res.setHeader('Content-Length', body.length);
   if (req.method === 'HEAD') {
@@ -1038,7 +1057,7 @@ function parseTarget(target) {
  * @param {{ publicDir: string, pages: { pages: Map, routes: Map } }} deps
  *   `pages` is the result of buildShellPages().
  */
-export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trustedProxySources = null, staticLimiter = null, local = false }) {
+export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trustedProxySources = null, staticLimiter = null, staticByteLimiter = null, local = false }) {
   const routes = new Map();
 
   /*
@@ -1496,6 +1515,10 @@ export function createRequestHandler({ publicDir, pages, trustedProxy = 0, trust
         : entry,
       version, secureRequest(req),
       pageRel !== undefined ? pageVaryHeaders : assetVaryHeaders,
+      staticByteLimiter
+        ? (request, bytes) => staticByteLimiter.chargeStatic(
+            clientKey(request, trustedProxy, trustedProxySources), bytes)
+        : null,
     ).catch((err) => {
       // Recorded, rate-limited like the routing error handler:
       // a 500 with nothing in the log is a bug nobody can find.

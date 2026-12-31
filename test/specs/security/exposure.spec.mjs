@@ -94,6 +94,7 @@ describe('security: what is exposed', () => {
           'noteBeforeUnload',
           'noteHistory',
           'noteNavigationDownload',
+          'noteNavigationNoContent',
           'noteTempWindowName',
           'notify',
           'openTab',

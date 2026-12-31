@@ -2644,6 +2644,41 @@ describe('proxied-page behaviour', () => {
             res.deepBackground = err.name;
           }
           res.alive = 1 + 1;
+          /* The other CSS entry points with an absolute
+           * address, and a deeply nested grouping rule
+           * through insertRule / replaceSync: each reads
+           * back in real form, none freezes, and the deep
+           * grouping rule is taken or dropped by the
+           * browser's own parser without reaching the
+           * fixture directly. */
+          const sheet = new CSSStyleSheet();
+          sheet.insertRule('.x103 { background-image: url(' +
+            fixture + '/insert.png); }');
+          res.insertRule = sheet.cssRules[0].cssText;
+          const deepGroup = '@media all { @supports ' +
+            '(display:block) { .y103 { background: ' +
+            'var(--a,'.repeat(8000) + 'url(' + fixture +
+            '/deep-group.png)' + ')'.repeat(8000) + '; } } }';
+          sheet.insertRule(deepGroup, sheet.cssRules.length);
+          res.deepInsertRule = 'returned';
+          sheet.replaceSync('.z103 { background-image: url(' +
+            fixture + '/replace-sync.png); }');
+          res.replaceSync = sheet.cssRules[0].cssText;
+          sheet.replaceSync(deepGroup);
+          res.deepReplaceSync = 'returned';
+          await sheet.replace('.w103 { background-image: url(' +
+            fixture + '/replace.png); }');
+          res.replace = sheet.cssRules[0].cssText;
+          const rule = sheet.cssRules[0];
+          rule.style.cssText = 'background-image: url(' +
+            fixture + '/rule-style.png);';
+          res.ruleStyle = rule.style.cssText;
+          const styleEl = document.createElement('style');
+          document.head.append(styleEl);
+          styleEl.sheet.insertRule('@keyframes k103 { from { ' +
+            'background-image: url(' + fixture +
+            '/keyframes.png); } }');
+          res.keyframes = styleEl.sheet.cssRules[0].cssText;
 
           const throwing = () => ({
             toString() { throw new Error('convert-boom'); },
@@ -2698,6 +2733,22 @@ describe('proxied-page behaviour', () => {
         assert.equal(out.cssTextAfterDeep, out.cssTextReadback,
           'the deep cssText assignment stored nothing');
         assert.equal(out.alive, 2, 'the tab stands alive after it');
+        for (const [name, readback] of [
+          ['insertRule', out.insertRule],
+          ['replaceSync', out.replaceSync],
+          ['replace', out.replace],
+          ['ruleStyle', out.ruleStyle],
+          ['keyframes', out.keyframes],
+        ]) {
+          assert.ok(readback.includes(fixtureBase + '/'),
+            name + ' reads back in real form: ' + readback);
+          assert.ok(!readback.includes('/sj/'),
+            name + ' names no proxied address: ' + readback);
+        }
+        assert.equal(out.deepInsertRule, 'returned',
+          'a deep grouping rule through insertRule returns');
+        assert.equal(out.deepReplaceSync, 'returned',
+          'a deep grouping rule through replaceSync returns');
         for (const [name, result] of Object.entries(out.notification)) {
           assert.notEqual(result, 'constructed',
             name + ' throws from the constructor: ' + result);

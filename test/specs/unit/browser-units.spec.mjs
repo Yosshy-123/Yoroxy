@@ -4333,6 +4333,31 @@ describe('browser units', () => {
     assert.deepEqual(stopped, ['tab-page']);
     assert.deepEqual(closed, ['tab-fresh'], 'the page tab is not closed');
 
+    /* A 204 / 205 navigation settles the loading tab and
+     * records and announces nothing; a subframe's settles
+     * nothing, and a tab taken elsewhere in the wait (its
+     * generation moved) is left alone. */
+    pageTab.loadState = 'loading';
+    assert.equal(bridge.noteNavigationNoContent({
+      opener: frameWin2, url: 'https://example.com/no-content',
+    }), true);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(stopped, ['tab-page', 'tab-page'],
+      'the no-content navigation ends the loading');
+    assert.equal(recorded.length, 3,
+      'a no-content navigation records no download');
+    pageTab.loadState = 'loading';
+    assert.equal(bridge.noteNavigationNoContent({
+      opener: frameWin2, url: 'https://example.com/no-content',
+      subframe: true,
+    }), true);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(stopped, ['tab-page', 'tab-page'],
+      'a subframe no-content response settles no tab');
+    assert.equal(bridge.noteNavigationNoContent({
+      opener: frameWin2, url: 'data:text/plain,x',
+    }), false);
+
     /* Not a tab, not an http(s) address: nothing recorded. */
     assert.equal(bridge.noteNavigationDownload({
       opener: {}, url: 'https://example.com/x', filename: 'x',
@@ -4354,8 +4379,10 @@ describe('browser units', () => {
       new URL('container/scramjet-patch.js', JS), 'utf8'),
       context, { filename: fileURLToPath(new URL('container/scramjet-patch.js', JS)) });
     const noted = [];
+    const noContent = [];
     const plugin = Y.createScramjetPatchPlugin(() => ({
       noteNavigationDownload: (req) => noted.push(req),
+      noteNavigationNoContent: (req) => noContent.push(req),
     }));
     const frame = {
       hooks: { init: { post: 'init-post' }, fetch: { response: 'fetch' } },
@@ -4449,6 +4476,26 @@ describe('browser units', () => {
       'raw Shift_JIS filename bytes read back');
     assert.equal(noted[6].filename, '日本語.txt',
       'filename* decoded as the charset it names');
+    /* A 204 / 205 navigation answer is noted as no-content,
+     * never as a download; a subresource 204 is neither. */
+    respond(
+      { destination: 'document', isIframe: false,
+        url: new URL('https://example.com/no-content') },
+      null, 204, 'text/html');
+    respond(
+      { destination: 'iframe', isIframe: true,
+        url: new URL('https://example.com/reset') },
+      null, 205, 'text/html');
+    respond(
+      { destination: 'image', isIframe: false,
+        url: new URL('https://example.com/i.png') },
+      null, 204, 'image/png');
+    assert.equal(noContent.length, 2,
+      '204 and 205 navigations are noted: ' +
+        JSON.stringify(noContent));
+    assert.equal(noContent[1].subframe, true);
+    assert.equal(noted.length, 7,
+      'a no-content answer is not noted as a download');
   });
 
   it('R-UNIT-53: presentation, SVG/MathML href, legacy and speculation load targets carry no plain real URL', () => {
@@ -4480,7 +4527,10 @@ describe('browser units', () => {
       '<filter><feImage xlink:href="https://example.com/fe"/></filter></svg>' +
       '<math><mi href="https://example.com/m">x</mi>' +
       '<annotation href="https://example.com/an">a</annotation>' +
-      '<mrow href="/rel"><mn>1</mn></mrow></math>' +
+      '<mrow href="/rel"><mn>1</mn></mrow>' +
+      '<malignmark href="https://example.com/am"/>' +
+      '<unknownfoo href="https://example.com/un">u</unknownfoo>' +
+      '</math>' +
       '<table><caption background="https://example.com/cap.png">c' +
       '</caption><colgroup background="https://example.com/cg.png">' +
       '<col background="https://example.com/col.png"></colgroup>' +
@@ -4536,6 +4586,8 @@ describe('browser units', () => {
       'href="https://example.com/m"',
       'href="https://example.com/an"',
       'href="/rel"',
+      'href="https://example.com/am"',
+      'href="https://example.com/un"',
       'background="https://example.com/cap.png"',
       'background="https://example.com/cg.png"',
       'background="https://example.com/col.png"',
@@ -4558,6 +4610,31 @@ describe('browser units', () => {
       assert.ok(back.includes(original),
         'unrewrite restores ' + original + ' in ' + back);
     }
+    /* A base inside a template or in a foreign namespace
+     * does not move the base following addresses resolve
+     * against, as a browser reads it; a document base does. */
+    const imgOf = (markup) => SJ.unrewriteUrl(
+      SJ.rewriteHtml(
+        markup + '<img src="pic.png">', context,
+        { ...meta, base: new URL(meta.base.href) }, {
+          loadScripts: false, inline: true,
+          source: meta.origin.href, apisource: 'test',
+        }).match(/<img src="([^"]*)"/)[1], context);
+    const plainImg = imgOf('');
+    assert.equal(plainImg, 'https://example.com/dir/pic.png');
+    for (const [label, markup] of [
+      ['template',
+        '<template><base href="https://evil.example/"></template>'],
+      ['svg', '<svg><base href="https://evil.example/"></svg>'],
+      ['math', '<math><base href="https://evil.example/"></math>'],
+    ]) {
+      assert.equal(imgOf(markup), plainImg,
+        label + ' base does not move the document base');
+    }
+    assert.equal(
+      imgOf('<base href="https://evil.example/">'),
+      'https://evil.example/pic.png',
+      'a document base does move it');
     /* Speculation rules: the urls the browser would prerender or
      * prefetch are rewritten like an import map's; a where pattern
      * is matching text against the page's own addresses and stays
@@ -5340,6 +5417,7 @@ describe('browser units', () => {
       'function embedObject()',
       'nativeObjectUrl',
       "callFn(nativeAddEventListener, o, 'pagehide', onPageHide)",
+      "callFn(nativeAddEventListener, o, 'pageshow', onPageShow)",
       'var restoreHref = neutralize(el, \'href\', NEUTRAL_HREF);',
     ]) {
       assert.ok(patch.includes(marker), 'patch present: ' + marker);

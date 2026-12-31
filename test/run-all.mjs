@@ -71,7 +71,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createSummary, finishSummary, recordEvent, toJUnitXml } from './support/run-report.mjs';
+import { createSummary, finishSummary, recordEvent, recordRunFailure, toJUnitXml } from './support/run-report.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.dirname(here);
@@ -339,15 +339,68 @@ const summary = createSummary(files.map(relativeFile));
 
 async function runBatch(batchFiles, concurrency) {
   if (batchFiles.length === 0) return;
-  const stream = run({ files: batchFiles, concurrency, timeout: 120_000 });
-  stream.on('test:pass', (evt) => recordEvent(summary, 'pass', evt, relativeFile));
-  stream.on('test:fail', (evt) => recordEvent(summary, 'fail', evt, relativeFile));
-  for await (const chunk of stream.compose(new SpecReporter())) {
-    // Wait for the pipe to drain: the process.exit at the end would
-    // otherwise truncate reporter output still buffered for a pipe.
-    if (!process.stdout.write(chunk)) {
-      await new Promise((resolve) => process.stdout.once('drain', resolve));
+  // The inactivity watchdog: a spec file that hangs loading,
+  // or a worker that stops answering, produces no event and
+  // no reporter output, and the per-test timeout never
+  // starts for a test that never starts - the batch would
+  // hang until the CI job timeout killed it with no summary
+  // written. 240 seconds with no event and no output aborts
+  // the batch instead; the value is a design choice, twice
+  // the per-test timeout below, so a single test running to
+  // its own timeout and reporting still resets it. The
+  // abort fails the batch's files as node:test reports them
+  // and is tallied as a run failure besides, so the summary
+  // and JUnit report are written and name the cause. Files
+  // in the same batch that were still running are failed by
+  // the abort with it; that is the price of one watchdog per
+  // batch rather than per file.
+  const controller = new AbortController();
+  let watchdog = null;
+  let watchdogFired = false;
+  const armWatchdog = () => {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => {
+      watchdogFired = true;
+      controller.abort();
+    }, 240_000);
+    watchdog.unref();
+  };
+  const stream = run({
+    files: batchFiles, concurrency, timeout: 120_000,
+    signal: controller.signal,
+  });
+  stream.on('test:pass', (evt) => {
+    armWatchdog();
+    recordEvent(summary, 'pass', evt, relativeFile);
+  });
+  stream.on('test:fail', (evt) => {
+    armWatchdog();
+    recordEvent(summary, 'fail', evt, relativeFile);
+  });
+  stream.on('test:start', armWatchdog);
+  armWatchdog();
+  try {
+    for await (const chunk of stream.compose(new SpecReporter())) {
+      armWatchdog();
+      // Wait for the pipe to drain: the process.exit at the end would
+      // otherwise truncate reporter output still buffered for a pipe.
+      if (!process.stdout.write(chunk)) {
+        await new Promise((resolve) => process.stdout.once('drain', resolve));
+      }
     }
+  } catch (err) {
+    if (!watchdogFired) throw err;
+  } finally {
+    clearTimeout(watchdog);
+  }
+  if (watchdogFired) {
+    recordRunFailure(summary, {
+      name: 'run-all inactivity watchdog',
+      file: 'test/run-all.mjs',
+      error: 'no test event or reporter output for 240 seconds; ' +
+        'the batch was aborted: ' +
+        batchFiles.map(relativeFile).join(', '),
+    });
   }
 }
 

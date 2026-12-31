@@ -22,7 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runSync } from '../../support/harness.mjs';
-import { createSummary, finishSummary, recordEvent, toJUnitXml } from '../../support/run-report.mjs';
+import { createSummary, finishSummary, recordEvent, recordRunFailure, toJUnitXml } from '../../support/run-report.mjs';
 
 describe('run report', () => {
   it('TST-T3: a file that exits without completing its tests, or ran none, or a suite failing on its own, fails the tally; JUnit drops forbidden characters', () => {
@@ -135,6 +135,15 @@ describe('run report', () => {
     assert.doesNotMatch(xml, /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/);
     assert.ok(xml.includes('bad\uFFFDname'), 'control character replaced');
     assert.ok(xml.includes('boom\uFFFD&lt;&amp;\uFFFD'), 'error escaped, forbidden characters replaced');
+    // A failure of the run itself tallies like a test
+    // failure, so the reports carry it.
+    recordRunFailure(summary, {
+      name: 'run-all inactivity watchdog', file: 'test/run-all.mjs',
+      error: 'no test event or reporter output for 240 seconds',
+    });
+    assert.equal(summary.fail, 3);
+    assert.ok(toJUnitXml(summary).includes('inactivity watchdog'),
+      'the run failure stands in the JUnit report');
 
     // A file that ran no test - a bare describe produces only the
     // suite event, a file with nothing produces no event the tally

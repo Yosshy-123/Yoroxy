@@ -325,6 +325,8 @@ const ROUTES = [
   { method: 'GET', path: '/icon-blue.png', desc: 'A real 1x1 blue PNG, told apart from the red icon by a spec', handler: (req, res) => send(res, 200, BLUE_PNG, { 'content-type': 'image/png' }) },
   { method: 'GET', path: '/icon-green.png', desc: 'A real 1x1 green PNG, told apart from the red and blue icons by a spec', handler: (req, res) => send(res, 200, GREEN_PNG, { 'content-type': 'image/png' }) },
   { method: 'GET', path: '/favicon.ico', desc: 'Same PNG, served at the default favicon path', handler: (req, res) => send(res, 200, RED_PNG, { 'content-type': 'image/png' }) },
+  { method: 'GET', path: '/no-content', desc: '204 No Content, for verifying a no-content navigation settles its tab (NEW-T123)', handler: (req, res) => send(res, 204, '') },
+  { method: 'GET', path: '/reset-content', desc: '205 Reset Content, the same settle as 204 (NEW-T123)', handler: (req, res) => send(res, 205, '') },
   { method: 'GET', path: '/file.txt', desc: 'Content-Disposition: attachment, for verifying downloads bypass tab handling', handler: (req, res) => send(res, 200, 'hi', { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename=file.txt' }) },
   { method: 'GET', path: '/spa', desc: 'Page with a button that calls history.pushState + sets document.title', handler: (req, res) => send(res, 200, page('SPA', "<h1>SPA</h1><button id=\"push\" onclick=\"history.pushState({}, '', '/spa/route2'); document.title='SPA route2'\">push</button>")) },
   { method: 'GET', path: '/slow', desc: 'Delays the response by ?ms= (default 3000) before responding', handler: (req, res, url) => handleSlow(res, url.searchParams) },

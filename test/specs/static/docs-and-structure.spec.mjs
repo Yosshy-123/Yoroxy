@@ -652,7 +652,7 @@ describe('structure', () => {
         pkg.keywords.every((word) => typeof word === 'string'),
       'package.json keywords is a list of strings');
     }
-    assert.deepEqual(pkg.engines, { node: '>=22' }, 'package.json engines is exactly the Node 22 floor');
+    assert.deepEqual(pkg.engines, { node: '>=22.13.0' }, 'package.json engines is exactly the Node 22.13.0 floor');
     assert.equal(pkg.license, 'AGPL-3.0-only', 'package.json licence is AGPL-3.0-only');
     assert.equal(pkg.private, true, 'package.json private is true, so the package cannot be published by accident');
     // The repository the Version page's Corresponding Source link

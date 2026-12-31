@@ -22,9 +22,9 @@
  *            and a pasted fencedframe comes off whole; the
  *            page reads its own address back. A
  *            FencedFrameConfig, or a config value naming the
- *            real address, loads nothing directly. A SpeechGrammar
- *            address stands proxied and reads back real, and
- *            the contact picker stands removed while
+ *            real address, loads nothing directly. Speech
+ *            recognition and its grammar constructors stand
+ *            removed, and the contact picker stands removed while
  *            navigator.vibrate stands removed.
  *   NEW-T69  a CSSUnparsedValue whose load address a variable
  *            reference splits - an image-set() or url() string
@@ -93,11 +93,10 @@
  *            availability and immersive XR support checks
  *            prompt as their request APIs do and a denial
  *            answers false, an inline XR check unprompted.
- *   NEW-T121 a SpeechRecognition start stands until its own
- *            end event: a second start while it runs throws
- *            InvalidStateError synchronously with no second
- *            prompt, a synthetic end frees nothing, and a
- *            start(track) hands the track to the native call.
+ *   NEW-T121 speech recognition stands removed (the
+ *            browser's speech service would take the audio
+ *            outside the proxy), while a getUserMedia
+ *            microphone request still prompts in the shell.
  *   NEW-T75  a data: document in an iframe or frame - static
  *            markup, base64, XHTML, a frameset frame, and a
  *            child frame navigated by its location in every
@@ -134,7 +133,6 @@ import {
   FAKE_MEDIA,
   decide,
   expectApi,
-  promptVisible,
 } from '../support/permission-dialog.mjs';
 import { pollUntil } from '../support/stable.mjs';
 
@@ -603,7 +601,7 @@ describe('proxied-page behaviour', () => {
       });
     });
   });
-  it('NEW-T68: fencedframe and SpeechGrammar addresses stand proxied or taken off, never plain', async () => {
+  it('NEW-T68: fencedframe addresses stand taken off, never plain, and speech recognition stands removed', async () => {
     await withShellTest({ loadPath: '/' },
       async (page, { appBase, fixtureBase, context }) => {
         await withFailureArtifacts('NEW-T68', page, async () => {
@@ -713,33 +711,14 @@ describe('proxied-page behaviour', () => {
               '/ff-exec"></fencedframe>');
             res.exec = read(ed.querySelector('#ff-exec'));
 
-            const grammar = {};
-            const list = new SpeechGrammarList();
-            list.addFromUri(fixture + '/grammar.xml?x=1', 2);
-            grammar.abs = {
-              src: list.item(0).src,
-              indexed: list[0].src,
-              weight: list.item(0).weight,
-            };
-            const relList = new SpeechGrammarList();
-            relList.addFromUri('/grammar-rel.xml');
-            grammar.rel = relList.item(0).src;
-            const strList = new SpeechGrammarList();
-            strList.addFromString('#JSGF V1.0;');
-            grammar.str = strList.item(0).src;
-            const directGrammar = new SpeechGrammar();
-            directGrammar.src = fixture + '/grammar-direct.xml';
-            grammar.direct = directGrammar.src;
-            directGrammar.src = '/grammar-direct-rel.xml';
-            grammar.directRel = directGrammar.src;
-            try {
-              new SpeechGrammarList().addFromUri();
-              grammar.noArg = 'no-throw';
-            } catch (err) {
-              grammar.noArg = err.name;
-            }
-            res.grammar = grammar;
-
+            res.speech = [
+              typeof window.SpeechRecognition,
+              typeof window.webkitSpeechRecognition,
+              typeof window.SpeechGrammar,
+              typeof window.webkitSpeechGrammar,
+              typeof window.SpeechGrammarList,
+              typeof window.webkitSpeechGrammarList,
+            ];
             /* The config route to a fenced frame: constructing
              * a FencedFrameConfig naming the real address, and
              * assigning a plain config value naming it. Either
@@ -810,25 +789,10 @@ describe('proxied-page behaviour', () => {
           real(out.shadow, '/ff-shadow');
           real(out.exec, '/ff-exec');
 
-          assert.deepEqual(out.grammar.abs, {
-            src: fixtureBase + '/grammar.xml?x=1',
-            indexed: fixtureBase + '/grammar.xml?x=1',
-            weight: 2,
-          }, 'grammar addFromUri reads back real');
-          assert.equal(out.grammar.rel,
-            fixtureBase + '/grammar-rel.xml',
-            'a relative grammar address resolves against the site');
-          assert.ok(out.grammar.str.startsWith('data:'),
-            'addFromString stands as a data: address: ' +
-            out.grammar.str);
-          assert.equal(out.grammar.direct,
-            fixtureBase + '/grammar-direct.xml',
-            'a SpeechGrammar src assignment reads back real');
-          assert.equal(out.grammar.directRel,
-            fixtureBase + '/grammar-direct-rel.xml',
-            'a relative SpeechGrammar src resolves against the site');
-          assert.equal(out.grammar.noArg, 'TypeError',
-            'addFromUri with no argument still refuses');
+          assert.deepEqual(out.speech,
+            Array(6).fill('undefined'),
+            'speech recognition and grammar constructors ' +
+            'stand removed: ' + JSON.stringify(out.speech));
           assert.ok(out.configCtor && out.configPlain,
             'the config attempts ran: ' +
             JSON.stringify([out.configCtor, out.configPlain]));
@@ -2623,7 +2587,7 @@ describe('proxied-page behaviour', () => {
     });
   });
 
-  it('NEW-T121: a running SpeechRecognition refuses a second start synchronously, and start(track) reaches the native call', async () => {
+  it('NEW-T121: speech recognition stands removed, and the microphone prompt stands', async () => {
     await withShellTest({
       loadPath: '/',
       browserArgs: FAKE_MEDIA,
@@ -2631,115 +2595,28 @@ describe('proxied-page behaviour', () => {
     }, async (page) => {
       await withFailureArtifacts('NEW-T121', page, async () => {
         const frame = await activeFrame(page);
-        const present = await frame.evaluate(() => {
-          const Ctor = window.SpeechRecognition ||
-            window.webkitSpeechRecognition;
-          if (!Ctor) return false;
-          const r = new Ctor();
-          window.__speech = { r, events: [] };
-          for (const type of ['start', 'audiostart', 'error', 'end']) {
-            r.addEventListener(type, (ev) => {
-              window.__speech.events.push(
-                type + (ev.error ? ':' + ev.error : '') +
-                (ev.isTrusted ? '' : ':synthetic'));
-            });
-          }
-          r.start();
-          return true;
-        });
-        assert.equal(present, true,
-          'SpeechRecognition stands in this browser');
-        await decide(page, 'allow');
-        // The native recognition stands running (no end event
-        // of its own in this environment): a second start is
-        // the synchronous InvalidStateError a browser throws,
-        // with no second prompt and no error/end pair.
-        const second = await frame.evaluate(async () => {
-          await new Promise((r) => setTimeout(r, 400));
-          let name = 'no-throw';
-          try { window.__speech.r.start(); } catch (err) {
-            name = err.name;
-          }
-          return { name, events: [...window.__speech.events] };
-        });
-        assert.equal(second.name, 'InvalidStateError',
-          'a second start while running throws synchronously: ' +
-            JSON.stringify(second));
-        assert.equal(await promptVisible(page), false,
-          'a second start while running asks nothing again');
-        assert.ok(!second.events.some((e) => e.startsWith('error')),
-          'a second start fires no error event: ' + second.events);
-
-        // A synthetic end the page dispatches stops nothing
-        // and frees no second start; the recognition's own
-        // end after abort does.
-        const afterSynthetic = await frame.evaluate(() => {
-          window.__speech.r.dispatchEvent(new Event('end'));
-          let name = 'no-throw';
-          try { window.__speech.r.start(); } catch (err) {
-            name = err.name;
-          }
-          return name;
-        });
-        assert.equal(afterSynthetic, 'InvalidStateError',
-          'a synthetic end frees no second start');
-        await frame.evaluate(() => { window.__speech.r.abort(); });
-        await frame.waitForFunction(
-          () => window.__speech.events.includes('end'),
-          null, { timeout: 15000, polling: 50 });
-        const restarted = await frame.evaluate(() => {
-          let name = 'no-throw';
-          try { window.__speech.r.start(); } catch (err) {
-            name = err.name;
-          }
-          return name;
-        });
-        assert.equal(restarted, 'no-throw',
-          'a start after the recognition ended stands');
-        await decide(page, 'allow');
-        await frame.evaluate(async () => {
-          await new Promise((r) => setTimeout(r, 400));
-          window.__speech.r.abort();
-        });
-        await frame.waitForFunction(
-          () => window.__speech.events
-            .filter((e) => e === 'end').length >= 2,
-          null, { timeout: 15000, polling: 50 });
-
-        // start(track): the track reaches the native call,
-        // whose recognition then actually starts (a start
-        // event) where a trackless one in this environment
-        // stands silent. The microphone request for the track
-        // and the recognition's own ask are two prompts.
-        const trackAsk = frame.evaluate(async () => {
+        const speech = await frame.evaluate(() => [
+          typeof window.SpeechRecognition,
+          typeof window.webkitSpeechRecognition,
+          typeof window.SpeechGrammar,
+          typeof window.SpeechGrammarList,
+        ]);
+        assert.deepEqual(speech, Array(4).fill('undefined'),
+          'speech recognition stands removed: ' +
+            JSON.stringify(speech));
+        // The microphone itself still prompts in the shell:
+        // removing recognition takes no getUserMedia gate
+        // with it.
+        const ask = frame.evaluate(async () => {
           const stream = await navigator.mediaDevices
             .getUserMedia({ audio: true });
-          window.__speechTrack = stream.getAudioTracks()[0];
-          return window.__speechTrack.kind;
+          const kind = stream.getAudioTracks()[0].kind;
+          stream.getTracks().forEach((track) => track.stop());
+          return kind;
         });
         await decide(page, 'allow');
-        assert.equal(await trackAsk, 'audio');
-        await frame.evaluate(() => {
-          const Ctor = window.SpeechRecognition ||
-            window.webkitSpeechRecognition;
-          const r = new Ctor();
-          window.__speech2 = { r, events: [] };
-          for (const type of ['start', 'audiostart', 'error', 'end']) {
-            r.addEventListener(type, (ev) => {
-              window.__speech2.events.push(
-                type + (ev.error ? ':' + ev.error : ''));
-            });
-          }
-          r.start(window.__speechTrack);
-        });
-        await decide(page, 'allow');
-        await frame.waitForFunction(
-          () => window.__speech2.events.includes('start'),
-          null, { timeout: 15000, polling: 50 });
-        await frame.evaluate(() => {
-          try { window.__speech2.r.abort(); } catch (err) { /* ended */ }
-          window.__speechTrack.stop();
-        });
+        assert.equal(await ask, 'audio',
+          'a microphone request prompts and stands allowed');
       });
     });
   });

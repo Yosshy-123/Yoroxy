@@ -53,7 +53,7 @@ var $scramjetController;(()=>{var e={403(e,t,r){let o=r(887),{MAX_LENGTH:s,MAX_S
 						 * intercepted before the site's own handlers
 						 * (this script runs first), and a connect
 						 * waits in init() until the port arrives. A
-						 * shared worker keeps every creator's port as a relay candidate, the latest standing first: when a creating document goes (its pagehide, a port close) the relay reports itself gone, the worker closes the sockets that relay carried and the next connection relays through a creator that is still there. A document taken from the back/forward cache without a further pagehide leaves its candidate standing, and a socket posted to it never opens.
+						 * shared worker keeps every creator's port as a relay candidate, the latest standing first: when a creating document goes (its pagehide, a port close) the relay reports itself gone, the worker closes the sockets that relay carried and the next connection relays through a creator that is still there. A creating document entering the back/forward cache closes its relay and registers a fresh one when restored, so no candidate stands for a document that is not there.
 						 * The port is accepted only with the shell's
 						 * transport token, which the page never sees,
 						 * so a page posting its own port in the same
