@@ -448,6 +448,18 @@ describe('structure', () => {
       ['b.js', 'Y.config = {};'],
     ]));
     assert.deepEqual([...deferred.loadTimeUsesOf('a.js')], []);
+    // The invoked-where-it-stands forms beyond the plain call:
+    // an optional call, an optional call/apply, a bind that is
+    // itself called, and a tagged template each run the body
+    // at load, so each counts the use as load-time.
+    for (const call of ['?.()', '?.call(null)', '.bind(null)()', '`x`']) {
+      const invoked = scanBrowserScripts(new Map([
+        ['a.js', `(function () { return Y.config; })${call};`],
+        ['b.js', 'Y.config = {};'],
+      ]));
+      assert.deepEqual([...invoked.loadTimeUsesOf('a.js')], ['b.js'],
+        `invoked as ${call}`);
+    }
   });
 
   it('STRUCT-T2: the stated layout holds (no second proxy bundle, no lib/, enumerated .github/, root, vendor/ and test/fonts/ entries, module-only src/, fixture and support trees, and package.json keys)', () => {
@@ -1390,6 +1402,23 @@ describe('structure', () => {
       assert.match(run.stderr + run.stdout,
         /@import is not allowed in a stylesheet; stylesheets must be self-contained/);
     }
+
+    // A data: url() is the one reference a stylesheet may
+    // carry, skipped whole: a reference spelled inside the
+    // data itself (quoted or unquoted) is not one, and a real
+    // reference standing after the data: url() still fails.
+    {
+      const css = (source) => bundleCss(['assets/css/tokens.css'],
+        { 'assets/css/tokens.css': source });
+      const evil = 'url(' + 'https://example.invalid/x.png)';
+      assert.doesNotThrow(() =>
+        css('a{background:url("data:text/plain,' + evil + '")}'));
+      assert.doesNotThrow(() =>
+        css('a{background:url(data:,x@imp' + 'ort)}'));
+      assert.throws(() =>
+        css('a{background:url(data:,x)}b{background:' + evil + '}'),
+        /url\( is not allowed in a stylesheet/);
+    }
   });
 
   it('STRUCT-T6: the page check refuses script/link tags outside the manifest forms, a meta refresh, and an unstated anchor href', () => {
@@ -2041,6 +2070,26 @@ describe('structure', () => {
     fs.mkdirSync(serverDir);
     fs.copyFileSync(path.join(outsideDir, 'connection.js'),
       path.join(serverDir, 'connection.js'));
+
+    // The record itself replaced by a symlink to the identical
+    // baseline outside the tree: reading through it would
+    // verify against a baseline this tree does not carry, so
+    // verification refuses it by name. Recording replaces the
+    // link with a regular record, the outside file unchanged.
+    const outsideRecordFile = path.join(dir, 'outside-checksums.json');
+    fs.copyFileSync(recordPath, outsideRecordFile);
+    fs.rmSync(recordPath);
+    fs.symlinkSync(outsideRecordFile, recordPath);
+    const linkedRecord = run([]);
+    assert.notEqual(linkedRecord.status, 0,
+      'a symlinked checksums record must fail verification');
+    assert.match(linkedRecord.stderr,
+      /checksums\.json is not a regular file/);
+    const relinked = run(['--update']);
+    assert.equal(relinked.status, 0, relinked.stderr || relinked.stdout);
+    assert.ok(fs.lstatSync(recordPath).isFile(),
+      'recording replaces the link with a regular record');
+    assert.equal(run([]).status, 0, 'the replaced record verifies');
 
     // Recording under a symlinked record parent is refused:
     // mkdir recursive would accept the link as the directory

@@ -82,7 +82,11 @@
    * is a number typed, and "12:30" a time, not a host and
    * port); a hex label with a port is a single-label host
    * with a port, as "nas:5000" is, and the parser reads it
-   * as the address it names.
+   * as the address it names. The path may start with a
+   * backslash, which the parser reads as a slash in a
+   * special scheme, so "example.com\path" and
+   * "localhost:8080\path" are the addresses they parse as,
+   * not searches carrying the host to a search engine.
    */
   var LABEL = '[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?';
   var DOT = '[.\\u3002\\uFF0E\\uFF61]';
@@ -95,7 +99,7 @@
     /* A dotted domain's last label is letters, or a punycode label
      * (xn--...), which is how an internationalised TLD is written. */
     '|(?:' + LABEL + DOT + ')+(?:[\\p{L}]{2,}|xn--[a-z0-9-]+)' + DOT + '?';
-  var HOST_RE = new RegExp('^(?:' + HOST_SOURCE + ')(:\\d+)?([/?#].*)?$', 'iu');
+  var HOST_RE = new RegExp('^(?:' + HOST_SOURCE + ')(:\\d+)?([/?#\\\\].*)?$', 'iu');
   /*
    * Loopback hosts are served over plain http in practice.
    * The judgement is on the parsed host name, so every
@@ -116,7 +120,7 @@
    * optional port and path/query/fragment as HOST_RE.
    */
   var CREDENTIALS_RE = new RegExp(
-    '^[^\\s/@:?#]+:[^\\s/@?#]*@(?:' + HOST_SOURCE + '|' + LABEL + ')(:\\d+)?([/?#].*)?$',
+    '^[^\\s/@:?#]+:[^\\s/@?#]*@(?:' + HOST_SOURCE + '|' + LABEL + ')(:\\d+)?([/?#\\\\].*)?$',
     'iu'
   );
   /*
@@ -201,8 +205,8 @@
         !text.split(/[\t\n\r]+/).some(looksLikeCredentials) &&
         (looksLikeCredentials(joined) || HOST_RE.test(joined) ||
          /^[a-z][a-z0-9+-]*:\S/i.test(joined) ||
-         /^\/\//.test(joined) ||
-         new RegExp('^' + LABEL + ':\\d{1,5}([/?#].*)?$', 'iu')
+         /^[\\/]{2}/.test(joined) ||
+         new RegExp('^' + LABEL + ':\\d{1,5}([/?#\\\\].*)?$', 'iu')
            .test(joined) ||
          /^[^\s/:?#@]+\.[^\s/:?#@]+:\S/.test(joined))) {
       text = joined;
@@ -280,9 +284,11 @@
         ? { kind: 'error', type: 'credentials' }
         : { kind: 'error', type: 'invalid-address' };
     }
-    /* A scheme-relative address ("//host/path") names a host the same
-     * way; it opens over https (loopback over http), or is invalid. */
-    if (!/\s/.test(text) && /^\/\//.test(text)) {
+    /* A scheme-relative address ("//host/path", and the
+     * backslash spellings the parser reads the same way)
+     * names a host the same way; it opens over https
+     * (loopback over http), or is invalid. */
+    if (!/\s/.test(text) && /^[\\/]{2}/.test(text)) {
       try {
         var relUrl = new URL('https:' + text);
         if (relUrl.hostname) {
@@ -363,7 +369,7 @@
        * host and port to the search engine. */
       if (!/\s/.test(text)) {
         var portMatch = new RegExp(
-          '^(' + HOST_SOURCE + '|' + LABEL + '):(\\d+)(?:[/?#].*)?$', 'iu')
+          '^(' + HOST_SOURCE + '|' + LABEL + '):(\\d+)(?:[/?#\\\\].*)?$', 'iu')
           .exec(text);
         /* An all-digit single label is not a host name ("12:30" is a
          * time, not 0.0.0.12 port 30): it is left to search below,
@@ -394,7 +400,7 @@
        * The label is one DNS label; the URL constructor has the final
        * say on the port. */
       if (!/\s/.test(text) && !/^\d+:\d/.test(text) &&
-          new RegExp('^' + LABEL + ':\\d{1,5}([/?#].*)?$', 'iu').test(text)) {
+          new RegExp('^' + LABEL + ':\\d{1,5}([/?#\\\\].*)?$', 'iu').test(text)) {
         try {
           var single = new URL('http://' + text);
           if (single.hostname && single.port) {

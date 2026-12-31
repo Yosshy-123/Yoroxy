@@ -95,7 +95,8 @@ describe('permission detail and denied policy features', () => {
         xrRequiredFeatures: ['a\u200db', 'c\u200cd'],
         xrOptionalFeatures: [] });
     for (const ch of ['\u00ad', '\u061c', '\u180e', '\u200b',
-      '\u200e', '\u202e', '\u2061', '\u2066', '\u206a', '\ufeff',
+      '\u200e', '\u2028', '\u2029', '\u202e', '\u2061',
+      '\u2066', '\u206a', '\ufeff',
       '\ufff9', '\u{E0001}', '\u{E0061}', '\u{E007f}']) {
       assert.equal(hasForbiddenChars('a' + ch + 'b'), true,
         'U+' + ch.codePointAt(0).toString(16).toUpperCase() +

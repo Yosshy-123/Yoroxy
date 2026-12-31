@@ -5175,7 +5175,8 @@ describe('browser units', () => {
     assert.equal(
       recordedName('report\u061c\u206a\u{E0067}\u{E0069}\u{E0066}.pdf'),
       'report.pdf', 'no hidden tag text stands in the name');
-    for (const ch of ['\u00ad', '\u180e', '\u2061', '\u2064',
+    for (const ch of ['\u00ad', '\u180e', '\u2028', '\u2029',
+      '\u2061', '\u2064',
       '\u206f', '\ufff9', '\ufffb', '\u{E0001}', '\u{E0020}',
       '\u{E007f}']) {
       assert.equal(recordedName('a' + ch + 'b.txt'), 'ab.txt',

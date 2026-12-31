@@ -620,7 +620,14 @@ const DEFAULT_PORTS = { 'http:': 80, 'https:': 443 };
  * parser's: IDN names become punycode, a non-canonical IPv4 spelling
  * (0x7f.1, 0177.0.0.1, 127.1) becomes the dotted quad a browser's
  * origin would carry, an IPv6 literal is compressed, and the scheme's
- * default port is dropped. What cannot be a host a browser would
+ * default port is dropped. A name's trailing dot is kept: it is a
+ * distinct origin a browser can spell (config.js ALLOWED_ORIGINS
+ * judges it the same way), so dropping it would name the dotless
+ * origin instead of the one requested - the explicit spelling would
+ * not match the page's own origin, and would grant the dotless one
+ * beside 'self'. An IPv4 spelling's trailing dot is not kept: the
+ * URL parser's origin for 127.0.0.1. is the dotted quad alone. What
+ * cannot be a host a browser would
  * spell in an origin - an unbracketed colon, a zone id or percent
  * spelling, an underscore or hyphen-edged label, a name over 253
  * characters or a label over 63 - is refused, and the page is served
@@ -651,7 +658,7 @@ export function requestOrigin(req, trustedProxy = 0, trustedProxySources = null)
     if (!ascii || ascii.length > 253) return null;
     const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
     if (!ascii.split('.').every((part) => label.test(part))) return null;
-    host = ascii;
+    host = hostname.endsWith('.') && !isIpAddress(ascii) ? `${ascii}.` : ascii;
   }
   const shownPort = port === null || port === DEFAULT_PORTS[`${scheme}:`] ? '' : `:${port}`;
   return `${scheme}://${host}${shownPort}`;

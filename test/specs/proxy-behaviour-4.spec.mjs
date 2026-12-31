@@ -70,6 +70,13 @@
  *            the sender's real address as the event url,
  *            and the shell origin's own clear reaches no
  *            proxied document
+ *   NEW-T122 a declarative shadow root the parser attaches -
+ *            in a srcdoc child and in a document.write child -
+ *            stands with its image's raw attribute naming no
+ *            real address (the srcdoc image loads through
+ *            the proxy; the about:blank one settles under
+ *            that document's element-load limitation), and
+ *            no case reaches the fixture origin directly
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1378,6 +1385,100 @@ describe('proxied-page behaviour', () => {
             'the shell origin clear reaches no proxied document');
           await assertNoDirect(direct, 600,
             'no NEW-T99 case reaches the fixture origin directly');
+        });
+      });
+  });
+
+  it('NEW-T122: a parser-attached declarative shadow root loads through the proxy', async () => {
+    await withShellTest({ loadPath: '/p2' },
+      async (page, { fixtureBase, context }) => {
+        await withFailureArtifacts('NEW-T122', page, async () => {
+          const direct = watchDirect(page, fixtureBase);
+          const frame = await activeFrame(page);
+          const real = fixtureBase + '/favicon.ico?dsd=1';
+          // Neither shadow root is inserted by a DOM call a
+          // scrub could stand in front of: the parser attaches
+          // each as it parses the srcdoc / document.write
+          // markup, and the image inside starts loading from
+          // the attribute as the browser holds it.
+          const out = await frame.evaluate(async (real) => {
+            const waitFor = async (read) => {
+              for (let i = 0; i < 100; i++) {
+                const value = read();
+                if (value) return value;
+                await new Promise((res) => setTimeout(res, 100));
+              }
+              return null;
+            };
+            const srcdoc = document.createElement('iframe');
+            srcdoc.srcdoc = '<div id="dsd-srcdoc">' +
+              '<template shadowrootmode="open">' +
+              '<img id="dsd-srcdoc-img" src="' + real + '">' +
+              '</template></div>';
+            document.body.appendChild(srcdoc);
+            const written = document.createElement('iframe');
+            document.body.appendChild(written);
+            const writtenDoc = written.contentDocument;
+            writtenDoc.open();
+            writtenDoc.write('<div id="dsd-write">' +
+              '<template shadowrootmode="open">' +
+              '<img id="dsd-write-img" src="' + real + '">' +
+              '</template></div>');
+            writtenDoc.close();
+            const loaded = async (hostOf, mustLoad) => {
+              const img = await waitFor(() => {
+                const host = hostOf();
+                const el = host && host.shadowRoot &&
+                  host.shadowRoot.querySelector('img');
+                return el && el.complete &&
+                  (!mustLoad || el.naturalWidth > 0) ? el : null;
+              });
+              return img ? img.getAttribute('src') : null;
+            };
+            const srcdocImg = await loaded(() =>
+              srcdoc.contentDocument &&
+              srcdoc.contentDocument
+                .getElementById('dsd-srcdoc'), true);
+            /* An element load in an about:blank document
+             * fails instead of reaching the site (the
+             * documented limitation a plain img there stands
+             * under too); what stands judged here is that it
+             * settles without ever naming the real address
+             * to the browser. */
+            const writeImg = await loaded(() =>
+              writtenDoc.getElementById('dsd-write'), false);
+            return {
+              srcdocShadow: !!(srcdoc.contentDocument &&
+                srcdoc.contentDocument
+                  .getElementById('dsd-srcdoc')?.shadowRoot),
+              writeShadow: !!writtenDoc
+                .getElementById('dsd-write')?.shadowRoot,
+              srcdocImg,
+              writeImg,
+            };
+          }, real);
+          assert.equal(out.srcdocShadow, true,
+            'the srcdoc parser attached the shadow root');
+          assert.equal(out.writeShadow, true,
+            'the document.write parser attached the shadow root');
+          // The images loaded (the wait above) and read back
+          // as the real address the page wrote.
+          assert.equal(out.srcdocImg, real);
+          assert.equal(out.writeImg, real);
+          const raw = await rawAttrEntries(page, context);
+          if (raw) {
+            for (const id of ['dsd-srcdoc-img', 'dsd-write-img']) {
+              const img = raw.find((item) => item.attrs.id === id);
+              assert.ok(img, id + ' stands in the raw DOM');
+              assert.ok(img.attrs.src &&
+                !img.attrs.src.includes(fixtureBase),
+                'the raw src names no real address: ' +
+                img.attrs.src);
+            }
+          }
+          await assertNoDirect(direct, 600,
+            'no NEW-T122 case reaches the fixture origin ' +
+            'directly');
         });
       });
   });

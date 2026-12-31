@@ -112,22 +112,25 @@ describe('favicon size limit and title length', () => {
         await loadFixturePath(page, fixtureBase, '/p2');
         const frame = await activeFrame(page);
         await frame.evaluate(() => {
-          document.title = 'Safe\u202Eevil\u2066title\u200Bhere\u0007';
+          document.title = 'Safe\u202Eevil\u2066title\u200B' +
+            'here\u0007\u2028mid\u2029end';
         });
         await waitForActiveTab(page,
-          (t) => t.title === 'Safeeviltitlehere', { timeout: 15000 });
+          (t) => t.title === 'Safeeviltitlehere midend',
+          { timeout: 15000 });
         assert.equal((await tabsInfo(page))[0].title,
-          'Safeeviltitlehere');
+          'Safeeviltitlehere midend');
         const shown = await page.locator('.tab.is-active')
           .evaluate((el) => ({
             text: el.querySelector('.tab-title').textContent,
             tip: el.title,
           }));
-        assert.equal(shown.text, 'Safeeviltitlehere',
+        assert.equal(shown.text, 'Safeeviltitlehere midend',
           'the tab shows the stripped title');
-        assert.ok(!/[\u200B\u202A-\u202E\u2066-\u2069]/
+        assert.ok(!/[\u200B\u2028-\u202E\u2066-\u2069]/
           .test(shown.tip),
-          `the tooltip carries no bidi control: ${JSON.stringify(shown.tip)}`);
+          'the tooltip carries no bidi control or line ' +
+          `separator: ${JSON.stringify(shown.tip)}`);
         // The history list shows the same stripped title.
         await loadFixturePath(page, fixtureBase, '/p3');
         await typeAddress(page, 'yoroxy://history');
@@ -140,7 +143,7 @@ describe('favicon size limit and title length', () => {
           null, { timeout: 15000, polling: 100 });
         const history = await activeFrame(page);
         await history.waitForFunction(
-          () => document.body.textContent.includes('Safeeviltitlehere'),
+          () => document.body.textContent.includes('Safeeviltitlehere midend'),
           null, { timeout: 15000, polling: 100 });
         const historyText = await history.evaluate(() =>
           document.body.textContent);

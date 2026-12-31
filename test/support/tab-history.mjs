@@ -14,8 +14,24 @@ import { loadFixturePath, withShellTest } from './shell.mjs';
  * ({ injected, failureArtifact } for each), so R-STR-05
  * claims each name where it stands instead of a name built
  * here from a test ID landing on a literal elsewhere unseen.
+ * The mode list must name both runs: an empty, single, or
+ * duplicated list would run the scenario in fewer shapes
+ * than the test claims - an empty one in none at all, and
+ * pass - and an `injected` in opts would override every
+ * mode's own, running one shape twice under both names.
  */
 export async function inEachMode(modes, fn, opts = {}) {
+  if (!Array.isArray(modes) || modes.length !== 2 ||
+      new Set(modes.map((mode) => mode?.injected)).size !== 2 ||
+      !modes.every((mode) => typeof mode?.injected === 'boolean')) {
+    throw new Error(
+      'inEachMode modes must name both runs, one { injected: false } ' +
+      'and one { injected: true } entry');
+  }
+  if (Object.hasOwn(opts, 'injected')) {
+    throw new Error(
+      'inEachMode opts must not carry injected; the mode entries name it');
+  }
   for (const mode of modes) {
     await withShellTest({ injected: mode.injected, ...opts }, async (page, env) => {
       await withFailureArtifacts(mode.failureArtifact, page,

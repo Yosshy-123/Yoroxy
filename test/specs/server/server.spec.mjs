@@ -3684,7 +3684,7 @@ describe('server: /wisp/ guard', () => {
     // parts, so a hostile Host header cannot inject policy text.
     const req = (headers, socket = {}) => ({ socket, headers });
     assert.equal(requestOrigin(req({ host: 'example.com:8080' })), 'http://example.com:8080');
-    assert.equal(requestOrigin(req({ host: 'Example.COM.' })), 'http://example.com');
+    assert.equal(requestOrigin(req({ host: 'Example.COM.' })), 'http://example.com.', 'a name trailing dot is a distinct origin, kept');
     assert.equal(requestOrigin(req({ host: '[2001:db8::1]:8443' }, { encrypted: true })), 'https://[2001:db8::1]:8443');
     assert.equal(requestOrigin(req({ host: 'internal:3000', 'x-forwarded-host': 'proxy.example', 'x-forwarded-proto': 'https' }), 1), 'https://proxy.example');
     assert.equal(requestOrigin(req({ host: 'internal:3000', 'x-forwarded-host': 'proxy.example', 'x-forwarded-proto': 'https' }), 0), 'http://internal:3000', 'forwarded headers ignored without a trusted proxy');
@@ -3700,6 +3700,7 @@ describe('server: /wisp/ guard', () => {
     assert.equal(requestOrigin(req({ host: '0x7f.1' })), 'http://127.0.0.1', 'hex IPv4 normalized');
     assert.equal(requestOrigin(req({ host: '0177.0.0.01:8080' })), 'http://127.0.0.1:8080', 'octal IPv4 normalized');
     assert.equal(requestOrigin(req({ host: '127.1' })), 'http://127.0.0.1', 'short IPv4 normalized');
+    assert.equal(requestOrigin(req({ host: '127.0.0.1.' })), 'http://127.0.0.1', 'an IPv4 trailing dot is not part of the origin');
     assert.equal(requestOrigin(req({ host: '[0:0:0:0:0:0:0:1]' })), 'http://[::1]', 'IPv6 compressed');
     assert.equal(requestOrigin(req({ host: '[::ffff:127.0.0.1]' })), 'http://[::ffff:7f00:1]', 'IPv4-mapped tail in hex groups');
     assert.equal(requestOrigin(req({ host: 'm\u00fcnchen.de' })), 'http://xn--mnchen-3ya.de', 'IDN in punycode');
@@ -3708,6 +3709,7 @@ describe('server: /wisp/ guard', () => {
     const name253 = [label63, label63, label63, 'b'.repeat(61)].join('.');
     assert.equal(name253.length, 253);
     assert.equal(requestOrigin(req({ host: name253 })), `http://${name253}`, 'a 253-character name is allowed');
+    assert.equal(requestOrigin(req({ host: `${name253}.` })), `http://${name253}.`, 'a 253-character name with a trailing dot is allowed');
     for (const host of [
       '::1', 'example.com:80:90', '[1::2::3]', '[::ffff:999.1.1.1]', '[fe80::1%25eth0]',
       'a_b.example', 'example..com', '.example.com', '999.1.1.1', '%65xample.com',

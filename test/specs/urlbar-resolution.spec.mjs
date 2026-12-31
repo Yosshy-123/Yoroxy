@@ -1,6 +1,6 @@
 /*
  * Address-bar input resolution rules: search vs URL vs internal page vs
- * error, plus the boundary cases (T-60 .. T-67).
+ * error, plus the boundary cases (T-60 .. T-67, T-81 .. T-82, T-106).
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -260,5 +260,49 @@ describe('address bar resolution', () => {
             `${fixtureBase}/sj/aa/bb/not-a-page`);
         });
       });
+  });
+
+  it('T-106: a backslash path separator reads as the address it parses as, never a search', async () => {
+    await withShellTest({}, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('T-106', page, async () => {
+        const host = new URL(fixtureBase).host;
+        // The URL parser reads a backslash as a slash in a
+        // special scheme, so each of these names a host and a
+        // path: resolving one as a search would hand the host
+        // and path to the search engine, and resolving
+        // "localhost:8080\path" as a scheme would refuse an
+        // address the slash spelling opens.
+        const cases = [
+          ['example.com\\path', 'https://example.com/path'],
+          ['example.com\\@evil.example/', 'https://example.com/@evil.example/'],
+          ['localhost:8080\\path', 'http://localhost:8080/path'],
+          ['nas:5000\\path', 'http://nas:5000/path'],
+          ['user:pass@example.com\\path',
+            'https://user:pass@example.com/path'],
+          ['[::1]:8080\\path', 'http://[::1]:8080/path'],
+          ['\\\\example.com/path', 'https://example.com/path'],
+          ['\\/example.com/path', 'https://example.com/path'],
+          ['/\\example.com/path', 'https://example.com/path'],
+          ['\\\\user:pass@example.com/path',
+            'https://user:pass@example.com/path'],
+        ];
+        const resolved = await page.evaluate((inputs) =>
+          inputs.map((input) => {
+            const r = window.Yoroxy.url.resolve(input);
+            return [r.kind, r.url || r.type || ''];
+          }), cases.map(([input]) => input));
+        assert.deepEqual(resolved,
+          cases.map(([, url]) => ['web', url]));
+        // End to end: the fixture address with a backslash
+        // before its path opens that page.
+        await typeAddress(page, host + '\\p2');
+        await waitForActiveTab(page,
+          (t) => t.url.endsWith('/p2') && t.title === 'Page 2' &&
+            t.loadState !== 'loading',
+          { timeout: 15000 });
+        assert.equal((await tabsInfo(page))[0].url,
+          fixtureBase + '/p2');
+      });
+    });
   });
 });

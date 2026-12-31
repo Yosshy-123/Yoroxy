@@ -559,7 +559,11 @@ export function bundleJs(files, overrides = {}) {
  * skips them - an unterminated
  * comment runs to the end of the file, an unterminated string to
  * the end of its line - so mentioning a reference in either is not
- * a reference, and neither can hide one after it. An escaped
+ * a reference, and neither can hide one after it. An allowed
+ * data: url() is skipped whole the same way - to its closing
+ * quote, or to the closing paren of the unquoted form - so a
+ * reference spelled inside the data itself is not one either,
+ * and one standing after it still is. An escaped
  * spelling (@\69mport) is not decoded here; the transformed CSS
  * is checked again below, where esbuild has normalized it.
  */
@@ -589,9 +593,19 @@ function cssReference(code) {
       if (/^url/i.test(reference[0])) {
         let j = i + reference[0].length;
         while (/\s/.test(code[j] ?? '')) j += 1;
-        if (code[j] === '"' || code[j] === "'") j += 1;
+        const quote = code[j] === '"' || code[j] === "'" ? code[j] : null;
+        if (quote) j += 1;
         if (/^data:/i.test(code.slice(j, j + 5))) {
+          // Skip the data: URL whole (the header comment): the
+          // quoted form to its closing quote, the unquoted form
+          // to its closing paren, escapes honoured in both.
           i = j + 5;
+          while (i < code.length && code[i] !== (quote ?? ')') &&
+              code[i] !== '\n') {
+            if (code[i] === '\\') i += 1;
+            i += 1;
+          }
+          i += 1;
           continue;
         }
       }

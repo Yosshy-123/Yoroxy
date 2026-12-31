@@ -422,11 +422,22 @@ function scanBrowserScriptsUncached(sources = null) {
       if (m[0] === '{') {
         const before = text.slice(Math.max(0, m.index - 300), m.index);
         const method = before.match(/(?:^|[^\w$.])(?:get\s+|set\s+)?([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*$/);
-        const fn = /\bfunction\s*(?:[A-Za-z_$][\w$]*)?\s*\([^()]*\)\s*$/.test(before)
+        const fnKeyword = before.match(
+          /\bfunction\s*(?:[A-Za-z_$][\w$]*)?\s*\([^()]*\)\s*$/);
+        const fn = fnKeyword !== null
           || /=>\s*$/.test(before)
           || (method !== null
             && !['if', 'for', 'while', 'switch', 'catch', 'with'].includes(method[1]));
-        stack.push({ fn, uses: new Set() });
+        // A function declaration is the one function form a
+        // following template literal does not invoke: it stands
+        // as the next statement. An expression form (after an
+        // operator, a paren, a keyword) is invoked by one.
+        const beforeFn = fnKeyword
+          ? before.slice(0, fnKeyword.index).trimEnd() : '';
+        const declaration = fnKeyword !== null &&
+          (beforeFn === '' || /[;{}]$/.test(beforeFn) ||
+            /\b(?:export|default|async)$/.test(beforeFn));
+        stack.push({ fn, declaration, uses: new Set() });
         continue;
       }
       const frame = stack.pop();
@@ -435,10 +446,20 @@ function scanBrowserScriptsUncached(sources = null) {
       }
       if (!frame.fn) continue;
       // Invoked where it stands: `})()`, `}()`, `}.call(...)`,
-      // `}).apply(...)` - the body ran at load, so its uses are
+      // `}).apply(...)`, and the same calls spelled with `?.`,
+      // through a `bind(...)` that is itself called, or as a
+      // tagged template - the body ran at load, so its uses are
       // the enclosing context's uses.
       const after = text.slice(m.index + 1, m.index + 40);
-      if (/^\s*\)?\s*\(/.test(after) || /^\s*\)?\s*\.\s*(?:call|apply)\s*\(/.test(after)) {
+      // The tagged form is read in the raw text: the masked
+      // text blanks a template literal whole, backticks
+      // included, so it cannot tell the tag from a deferred
+      // statement standing after the brace.
+      const rawAfter = raw.get(file).slice(m.index + 1, m.index + 40);
+      if (/^\s*\)?\s*(?:\?\.\s*)?\(/.test(after) ||
+          /^\s*\)?\s*(?:\?\.|\.)\s*(?:call|apply)\s*\(/.test(after) ||
+          /^\s*\)?\s*(?:\?\.|\.)\s*bind\s*\([^()]*\)\s*(?:\?\.\s*)?\(/.test(after) ||
+          (!frame.declaration && /^\s*\)?\s*`/.test(rawAfter))) {
         for (const owner of frame.uses) record(owner);
       }
     }

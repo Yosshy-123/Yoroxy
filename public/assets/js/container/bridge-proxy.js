@@ -1152,13 +1152,13 @@
       var host = Y.url.hostOf(origin) || origin;
       var detail = '';
       if (typeof req.detail === 'string') {
-        detail = Y.text.truncate(req.detail.split('').filter(function (ch) {
-          var code = ch.charCodeAt(0);
-          return code >= 0x20 && code !== 0x7f &&
-            !(code >= 0x202a && code <= 0x202e) &&
-            !(code >= 0x2066 && code <= 0x2069) &&
-            code !== 0x200e && code !== 0x200f;
-        }).join(''), TOAST_TEXT_MAX);
+        /* The same invisible-or-reordering set a page title
+         * loses (common/text.js stripControlBidi), not a
+         * narrower copy of it: a detail carrying a line
+         * separator or a tag character must not reach the
+         * toast as a second line or hidden text. */
+        detail = Y.text.truncate(
+          Y.text.stripControlBidi(req.detail), TOAST_TEXT_MAX);
       }
       var message;
       if (req.kind === 'clipboard-write') {

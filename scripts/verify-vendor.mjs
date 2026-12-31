@@ -36,7 +36,10 @@
  * Recording (--update) refuses a record parent that is not a real
  * directory: mkdir recursive accepts a symlink to a directory as
  * the directory it names, so without the check the sweep and the
- * rename would delete and write outside this tree.
+ * rename would delete and write outside this tree. The record
+ * itself must likewise be a regular file where one stands:
+ * verification reading through a symlink there would judge the
+ * vendored files against a baseline outside this tree.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -134,6 +137,21 @@ function measure() {
  * that survives parsing is the baseline either way.
  */
 function readRecord() {
+  // Judged by lstat before any read (the header comment): a
+  // symlink or special file at the record path is not the
+  // baseline this tree carries, however well its target parses.
+  let stat;
+  try {
+    stat = fs.lstatSync(RECORD);
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw new Error(`cannot read vendor/scramjet/checksums.json (${err.code || err.message})`, { cause: err });
+  }
+  if (!stat.isFile()) {
+    throw new Error('vendor/scramjet/checksums.json is not a regular ' +
+      'file; refusing to verify against a baseline through a ' +
+      'symlink or special file');
+  }
   let text;
   try {
     text = fs.readFileSync(RECORD, 'utf8');

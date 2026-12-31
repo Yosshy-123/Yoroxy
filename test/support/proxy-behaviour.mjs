@@ -59,7 +59,13 @@ export const assertNoRealPage = (opened) => assertStable(opened, {
  * or trailing-dot spelling (x.localhost, localhost.,
  * a.localhost., a.b.localhost, each measured reaching the
  * fixture in Chromium) - is direct, whatever scheme spells
- * it. The residual: a WebSocket a SharedWorker opens
+ * it. An attempt at that port under [::1] or 0.0.0.0 is
+ * recorded the same way: neither reaches the fixture's
+ * IPv4 listener in Chromium or Firefox, but the request
+ * event still fires for each, and a load target naming
+ * either is a real address standing where the browser
+ * reads it, which the empty list must not pass. The
+ * residual: a WebSocket a SharedWorker opens
  * stands on no page, so no context or page event here
  * records it; a direct connection of that one form is
  * outside this watch, and a claim resting on it alone
@@ -78,7 +84,8 @@ export const watchDirect = (page, fixtureBase) => {
       const host = url.hostname;
       return (host === '127.0.0.1' || host === 'localhost' ||
         host === 'localhost.' || host.endsWith('.localhost') ||
-        host.endsWith('.localhost.')) &&
+        host.endsWith('.localhost.') || host === '[::1]' ||
+        host === '0.0.0.0') &&
         url.port === fixturePort;
     } catch { return false; /* not a URL the fixture could own */ }
   };

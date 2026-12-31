@@ -46,8 +46,10 @@
  *         its events reach - an HTTP request or a WebSocket,
  *         from the page, a dedicated worker or a pop-up opened
  *         after the watch stands, to the fixture port under a
- *         loopback spelling (127.0.0.1, localhost or a
- *         localhost subdomain) - and records no proxied-form
+ *         loopback spelling (127.0.0.1, localhost, a
+ *         localhost subdomain, or an attempt under [::1] or
+ *         0.0.0.0, which reaches no IPv4 listener but still
+ *         fires the request event) - and records no proxied-form
  *         traffic on the app origin. A SharedWorker's socket
  *         stands on no page and is the stated residual
  *         (proxy-behaviour.mjs), not a form judged here.
@@ -72,6 +74,8 @@ import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
 import { watchDirect } from '../support/proxy-behaviour.mjs';
+import { inEachMode } from '../support/tab-history.mjs';
+import { assertCentered, assertSymmetricPadding } from '../support/assert-layout.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -844,6 +848,38 @@ try {
     }
     await assert.rejects(() => decide(null, 'constructor'), /unknown permission choice "constructor"/);
 
+    // A mode list that does not name both runs would run the
+    // scenario in fewer shapes than the test claims - an empty
+    // one in none at all, and pass - and an injected in opts
+    // would override every mode's own.
+    for (const modes of [
+      [],
+      [{ injected: false, failureArtifact: 'x-only-container' }],
+      [{ injected: false, failureArtifact: 'x-container-a' },
+        { injected: false, failureArtifact: 'x-again' }],
+    ]) {
+      await assert.rejects(
+        () => inEachMode(modes, async () => {}),
+        /inEachMode modes must name both runs/);
+    }
+    await assert.rejects(
+      () => inEachMode([
+        { injected: false, failureArtifact: 'x-container-b' },
+        { injected: true, failureArtifact: 'x-injected' },
+      ], async () => {}, { injected: true }),
+      /inEachMode opts must not carry injected/);
+    // A layout tolerance that is not finite and non-negative
+    // passes (Infinity) or fails (NaN, negative) every
+    // geometry for the wrong reason.
+    for (const tolerance of [Infinity, NaN, -1, '0.5']) {
+      await assert.rejects(
+        () => assertCentered(null, null, 'y', tolerance),
+        /tolerance must be a finite non-negative number/);
+      await assert.rejects(
+        () => assertSymmetricPadding(null, null, 'x', tolerance),
+        /tolerance must be a finite non-negative number/);
+    }
+
     // A script refuses an argument it does not define as a usage
     // error (exit 2) instead of ignoring it and running anyway
     // (verify-vendor defines only --update). The
@@ -958,14 +994,21 @@ try {
       'x++ / 2; evil(); a / b',
       'x-- / 2; evil(); a / b',
       'obj.throw / 2; evil(); a / b',
+      'obj.default / 2; evil(); a / b',
+      'obj.extends / 2; evil(); a / b',
     ]) {
       assert.deepEqual(scanSource(source).literals, [], source);
     }
     // A regex after throw or of is a literal, quote inside it
-    // included, so the code after it is not read as a string.
+    // included, so the code after it is not read as a string;
+    // the same holds in the export-default and extends
+    // positions, where a division reading swallows the code
+    // after the quote the same way.
     for (const [source, span] of [
       ['throw /a"b/; evil();', '/a"b/'],
       ['for (const x of /a"b/.source) {}', '/a"b/'],
+      ['export default /a"b/; evil();', '/a"b/'],
+      ['class A extends /a"b/ {} evil();', '/a"b/'],
     ]) {
       assert.deepEqual(
         scanSource(source).literals.map(([from, to]) =>
@@ -992,13 +1035,15 @@ try {
     const appBase = await listen(app);
     const otherBase = fixtureBase.replace('127.0.0.1', 'localhost');
     const subBase = fixtureBase.replace('127.0.0.1', 'x.localhost');
+    const zeroBase = fixtureBase.replace('127.0.0.1', '0.0.0.0');
+    const v6Base = fixtureBase.replace('127.0.0.1', '[::1]');
     try {
       await withBrowser(launchBrowser(), async (browser) => {
         const context = await browser.newContext();
         const page = await context.newPage();
         await page.goto(appBase + '/');
         const direct = watchDirect(page, fixtureBase);
-        await page.evaluate(async ({ fixture, other, sub, app }) => {
+        await page.evaluate(async ({ fixture, other, sub, zero, v6, app }) => {
           // Proxied-form traffic stands on the app origin, the
           // fixture address riding in its query: not direct.
           await fetch(app + '/sj/x?next=' +
@@ -1008,6 +1053,8 @@ try {
             .catch(() => {});
           await fetch(sub + '/direct-http-sub-localhost')
             .catch(() => {});
+          await fetch(zero + '/direct-http-zero').catch(() => {});
+          await fetch(v6 + '/direct-http-v6').catch(() => {});
           const socket = (url) => new Promise((resolve) => {
             const ws = new WebSocket(url);
             ws.onopen = () => { ws.close(); resolve('open'); };
@@ -1039,7 +1086,7 @@ try {
           button.onclick = () => window.open(other + '/direct-popup');
           document.body.appendChild(button);
         }, { fixture: fixtureBase, other: otherBase, sub: subBase,
-          app: appBase });
+          zero: zeroBase, v6: v6Base, app: appBase });
         const popupPromise = context.waitForEvent('page');
         await page.click('#open-popup');
         const popup = await popupPromise;
@@ -1054,6 +1101,8 @@ try {
           fixtureBase + '/direct-http-127',
           otherBase + '/direct-http-localhost',
           subBase + '/direct-http-sub-localhost',
+          zeroBase + '/direct-http-zero',
+          v6Base + '/direct-http-v6',
           fixtureBase.replace('http', 'ws') + '/direct-ws-127',
           otherBase.replace('http', 'ws') + '/direct-ws-localhost',
           subBase.replace('http', 'ws') +

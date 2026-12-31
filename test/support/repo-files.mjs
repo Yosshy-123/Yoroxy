@@ -66,11 +66,15 @@ export const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
  * of the comments themselves.
  */
 /* A keyword that cannot end an expression, so a regex may follow
- * it. namespace-scan.mjs reads the same set from here, so the two
- * lexers cannot drift apart on which keywords those are. */
+ * it - `default` and `extends` in their `export default /re/` and
+ * `class A extends /re/` positions included: read as a division,
+ * a quote inside such a regex would swallow the code after it as
+ * a string. namespace-scan.mjs reads the same set from here, so
+ * the two lexers cannot drift apart on which keywords those are. */
 export const REGEX_AFTER_KEYWORD = new Set([
   'return', 'typeof', 'case', 'in', 'of', 'instanceof', 'new',
   'delete', 'void', 'yield', 'await', 'else', 'do', 'throw',
+  'default', 'extends',
 ]);
 
 /* The static specs re-scan the same file texts many times in one

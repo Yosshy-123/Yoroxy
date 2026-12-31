@@ -58,7 +58,8 @@
    * title from the one recorded. The set is every character
    * whose only work is invisible or reordering: the controls,
    * the soft hyphen, the Arabic letter mark, the Mongolian
-   * vowel separator, the zero-width space and the bidi marks,
+   * vowel separator, the zero-width space, the line and
+   * paragraph separators and the bidi marks,
    * embeddings, overrides and isolates, the word joiner and
    * the invisible operators beside it, the deprecated format
    * characters, the interlinear annotation anchors, the
@@ -98,7 +99,7 @@
       if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
           code === 0x00ad || code === 0x061c || code === 0x180e ||
           code === 0x200b || code === 0x200e || code === 0x200f ||
-          (code >= 0x202a && code <= 0x202e) ||
+          (code >= 0x2028 && code <= 0x202e) ||
           (code >= 0x2060 && code <= 0x2064) ||
           (code >= 0x2066 && code <= 0x206f) ||
           (code >= 0xfff9 && code <= 0xfffb) || code === 0xfeff) {

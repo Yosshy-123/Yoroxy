@@ -50,7 +50,7 @@
     titleInput.spellcheck = false;
     titleInput.value = editDraft && editDraft.url === item.url
       ? editDraft.title : (item.title || '');
-    titleInput.maxLength = 200;
+    titleInput.maxLength = Y.config.MAX_STORED_TITLE;
     titleInput.addEventListener('input', function () {
       if (editDraft) editDraft.title = titleInput.value;
     });
