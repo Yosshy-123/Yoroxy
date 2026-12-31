@@ -292,6 +292,48 @@ describe('run report', () => {
         ['ef-unexpected-pass', 'test was expected to fail but passed'],
       ]);
 
+    // At the Node 22.13.0 floor a test event carries no
+    // details.type at all, while a suite event is marked
+    // 'suite' there as on newer lines (measured at the
+    // floor): the tally counts the typeless events as the
+    // tests they are, aggregate and cancelledByParent
+    // restatements included in their usual places, instead
+    // of dropping every one and failing the file as having
+    // run no tests. The real-event checks below bind this
+    // on the line in use; these synthetic events hold it on
+    // lines whose real events do carry the type.
+    const floor = createSummary(['test/specs/floor.spec.mjs']);
+    const floorEvent = (kind, name, extra) => recordEvent(floor, kind, {
+      name, file: '/repo/test/specs/floor.spec.mjs',
+      details: { duration_ms: 1 },
+      ...extra,
+    }, relative);
+    floorEvent('pass', 'floor-ok');
+    floorEvent('fail', 'floor-bad', {
+      details: { duration_ms: 1, error: new Error('floor boom') },
+    });
+    floorEvent('pass', 'floor-skipped', { skip: true });
+    const floorAggregate = new Error('1 subtest failed');
+    floorAggregate.failureType = 'subtestsFailed';
+    floorEvent('fail', 'floor-parent', {
+      details: { duration_ms: 1, error: floorAggregate },
+    });
+    recordEvent(floor, 'pass', {
+      name: 'floor-suite', file: '/repo/test/specs/floor.spec.mjs',
+      details: { type: 'suite', duration_ms: 1 },
+    }, relative);
+    finishSummary(floor);
+    assert.equal(floor.pass, 1);
+    assert.equal(floor.fail, 2);
+    assert.equal(floor.skipped, 1);
+    assert.deepEqual(
+      floor.failures.map((f) => [f.name, f.error]),
+      [
+        ['floor-bad', 'floor boom'],
+        ['floor-skipped',
+          'skipped test: skipped, todo, and expectFailure tests fail the run'],
+      ]);
+
     finishSummary(empty);
     assert.equal(empty.pass, 1);
     assert.equal(empty.fail, 3);

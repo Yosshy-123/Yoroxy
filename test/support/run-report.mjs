@@ -86,6 +86,16 @@
  *   want of a reporter, and paired with one the reporter
  *   is refused above, so it never redirects a run's output
  *   on its own.
+ * - A suite event carries details.type 'suite' on every Node
+ *   line this suite runs on; a test event carries 'test' on
+ *   newer lines and no type at all at the Node 22.13.0 floor
+ *   (measured there: pass, fail, skipped, todo, the file-level
+ *   event, and the aggregate and cancelledByParent fails all
+ *   arrive typeless, while every suite event is marked). The
+ *   tally therefore reads a suite by its mark and counts
+ *   everything else as a test: requiring type 'test' dropped
+ *   every test at the floor and failed each file as having
+ *   run none.
  * - Test names and error messages are arbitrary text and can carry
  *   characters XML 1.0 forbids (control characters from a proxied
  *   page's title, a lone surrogate from a truncated string). They
@@ -214,8 +224,10 @@ export function recordEvent(summary, kind, evt, relativeFile) {
   // expectFailure test counts:
   // it is already a failure below, and counting it keeps
   // finishSummary from naming the same file again). Suite events
-  // and the file-level event are not tests the file ran.
-  if (evt.details?.type === 'test' && evt.name !== evt.file) {
+  // and the file-level event are not tests the file ran. A
+  // test is what is not marked a suite (header comment): at
+  // the Node floor its event carries no type.
+  if (evt.details?.type !== 'suite' && evt.name !== evt.file) {
     summary.fileTests[file] = (summary.fileTests[file] ?? 0) + 1;
   }
   if (evt.name === evt.file) {
@@ -265,7 +277,9 @@ export function recordEvent(summary, kind, evt, relativeFile) {
     }
     return;
   }
-  if (evt.details?.type !== 'test') return;
+  // What stands here is a test event (header comment): the
+  // suite events returned above, and a test event at the
+  // Node floor carries no type to require.
   if (kind === 'fail' &&
       evt.details?.error?.failureType === 'subtestsFailed') {
     // A parent test's aggregate fail (header comment): its

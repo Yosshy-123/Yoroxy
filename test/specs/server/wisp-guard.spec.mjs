@@ -965,10 +965,24 @@ describe('server: Wisp cancellation', () => {
           assert.equal(fake.readyState, 1, 'two intervals without a pong does not terminate');
           assert.equal(metricsSnapshot().wisp_pong_deadline_close, undefined);
           conn.last_pong = performance.now() - 91_000;
+          const pingTask = conn.ping_task;
           mock.timers.tick(30_000);
           assert.equal(fake.readyState, 3, 'no pong within the deadline terminates');
           assert.equal(metricsSnapshot().wisp_pong_deadline_close, 1,
             'and the drop is counted');
+          assert.equal(conn.ping_task, null,
+            'and the ping task is cleared, so it cannot fire again');
+          // At the Node 22.13.0 floor the mock timers reschedule
+          // an interval whose callback cleared itself, so the
+          // cleared task would fire again on the tick below
+          // though the connection cleared it (measured at the
+          // floor; newer lines stop it). Clearing the captured
+          // task from outside the callback - which the floor's
+          // mock does honour - stands in for that stop, after
+          // the assertion above has judged the connection's own
+          // clear; on newer lines it clears an already-cleared
+          // task and changes nothing.
+          clearInterval(pingTask);
           mock.timers.tick(60_000);
           assert.equal(metricsSnapshot().wisp_pong_deadline_close, 1,
             'the deadline fires once per connection, not per tick');
