@@ -1,6 +1,5 @@
 /*
- * Bookmarks page (yoroxy://bookmarks): the saved bookmarks,
- * kept only while the Bookmarks feature is on in Settings.
+ * Bookmarks page (yoroxy://bookmarks): the saved bookmarks.
  * Editing changes a bookmark's title and address in place;
  * deleting one can be undone.
  */
@@ -152,13 +151,12 @@
   function render() {
     P.renderStorageWarning();
     query = getQuery();
-    var features = S.getFeatures();
-    var bookmarks = features.bookmarks ? S.getBookmarks() : [];
+    var bookmarks = S.getBookmarks();
     var shown = bookmarks.filter(function (item) {
       return P.matchesQuery(query, [item.title, item.url]);
     });
-    /* The bookmark being edited is gone (deleted in another tab,
-     * or the feature went off): the edit ends with it, draft and
+    /* The bookmark being edited is gone (deleted in another
+     * tab): the edit ends with it, draft and
      * all. One merely hidden by the filter keeps its draft, so
      * clearing the filter brings the editor back as it was. */
     if (editingUrl && !bookmarks.some(function (item) {
@@ -171,8 +169,7 @@
     var listEl = $('bookmark-list');
     var capturedFocus = P.captureSavedFocus(listEl);
     /* The non-row controls this render can hide or replace:
-     * Turn on (rebuilt with the empty list), Open all, Delete
-     * all, and the search box. */
+     * Open all, Delete all, and the search box. */
     var capturedControl = P.captureControlFocus([
       [listEl.querySelector('.saved-empty button'), 'bookmarks'],
       [$('bookmark-restore-all'), 'bookmarks'],
@@ -196,10 +193,7 @@
       P.renderSavedList('bookmark-list', [], {
         emptyText: query && bookmarks.length
           ? 'No bookmark matches "' + queryText + '".'
-          : features.bookmarks
-            ? 'No bookmarks yet.'
-            : P.FEATURE_NAMES.bookmarks + ' is off.',
-        turnOnFeature: features.bookmarks || query ? null : 'bookmarks',
+          : 'No bookmarks yet.',
         onStatus: P.savedStatus('bookmarks')
       });
     } else {

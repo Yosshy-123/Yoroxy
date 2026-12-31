@@ -39,11 +39,11 @@
    * discards it. Only an operation the user confirmed as
    * replacing it - discarding it, reset, import, or the undo of
    * one of those - writes over it, through replacingUnreadable.
-   * The feature gates are unknown while it stands, not shut: a
-   * readable saved list is live data whose count is named and
-   * kept (featureCount, snapshotData), never stale data under a
-   * shut gate to clear on turn-on, and a list that likewise
-   * cannot be read from storage is kept the same way. */
+   * The session-restore switch is unknown while it stands, not
+   * off: a readable saved list is live data whose count is
+   * named and kept (featureCount, snapshotData), never stale
+   * data under a shut gate to clear on turn-on, and a list that
+   * likewise cannot be read from storage is kept the same way. */
   var loadProblem = null;
   var replaceUnreadableDepth = 0;
 
@@ -97,8 +97,8 @@
     });
   }
 
-  /* A change made of several writes (a restore, a feature turned
-   * off and its list deleted) notifies once, when it is whole:
+  /* A change made of several writes (a restore, session restore
+   * turned off and its session deleted) notifies once, when it is whole:
    * listeners must not render the intermediate state, and the final
    * state must not go unannounced because its last write was a
    * deletion. batched() runs the writes and flushes one notice. */
@@ -146,8 +146,8 @@
     return { settings: clean, persisted: persisted };
   }
 
-  /* A change made of several writes (reset, import, a feature
-   * switch and its list) must not half-land: under a full quota
+  /* A change made of several writes (reset, import, the session-
+   * restore switch and its session) must not half-land: under a full quota
    * a deletion can succeed where a write cannot, and the part
    * that landed would roll the rest back on reload - a reset
    * whose lists are gone but whose settings return, an import
@@ -295,78 +295,61 @@
     return !!saved && saved.persisted;
   }
 
-  function setMaxTabs(value) {
-    if (typeof value !== 'number' || !isFinite(value)) return false;
-    var s = load();
-    /* The schema clamps and floors it on save, as it does a stored
-     * value on load: that is the one place the range is applied. */
-    s.maxTabs = value;
-    var saved = save(s);
-    return !!saved && saved.persisted;
-  }
-
-  function getFeatures() {
-    return load().features;
-  }
-
-  /* Turning a feature off deletes what it stored: the lists below
-   * are only kept while their feature is on. */
-  /* The settings value is the gate for every list: a list is only
-   * ever visible while its feature is on. Turning a feature off
-   * therefore saves the gate shut before deleting the list, and a
-   * restore writes a list before opening its gate (restoreData),
-   * so no frame reading through the store sees a half-applied
-   * change; the batch keeps this frame's listeners to the final
-   * state either way. */
-  /* True only when the switch and its list change both reached
-   * localStorage. False when refused over an unreadable settings
-   * value, when the change applies in this window's memory only,
-   * or when it could not land whole and was rolled back (the
-   * feature then stands as it did, which the caller reads back
-   * to tell the two apart). The transaction is what keeps a
-   * quota-full switch-off from deleting the list in storage
-   * while the gate stays on there, to return on reload with its
-   * data gone. */
-  function setFeature(feature, on) {
-    if (Schema.FEATURES.indexOf(feature) === -1) return false;
-    /* The gate's state is unknown, not shut: turning the feature
-     * on would clear a readable list as stale, and turning it
-     * off would delete it, either way over an unreadable value
-     * the user has not chosen to discard. */
+  /* Turning session restore off deletes the saved session: it is
+   * only kept while the switch is on. The settings value is the
+   * gate for it: turning it off therefore saves the gate shut
+   * before deleting the session, and a restore writes a session
+   * before opening the gate (restoreData), so no frame reading
+   * through the store sees a half-applied change; the batch
+   * keeps this frame's listeners to the final state either way.
+   * True only when the switch and its session change both
+   * reached localStorage. False when refused over an unreadable
+   * settings value, when the change applies in this window's
+   * memory only, or when it could not land whole and was rolled
+   * back (the switch then stands as it did, which the caller
+   * reads back to tell the two apart). The transaction is what
+   * keeps a quota-full switch-off from deleting the session in
+   * storage while the gate stays on there, to return on reload
+   * with its data gone. */
+  function setSessionRestore(on) {
+    /* The gate's state is unknown, not shut: turning it on would
+     * clear a readable session as stale, and turning it off
+     * would delete it, either way over an unreadable value the
+     * user has not chosen to discard. */
     if (loadError()) return false;
-    var result = transact([C.SETTINGS_KEY, LIST_KEYS[feature]],
+    var result = transact([C.SETTINGS_KEY, LIST_KEYS.sessionRestore],
       function () {
         var s = load();
         var landed = true;
-        if (on && !s.features[feature]) {
-          /* A list standing under a shut gate is stale by
+        if (on && !s.features.sessionRestore) {
+          /* A session standing under a shut gate is stale by
            * definition - left by a crash between shutting the
-           * gate and deleting the list, or by a restore that
-           * died midway. Clear it before the gate opens, or
-           * turning the feature on would resurrect what was
-           * deleted. A feature already on keeps its list. When
-           * no stale value stands, a refused deletion has
-           * nothing to resurrect and does not block the switch. */
-          var stale = Persistence.readKey(LIST_KEYS[feature]);
-          var removed = Persistence.removeKey(LIST_KEYS[feature]);
+           * gate and deleting it, or by a restore that died
+           * midway. Clear it before the gate opens, or turning
+           * session restore on would resurrect what was deleted.
+           * Already on keeps its session. When no stale value
+           * stands, a refused deletion has nothing to resurrect
+           * and does not block the switch. */
+          var stale = Persistence.readKey(LIST_KEYS.sessionRestore);
+          var removed = Persistence.removeKey(LIST_KEYS.sessionRestore);
           if (!removed && (stale !== null ||
-              Persistence.keyReadBlocked(LIST_KEYS[feature]))) {
+              Persistence.keyReadBlocked(LIST_KEYS.sessionRestore))) {
             landed = false;
           }
         }
-        s.features[feature] = !!on;
+        s.features.sessionRestore = !!on;
         var saved = save(s);
         if (!saved || !saved.persisted) landed = false;
         if (!on) {
-          /* The list is deleted only once the shut gate is
+          /* The session is deleted only once the shut gate is
            * saved, or when there is no storage for the gate to
            * roll back in: deleting it under a gate that stayed
            * on in storage is the partial landing transact
            * exists to prevent, and skipping the deletion lets
-           * the rollback restore the gate over its list. */
+           * the rollback restore the gate over its session. */
           if ((saved && saved.persisted) ||
               !Persistence.storagePresent()) {
-            if (!Persistence.removeKey(LIST_KEYS[feature])) {
+            if (!Persistence.removeKey(LIST_KEYS.sessionRestore)) {
               landed = false;
             }
           }
@@ -396,7 +379,7 @@
        * the transaction rolls the deletions back whole where
        * it can, and where it cannot the reset stands partial
        * and is reported so, never as whole. */
-      Schema.FEATURES.forEach(function (feature) {
+      LISTS.forEach(function (feature) {
         if (!Persistence.removeKey(LIST_KEYS[feature])) {
           landed = false;
         }
@@ -675,11 +658,12 @@
     return save(load()) ? expired : 0;
   }
 
-  /* ------------------------------------------------- opt-in lists */
+  /* ---------------------------------------------------- saved lists */
 
   /*
-   * Bookmarks, closed tabs and the saved session, each in its own
-   * storage value and only while its feature is on. An entry is
+   * Bookmarks, closed tabs, downloads and the saved session,
+   * each in its own storage value. The first three are always
+   * kept; the session only while session restore is on. An entry is
    * { url, title, at } (the session: { tabs: [{ url, title,
    * pinned }], activeIndex, at }). A URL with credentials is never stored, and
    * neither is one past MAX_STORED_URL: storing either would keep a
@@ -691,12 +675,14 @@
     sessionRestore: 'yoroxy:session',
     downloads: 'yoroxy:downloads'
   };
+  /* The saved lists, by the name every list operation takes. */
+  var LISTS = ['bookmarks', 'closedTabs', 'sessionRestore', 'downloads'];
   var MAX_BOOKMARKS = C.MAX_BOOKMARKS;
   var MAX_CLOSED_TABS = 25;
   var MAX_DOWNLOADS = 200;
 
   function knownStorageKeys() {
-    return [C.SETTINGS_KEY].concat(Schema.FEATURES.map(function (feature) {
+    return [C.SETTINGS_KEY].concat(LISTS.map(function (feature) {
       return LIST_KEYS[feature];
     }));
   }
@@ -856,12 +842,12 @@
    * or title as this version writes it, a download address
    * dropped for carrying credentials (the secret is never
    * kept), a download id reissued - do not make a value
-   * unreadable. Returns the raw text, or null when the feature
-   * is off (a value under a shut gate is stale, not unreadable
-   * data on show) or the value reads whole. When the settings
-   * value itself is unreadable the gate's state is unknown, not
-   * shut, so the value is shown and kept the same way instead
-   * of being treated as stale. */
+   * unreadable. Returns the raw text, or null when session
+   * restore is off (a session under a shut gate is stale, not
+   * unreadable data on show) or the value reads whole. When the
+   * settings value itself is unreadable the gate's state is
+   * unknown, not shut, so the value is shown and kept the same
+   * way instead of being treated as stale. */
   function entryDamaged(item, known) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       return true;
@@ -920,8 +906,9 @@
   }
 
   function unreadableList(feature) {
-    if (Schema.FEATURES.indexOf(feature) === -1) return null;
-    if (!load().features[feature] && !loadProblem) return null;
+    if (LISTS.indexOf(feature) === -1) return null;
+    if (feature === 'sessionRestore' &&
+        !load().features.sessionRestore && !loadProblem) return null;
     var text = Persistence.readKey(LIST_KEYS[feature]);
     if (text === null) return null;
     return listValueUnreadable(feature, text) ? text : null;
@@ -933,8 +920,9 @@
    * like an unreadable value, except there is no raw text to
    * copy out. Same gate rule as unreadableList. */
   function listAccessUnreadable(feature) {
-    if (Schema.FEATURES.indexOf(feature) === -1) return false;
-    if (!load().features[feature] && !loadProblem) return false;
+    if (LISTS.indexOf(feature) === -1) return false;
+    if (feature === 'sessionRestore' &&
+        !load().features.sessionRestore && !loadProblem) return false;
     return Persistence.keyReadBlocked(LIST_KEYS[feature]);
   }
 
@@ -954,10 +942,10 @@
     return landed;
   }
 
-  /* The readable entries standing in storage, whatever the gate
-   * says: counts, export and undo snapshots name them while the
-   * settings value is unreadable and the gate is unknown. The
-   * gated readers below are what pages show and record into. */
+  /* The readable entries standing in storage: counts, export
+   * and undo snapshots name them while the settings value is
+   * unreadable and the session gate is unknown. The
+   * readers below are what pages show and record into. */
   function parseList(feature, cap) {
     var text = Persistence.readKey(LIST_KEYS[feature]);
     if (!text || text.length > listMaxLength(feature)) return [];
@@ -997,13 +985,9 @@
     }
   }
 
-  /* Nothing is stored for a feature that is off: a write naming one
-   * (a deletion API called after the feature went off, say) must
-   * not recreate the list key the switch-off deleted. */
   /* True only when the list reached localStorage; false when
-   * the feature is off or the write landed in memory alone. */
+   * the write landed in memory alone. */
   function writeList(feature, list) {
-    if (!load().features[feature]) return false;
     var landed = Persistence.writeKey(
       LIST_KEYS[feature], JSON.stringify(list));
     notify();
@@ -1011,7 +995,6 @@
   }
 
   function readList(feature, cap) {
-    if (!load().features[feature]) return [];
     return parseList(feature, cap);
   }
 
@@ -1038,7 +1021,7 @@
    * Returns 'added' or 'removed' when the change reached
    * localStorage, 'added-unsaved' or 'removed-unsaved' when it
    * applies in this window's memory only, or null when the URL
-   * may not be stored or the feature is off. Removal stores nothing, so an
+   * may not be stored. Removal stores nothing, so an
    * address that may not be stored (it carries credentials, or
    * is past the stored-URL cap) still removes the bookmark
    * standing under its stripped, normalised form; adding that
@@ -1050,7 +1033,6 @@
    * be read. The value stands until it is discarded in
    * Settings, confirmed as such. */
   function toggleBookmark(url, title) {
-    if (!load().features.bookmarks) return null;
     if (listBlocked('bookmarks')) return null;
     var clean = storableUrl(url);
     var target = clean || strippedUrl(url);
@@ -1073,10 +1055,10 @@
    * removal). True when the bookmark stands in the list again -
    * put back here, or already there again, which is the state
    * the undo asked for and not a failure. False only when it
-   * could not be put back: the feature went off, the address
-   * may not be stored, or the list filled meanwhile. */
+   * could not be put back: the address may not be stored, or
+   * the list filled meanwhile. */
   function restoreBookmark(entry, index) {
-    if (!load().features.bookmarks || !entry) return false;
+    if (!entry) return false;
     if (listBlocked('bookmarks')) return false;
     var clean = storableUrl(entry.url);
     if (!clean) return false;
@@ -1093,14 +1075,13 @@
     return writeList('bookmarks', list);
   }
 
-  /* False when nothing was removed - the feature is off, no
-   * such bookmark stands, or the stored list is unreadable
+  /* False when nothing was removed - no such bookmark stands,
+   * or the stored list is unreadable
    * and removing a readable entry would drop the unreadable
    * rest with it (listBlocked, as toggleBookmark) - and false
    * when the removal stands in this window's memory only. The
    * caller tells the two apart by the list as it then stands. */
   function removeBookmark(url) {
-    if (!load().features.bookmarks) return false;
     if (listBlocked('bookmarks')) return false;
     var list = getBookmarks();
     var kept = list.filter(function (b) { return b.url !== url; });
@@ -1110,11 +1091,11 @@
 
   /* Edits a bookmark's title and address in place. Returns the
    * edited entry, or null when the new address may not be stored,
-   * another bookmark already holds it, the feature is off, or
-   * the stored list is unreadable (listBlocked: writing the
+   * another bookmark already holds it, or the stored list is
+   * unreadable (listBlocked: writing the
    * readable projection back would drop the unreadable rest). */
   function updateBookmark(url, changes) {
-    if (!load().features.bookmarks || !changes) return null;
+    if (!changes) return null;
     if (listBlocked('bookmarks')) return null;
     var clean = storableUrl(changes.url);
     if (!clean) return null;
@@ -1148,7 +1129,6 @@
   function getClosedTabs() { return readList('closedTabs', MAX_CLOSED_TABS); }
 
   function recordClosedTab(url, title, sandboxRestrictions) {
-    if (!load().features.closedTabs) return false;
     if (listBlocked('closedTabs')) return false;
     var clean = storableUrl(url);
     if (!clean) return false;
@@ -1172,11 +1152,10 @@
   /* Removes the one closed-tab entry naming this address and time
    * (the History page's delete), leaving every other list and
    * setting as it stands. Returns its index, or -1 when nothing
-   * was removed - no such entry, the feature is off, or the
-   * stored list is unreadable (listBlocked: writing the
+   * was removed - no such entry, or the stored list is
+   * unreadable (listBlocked: writing the
    * readable projection back would drop the unreadable rest). */
   function removeClosedTab(url, at) {
-    if (!load().features.closedTabs) return -1;
     if (listBlocked('closedTabs')) return -1;
     var list = getClosedTabs();
     var index = -1;
@@ -1190,12 +1169,12 @@
   }
 
   /* Puts a removed closed-tab entry back where it was (its undo).
-   * True when the address stands in the list again - put back
+   * True only when the address stands in the list again - put back
    * here, or recorded again meanwhile, which is not a failure.
-   * False only when it could not be put back: the feature went
-   * off, the address may not be stored, or the list filled. */
+   * False only when it could not be put back: the address may
+   * not be stored, or the list filled. */
   function restoreClosedTab(entry, index) {
-    if (!load().features.closedTabs || !entry) return false;
+    if (!entry) return false;
     if (listBlocked('closedTabs')) return false;
     var clean = storableUrl(entry.url);
     if (!clean) return false;
@@ -1229,7 +1208,7 @@
 
   /*
    * The download list: one entry per download the shell saw start,
-   * newest first, only while the feature is on. An entry is
+   * newest first. An entry is
    * { id, filename, url, source, at }: url is the address the
    * download came from when it is a storable http(s) address (a
    * blob: / data: download has none - its resource never crosses
@@ -1423,12 +1402,11 @@
   }
 
   function getDownloads() {
-    if (!load().features.downloads) return [];
     return parseDownloads();
   }
 
   function recordDownload(download) {
-    if (!load().features.downloads || !download) return null;
+    if (!download) return null;
     if (listBlocked('downloads')) return null;
     var entry = cleanDownload({
       id: newDownloadId(),
@@ -1444,12 +1422,11 @@
     return entry;
   }
 
-  /* False when nothing was removed - the feature is off, no
-   * such entry stands, or the stored list is unreadable
+  /* False when nothing was removed - no such entry stands, or
+   * the stored list is unreadable
    * (listBlocked, as removeBookmark) - and false when the
    * removal stands in this window's memory only. */
   function removeDownload(id) {
-    if (!load().features.downloads) return false;
     if (listBlocked('downloads')) return false;
     var list = getDownloads();
     var kept = list.filter(function (d) { return d.id !== id; });
@@ -1460,10 +1437,10 @@
   /* Puts a removed download entry back where it was (its undo).
    * True when its id stands in the list again - put back here,
    * or recorded again meanwhile, which is not a failure. False
-   * only when it could not be put back: the feature went off,
-   * the entry is not storable, or the list filled meanwhile. */
+   * only when it could not be put back: the entry is not
+   * storable, or the list filled meanwhile. */
   function restoreDownload(entry, index) {
-    if (!load().features.downloads || !entry) return false;
+    if (!entry) return false;
     if (listBlocked('downloads')) return false;
     var clean = cleanDownload(entry);
     if (!clean || !clean.id) return false;
@@ -1551,7 +1528,7 @@
    * merged in - merging would resurrect tabs a shell closed,
    * since a save cannot tell a closed tab from another
    * shell's open one. True only when the session reached
-   * localStorage; false when the feature is off, the stored
+   * localStorage; false when session restore is off, the stored
    * session is unreadable, no tab could be stored, or the
    * write landed in memory alone. */
   function saveSession(tabs, activeIndex) {
@@ -1624,8 +1601,8 @@
   /* Removes the one saved-session tab at `index` (the History
    * page's delete), keeping the active tab the same tab where it
    * can. Returns the removed tab, or null when nothing was
-   * removed - no such tab, the feature is off, or the stored
-   * session is unreadable (listBlocked: writing the readable
+   * removed - no such tab, session restore is off, or the
+   * stored session is unreadable (listBlocked: writing the readable
    * projection back would drop the unreadable rest). */
   function removeSessionTab(index) {
     if (!load().features.sessionRestore) return null;
@@ -1673,15 +1650,15 @@
     });
   }
 
-  /* One feature's stored data alone, for an undo that touches only
-   * that feature (clearing its list, turning it off): restoring it
+  /* One list's stored data alone, for an undo that touches only
+   * that list (clearing it, turning session restore off): restoring it
    * merges the snapshot back into what stands now instead of
    * rolling every setting and list back to when it was taken, so
    * changes made while the undo was offered survive it. Entries
    * recorded since stay first; snapshot entries already present
    * again are not duplicated. */
   function snapshotFeature(feature) {
-    if (Schema.FEATURES.indexOf(feature) === -1) return null;
+    if (LISTS.indexOf(feature) === -1) return null;
     if (feature === 'bookmarks') return { feature: feature, list: getBookmarks() };
     if (feature === 'closedTabs') return { feature: feature, list: getClosedTabs() };
     if (feature === 'downloads') return { feature: feature, list: getDownloads() };
@@ -1691,40 +1668,44 @@
   /* Returns { restored, missing }: how many of the snapshot's
    * entries stand in the list again - put back here, or already
    * present again, which is not a failure - and how many could
-   * not be put back (the list filled meanwhile, or the feature
-   * is off and this restore does not turn it on), so the undo
-   * that asked can say so instead of silently consuming itself.
-   * Null when the snapshot names no feature. */
+   * not be put back (the list filled meanwhile, or session
+   * restore is off and this restore does not turn it on), so
+   * the undo that asked can say so instead of silently
+   * consuming itself. Null when the snapshot names no list.
+   * `turnOn` is the session-restore undo's alone: the other
+   * lists have no switch to turn back on. */
   function restoreFeature(snapshot, turnOn) {
-    if (!snapshot || Schema.FEATURES.indexOf(snapshot.feature) === -1) {
+    if (!snapshot || LISTS.indexOf(snapshot.feature) === -1) {
       return null;
     }
     var feature = snapshot.feature;
     var total = feature === 'sessionRestore'
       ? (snapshot.session ? snapshot.session.tabs.length : 0)
       : (snapshot.list || []).length;
-    /* Merging into a list whose gate is unknown, or opening the
-     * gate over an unreadable settings value, would replace
-     * standing data the user has not chosen to discard. */
+    /* Merging over an unreadable settings value, or opening the
+     * session gate over one, would replace standing data the
+     * user has not chosen to discard. */
     if (loadError()) {
       return { restored: 0, missing: total, persisted: false };
     }
-    if (!turnOn && !load().features[feature]) {
+    if (feature === 'sessionRestore' && !turnOn &&
+        !load().features.sessionRestore) {
       return { restored: 0, missing: total, persisted: false };
     }
     var missing = total;
     var result = transact([C.SETTINGS_KEY, LIST_KEYS[feature]],
       function () {
         var landed = true;
-        if (turnOn && !load().features[feature]) {
-          /* The list goes in before the gate opens (setFeature's
-           * order in reverse), and the transaction announces
-           * the whole. */
+        if (feature === 'sessionRestore' && turnOn &&
+            !load().features.sessionRestore) {
+          /* The session goes in before the gate opens
+           * (setSessionRestore's order in reverse), and the
+           * transaction announces the whole. */
           var written = writeFeatureData(feature, snapshot, true);
           missing = written.missing;
           if (!written.landed) landed = false;
           var s = load();
-          s.features[feature] = true;
+          s.features.sessionRestore = true;
           var saved = save(s);
           if (!saved || !saved.persisted) landed = false;
         } else {
@@ -1742,13 +1723,12 @@
       persisted: result.persisted };
   }
 
-  /* Merges a feature snapshot into the stored data, and returns
+  /* Merges a list snapshot into the stored data, and returns
    * { missing, landed }: how many snapshot entries could not
    * be put back, and whether the write reached localStorage.
-   * While the
-   * gate is still shut (`gateShut`) the merged value is written
-   * directly, since writeList refuses a feature that is off; the
-   * caller opens the gate in the same batch. */
+   * `gateShut` is the session-restore undo's alone: while its
+   * gate is still shut the merged session is written directly
+   * and the caller opens the gate in the same batch. */
   function writeFeatureData(feature, snapshot, gateShut) {
     if (!gateShut && listBlocked(feature)) {
       /* Merging into an unreadable value would overwrite it:
@@ -1763,11 +1743,6 @@
       };
     }
     function put(list) {
-      if (gateShut) {
-        return list.length
-          ? Persistence.writeKey(LIST_KEYS[feature], JSON.stringify(list))
-          : Persistence.removeKey(LIST_KEYS[feature]);
-      }
       return writeList(feature, list);
     }
     if (feature === 'sessionRestore') {
@@ -1833,9 +1808,8 @@
       : function (entry) { return entry.url; };
     var present = Object.create(null);
     var merged = [];
-    var standing = gateShut ? [] :
-      (feature === 'bookmarks' ? getBookmarks()
-        : feature === 'closedTabs' ? getClosedTabs() : getDownloads());
+    var standing = feature === 'bookmarks' ? getBookmarks()
+      : feature === 'closedTabs' ? getClosedTabs() : getDownloads();
     standing.forEach(function (entry) {
       var key = identity(entry);
       if (!key || present[key] || merged.length >= caps[feature]) return;
@@ -1868,8 +1842,7 @@
 
   /* ------------------------------------------- export, import, snapshots */
 
-  /* How many readable entries stand in storage for one feature,
-   * whatever the gate says. */
+  /* How many readable entries stand in storage for one list. */
   function readableCount(feature) {
     if (feature === 'bookmarks') return parseList(feature, MAX_BOOKMARKS).length;
     if (feature === 'closedTabs') return parseList(feature, MAX_CLOSED_TABS).length;
@@ -1878,14 +1851,14 @@
     return session ? session.tabs.length : 0;
   }
 
-  /* Features holding standing data - readable entries, or an
-   * unreadable value - while the settings value is unreadable
-   * and their gates are unknown. Discarding the settings value
-   * and an export both turn exactly these on, so the data is
-   * kept as live data instead of becoming stale under a shut
-   * gate for the next turn-on to clear. */
-  function standingFeatures() {
-    return Schema.FEATURES.filter(function (feature) {
+  /* Lists holding standing data - readable entries, or an
+   * unreadable value - while the settings value is unreadable.
+   * The defaults an export or a discard then saves keep session
+   * restore on, so a standing session is kept as live data
+   * instead of becoming stale under a shut gate for the next
+   * turn-on to clear. */
+  function standingLists() {
+    return LISTS.filter(function (feature) {
       return readableCount(feature) > 0 ||
         unreadableList(feature) !== null ||
         listAccessUnreadable(feature);
@@ -1898,19 +1871,19 @@
     return authority.indexOf('@') !== -1;
   }
 
-  /* Everything the user saved, in one object: the settings and, for
-   * each feature that is on, its list. A custom engine whose search
+  /* Everything the user saved, in one object: the settings and
+   * every saved list (the session only while session restore is
+   * on). A custom engine whose search
    * URL carries credentials is left out of an export file (the
    * credential would travel with the file); an undo snapshot held in
    * memory keeps it, so Undo restores exactly what was there.
    *
-   * While the settings value is unreadable the gates are unknown,
-   * not shut: the readable lists are included, the features
-   * holding standing data are marked on in the settings held (so
-   * importing the export keeps the lists instead of dropping
-   * them for a feature the file leaves off), and the export is
-   * flagged settingsUnreadable so the page warns that the file
-   * holds the defaults in use, not the unreadable value. An undo
+   * While the settings value is unreadable the session-restore
+   * switch is unknown, not off: the readable lists are included
+   * under the defaults in use (session restore on, so a standing
+   * session is kept), and the export is flagged
+   * settingsUnreadable so the page warns that the file holds the
+   * defaults in use, not the unreadable value. An undo
    * snapshot also holds the unreadable value itself
    * (unreadableSettings), so undoing a reset or import puts it
    * and the readable lists back exactly; the export never
@@ -1931,18 +1904,13 @@
         settings.search.defaultEngineId = Schema.DEFAULT_ENGINE_ID;
       }
     }
-    if (problem) {
-      standingFeatures().forEach(function (feature) {
-        settings.features[feature] = true;
-      });
-    }
     var session = settings.features.sessionRestore ? parseSession() : null;
     /* Features whose stored value cannot be read as a list: the
      * export (and an undo snapshot) holds no entries for them,
      * and the counts shown must say so instead of reporting an
      * empty list. The unreadable values themselves stay stored;
      * only discarding them in Settings removes them. */
-    var unreadableLists = Schema.FEATURES.filter(function (feature) {
+    var unreadableLists = LISTS.filter(function (feature) {
       return listBlocked(feature);
     });
     return {
@@ -1950,11 +1918,9 @@
       version: 1,
       exportedAt: new Date().toISOString(),
       settings: settings,
-      bookmarks: settings.features.bookmarks
-        ? parseList('bookmarks', MAX_BOOKMARKS) : [],
-      closedTabs: settings.features.closedTabs
-        ? parseList('closedTabs', MAX_CLOSED_TABS) : [],
-      downloads: settings.features.downloads ? parseDownloads() : [],
+      bookmarks: parseList('bookmarks', MAX_BOOKMARKS),
+      closedTabs: parseList('closedTabs', MAX_CLOSED_TABS),
+      downloads: parseDownloads(),
       session: session
         ? { tabs: session.tabs, activeIndex: session.activeIndex, at: session.at }
         : null,
@@ -2066,7 +2032,7 @@
    * Checks an import file's object and returns the normalised data
    * it would restore, without restoring anything: the Settings page
    * shows the counts and asks first. A stated tab layout, theme,
-   * maximum-tabs value, feature switch, search object, default
+   * session-restore switch, search object, default
    * engine or custom engine that the schema would not store as
    * stated is an error naming it, except a credential-bearing
    * engine template (and a default naming that engine) and the
@@ -2079,8 +2045,8 @@
    * fields dropped, addresses normalised, duplicates merged,
    * titles and file names trimmed or shortened, times and the
    * active place adjusted, a download address or id replaced,
-   * entries for a feature the file leaves off dropped, and a
-   * default naming an excluded engine falling back - are
+   * a saved session for a switch the file leaves off dropped,
+   * and a default naming an excluded engine falling back - are
    * counted in adjustments by kind, for the confirmation to
    * name. A setting the file does not state takes its default,
    * and a permission entry with no expiry is given the 90 days
@@ -2088,9 +2054,12 @@
    * a grant with no expiry - and both are counted the same
    * way. This strictness is the import boundary only: settings
    * already stored are still sanitised leniently when read
-   * (schema.js sanitize), never refused. Lists for a feature
-   * the file leaves off are not restored (nothing is stored
-   * for a feature that is off).
+   * (schema.js sanitize), never refused. A saved session for a
+   * switch the file leaves off is not restored (nothing is
+   * stored for it while it is off). Settings keys this version
+   * does not know - a maximum-tabs value, a switch for a list
+   * that has none - are counted as unknown fields and dropped,
+   * as any unknown field is.
    */
   function validateImport(data) {
     var errors = [];
@@ -2115,7 +2084,7 @@
       raw = {};
     }
     countUnknownFields(raw, Schema.SETTINGS_KEYS, adjustments);
-    countUnknownFields(raw.features, Schema.FEATURES, adjustments);
+    countUnknownFields(raw.features, ['sessionRestore'], adjustments);
     countUnknownFields(raw.search, ['defaultEngineId',
       'customEngines'], adjustments);
     if (raw.tabLayout !== undefined && Schema.LAYOUTS.indexOf(raw.tabLayout) === -1) {
@@ -2124,24 +2093,14 @@
     if (raw.theme !== undefined && Schema.THEMES.indexOf(raw.theme) === -1) {
       errors.push('Theme "' + String(raw.theme) + '" is not known.');
     }
-    if (raw.maxTabs !== undefined &&
-        (typeof raw.maxTabs !== 'number' || !isFinite(raw.maxTabs) ||
-          Math.floor(raw.maxTabs) !== raw.maxTabs ||
-          raw.maxTabs < C.MIN_MAX_TABS || raw.maxTabs > C.MAX_TABS)) {
-      errors.push('Maximum open tabs must be a whole number between ' +
-        C.MIN_MAX_TABS + ' and ' + C.MAX_TABS + '.');
-    }
     if (raw.features !== undefined &&
         (!raw.features || typeof raw.features !== 'object' ||
           Array.isArray(raw.features))) {
       errors.push('Features must be an object.');
-    } else if (raw.features !== undefined) {
-      Schema.FEATURES.forEach(function (feature) {
-        if (raw.features[feature] !== undefined &&
-            typeof raw.features[feature] !== 'boolean') {
-          errors.push('Feature "' + feature + '" must be true or false.');
-        }
-      });
+    } else if (raw.features !== undefined &&
+        raw.features.sessionRestore !== undefined &&
+        typeof raw.features.sessionRestore !== 'boolean') {
+      errors.push('Feature "sessionRestore" must be true or false.');
     }
     if (raw.search !== undefined &&
         (!raw.search || typeof raw.search !== 'object' ||
@@ -2190,21 +2149,16 @@
      * counted by the setting, so the confirmation names how
      * much of what stands after the import the file never
      * stated. A whole missing object counts its settings. */
-    ['tabLayout', 'theme', 'maxTabs'].forEach(function (key) {
+    ['tabLayout', 'theme'].forEach(function (key) {
       if (raw[key] === undefined) {
         bumpAdjustment(adjustments, 'defaultedSettings');
       }
     });
-    if (raw.features === undefined) {
-      bumpAdjustment(adjustments, 'defaultedSettings',
-        Schema.FEATURES.length);
-    } else if (raw.features && typeof raw.features === 'object' &&
-        !Array.isArray(raw.features)) {
-      Schema.FEATURES.forEach(function (feature) {
-        if (raw.features[feature] === undefined) {
-          bumpAdjustment(adjustments, 'defaultedSettings');
-        }
-      });
+    if (raw.features === undefined ||
+        (raw.features && typeof raw.features === 'object' &&
+          !Array.isArray(raw.features) &&
+          raw.features.sessionRestore === undefined)) {
+      bumpAdjustment(adjustments, 'defaultedSettings');
     }
     if (raw.search === undefined) {
       bumpAdjustment(adjustments, 'defaultedSettings', 2);
@@ -2248,7 +2202,6 @@
     var settingsInput = {
       tabLayout: raw.tabLayout,
       theme: raw.theme,
-      maxTabs: raw.maxTabs,
       features: raw.features,
       search: { defaultEngineId: search.defaultEngineId, customEngines: engines },
       permissions: permissionsInput
@@ -2468,20 +2421,8 @@
       }
     }
     if (errors.length) return { ok: false, errors: errors };
-    /* Entries the file holds for a feature it leaves off are
+    /* A session the file holds for a switch it leaves off is
      * dropped whole: counted, as every other adjustment is. */
-    if (!settings.features.bookmarks && bookmarks.length) {
-      bumpAdjustment(adjustments, 'droppedOffFeatureEntries',
-        bookmarks.length);
-    }
-    if (!settings.features.closedTabs && closedTabs.length) {
-      bumpAdjustment(adjustments, 'droppedOffFeatureEntries',
-        closedTabs.length);
-    }
-    if (!settings.features.downloads && downloads.length) {
-      bumpAdjustment(adjustments, 'droppedOffFeatureEntries',
-        downloads.length);
-    }
     if (!settings.features.sessionRestore && session) {
       bumpAdjustment(adjustments, 'droppedOffFeatureEntries',
         session.tabs.length);
@@ -2495,9 +2436,9 @@
       counts: {
         customEngines: settings.search.customEngines.length,
         permissions: settings.permissions.length,
-        bookmarks: settings.features.bookmarks ? bookmarks.length : 0,
-        closedTabs: settings.features.closedTabs ? closedTabs.length : 0,
-        downloads: settings.features.downloads ? downloads.length : 0,
+        bookmarks: bookmarks.length,
+        closedTabs: closedTabs.length,
+        downloads: downloads.length,
         sessionTabs: settings.features.sessionRestore && session
           ? session.tabs.length : 0
       },
@@ -2505,23 +2446,23 @@
         format: 'yoroxy-export',
         version: 1,
         settings: settings,
-        bookmarks: settings.features.bookmarks ? bookmarks : [],
-        closedTabs: settings.features.closedTabs ? closedTabs : [],
-        downloads: settings.features.downloads ? downloads : [],
+        bookmarks: bookmarks,
+        closedTabs: closedTabs,
+        downloads: downloads,
         session: settings.features.sessionRestore ? session : null
       }
     };
   }
 
   /* Restores a snapshot or a validated import whole. The settings
-   * value is the gate for every list (setFeature): a list whose
-   * feature the restore turns on is written (or a stale one
-   * cleared) before the gate opens, a list whose feature stays on
-   * is written after the new settings, and a list whose feature
-   * it turns off is deleted after the gate shuts, so no frame
-   * reading through the store sees new settings over old lists or
-   * the reverse. This frame's listeners are told once, at the
-   * end. No list at all is kept for a feature that ends off.
+   * value is the gate for the saved session: a session the
+   * restore turns on is written (or a stale one cleared) before
+   * the gate opens, and one it turns off is deleted after the
+   * gate shuts; the other lists are written after the new
+   * settings, so no frame reading through the store sees new
+   * settings over old lists or the reverse. This frame's
+   * listeners are told once, at the end. No session is kept
+   * when session restore ends off.
    * The settings are sanitised as read. A snapshot of an
    * unreadable state instead puts the
    * readable lists back first and the unreadable value itself
@@ -2587,16 +2528,12 @@
         notify();
         return landed;
       }
-      /* A gate the restore opens: its list goes in (or a stale one
-       * is cleared) before the gate opens, so no frame sees the
-       * gate open over the old list. A list the snapshot does not
-       * name is left as it is - unless its gate opens, when what
-       * stands under the shut gate is stale by definition. */
-      lists.forEach(function (pair) {
-        if (!before[pair[0]] && settings.features[pair[0]]) {
-          putList(pair[0], pair[1]);
-        }
-      });
+      /* A session gate the restore opens: its session goes in
+       * (or a stale one is cleared) before the gate opens, so no
+       * frame sees the gate open over the old session. A session
+       * the snapshot does not name is left as it is - unless its
+       * gate opens, when what stands under the shut gate is
+       * stale by definition. */
       if (!before.sessionRestore && settings.features.sessionRestore) {
         putSession();
       }
@@ -2610,21 +2547,15 @@
        * deleted when the settings save did not land and storage
        * exists, so a deletion cannot land under settings that
        * stayed saved. The rollback then only has the opening
-       * lists above to write back. */
+       * session above to write back. */
       var proceed = (saved && saved.persisted) ||
         !Persistence.storagePresent();
-      /* Every other named list after the settings: one whose gate
-       * stays open is replaced under the new settings, never
-       * before them, and one whose gate shuts is deleted only
-       * once it has shut. */
+      /* Every named list after the settings, replaced under the
+       * new settings, never before them. */
       if (proceed) {
         lists.forEach(function (pair) {
           if (pair[1] === undefined) return;
-          if (!before[pair[0]] && settings.features[pair[0]]) return;
-          if (settings.features[pair[0]]) putList(pair[0], pair[1]);
-          else if (!Persistence.removeKey(LIST_KEYS[pair[0]])) {
-            landed = false;
-          }
+          putList(pair[0], pair[1]);
         });
         if (data.session !== undefined &&
             !(!before.sessionRestore && settings.features.sessionRestore)) {
@@ -2646,39 +2577,34 @@
   }
 
   /* The confirmed way out of an unreadable value: the defaults
-   * in use become the saved settings, with exactly the features
-   * holding standing data turned on, so readable lists (and an
+   * in use become the saved settings, so readable lists (and an
    * unreadable list value, whose banner and recording refusal
-   * then apply) are kept as live data instead of turning stale
+   * then apply) are kept as live data; session restore is on in
+   * the defaults, so a standing session does not turn stale
    * under a shut gate for the next turn-on to clear. With
    * nothing standing the value is simply dropped. */
   /* True only when the replacement reached localStorage. */
   function discardUnreadable() {
     if (!loadError()) return false;
-    var standing = standingFeatures();
-    if (!standing.length) {
+    if (!standingLists().length) {
       var landed = Persistence.discardRaw();
       loadProblem = null;
       notify();
       return landed;
     }
-    var settings = Schema.defaults();
-    standing.forEach(function (feature) {
-      settings.features[feature] = true;
-    });
     var saved = replacingUnreadable(function () {
-      return save(settings);
+      return save(Schema.defaults());
     });
     return !!saved && saved.persisted;
   }
 
-  /* Readable entries the user can see counted: a feature that is
-   * on, or any feature while the settings value is unreadable
-   * and its gate is unknown. A shut gate's stale list counts
-   * for nothing, as before. */
+  /* Readable entries the user can see counted. A shut session
+   * gate's stale session counts for nothing, unless the
+   * settings value is unreadable and its gate is unknown. */
   function featureCount(feature) {
-    if (Schema.FEATURES.indexOf(feature) === -1) return 0;
-    if (!load().features[feature] && !loadProblem) return 0;
+    if (LISTS.indexOf(feature) === -1) return 0;
+    if (feature === 'sessionRestore' &&
+        !load().features.sessionRestore && !loadProblem) return 0;
     return readableCount(feature);
   }
 
@@ -2700,9 +2626,7 @@
     moveEngine: engines.moveEngine,
     setTabLayout: setTabLayout,
     setTheme: setTheme,
-    setMaxTabs: setMaxTabs,
-    getFeatures: getFeatures,
-    setFeature: setFeature,
+    setSessionRestore: setSessionRestore,
     getBookmarks: getBookmarks,
     toggleBookmark: toggleBookmark,
     removeBookmark: removeBookmark,

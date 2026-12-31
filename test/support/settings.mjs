@@ -28,10 +28,10 @@
  * of a value is the app's sanitize, which specs may exercise.
  */
 const SETTINGS_KEYS = new Set([
-  'tabLayout', 'theme', 'maxTabs', 'features', 'search', 'permissions',
+  'tabLayout', 'theme', 'features', 'search', 'permissions',
 ]);
 const FEATURE_KEYS = new Set([
-  'bookmarks', 'closedTabs', 'sessionRestore', 'downloads',
+  'sessionRestore',
 ]);
 const SEARCH_KEYS = new Set(['defaultEngineId', 'customEngines']);
 

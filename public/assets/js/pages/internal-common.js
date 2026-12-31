@@ -475,17 +475,11 @@
     downloads: 'Download list'
   };
 
-  /* What turning a feature on means, said the same way in
-   * Settings and on the list pages' Turn on buttons. */
-  function featureOnText(feature) {
-    return FEATURE_NAMES[feature] + ' is on. ' +
-      (feature === 'sessionRestore'
-        ? 'Open web tabs are saved as they change.'
-        : feature === 'downloads'
-          ? 'Downloads are recorded from now on; nothing from ' +
-            'before is kept.'
-          : 'Pages are saved from now on; nothing from before ' +
-            'is kept.');
+  /* What turning session restore on means, said the same way
+   * in Settings and on the History page's Turn on button. */
+  function sessionRestoreOnText() {
+    return FEATURE_NAMES.sessionRestore + ' is on. ' +
+      'Open web tabs are saved as they change.';
   }
 
   /* What tells one saved row from another across a rebuild, for
@@ -654,9 +648,9 @@
     if (turnOn) turnOn.focus();
   }
 
-  /* Focus on a list page's non-row control (Turn on, a clear /
+  /* Focus on a list page's non-row control (the session Turn on, a clear /
    * restore button, the search box): a render that hides it or
-   * replaces it (the Turn on button is rebuilt with the empty
+   * replaces it (that button is rebuilt with the empty
    * list) would drop focus to the page body. The page captures
    * it before rendering, naming the section each control
    * belongs to - pairs of [element or container, sectionId] -
@@ -694,25 +688,25 @@
     if (!items.length) {
       var empty = el('div', 'saved-empty');
       empty.appendChild(el('p', 'row-desc', opts.emptyText));
-      if (opts.turnOnFeature) {
+      if (opts.turnOnSessionRestore) {
         var turnOn = el('button', 'btn btn-small',
-          'Turn on ' + FEATURE_NAMES[opts.turnOnFeature]);
+          'Turn on ' + FEATURE_NAMES.sessionRestore);
         turnOn.type = 'button';
         turnOn.addEventListener('click', function () {
           /* Refused while the saved settings cannot be read:
-           * the gate is unknown, and turning the feature on
-           * would clear a readable list as stale. */
-          var turnedOn = S.setFeature(opts.turnOnFeature, true);
+           * the gate is unknown, and turning session restore on
+           * would clear a readable session as stale. */
+          var turnedOn = S.setSessionRestore(true);
           if (opts.onStatus) {
-            var isOn = S.getFeatures()[opts.turnOnFeature];
+            var isOn = S.load().features.sessionRestore;
             opts.onStatus(turnedOn
-              ? featureOnText(opts.turnOnFeature)
+              ? sessionRestoreOnText()
               : isOn
-                ? FEATURE_NAMES[opts.turnOnFeature] +
+                ? FEATURE_NAMES.sessionRestore +
                   ' is on in this window only: the change could ' +
                   'not be saved to storage, so it will not stand ' +
                   'when this window closes.'
-                : FEATURE_NAMES[opts.turnOnFeature] +
+                : FEATURE_NAMES.sessionRestore +
                   ' could not be turned on: ' +
                   (S.loadError()
                     ? 'saved settings could not be read, so ' +
@@ -885,8 +879,8 @@
             'window closes.'
           : opts.doneText, function () {
           /* The undo is spent either way: entries that could
-           * not be put back (the feature went off, or the list
-           * filled meanwhile) are named in the section's
+           * not be put back (session restore went off, or the
+           * list filled meanwhile) are named in the section's
            * status instead of silently staying deleted.
            * Entries already back are not failures. */
           var result = S.restoreFeature(snapshot, false);
@@ -971,7 +965,7 @@
     showUndo: showUndo,
     initUndo: initUndo,
     FEATURE_NAMES: FEATURE_NAMES,
-    featureOnText: featureOnText,
+    sessionRestoreOnText: sessionRestoreOnText,
     savedRow: savedRow,
     captureSavedFocus: captureSavedFocus,
     restoreSavedFocus: restoreSavedFocus,

@@ -837,16 +837,6 @@ input::placeholder {
   cursor: pointer;
 }
 
-.max-tabs-control input {
-  width: 72px;
-  padding: 6px 8px;
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  background: var(--color-bg-elevated);
-  color: var(--color-text-primary);
-  font: inherit;
-}
-
 .saved-list {
   display: flex;
   flex-direction: column;
@@ -1119,11 +1109,6 @@ input::placeholder {
   .feature-toggle input[type="checkbox"]::after {
     content: none;
   }
-}
-
-.max-tabs-control input {
-  min-height: 44px;
-  box-sizing: border-box;
 }
 
 label.btn {

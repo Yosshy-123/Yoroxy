@@ -684,7 +684,7 @@ describe('accessibility scan', () => {
 
   it('A-06: Tab reaches the chrome before the page, Escape closes the focused layer first, keyboard zoom is announced, suggestion jumps land, and the shell follows the root font size', async () => {
     await withShellTest(
-      { loadPath: '/', settingsOverrides: { features: { bookmarks: true } } },
+      { loadPath: '/' },
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('A-06', page, async () => {
           // Tab from the chrome walks the browser chrome first

@@ -499,7 +499,7 @@ describe('consistency', () => {
     // Scramjet version vendor/scramjet/UPSTREAM.md records.
     assert.ok(
       readme.includes(
-        `at most ${configValue('DEFAULT_MAX_TABS')} by default, configurable in Settings from ${configValue('MIN_MAX_TABS')} to ${configValue('MAX_TABS')}`
+        `at most ${configValue('MAX_TABS')} open at once. The cap is fixed, not a setting: ${configValue('MAX_TABS')} is a design choice`
       ),
       'README.md tab cap'
     );

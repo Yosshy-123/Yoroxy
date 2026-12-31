@@ -2,7 +2,7 @@
  * Settings page (yoroxy://settings, with sub-pages
  * yoroxy://settings/appearance, /search, /content, /shortcuts
  * and /reset naming the section to open at): appearance, search
- * engines, the saved-pages switches, site permissions and site
+ * engines, the session-restore switch, site permissions and site
  * data, share links, keyboard shortcuts, export and import, and
  * reset. History, bookmarks, downloads and version information
  * are their own pages. Engine rows are rendered by
@@ -140,12 +140,12 @@
 
   /* The standing saved data, named with its readable counts, for
    * every confirmation that replaces an unreadable settings
-   * value: the gates are unknown while it stands, so a readable
-   * list is live data to name and keep, not an empty list under
-   * a shut gate. Empty when nothing stands. */
+   * value: the session gate is unknown while it stands, so a
+   * readable list is live data to name and keep, not an empty
+   * list under a shut gate. Empty when nothing stands. */
   function standingDataParts() {
     var parts = [];
-    Object.keys(FEATURE_INPUTS).forEach(function (feature) {
+    LISTS.forEach(function (feature) {
       var count = S.featureCount(feature);
       var unreadable = S.unreadableList(feature) !== null;
       var access = S.listAccessUnreadable(feature);
@@ -169,8 +169,9 @@
       'instead. ' +
       (parts.length
         ? 'Saved data that can still be read is kept (' +
-          parts.join(', ') + '), and the features holding it ' +
-          'are turned on so it is not deleted as stale. '
+          parts.join(', ') + '), and session restore is on in ' +
+          'the defaults so a standing session is not deleted ' +
+          'as stale. '
         : '') +
       'This cannot be undone.' +
       (S.unreadableSettings() !== null
@@ -215,8 +216,6 @@
     document.querySelectorAll('input[name="theme"]').forEach(function (radio) {
       radio.checked = radio.value === settings.theme;
     });
-    var maxTabs = $('max-tabs');
-    if (document.activeElement !== maxTabs) maxTabs.value = settings.maxTabs;
   }
 
   document.querySelectorAll('input[name="tab-layout"]').forEach(function (radio) {
@@ -231,40 +230,6 @@
       if (radio.checked) {
         applySettingChange(function () { S.setTheme(radio.value); });
       }
-    });
-  });
-
-  $('max-tabs').addEventListener('change', function (ev) {
-    var raw = ev.target.value.trim();
-    var value = Number(raw);
-    var notice = $('max-tabs-notice');
-    if (!raw || !isFinite(value)) {
-      showStatus(notice, 'Enter a whole number between ' + C.MIN_MAX_TABS +
-        ' and ' + C.MAX_TABS + '. The limit is unchanged.', true);
-      ev.target.value = S.load().maxTabs;
-      render();
-      return;
-    }
-    /* The field goes back to the limit in use while a
-     * replacement confirmation waits; applying writes the
-     * applied limit back into it. */
-    if (S.loadError()) ev.target.value = S.load().maxTabs;
-    applySettingChange(function () {
-      S.setMaxTabs(value);
-      /* What was actually applied, read back: the schema owns the
-       * range, this page only reports it. The field is written back
-       * with it: render() leaves a focused field alone, and change
-       * can fire with the focus still here (Enter), so without this
-       * the typed text would stand over the applied limit. */
-      var applied = S.load().maxTabs;
-      showStatus(notice, applied === value ? ''
-        : value < C.MIN_MAX_TABS || value > C.MAX_TABS
-          ? 'The limit must be between ' + C.MIN_MAX_TABS + ' and ' +
-            C.MAX_TABS + ', so it was set to ' + applied + '.'
-          : 'The limit is a whole number, so it was set to ' + applied + '.',
-        applied !== value);
-      ev.target.value = applied;
-      render();
     });
   });
 
@@ -1055,14 +1020,11 @@
     }, function () { sitesRefreshing = false; });
   }
 
-  /* ------------------------------------------- features and saved lists */
+  /* ------------------------------------- session restore and saved lists */
 
-  var FEATURE_INPUTS = {
-    bookmarks: 'feature-bookmarks',
-    closedTabs: 'feature-closed-tabs',
-    sessionRestore: 'feature-session-restore',
-    downloads: 'feature-downloads'
-  };
+  /* The saved lists, by the name the store's list operations
+   * take; only session restore has a switch. */
+  var LISTS = ['bookmarks', 'closedTabs', 'sessionRestore', 'downloads'];
   var FEATURE_NAMES = P.FEATURE_NAMES;
 
   function featureDataText(feature, count) {
@@ -1080,145 +1042,144 @@
     return plural(count, 'saved page', 'saved pages');
   }
 
-  Object.keys(FEATURE_INPUTS).forEach(function (feature) {
-    $(FEATURE_INPUTS[feature]).addEventListener('change', function (ev) {
-      var input = ev.target;
-      if (input.checked) {
-        applySettingChange(function () {
-          /* Standing data kept through a replacement of the
-           * unreadable settings value is named as kept: the
-           * usual turn-on text says nothing from before is kept,
-           * which would hide exactly what was preserved. */
-          var kept = S.featureCount(feature);
-          var keptUnreadable = S.unreadableList(feature) !== null ||
-            S.listAccessUnreadable(feature);
-          var turnedOn = S.setFeature(feature, true);
-          var isOn = S.getFeatures()[feature];
-          showStatus($('feature-status'), !isOn
-            ? FEATURE_NAMES[feature] + ' could not be turned on: ' +
-              'the change could not be saved to storage, so ' +
-              'nothing was changed.'
-            : (kept || keptUnreadable
-              ? FEATURE_NAMES[feature] + ' is on; ' +
-                (kept ? featureDataText(feature, kept) + ' kept' : '') +
-                (kept && keptUnreadable ? ', and ' : '') +
-                (keptUnreadable
-                  ? 'its unreadable saved value is kept, and ' +
-                    'nothing new is recorded until it is discarded'
-                  : '') + '.'
-              : P.featureOnText(feature)) +
-              (turnedOn ? '' :
-                ' The change could not be saved to storage, so ' +
-                'it stands in this window only.'),
-            !turnedOn);
-        });
-        return;
-      }
-      var count = S.featureCount(feature);
-      /* An unreadable stored value is not an empty list: turning
-       * the feature off deletes it too, so it is confirmed and
-       * named like the readable entries, never deleted silently
-       * behind a count of zero. */
-      var unreadable = S.unreadableList(feature) !== null ||
-        S.listAccessUnreadable(feature);
-      if (!count && !unreadable) {
-        var turnedOff = S.setFeature(feature, false);
-        showStatus($('feature-status'), turnedOff
-          ? FEATURE_NAMES[feature] + ' is off.'
-          : S.getFeatures()[feature]
-            ? FEATURE_NAMES[feature] + ' could not be turned ' +
-              'off: the change could not be saved to storage, ' +
-              'so nothing was changed.'
-            : FEATURE_NAMES[feature] + ' is off in this window ' +
-              'only: the change could not be saved to storage.',
-          !turnedOff);
-        render();
-        return;
-      }
-      /* Turning off deletes the stored data: ask, naming how much,
-       * and keep an undo that turns it back on with the data. */
-      input.checked = true;
-      openConfirm({
-        danger: true,
-        title: 'Turn off ' + FEATURE_NAMES[feature] + '?',
-        text: function () {
-          var unreadableNow = S.unreadableList(feature) !== null ||
-            S.listAccessUnreadable(feature);
-          return 'Turning this off deletes ' +
-            featureDataText(feature, S.featureCount(feature)) +
-            (unreadableNow
-              ? ' and an unreadable saved value that could not be read'
-              : '') +
-            '. Nothing more is stored while it is off. ' +
-            (unreadableNow
-              ? 'You can undo this, but undo restores the readable ' +
-                'entries only; the unreadable value cannot be restored.'
-              : 'You can undo this.');
-        },
-        confirmLabel: 'Turn off and delete',
-        onConfirm: function () {
-          /* Snapshot and count as they stand now: data saved
-           * while the dialog waited is deleted too, and the undo
-           * must be able to bring that data back, not only the
-           * data that existed when the switch was flipped. */
-          if (!S.getFeatures()[feature]) {
-            render();
-            $(FEATURE_INPUTS[feature]).focus();
-            return;
-          }
-          count = S.featureCount(feature);
-          var unreadableDeleted = S.unreadableList(feature) !== null ||
-            S.listAccessUnreadable(feature);
-          var snapshot = S.snapshotFeature(feature);
-          var turnedOff = S.setFeature(feature, false);
-          if (S.getFeatures()[feature]) {
-            /* Rolled back whole: the feature and its data stand
-             * as they did, and no undo is offered for a deletion
-             * that did not happen. */
-            showStatus($('feature-status'),
-              FEATURE_NAMES[feature] + ' could not be turned ' +
-              'off: the change could not be saved to storage, ' +
-              'so nothing was changed.', true);
-            render();
-            $(FEATURE_INPUTS[feature]).focus();
-            return;
-          }
-          showStatus($('feature-status'),
-            FEATURE_NAMES[feature] + ' is off and its saved ' +
-            'data is deleted.' + (turnedOff ? '' :
+  $('feature-session-restore').addEventListener('change', function (ev) {
+    var feature = 'sessionRestore';
+    var input = ev.target;
+    if (input.checked) {
+      applySettingChange(function () {
+        /* Standing data kept through a replacement of the
+         * unreadable settings value is named as kept: the
+         * usual turn-on text says nothing from before is kept,
+         * which would hide exactly what was preserved. */
+        var kept = S.featureCount(feature);
+        var keptUnreadable = S.unreadableList(feature) !== null ||
+          S.listAccessUnreadable(feature);
+        var turnedOn = S.setSessionRestore(true);
+        var isOn = S.load().features.sessionRestore;
+        showStatus($('feature-status'), !isOn
+          ? FEATURE_NAMES[feature] + ' could not be turned on: ' +
+            'the change could not be saved to storage, so ' +
+            'nothing was changed.'
+          : (kept || keptUnreadable
+            ? FEATURE_NAMES[feature] + ' is on; ' +
+              (kept ? featureDataText(feature, kept) + ' kept' : '') +
+              (kept && keptUnreadable ? ', and ' : '') +
+              (keptUnreadable
+                ? 'its unreadable saved value is kept, and ' +
+                  'nothing new is recorded until it is discarded'
+                : '') + '.'
+            : P.sessionRestoreOnText()) +
+            (turnedOn ? '' :
               ' The change could not be saved to storage, so ' +
-              'it stands in this window only.'), !turnedOff);
-          showUndo(FEATURE_NAMES[feature] + ' turned off; ' +
-            featureDataText(feature, count) + ' deleted' +
-            (unreadableDeleted
-              ? ', and an unreadable saved value that undo cannot restore'
-              : '') + '.', function () {
-            /* Only this feature comes back, with its data: other
-             * settings and lists changed since stay changed.
-             * The undo is spent either way, so entries that
-             * could not be put back (the list filled meanwhile)
-             * are named instead of silently staying deleted;
-             * entries already back are not failures. */
-            var result = S.restoreFeature(snapshot, true);
-            if (result && !result.missing && !result.persisted) {
-              showStatus($('feature-status'),
-                FEATURE_NAMES[feature] + ' is on again in this ' +
-                'window only: the undo could not be saved to ' +
-                'storage.', true);
-            } else if (!result || result.missing) {
-              showStatus($('feature-status'), result && result.restored
-                ? FEATURE_NAMES[feature] + ' is on again; undo restored ' +
-                  result.restored + ' of ' +
-                  (result.restored + result.missing) + ' entries, and ' +
-                  plural(result.missing, 'entry', 'entries') +
-                  ' could not be restored.'
-                : 'The deleted ' + FEATURE_NAMES[feature] +
-                  ' data could not be restored.', true);
-            }
-          });
-          $(FEATURE_INPUTS[feature]).focus();
-        }
+              'it stands in this window only.'),
+          !turnedOn);
       });
+      return;
+    }
+    var count = S.featureCount(feature);
+    /* An unreadable stored value is not an empty list: turning
+     * the feature off deletes it too, so it is confirmed and
+     * named like the readable entries, never deleted silently
+     * behind a count of zero. */
+    var unreadable = S.unreadableList(feature) !== null ||
+      S.listAccessUnreadable(feature);
+    if (!count && !unreadable) {
+      var turnedOff = S.setSessionRestore(false);
+      showStatus($('feature-status'), turnedOff
+        ? FEATURE_NAMES[feature] + ' is off.'
+        : S.load().features.sessionRestore
+          ? FEATURE_NAMES[feature] + ' could not be turned ' +
+            'off: the change could not be saved to storage, ' +
+            'so nothing was changed.'
+          : FEATURE_NAMES[feature] + ' is off in this window ' +
+            'only: the change could not be saved to storage.',
+        !turnedOff);
+      render();
+      return;
+    }
+    /* Turning off deletes the stored data: ask, naming how much,
+     * and keep an undo that turns it back on with the data. */
+    input.checked = true;
+    openConfirm({
+      danger: true,
+      title: 'Turn off ' + FEATURE_NAMES[feature] + '?',
+      text: function () {
+        var unreadableNow = S.unreadableList(feature) !== null ||
+          S.listAccessUnreadable(feature);
+        return 'Turning this off deletes ' +
+          featureDataText(feature, S.featureCount(feature)) +
+          (unreadableNow
+            ? ' and an unreadable saved value that could not be read'
+            : '') +
+          '. Nothing more is stored while it is off. ' +
+          (unreadableNow
+            ? 'You can undo this, but undo restores the readable ' +
+              'entries only; the unreadable value cannot be restored.'
+            : 'You can undo this.');
+      },
+      confirmLabel: 'Turn off and delete',
+      onConfirm: function () {
+        /* Snapshot and count as they stand now: data saved
+         * while the dialog waited is deleted too, and the undo
+         * must be able to bring that data back, not only the
+         * data that existed when the switch was flipped. */
+        if (!S.load().features.sessionRestore) {
+          render();
+          $('feature-session-restore').focus();
+          return;
+        }
+        count = S.featureCount(feature);
+        var unreadableDeleted = S.unreadableList(feature) !== null ||
+          S.listAccessUnreadable(feature);
+        var snapshot = S.snapshotFeature(feature);
+        var turnedOff = S.setSessionRestore(false);
+        if (S.load().features.sessionRestore) {
+          /* Rolled back whole: the feature and its data stand
+           * as they did, and no undo is offered for a deletion
+           * that did not happen. */
+          showStatus($('feature-status'),
+            FEATURE_NAMES[feature] + ' could not be turned ' +
+            'off: the change could not be saved to storage, ' +
+            'so nothing was changed.', true);
+          render();
+          $('feature-session-restore').focus();
+          return;
+        }
+        showStatus($('feature-status'),
+          FEATURE_NAMES[feature] + ' is off and its saved ' +
+          'data is deleted.' + (turnedOff ? '' :
+            ' The change could not be saved to storage, so ' +
+            'it stands in this window only.'), !turnedOff);
+        showUndo(FEATURE_NAMES[feature] + ' turned off; ' +
+          featureDataText(feature, count) + ' deleted' +
+          (unreadableDeleted
+            ? ', and an unreadable saved value that undo cannot restore'
+            : '') + '.', function () {
+          /* Only this feature comes back, with its data: other
+           * settings and lists changed since stay changed.
+           * The undo is spent either way, so entries that
+           * could not be put back (the list filled meanwhile)
+           * are named instead of silently staying deleted;
+           * entries already back are not failures. */
+          var result = S.restoreFeature(snapshot, true);
+          if (result && !result.missing && !result.persisted) {
+            showStatus($('feature-status'),
+              FEATURE_NAMES[feature] + ' is on again in this ' +
+              'window only: the undo could not be saved to ' +
+              'storage.', true);
+          } else if (!result || result.missing) {
+            showStatus($('feature-status'), result && result.restored
+              ? FEATURE_NAMES[feature] + ' is on again; undo restored ' +
+                result.restored + ' of ' +
+                (result.restored + result.missing) + ' entries, and ' +
+                plural(result.missing, 'entry', 'entries') +
+                ' could not be restored.'
+              : 'The deleted ' + FEATURE_NAMES[feature] +
+                ' data could not be restored.', true);
+          }
+        });
+        $('feature-session-restore').focus();
+      }
     });
   });
 
@@ -1229,7 +1190,7 @@
    * one is not wiped by an unrelated render. */
   var brokenListsSignature = null;
   function renderBrokenLists() {
-    var broken = Object.keys(FEATURE_INPUTS).filter(function (feature) {
+    var broken = LISTS.filter(function (feature) {
       return S.unreadableList(feature) !== null ||
         S.listAccessUnreadable(feature);
     });
@@ -1314,7 +1275,7 @@
               'is gone, and recording for it resumes' +
               (S.loadError()
                 ? ' once the unreadable settings value is also ' +
-                  'discarded and the feature is on'
+                  'discarded'
                 : '') +
               '. This cannot be undone.' +
               (S.unreadableList(feature) !== null
@@ -1341,9 +1302,8 @@
   }
 
   function renderFeatures(settings) {
-    Object.keys(FEATURE_INPUTS).forEach(function (feature) {
-      $(FEATURE_INPUTS[feature]).checked = !!settings.features[feature];
-    });
+    $('feature-session-restore').checked =
+      !!settings.features.sessionRestore;
     $('settings-broken').hidden = !S.loadError();
     if (S.loadError()) {
       var standing = standingDataParts();
@@ -1362,7 +1322,8 @@
         (standing.length
           ? ' Saved data that can still be read stands: ' +
             standing.join(', ') + '. Discarding the unreadable ' +
-            'value keeps it and turns the features holding it on.'
+            'value keeps it; session restore is on in the ' +
+            'defaults, so a standing session is kept too.'
           : '');
     }
     renderBrokenLists();
@@ -2141,9 +2102,9 @@
           'unreadable value is gone. ' +
           (standing.length
             ? 'Saved data that can still be read is kept (' +
-              standing.join(', ') + '), and the features ' +
-              'holding it are turned on so it is not deleted ' +
-              'as stale. '
+              standing.join(', ') + '), and session restore ' +
+              'is on in the defaults so a standing session is ' +
+              'not deleted as stale. '
             : '') +
           'This cannot be undone. Copy it first if you want ' +
           'to keep it.';
@@ -2209,9 +2170,7 @@
       (settingsUnreadable
         ? ' Saved settings could not be read, so the file holds ' +
           'the defaults in use, not the unreadable value; the ' +
-          'readable saved pages above are included, with their ' +
-          'features marked on in the file so importing it ' +
-          'keeps them.'
+          'readable saved pages above are included.'
         : ''),
       !!(excluded || unreadableLists.length ||
         settingsUnreadable));
@@ -2331,7 +2290,7 @@
          * included, is named with its actual counts. */
         text: function () {
           var standing = S.loadError() ? standingDataParts() : [];
-          var unreadableLists = Object.keys(FEATURE_INPUTS)
+          var unreadableLists = LISTS
             .some(function (feature) {
               return S.unreadableList(feature) !== null ||
                 S.listAccessUnreadable(feature);
@@ -2446,8 +2405,8 @@
     var settings = S.load();
     var settingsUnreadable = !!S.loadError();
     /* featureCount names the readable entries standing even
-     * while the settings value is unreadable and the gates are
-     * unknown, so the deletion is confirmed with its actual
+     * while the settings value is unreadable and the session
+     * gate is unknown, so the deletion is confirmed with its actual
      * counts, never zeroes over live lists. */
     var parts = [
       plural(settings.search.customEngines.length,
@@ -2464,15 +2423,15 @@
     parts.push(sessionTabs
       ? 'a saved session of ' + plural(sessionTabs, 'tab', 'tabs')
       : 'no saved session');
-    var unreadableLists = Object.keys(FEATURE_INPUTS)
+    var unreadableLists = LISTS
       .filter(function (feature) {
         return S.unreadableList(feature) !== null ||
           S.listAccessUnreadable(feature);
       });
     var unknownKeys = S.unknownStoredKeyCount();
     return 'Resetting restores every setting to its default (theme, ' +
-      'tab layout, tab limit, default search engine and the ' +
-      'saved-pages switches) and deletes ' + parts.join(', ') +
+      'tab layout, default search engine and the session-restore ' +
+      'switch) and deletes ' + parts.join(', ') +
       (unreadableLists.length
         ? ', and unreadable saved data for ' +
           unreadableLists.map(function (feature) {
@@ -2703,9 +2662,9 @@
    * not match are hidden until the search is cleared. Site and Share
    * take part while they are available for their own addresses. */
   var SECTION_KEYWORDS = {
-    appearance: 'theme dark light system color colour layout vertical horizontal tabs limit maximum',
+    appearance: 'theme dark light system color colour layout vertical horizontal tabs',
     search: 'engine google duckduckgo bing startpage brave yahoo query default',
-    features: 'opt-in save stored bookmarks closed session downloads restore privacy',
+    features: 'save stored bookmarks closed session downloads restore privacy',
     permissions: 'camera microphone location allow always grant site feature expiry content data delete cookies storage sites erase wipe',
     site: 'data delete cookies storage origin permissions content',
     share: 'link copy send invite goto',

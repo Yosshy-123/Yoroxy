@@ -3066,7 +3066,7 @@ describe('proxied-page behaviour', () => {
     await withShellTest({
       loadPath: '/',
       settingsOverrides: {
-        features: { downloads: true, sessionRestore: false },
+        features: { sessionRestore: false },
       },
       contextOptions: { acceptDownloads: true },
     }, async (page, { fixtureBase }) => {

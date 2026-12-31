@@ -59,9 +59,9 @@ describe('settings and internal pages', () => {
     });
   });
 
-  it('PAGES-T2: turning a feature off asks with a count and undo restores it; deletions stack', async () => {
+  it('PAGES-T2: turning session restore off asks with a count and undo restores it; deletions stack', async () => {
     await withShellTest(
-      { injected: true, settingsOverrides: { features: { bookmarks: true } } },
+      { injected: true },
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('PAGES-T2', page, async () => {
           await page.evaluate((base) => {
@@ -87,27 +87,64 @@ describe('settings and internal pages', () => {
             () => document.querySelectorAll('#bookmark-list .saved-row').length === 2, null, { polling: 100 },
           );
 
-          // Turning off asks, naming the count; cancelling keeps all.
+          // Session restore is the one switch, on by default;
+          // the lists that are always kept and the fixed tab
+          // cap have no setting here.
           const settings = await openInternal(page, 'yoroxy://settings');
-          await settings.click('#feature-bookmarks');
-          await settings.waitForSelector('#confirm-dialog[open]');
-          assert.match(await settings.textContent('#confirm-text'), /2 saved pages/);
-          await settings.click('#confirm-dialog button[value="cancel"]');
-          assert.equal(await settings.isChecked('#feature-bookmarks'), true);
+          assert.equal(await settings.evaluate(() =>
+            ['feature-bookmarks', 'feature-closed-tabs',
+              'feature-downloads', 'max-tabs']
+              .every((id) => !document.getElementById(id))), true,
+            'no switch or tab-limit setting stands in Settings');
+          assert.equal(
+            await settings.isChecked('#feature-session-restore'), true,
+            'session restore is on by default');
 
-          await settings.click('#feature-bookmarks');
+          // A saved session stands (planted now, after the
+          // shell's own saves, so it is the one counted).
+          await page.evaluate((base) => {
+            localStorage.setItem('yoroxy:session', JSON.stringify({
+              tabs: [
+                { url: `${base}/a`, title: 'A page', pinned: false },
+                { url: `${base}/b`, title: 'B page', pinned: false },
+              ],
+              activeIndex: 0, at: 1,
+            }));
+          }, fixtureBase);
+
+          // Turning it off asks, naming the count; cancelling
+          // keeps all.
+          await settings.click('#feature-session-restore');
+          await settings.waitForSelector('#confirm-dialog[open]');
+          assert.match(await settings.textContent('#confirm-text'),
+            /2 tabs in the saved session/);
+          await settings.click('#confirm-dialog button[value="cancel"]');
+          assert.equal(
+            await settings.isChecked('#feature-session-restore'), true);
+
+          await settings.click('#feature-session-restore');
           await settings.waitForSelector('#confirm-dialog[open]');
           await settings.click('#confirm-dialog button[value="confirm"]');
           await settings.waitForFunction(
-            () => !document.getElementById('feature-bookmarks').checked, null, { polling: 100 },
+            () => !document.getElementById('feature-session-restore').checked, null, { polling: 100 },
           );
           assert.equal(
-            await page.evaluate(() => localStorage.getItem('yoroxy:bookmarks')),
+            await page.evaluate(() => localStorage.getItem('yoroxy:session')),
             null,
+          );
+          assert.equal(
+            await page.evaluate(() =>
+              JSON.parse(localStorage.getItem('yoroxy:bookmarks')).length),
+            2, 'the always-kept bookmarks stand through it',
           );
           await settings.click('#undo-btn');
           await settings.waitForFunction(
-            () => document.getElementById('feature-bookmarks').checked, null, { polling: 100 },
+            () => document.getElementById('feature-session-restore').checked, null, { polling: 100 },
+          );
+          assert.equal(
+            await page.evaluate(() =>
+              JSON.parse(localStorage.getItem('yoroxy:session')).tabs.length),
+            2, 'undo brings the saved session back',
           );
           const bookmarks = await openInternal(page, 'yoroxy://bookmarks');
           await bookmarks.waitForFunction(
@@ -172,7 +209,7 @@ describe('settings and internal pages', () => {
             version: 1,
             settings: {
               theme: 'light',
-              features: { bookmarks: true },
+              features: { sessionRestore: true },
               search: { defaultEngineId: 'ddg', customEngines: [] },
               permissions: [],
             },
@@ -227,11 +264,32 @@ describe('settings and internal pages', () => {
     );
   });
 
-  it('PAGES-T4: session restore saves at once when turned on and restores in new tabs', async () => {
+  it('PAGES-T4: session restore is on by default, saves at once when turned back on, and restores in new tabs', async () => {
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('PAGES-T4', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
+        // On by default: the open tab is saved with no switch
+        // touched.
+        await page.waitForFunction(
+          () => {
+            const raw = localStorage.getItem('yoroxy:session');
+            return raw && JSON.parse(raw).tabs.length === 1;
+          },
+          null,
+          { timeout: 15000, polling: 100 },
+        );
         const frame = await openSettings(page);
+        assert.equal(
+          await frame.isChecked('#feature-session-restore'), true);
+        // Off deletes the saved session; on again saves the
+        // open tabs at once.
+        await frame.click('#feature-session-restore');
+        await frame.waitForSelector('#confirm-dialog[open]');
+        await frame.click('#confirm-dialog button[value="confirm"]');
+        await page.waitForFunction(
+          () => localStorage.getItem('yoroxy:session') === null,
+          null, { timeout: 15000, polling: 100 },
+        );
         await frame.click('#feature-session-restore');
         await page.waitForFunction(
           () => {

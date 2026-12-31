@@ -146,8 +146,8 @@
      * ('yoroxy://settings' and its kin, one level per page, the
      * Settings sections sharing theirs). Nothing is written to
      * storage: a list of zoomed origins would name sites the user
-     * visited, and saved pages are opt-in (Settings), so zoom
-     * follows the site mute and lives in memory, gone when the
+     * visited, so zoom follows the site mute and lives in
+     * memory, gone when the
      * shell closes. The map is bounded, oldest first out, so a
      * long session cannot grow it without limit; a level of 100%
      * is the default and is not kept at all.
@@ -572,19 +572,12 @@
      *   (container-scramjet.js snapshotSession), for a reopened tab
      * Returns the tab, or null when the tab limit is reached.
      */
-    /* How many tabs may be open: the user's setting. Loading the
-     * settings already clamps it to its range (settings/schema.js),
-     * so it is read as it stands. Read fresh so a Settings change
-     * applies to the next tab; lowering it below the open count
-     * closes nothing, it only stops new tabs until enough are
-     * closed. */
-    function tabLimit() {
-      return Y.settings.load().maxTabs;
-    }
-
     function createTab(o) {
       o = o || {};
-      if (tabs.length >= tabLimit()) {
+      /* The fixed tab cap (config.js MAX_TABS): reaching it
+       * closes nothing, it only stops new tabs until enough are
+       * closed. */
+      if (tabs.length >= C.MAX_TABS) {
         emit('limit');
         return null;
       }
@@ -1782,7 +1775,6 @@
       find: find,
       indexOf: indexOf,
       getTabs: function () { return tabs.slice(); },
-      tabLimit: tabLimit,
       getActive: getActive,
       /* A form target's frame prefix: the submission loads
        * under it, so the tab's session entries adopt into its

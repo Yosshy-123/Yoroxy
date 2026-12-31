@@ -1,9 +1,8 @@
 /*
  * History page (yoroxy://history): the open tabs' history for
  * this session, the closed-tab list, and the saved session. The
- * session history itself is never stored; the closed-tab list
- * and the saved session are kept only while their features are
- * on in Settings.
+ * session history itself is never stored; the saved session is
+ * kept only while session restore is on in Settings.
  */
 (function (global) {
   'use strict';
@@ -213,10 +212,11 @@
 
   function renderSaved() {
     query = getQuery();
-    var features = S.getFeatures();
+    var sessionRestore = S.load().features.sessionRestore;
     /* The non-row controls this render can hide or replace:
-     * each section's Turn on (rebuilt with its empty list) and
-     * its clear / restore buttons. The search box is never
+     * the session section's Turn on (rebuilt with its empty
+     * list) and each section's clear / restore buttons. The
+     * search box is never
      * hidden on this page, so it needs no entry. */
     var capturedControl = P.captureControlFocus([
       [$('closed-list').querySelector('.saved-empty button'),
@@ -228,14 +228,11 @@
       [$('session-clear'), 'session']
     ]);
 
-    var closed = features.closedTabs ? S.getClosedTabs() : [];
+    var closed = S.getClosedTabs();
     P.renderSavedList('closed-list', filtered(closed), {
       emptyText: query && closed.length
         ? 'No closed tab matches "' + queryText + '".'
-        : features.closedTabs
-          ? 'No closed tabs recorded.'
-          : P.FEATURE_NAMES.closedTabs + ' is off.',
-      turnOnFeature: features.closedTabs || query ? null : 'closedTabs',
+        : 'No closed tabs recorded.',
       onOpen: function (item, _index, newTab) {
         return openSaved(item, newTab);
       },
@@ -266,7 +263,7 @@
       }
     });
 
-    var session = features.sessionRestore ? S.getSession() : null;
+    var session = sessionRestore ? S.getSession() : null;
     /* The rows shown, each with its place in the saved session:
      * identical tabs are told apart by that place (pinned, active),
      * not by value, so deleting a row deletes the tab it showed. */
@@ -279,11 +276,10 @@
       sessionRows.map(function (row) { return row.item; }), {
         emptyText: query && session && session.tabs.length
           ? 'No saved session tab matches "' + queryText + '".'
-          : features.sessionRestore
+          : sessionRestore
             ? 'No saved session.'
             : P.FEATURE_NAMES.sessionRestore + ' is off.',
-        turnOnFeature: features.sessionRestore || query
-          ? null : 'sessionRestore',
+        turnOnSessionRestore: !sessionRestore && !query,
         meta: function (item, shownIndex) {
           if (!session) return '';
           var marks = [];

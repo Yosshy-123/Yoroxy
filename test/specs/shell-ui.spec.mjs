@@ -73,7 +73,7 @@ describe('shell interface', () => {
 
   it('SHELL-UI-03: address suggestions are a combobox cycling through the typed text', async () => {
     await withShellTest(
-      { settingsOverrides: { features: { bookmarks: true } } },
+      {},
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('SHELL-UI-03', page, async () => {
           await loadFixturePath(page, fixtureBase, '/');
@@ -133,7 +133,7 @@ describe('shell interface', () => {
 
   it('SHELL-UI-05: Alt+Shift+B bookmarks and removes, Alt+Z undoes the removal', async () => {
     await withShellTest(
-      { settingsOverrides: { features: { bookmarks: true } } },
+      {},
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('SHELL-UI-05', page, async () => {
           await loadFixturePath(page, fixtureBase, '/');

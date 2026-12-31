@@ -1,10 +1,8 @@
 /*
- * The opt-in saved pages and the address-bar signals around them:
+ * The saved pages and the address-bar signals around them:
  *
- *   SAVED-T1 bookmark and closed-tab suggestions appear while
- *            their features are on; with bookmarks off the star
- *            stores nothing; a saved session past the tab limit
- *            restores what fits and keeps the rest saved; a
+ *   SAVED-T1 bookmark and closed-tab suggestions appear, the
+ *            lists being always kept; a
  *            restored tab that lands on the error page keeps its
  *            saved entry until it is taken elsewhere or closed,
  *            a redirect-then-error tab's Reload retry included.
@@ -16,8 +14,8 @@
  *   SAVED-T5 opening one restricted closed-tab row keeps the
  *            unopened remainder of a partial session restore
  *            saved, and its error landing joins no session.
- *   SAVED-T6 a saved tab whose creation fails at boot keeps
- *            its place in the unopened remainder's order.
+ *   SAVED-T6 a saved tab whose creation fails at boot stands
+ *            in the unopened remainder.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -33,9 +31,9 @@ import {
 } from '../support/shell.mjs';
 
 describe('saved pages and address signals', () => {
-  it('SAVED-T1: bookmarks suggest while on and store nothing while off; closed tabs suggest while on', async () => {
+  it('SAVED-T1: bookmarks and closed tabs are always kept and suggest', async () => {
     await withShellTest(
-      { injected: true, settingsOverrides: { features: { bookmarks: true, closedTabs: true } } },
+      { injected: true },
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('SAVED-T1', page, async () => {
           await loadFixturePath(page, fixtureBase, '/');
@@ -90,7 +88,7 @@ describe('saved pages and address signals', () => {
           );
           assert.ok(
             closedStored.some((entry) => entry.url === `${fixtureBase}/p2`),
-            'the closed tab is stored while the feature is on',
+            'the closed tab is stored',
           );
           await page.click('#address');
           await page.fill('#address', 'p2');
@@ -108,73 +106,19 @@ describe('saved pages and address signals', () => {
       },
     );
 
-    // With the feature off (the default), the star stores nothing.
+    // No setting touched at all: the star stores, there being
+    // no switch to turn on first.
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
-      await withFailureArtifacts('SAVED-T1-off', page, async () => {
+      await withFailureArtifacts('SAVED-T1-default', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
         await page.click('#bookmark-btn');
         await page.waitForSelector('#toasts .toast');
-        assert.match(await page.textContent('#toasts'), /Bookmarks are off/);
-        const stored = await page.evaluate(() => localStorage.getItem('yoroxy:bookmarks'));
-        assert.equal(stored, null, 'nothing is stored while off');
+        assert.match(await page.textContent('#toasts'), /Bookmarked/);
+        const stored = await page.evaluate(
+          () => JSON.parse(localStorage.getItem('yoroxy:bookmarks') || '[]'));
+        assert.equal(stored.length, 1, 'stored with no switch touched');
       });
     });
-
-    // A saved session past the tab limit: the shell restores
-    // what fits by itself, says so, and the tab that did not
-    // open stays in the saved session after the debounced save
-    // of the opened tabs - it is not overwritten away.
-    await withShellTest(
-      {
-        settingsOverrides: { maxTabs: 5, features: { sessionRestore: true } },
-        beforeShell: async (context, { fixtureBase }) => {
-          const tabs = [1, 2, 3, 4, 5, 6].map((n) => ({
-            url: `${fixtureBase}/?saved=${n}`,
-            title: `Saved ${n}`,
-            pinned: false,
-          }));
-          await seedSavedSession(context, tabs);
-        },
-      },
-      async (page) => {
-        await withFailureArtifacts('SAVED-T1-session-overflow', page, async () => {
-          await waitForTabCount(page, 5);
-          await page.waitForSelector('#toasts .toast');
-          assert.match(await page.textContent('#toasts'),
-            /Restored 5 of 6 saved tab\(s\); 1 could not be opened/);
-          assert.match(await page.textContent('#toasts'),
-            /remain in the saved session/);
-          // Pinning an open tab changes the stored form, so a
-          // stored pin proves a save ran after the partial
-          // restore (a save whose stored form already stands
-          // keeps its saved-at time, so the time alone cannot
-          // prove one ran); that save of the five open tabs
-          // must still carry the sixth.
-          await page.evaluate(() => {
-            const tabs = window.Yoroxy.shell.tabs;
-            tabs.setPinned(tabs.getTabs()[0].id, true);
-          });
-          await page.waitForFunction(
-            () => {
-              const stored = JSON.parse(
-                localStorage.getItem('yoroxy:session') || 'null');
-              return stored &&
-                stored.tabs.some((tab) => tab.pinned === true);
-            },
-            null,
-            { timeout: 15000, polling: 100 },
-          );
-          const stored = await page.evaluate(
-            () => JSON.parse(localStorage.getItem('yoroxy:session') || 'null'),
-          );
-          assert.ok(stored, 'the saved session still stands');
-          assert.equal(stored.tabs.length, 6,
-            'the tab past the limit was not overwritten away');
-          assert.match(stored.tabs[5].url, /saved=6/,
-            'the unopened tab is the one kept');
-        });
-      },
-    );
 
     // A saved session tab under sandbox restrictions restores
     // under them, and the save that follows keeps them stored:
@@ -184,7 +128,6 @@ describe('saved pages and address signals', () => {
     // unrestricted tab in its place.
     await withShellTest(
       {
-        settingsOverrides: { features: { sessionRestore: true } },
         beforeShell: async (context, { fixtureBase }) => {
           const tabs = [{
             url: `${fixtureBase}/p2`,
@@ -232,7 +175,6 @@ describe('saved pages and address signals', () => {
     );
     await withShellTest(
       {
-        settingsOverrides: { features: { sessionRestore: true } },
         beforeShell: async (context, { fixtureBase }) => {
           const tabs = [{
             url: `${fixtureBase}/p2`,
@@ -295,7 +237,6 @@ describe('saved pages and address signals', () => {
     const unreachable = 'http://127.0.0.1:9/';
     await withShellTest(
       {
-        settingsOverrides: { features: { sessionRestore: true } },
         beforeShell: async (context, { fixtureBase }) => {
           await seedSavedSession(context, [
             { url: unreachable, title: 'Saved unreachable', pinned: false },
@@ -362,7 +303,6 @@ describe('saved pages and address signals', () => {
     // too: with no other tab saved, the session goes away.
     await withShellTest(
       {
-        settingsOverrides: { features: { sessionRestore: true } },
         beforeShell: (context) => seedSavedSession(context, [
           { url: unreachable, title: 'Saved unreachable', pinned: false },
         ]),
@@ -417,7 +357,6 @@ describe('saved pages and address signals', () => {
     // differing from the saved address.
     await withShellTest(
       {
-        settingsOverrides: { features: { sessionRestore: true } },
         beforeShell: async (context, { fixtureBase }) => {
           await seedSavedSession(context, [
             { url: `${fixtureBase}/redirect-unreachable`,
@@ -545,9 +484,7 @@ describe('saved pages and address signals', () => {
 
   it('SAVED-T4: History rows reopen a restricted closed tab and session tab under their restrictions', async () => {
     await withShellTest(
-      { injected: true,
-        settingsOverrides: { features: { closedTabs: true,
-          sessionRestore: true } } },
+      { injected: true },
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('SAVED-T4', page, async () => {
           await page.evaluate((base) => {
@@ -611,8 +548,6 @@ describe('saved pages and address signals', () => {
   it('SAVED-T5: one restricted row open keeps the unopened remainder saved', async () => {
     await withShellTest(
       {
-        settingsOverrides: { maxTabs: 5, features: {
-          closedTabs: true, sessionRestore: true } },
         beforeShell: async (context, { fixtureBase }) => {
           const tabs = [1, 2, 3, 4, 5, 6].map((n) => ({
             url: `${fixtureBase}/?saved=${n}`,
@@ -620,23 +555,54 @@ describe('saved pages and address signals', () => {
             pinned: false,
           }));
           await seedSavedSession(context, tabs);
+          // The sixth saved tab cannot be created at boot, so
+          // it stands as the unopened remainder (the trap
+          // SAVED-T6 uses, on the shell object the container
+          // publishes before it restores).
           await context.addInitScript(() => {
-            if (window === window.top &&
-                window.location.pathname === '/container.html') {
-              localStorage.setItem('yoroxy:closed-tabs',
-                JSON.stringify([{
-                  url: 'http://127.0.0.1:9/',
-                  title: 'Closed unreachable', at: 1,
-                  sandboxRestrictions: [['allow-scripts']],
-                }]));
-            }
+            if (window !== window.top ||
+                window.location.pathname !== '/container.html') return;
+            localStorage.setItem('yoroxy:closed-tabs',
+              JSON.stringify([{
+                url: 'http://127.0.0.1:9/',
+                title: 'Closed unreachable', at: 1,
+                sandboxRestrictions: [['allow-scripts']],
+              }]));
+            let namespace;
+            Object.defineProperty(window, 'Yoroxy', {
+              configurable: true,
+              get: () => namespace,
+              set: (value) => {
+                namespace = value;
+                if (!value ||
+                    Object.getOwnPropertyDescriptor(value, 'shell')) {
+                  return;
+                }
+                let shell;
+                Object.defineProperty(value, 'shell', {
+                  configurable: true,
+                  get: () => shell,
+                  set: (next) => {
+                    shell = next;
+                    const createTab = next.tabs.createTab;
+                    next.tabs.createTab = (opts) => {
+                      if (opts && opts.target &&
+                          String(opts.target.url).includes('saved=6')) {
+                        throw new Error('creation failed');
+                      }
+                      return createTab(opts);
+                    };
+                  },
+                });
+              },
+            });
           });
         },
       },
       async (page) => {
         await withFailureArtifacts('SAVED-T5', page, async () => {
-          // Five of six restore; the sixth is the unopened
-          // remainder. Closing one tab makes room, and opening
+          // Five of six restore; the sixth could not be
+          // created and is the unopened remainder. Opening
           // the restricted closed-tab row - which lands on the
           // error page - is a single open, not a session
           // restore: the remainder stays saved and the failed
@@ -690,8 +656,6 @@ describe('saved pages and address signals', () => {
   it('SAVED-T6: a boot creation failure keeps the remainder in saved order', async () => {
     await withShellTest(
       {
-        settingsOverrides: { maxTabs: 5,
-          features: { sessionRestore: true } },
         beforeShell: async (context, { fixtureBase }) => {
           const tabs = [1, 2, 3, 4, 5, 6].map((n) => ({
             url: `${fixtureBase}/?saved=${n}`,
@@ -738,10 +702,10 @@ describe('saved pages and address signals', () => {
       },
       async (page) => {
         await withFailureArtifacts('SAVED-T6', page, async () => {
-          await waitForTabCount(page, 4);
+          await waitForTabCount(page, 5);
           await page.waitForSelector('#toasts .toast');
           assert.match(await page.textContent('#toasts'),
-            /Restored 4 of 6 saved tab\(s\); 2 could not be opened/);
+            /Restored 5 of 6 saved tab\(s\); 1 could not be opened/);
           await page.evaluate(() => {
             const tabs = window.Yoroxy.shell.tabs;
             tabs.setPinned(tabs.getTabs()[0].id, true);
@@ -755,10 +719,9 @@ describe('saved pages and address signals', () => {
           const stored = await page.evaluate(() => JSON.parse(
             localStorage.getItem('yoroxy:session') || 'null'));
           const urls = stored.tabs.map((t) => t.url);
-          assert.ok(urls[4].includes('saved=2') &&
-            urls[5].includes('saved=6'),
-          'the failed tab keeps its place ahead of the tab ' +
-            'past the limit: ' + urls);
+          assert.ok(urls[5].includes('saved=2'),
+          'the failed tab stands in the remainder after the ' +
+            'opened tabs: ' + urls);
         });
       },
     );

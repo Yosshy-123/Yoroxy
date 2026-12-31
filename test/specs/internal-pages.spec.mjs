@@ -3,14 +3,14 @@
  * settings sub-pages, and version open by address, menu,
  * shortcut, and mutual navigation; unknown yoroxy:// paths
  * error without searching; bookmark editing and open-all;
- * download recording under its opt-in.
+ * downloads recorded as they happen.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createServer } from 'node:net';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { assertStable, pollUntil } from '../support/stable.mjs';
+import { pollUntil } from '../support/stable.mjs';
 import {
   activeFrame,
   loadFixturePath,
@@ -147,7 +147,7 @@ describe('internal pages', () => {
 
   it('PAGES-T9: bookmarks edit in place, refuse duplicates, and open all in new tabs', async () => {
     await withShellTest(
-      { injected: true, settingsOverrides: { features: { bookmarks: true } } },
+      { injected: true },
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('PAGES-T9', page, async () => {
           await page.evaluate((base) => {
@@ -224,7 +224,7 @@ describe('internal pages', () => {
     );
   });
 
-  it('PAGES-T10: downloads record only while the list is on, blob without an address', async () => {
+  it('PAGES-T10: downloads record as they happen, blob without an address', async () => {
     await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('PAGES-T10', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
@@ -238,27 +238,27 @@ describe('internal pages', () => {
           a.textContent = 'download';
           document.body.appendChild(a);
         });
+        const downloadsSeenEarly = [];
+        page.on('download', (d) => downloadsSeenEarly.push(d));
         await frame.click('#blob-download');
-        await assertStable(
-          () => page.evaluate(() => localStorage.getItem('yoroxy:downloads')),
-          {
-            windowMs: 500,
-            expected: null,
-            message: 'nothing recorded while the download list is off',
-          },
-        );
+        await pollUntil(() => downloadsSeenEarly.length,
+          (n) => n === 1,
+          { timeoutMs: 15000, message: 'the first download is saved' });
+        await page.waitForFunction(() => {
+          const raw = localStorage.getItem('yoroxy:downloads');
+          return raw && JSON.parse(raw).length === 1;
+        }, null, { timeout: 15000, polling: 100 });
 
+        // The list stands from the start: no switch, no
+        // turn-on screen, the recorded download already there.
         const downloads = await openInternal(page, 'yoroxy://downloads');
         await downloads.waitForFunction(() =>
-          /download list is off/i.test(
-            document.getElementById('download-list').textContent), null, { polling: 100 });
-        await downloads.evaluate(() => {
+          document.querySelectorAll('#download-list .saved-row').length === 1,
+          null, { polling: 100 });
+        assert.equal(await downloads.evaluate(() =>
           [...document.querySelectorAll('#download-list button')]
-            .find((b) => b.textContent.startsWith('Turn on')).click();
-        });
-        await downloads.waitForFunction(() =>
-          /No downloads yet/.test(
-            document.getElementById('download-list').textContent), null, { polling: 100 });
+            .some((b) => b.textContent.startsWith('Turn on'))), false,
+          'no turn-on screen for a list that is always kept');
 
         // Back to the fixture and download again, both kinds.
         await loadFixturePath(page, fixtureBase, '/');
@@ -296,7 +296,7 @@ describe('internal pages', () => {
           'the saved file download is exactly the fixture file bytes');
         await page.waitForFunction(() => {
           const raw = localStorage.getItem('yoroxy:downloads');
-          return raw && JSON.parse(raw).length === 2;
+          return raw && JSON.parse(raw).length === 3;
         }, null, { timeout: 15000, polling: 100 });
         const stored = await page.evaluate(() =>
           JSON.parse(localStorage.getItem('yoroxy:downloads')));
@@ -309,7 +309,7 @@ describe('internal pages', () => {
 
         const list = await openInternal(page, 'yoroxy://downloads');
         await list.waitForFunction(() =>
-          document.querySelectorAll('#download-list .saved-row').length === 2, null, { polling: 100 });
+          document.querySelectorAll('#download-list .saved-row').length === 3, null, { polling: 100 });
         assert.match(await list.textContent('#download-list'),
           /no address to fetch again/);
         // Remove one, undo brings it back.
@@ -319,10 +319,10 @@ describe('internal pages', () => {
             .find((b) => b.textContent === 'Remove').click();
         });
         await list.waitForFunction(() =>
-          document.querySelectorAll('#download-list .saved-row').length === 1, null, { polling: 100 });
+          document.querySelectorAll('#download-list .saved-row').length === 2, null, { polling: 100 });
         await list.click('#undo-btn');
         await list.waitForFunction(() =>
-          document.querySelectorAll('#download-list .saved-row').length === 2, null, { polling: 100 });
+          document.querySelectorAll('#download-list .saved-row').length === 3, null, { polling: 100 });
       });
     });
   });
@@ -507,8 +507,7 @@ describe('internal pages', () => {
     await withShellTest({
       injected: true,
       settingsOverrides: {
-        features: { bookmarks: false, closedTabs: false,
-          sessionRestore: false, downloads: true },
+        features: { sessionRestore: false },
       },
     }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('PAGES-T13', page, async () => {

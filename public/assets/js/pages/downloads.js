@@ -1,7 +1,7 @@
 /*
  * Downloads page (yoroxy://downloads): downloads started in
- * Yoroxy, newest first, kept only while the download list is on
- * in Settings. An entry says when a download started and where
+ * Yoroxy, newest first. An entry says when a download started
+ * and where
  * it came from; the browser's own download progress is not
  * visible to Yoroxy, so no finished state is claimed.
  */
@@ -87,8 +87,7 @@
   function render() {
     P.renderStorageWarning();
     query = getQuery();
-    var features = S.getFeatures();
-    var downloads = features.downloads ? S.getDownloads() : [];
+    var downloads = S.getDownloads();
     var shown = downloads.filter(function (item) {
       return P.matchesQuery(query,
         [item.filename, item.url, item.source]);
@@ -97,8 +96,7 @@
     var listEl = $('download-list');
     var capturedFocus = P.captureSavedFocus(listEl);
     /* The non-row controls this render can hide or replace:
-     * Turn on (rebuilt with the empty list), Clear, and the
-     * search box. */
+     * Clear and the search box. */
     var capturedControl = P.captureControlFocus([
       [listEl.querySelector('.saved-empty button'), 'downloads'],
       [$('download-clear'), 'downloads'],
@@ -110,35 +108,7 @@
       empty.appendChild(el('p', 'row-desc',
         query && downloads.length
           ? 'No download matches "' + queryText + '".'
-          : features.downloads
-            ? 'No downloads yet.'
-            : P.FEATURE_NAMES.downloads + ' is off.'));
-      if (!features.downloads && !query) {
-        var turnOn = el('button', 'btn btn-small',
-          'Turn on ' + P.FEATURE_NAMES.downloads);
-        turnOn.type = 'button';
-        turnOn.addEventListener('click', function () {
-          /* As the other list pages: refused, with the reason,
-           * while the saved settings cannot be read. */
-          var turnedOn = S.setFeature('downloads', true);
-          status(turnedOn
-            ? P.featureOnText('downloads')
-            : S.getFeatures().downloads
-              ? P.FEATURE_NAMES.downloads +
-                ' is on in this window only: the change could ' +
-                'not be saved to storage.'
-              : P.FEATURE_NAMES.downloads +
-                ' could not be turned on: ' +
-                (S.loadError()
-                  ? 'saved settings could not be read, so ' +
-                    'nothing was changed. Open Settings to copy ' +
-                    'or discard the unreadable value.'
-                  : 'the change could not be saved to storage, ' +
-                    'so nothing was changed.'),
-            !turnedOn);
-        });
-        empty.appendChild(turnOn);
-      }
+          : 'No downloads yet.'));
       listEl.appendChild(empty);
     } else {
       shown.forEach(function (item, index) {

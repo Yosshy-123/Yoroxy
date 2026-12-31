@@ -656,7 +656,7 @@ try {
     // an explicit no-block the injected mode would override,
     // and an extraTabs that is not a count of tabs.
     for (const [opts, pattern] of [
-      [{ seed: false, settingsOverrides: { maxTabs: 5 } }, /settingsOverrides needs seeding/],
+      [{ seed: false, settingsOverrides: { theme: 'dark' } }, /settingsOverrides needs seeding/],
       [{ disableStorage: true, settingsOverrides: {} }, /settingsOverrides needs seeding/],
       [{ disableStorage: true, seed: true }, /cannot combine with seed: true/],
       [{ launcherPath: '/index.html' }, /launcherPath needs injected: true/],
@@ -781,18 +781,12 @@ try {
         () => withSettings(fakeContext, { [key]: value }),
         `withSettings accepts the schema key ${key}`);
     }
-    const featureKeys = [...schema.matchAll(
-      /var FEATURES = \[([^\]]+)\]/g)][0][1]
-      .match(/'([^']+)'/g).map((s) => s.slice(1, -1));
-    const defaultsFeatureKeys = [...defaultsBlock
+    const featureKeys = [...defaultsBlock
       .match(/features: \{([^}]+)\}/)[1].matchAll(/(\w+):/g)]
       .map((m) => m[1]);
     assert.deepEqual([...SETTINGS_OVERRIDE_KEYS.features].sort(),
       [...featureKeys].sort(),
-      'the helper feature keys are exactly the schema FEATURES');
-    assert.deepEqual([...defaultsFeatureKeys].sort(),
-      [...featureKeys].sort(),
-      'the schema defaults feature keys are exactly FEATURES');
+      'the helper feature keys are exactly the schema defaults feature keys');
     for (const key of featureKeys) {
       await assert.doesNotReject(
         () => withSettings(fakeContext, { features: { [key]: true } }),
@@ -818,7 +812,7 @@ try {
       [undefined, /withSettings overrides must be an object/],
       [null, /withSettings overrides must be an object/],
       [[], /withSettings overrides must be an object/],
-      ['maxTabs', /withSettings overrides must be an object/],
+      ['theme', /withSettings overrides must be an object/],
     ]) {
       await assert.rejects(
         () => withSettings(fakeContext, overrides), pattern,

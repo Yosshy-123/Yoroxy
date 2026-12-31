@@ -7,6 +7,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
+import { pollUntil } from '../support/stable.mjs';
 import {
   activeFrame,
   typeAddress,
@@ -77,19 +78,29 @@ describe('i18n: English-only UI', () => {
   });
 
   it('T-78: dynamic strings (toasts, dialogs, validation errors) contain no Japanese', async () => {
-    await withShellTest({ settingsOverrides: { maxTabs: 5 } }, async (page) => {
+    await withShellTest({}, async (page) => {
       await withFailureArtifacts('T-78', page, async () => {
-        // Tab-limit toast (limit seeded to its minimum, 5).
-        for (let i = 0; i < 6; i++) await page.click('#new-tab-btn');
-        const toastText = await page.textContent('#toasts');
-        assert.match(toastText, /Tab limit reached \(5\)/);
+        // Tab-limit toast, at the fixed limit of 100: the
+        // button's own click handler is driven in-page.
+        await page.ui.evaluate(() => {
+          const btn = document.getElementById('new-tab-btn');
+          for (let i = 0; i < 101; i++) btn.click();
+        });
+        const toastText = await pollUntil(
+          () => page.textContent('#toasts').catch(() => ''),
+          (text) => /Tab limit reached \(100\)/.test(text),
+          { timeoutMs: 15000, pollMs: 100,
+            message: 'the tab-limit toast is shown' },
+        );
         assertNoJapanese(toastText, 'tab-limit toast');
 
         // Free up room before opening Settings (we're at the tab cap).
-        for (let i = 0; i < 10; i++) {
-          if ((await page.evaluate(() => window.Yoroxy.shell.tabs.getTabs().length)) <= 1) break;
-          await page.click('.tab:last-child .tab-close');
-        }
+        await page.evaluate(() => {
+          const tabs = window.Yoroxy.shell.tabs;
+          while (tabs.getTabs().length > 1) {
+            tabs.close(tabs.getTabs()[tabs.getTabs().length - 1].id);
+          }
+        });
         assert.equal(
           await page.evaluate(() => window.Yoroxy.shell.tabs.getTabs().length),
           1,

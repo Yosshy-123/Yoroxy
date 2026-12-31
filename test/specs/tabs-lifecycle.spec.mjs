@@ -68,24 +68,28 @@ describe('tab lifecycle', () => {
     });
   });
 
-  it('T-10 / T-53 / T-54: the configured tab limit is enforced for UI clicks and scripted opens alike, and is re-evaluated after closing', async () => {
-    // The limit is a setting (50 by default, 5 to 100); the smallest
-    // value exercises the same enforcement without opening 50 tabs.
-    await withShellTest({ settingsOverrides: { maxTabs: 5 } }, async (page, { fixtureBase }) => {
+  it('T-10 / T-53 / T-54: the fixed tab limit of 100 is enforced for UI clicks and scripted opens alike, and is re-evaluated after closing', async () => {
+    // The limit is fixed at 100, not a setting, so reaching it
+    // means opening 100 tabs; the button's own click handler
+    // is driven in-page, the same path a pointer click takes.
+    await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('T-10_T-53_54', page, async () => {
         // T-10: UI-driven creation stops exactly at the limit and
         // shows the toast naming it.
-        for (let i = 0; i < 8; i++) await page.click('#new-tab-btn');
+        await page.ui.evaluate(() => {
+          const btn = document.getElementById('new-tab-btn');
+          for (let i = 0; i < 105; i++) btn.click();
+        });
         let tabs = await tabsInfo(page);
-        assert.equal(tabs.length, 5);
-        assert.match(await page.textContent('#toasts'), /Tab limit reached \(5\)/);
+        assert.equal(tabs.length, 100);
+        assert.match(await page.textContent('#toasts'), /Tab limit reached \(100\)/);
 
         // T-54: closing one tab frees exactly one slot (limit is evaluated
         // against the current count, not a one-time flag).
         await page.click('.tab:last-child .tab-close');
-        assert.equal((await tabsInfo(page)).length, 4);
+        assert.equal((await tabsInfo(page)).length, 99);
         await page.click('#new-tab-btn');
-        assert.equal((await tabsInfo(page)).length, 5);
+        assert.equal((await tabsInfo(page)).length, 100);
 
         // T-53: a script-initiated window.open() from a proxied page is
         // subject to the very same limit.
@@ -99,10 +103,10 @@ describe('tab lifecycle', () => {
         // count unchanged over the window.
         await assertStable(async () => (await tabsInfo(page)).length, {
           windowMs: 300,
-          expected: 5,
+          expected: 100,
           message: 'window.open() must not exceed the tab limit',
         });
-        assert.equal((await tabsInfo(page)).length, 5, 'must not exceed the limit via window.open()');
+        assert.equal((await tabsInfo(page)).length, 100, 'must not exceed the limit via window.open()');
 
         // Positive control for the window above (an unproven
         // constant, see support/stable.mjs): with a slot freed,
@@ -113,11 +117,11 @@ describe('tab lifecycle', () => {
         // tab, which stands last.
         await page.click('.tab:first-child');
         await page.click('.tab:first-child .tab-close');
-        await waitForTabCount(page, 4);
+        await waitForTabCount(page, 99);
         await page.click('.tab:last-child');
         const frameAgain = await activeFrame(page);
         await frameAgain.click('#open');
-        await waitForTabCount(page, 5);
+        await waitForTabCount(page, 100);
       });
     });
   });

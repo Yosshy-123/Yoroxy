@@ -152,7 +152,7 @@ describe('browser chrome', () => {
 
   it('T-89: the bookmark star fills while the page is bookmarked', async () => {
     await withShellTest(
-      { settingsOverrides: { features: { bookmarks: true } } },
+      {},
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('T-89', page, async () => {
           await loadFixturePath(page, fixtureBase, '/');

@@ -854,24 +854,38 @@ describe('browser units', () => {
       'loadState alone says whether the tab is loading');
   });
 
-  it('R-UNIT-11: opt-in lists store nothing while off, and stored grants follow the http and auto rules', () => {
+  it('R-UNIT-11: saved lists are always kept, session restore is on by default, and stored grants follow the http and auto rules', () => {
     const Y = load(...SETTINGS_FILES);
     const S = Y.settings;
 
-    // Off by default: nothing is stored, and reads are empty.
-    assert.deepEqual(plain(S.getFeatures()), { bookmarks: false, closedTabs: false, sessionRestore: false, downloads: false });
-    assert.equal(S.toggleBookmark('https://example.com/', 'Example'), null);
-    assert.equal(S.recordClosedTab('https://example.com/', 'Example'), false);
-    assert.equal(S.saveSession([{ url: 'https://example.com/', title: 'Example' }], 0), false);
-    assert.equal(S.recordDownload({ filename: 'a.txt', url: 'https://example.com/a.txt', source: 'https://example.com' }), null);
+    // Session restore is the one switch, on by default; the
+    // other lists have no switch and record from the start.
+    assert.deepEqual(plain(S.load().features), { sessionRestore: true });
+    assert.equal(S.load().maxTabs, undefined,
+      'the tab cap is fixed, not a setting');
     assert.deepEqual(plain(S.getBookmarks()), []);
     assert.deepEqual(plain(S.getDownloads()), []);
     assert.equal(S.getSession(), null);
+    // A stored choice stands as stated: an explicit off is
+    // respected, an unstated switch takes the default, and
+    // keys for settings that no longer exist are dropped.
+    const schema = Y.settingsSchema;
+    assert.equal(schema.sanitize(
+      { features: { sessionRestore: false } }).features.sessionRestore,
+      false, 'a saved off is not turned back on');
+    assert.equal(schema.sanitize({}).features.sessionRestore, true);
+    assert.equal(schema.sanitize(
+      { features: { sessionRestore: 'yes' } }).features.sessionRestore,
+      true, 'a non-boolean states no choice');
+    const legacy = plain(schema.sanitize({
+      maxTabs: 5,
+      features: { bookmarks: false, closedTabs: false,
+        downloads: false, sessionRestore: false },
+    }));
+    assert.equal(legacy.maxTabs, undefined);
+    assert.deepEqual(legacy.features, { sessionRestore: false },
+      'switches for lists that have none do not survive a read');
 
-    S.setFeature('bookmarks', true);
-    S.setFeature('closedTabs', true);
-    S.setFeature('sessionRestore', true);
-    S.setFeature('downloads', true);
     assert.equal(S.toggleBookmark('https://example.com/', 'Example'), 'added');
     assert.equal(S.toggleBookmark('https://user:secret@example.com/', 'Creds'), 'removed',
       'the credential form removes the bookmark under its stripped form');
@@ -896,11 +910,16 @@ describe('browser units', () => {
     assert.equal(S.getDownloads()[1].url, null,
       'credentials are never stored: the entry keeps no address');
 
-    // Turning a feature off deletes what it stored.
-    S.setFeature('closedTabs', false);
-    assert.deepEqual(plain(S.getClosedTabs()), []);
-    S.setFeature('closedTabs', true);
-    assert.deepEqual(plain(S.getClosedTabs()), [], 'the list does not come back');
+    // Turning session restore off deletes the saved session,
+    // and nothing is stored while it is off; the other lists
+    // stand through it.
+    assert.equal(S.setSessionRestore(false), true);
+    assert.equal(S.getSession(), null);
+    assert.equal(S.saveSession(
+      [{ url: 'https://example.com/', title: 'Example' }], 0), false);
+    assert.equal(S.getClosedTabs().length, 1);
+    assert.equal(S.setSessionRestore(true), true);
+    assert.equal(S.getSession(), null, 'the session does not come back');
 
     // Stored grants: https only, never for a feature allowed
     // without a prompt, with a 90-day expiry.
@@ -948,8 +967,6 @@ describe('browser units', () => {
     // active" are both -1, and -1 survives a round trip.
     const Y2 = load(...SETTINGS_FILES);
     const S2 = Y2.settings;
-    S2.setFeature('sessionRestore', true);
-    S2.setFeature('bookmarks', true);
     const tabA = { url: 'https://a.example/', title: 'A' };
     const tabCred = { url: 'https://user:pw@b.example/', title: 'B' };
     const tabC = { url: 'https://c.example/', title: 'C' };
@@ -982,7 +999,6 @@ describe('browser units', () => {
       'loading.example',
       'a bookmark taken mid-load is named by its host, not the placeholder',
     );
-    S2.setFeature('closedTabs', true);
     assert.equal(S2.recordClosedTab('https://loading.example/page', 'Loading…'), true);
     assert.equal(S2.getClosedTabs()[0].title, 'loading.example',
       'a closed tab taken mid-load is named by its host');
@@ -1058,12 +1074,9 @@ describe('browser units', () => {
 
     // Undo restores report what they could not put back, so the
     // undo is not silently consumed: an entry already back is
-    // restored, a feature that went off is a failure, and a
+    // restored, session restore gone off is a failure, and a
     // bulk restore names its partial count.
     const S3 = load(...SETTINGS_FILES).settings;
-    S3.setFeature('bookmarks', true);
-    S3.setFeature('closedTabs', true);
-    S3.setFeature('downloads', true);
     const mark = { url: 'https://mark.example/', title: 'Mark', at: 1 };
     assert.equal(S3.restoreBookmark(mark, 0), true);
     assert.equal(S3.restoreBookmark(mark, 0), true,
@@ -1079,17 +1092,15 @@ describe('browser units', () => {
     });
     assert.equal(S3.restoreDownload(plain(dl), 0), true,
       'already in the list: restored, not a failure');
-    S3.setFeature('bookmarks', false);
-    assert.equal(S3.restoreBookmark(
-      { url: 'https://gone.example/', title: 'Gone', at: 3 }, 0), false,
-      'the feature went off: the undo can say so');
-    assert.deepEqual(plain(S3.restoreFeature(
-      { feature: 'bookmarks', list: [mark] }, false)),
+    S3.saveSession([{ url: 'https://sess.example/', title: 'S' }], 0);
+    const sessSnap = plain(S3.snapshotFeature('sessionRestore'));
+    assert.equal(S3.setSessionRestore(false), true);
+    assert.deepEqual(plain(S3.restoreFeature(sessSnap, false)),
       { restored: 0, missing: 1, persisted: false },
-      'a bulk restore into a feature that is off restores nothing');
+      'a bulk restore while session restore is off restores nothing');
+    assert.equal(S3.setSessionRestore(true), true);
     assert.equal(S3.restoreFeature(null, false), null);
     // Partial: the standing list leaves room for one of two.
-    S3.setFeature('closedTabs', true);
     const bulk = plain(S3.snapshotFeature('closedTabs'));
     assert.equal(bulk.list.length, 1);
     const cap = 25; // MAX_CLOSED_TABS in store.js
@@ -1160,7 +1171,6 @@ describe('browser units', () => {
     assert.equal(Y.settingsSchema.sanitize({ theme: 'light' }).theme, 'light');
     assert.equal(Y.settingsSchema.sanitize({ theme: 'purple' }).theme, 'system');
 
-    S.setFeature('bookmarks', true);
     S.toggleBookmark('https://example.com/', 'Example');
     const added = S.addEngine({ name: 'Secret', template: 'https://user:pw@example.com/?q=%s' });
     assert.equal(added.ok, true);
@@ -1185,29 +1195,37 @@ describe('browser units', () => {
       { format: 'yoroxy-export', version: 1, settings: { theme: 'purple' } },
       {
         format: 'yoroxy-export', version: 1,
-        settings: { features: { bookmarks: true } },
+        settings: {},
         bookmarks: [{ url: 'https://user:pw@example.com/', title: 'x' }],
       },
       {
         format: 'yoroxy-export', version: 1,
-        settings: { features: { bookmarks: true } },
+        settings: {},
         bookmarks: [{ url: 'javascript:alert(1)', title: 'x' }],
       },
     ]) {
       assert.equal(S.validateImport(bad).ok, false, JSON.stringify(bad));
     }
 
-    // A list for a feature the file leaves off is not restored.
+    // A session for a switch the file leaves off is not restored;
+    // a list with no switch is restored as stated, whatever an
+    // old file's switch for it said.
     const offList = S.validateImport({
       format: 'yoroxy-export', version: 1,
-      settings: { features: { bookmarks: false } },
+      settings: { features: { bookmarks: false,
+        sessionRestore: false } },
       bookmarks: [{ url: 'https://example.com/', title: 'Example' }],
+      session: { tabs: [{ url: 'https://example.com/',
+        title: 'Example', pinned: false }], activeIndex: 0, at: 1 },
     });
     assert.equal(offList.ok, true);
-    assert.equal(offList.counts.bookmarks, 0);
-    assert.deepEqual(plain(offList.data.bookmarks), []);
+    assert.equal(offList.counts.bookmarks, 1);
+    assert.equal(offList.counts.sessionTabs, 0);
+    assert.equal(offList.data.session, null);
     assert.equal(offList.adjustments.droppedOffFeatureEntries, 1,
-      'the dropped entry is counted for the confirmation');
+      'the dropped session tab is counted for the confirmation');
+    assert.equal(offList.adjustments.unknownFields, 1,
+      'the bookmarks switch the file stated is an unknown field');
 
     // Fields this schema does not know are dropped when settings
     // are read, so neither an ordinary save, an export nor an
@@ -1218,7 +1236,8 @@ describe('browser units', () => {
     Y3.settingsPersistence.writeRaw(JSON.stringify({
       theme: 'dark',
       futureTop: { x: 1 },
-      features: { bookmarks: true, futureFeature: 2 },
+      features: { bookmarks: true, sessionRestore: false,
+        futureFeature: 2 },
       search: {
         defaultEngineId: 'ddg',
         futureSearch: 3,
@@ -1232,7 +1251,8 @@ describe('browser units', () => {
     const loaded3 = plain(S3.load());
     assert.equal(loaded3.futureTop, undefined);
     assert.equal(loaded3.features.futureFeature, undefined);
-    assert.equal(loaded3.features.bookmarks, true);
+    assert.equal(loaded3.features.bookmarks, undefined);
+    assert.equal(loaded3.features.sessionRestore, false);
     assert.equal(loaded3.search.futureSearch, undefined);
     assert.equal(
       loaded3.search.customEngines[0].futureEngine, undefined);
@@ -1249,7 +1269,7 @@ describe('browser units', () => {
     assert.equal(restored.futureTop, undefined,
       'undo does not restore the unknown top-level field');
     assert.equal(restored.theme, 'dark');
-    assert.equal(restored.features.bookmarks, true);
+    assert.equal(restored.features.sessionRestore, false);
     assert.equal(restored.search.customEngines[0].name, 'E');
   });
 
@@ -1675,20 +1695,23 @@ describe('browser units', () => {
       'a successful write updates the write probe');
   });
 
-  it('R-UNIT-20: setFeature: turning a feature on clears a stale list under the shut gate', () => {
+  it('R-UNIT-20: setSessionRestore: turning it on clears a stale session under the shut gate', () => {
     const Y = load(...SETTINGS_FILES);
     const S = Y.settings;
-    // A list left under the shut gate (a crash mid-deletion).
-    Y.settingsPersistence.writeKey('yoroxy:bookmarks', JSON.stringify([
-      { url: 'https://stale.example/', title: 'Stale' },
-    ]));
-    S.setFeature('bookmarks', true);
-    assert.deepEqual(plain(S.getBookmarks()), [],
-      'the deleted list does not come back when the feature turns on');
-    // Already on: the list stands.
-    S.toggleBookmark('https://kept.example/', 'Kept');
-    S.setFeature('bookmarks', true);
-    assert.equal(S.getBookmarks().length, 1);
+    assert.equal(S.setSessionRestore(false), true);
+    // A session left under the shut gate (a crash mid-deletion).
+    Y.settingsPersistence.writeKey('yoroxy:session', JSON.stringify({
+      tabs: [{ url: 'https://stale.example/', title: 'Stale',
+        pinned: false }],
+      activeIndex: 0, at: 1,
+    }));
+    assert.equal(S.setSessionRestore(true), true);
+    assert.equal(S.getSession(), null,
+      'the deleted session does not come back when it turns on');
+    // Already on: the session stands.
+    S.saveSession([{ url: 'https://kept.example/', title: 'Kept' }], 0);
+    assert.equal(S.setSessionRestore(true), true);
+    assert.equal(S.getSession().tabs.length, 1);
   });
 
   it('R-UNIT-21: toast dedupe: caller keys differing past a long prefix are distinct', () => {
@@ -1790,7 +1813,6 @@ describe('browser units', () => {
       'common/settings/store.js',
     );
     const S = Y.settings;
-    S.setFeature('sessionRestore', true);
     const tabs = [{ url: 'https://a.example/', title: 'A' }];
     assert.equal(S.saveSession(tabs, 0), true);
     assert.equal(sessionWrites, 1, 'the first save writes');
@@ -2226,32 +2248,40 @@ describe('browser units', () => {
     });
     for (const settings of [
       { features: 'yes' },
-      { features: ['bookmarks'] },
-      { features: { bookmarks: 'yes' } },
-      { features: { downloads: 1 } },
+      { features: ['sessionRestore'] },
+      { features: { sessionRestore: 'yes' } },
+      { features: { sessionRestore: 1 } },
       { search: 'yes' },
       { search: [] },
       { search: { defaultEngineId: 'nope' } },
       { search: { defaultEngineId: 7 } },
-      { maxTabs: 5.5 },
-      { maxTabs: 4 },
-      { maxTabs: 101 },
-      { maxTabs: '50' },
     ]) {
       const checked = S.validateImport(file(settings));
       assert.equal(checked.ok, false, JSON.stringify(settings));
       assert.ok(checked.errors.length, JSON.stringify(settings));
     }
-    // The stated boundaries themselves import as stated.
+    // The stated switch itself imports as stated, and keys for
+    // settings that no longer exist are unknown fields, dropped
+    // and counted, not errors and not stored.
     for (const settings of [
-      { maxTabs: 5 },
-      { maxTabs: 100 },
-      { features: { bookmarks: true, downloads: false } },
+      { features: { sessionRestore: true } },
+      { features: { sessionRestore: false } },
       { search: { defaultEngineId: 'ddg' } },
     ]) {
       assert.equal(S.validateImport(file(settings)).ok, true,
         JSON.stringify(settings));
     }
+    const legacy = S.validateImport(file({
+      maxTabs: 5,
+      features: { bookmarks: false, downloads: true,
+        sessionRestore: false },
+    }));
+    assert.equal(legacy.ok, true, JSON.stringify(legacy.errors));
+    assert.equal(legacy.data.settings.maxTabs, undefined);
+    assert.deepEqual(plain(legacy.data.settings.features),
+      { sessionRestore: false });
+    assert.equal(legacy.adjustments.unknownFields, 3,
+      'the maximum-tabs value and the two dead switches');
     // A default naming a credential-bearing engine is the excluded
     // disposition, not an error: the engine is left out, counted,
     // and the default falls back.
@@ -2274,8 +2304,8 @@ describe('browser units', () => {
     const cleaned = plain(Y.settingsSchema.sanitize({
       maxTabs: 5.5, features: { bookmarks: 'yes' }, search: 'yes',
     }));
-    assert.equal(cleaned.maxTabs, 5);
-    assert.equal(cleaned.features.bookmarks, false);
+    assert.equal(cleaned.maxTabs, undefined);
+    assert.deepEqual(cleaned.features, { sessionRestore: true });
     assert.equal(cleaned.search.defaultEngineId, 'startpage');
   });
 
@@ -2393,19 +2423,20 @@ describe('browser units', () => {
 
     // Manual turn-on over a stale session: none stands afterwards.
     const Y1 = loadStore();
+    assert.equal(Y1.settings.setSessionRestore(false), true);
     Y1.settingsPersistence.writeKey('yoroxy:session', JSON.stringify({
       tabs: saved, activeIndex: 0, at: 1,
     }));
-    Y1.settings.setFeature('sessionRestore', true);
+    Y1.settings.setSessionRestore(true);
     assert.equal(Y1.settings.getSession(), null,
       'a manual turn-on clears the stale session, so the shell saves the open tabs');
 
     // Feature-off undo: the restored session stands.
     const S2 = loadStore().settings;
-    S2.setFeature('sessionRestore', true);
+    
     S2.saveSession(saved, 0);
     const featureSnap = plain(S2.snapshotFeature('sessionRestore'));
-    S2.setFeature('sessionRestore', false);
+    S2.setSessionRestore(false);
     assert.deepEqual(plain(S2.restoreFeature(featureSnap, true)),
       { restored: 1, missing: 0, persisted: true });
     assert.deepEqual(plain(S2.getSession()).tabs.map((t) => t.url),
@@ -2414,13 +2445,15 @@ describe('browser units', () => {
 
     // Import / reset undo: the restored session stands the same way.
     const S3 = loadStore().settings;
-    S3.setFeature('sessionRestore', true);
+    
     S3.saveSession(saved, 0);
     const dataSnap = plain(S3.snapshotData());
     S3.reset();
-    assert.equal(S3.getFeatures().sessionRestore, false);
+    assert.equal(S3.load().features.sessionRestore, true,
+      'reset restores the default, on');
+    assert.equal(S3.getSession(), null, 'reset deletes the session');
     assert.equal(S3.restoreData(dataSnap).persisted, true);
-    assert.equal(S3.getFeatures().sessionRestore, true);
+    assert.equal(S3.load().features.sessionRestore, true);
     assert.deepEqual(plain(S3.getSession()).tabs.map((t) => t.url),
       ['https://saved.example/'],
       'the restored session stands, so the shell does not overwrite it');
@@ -2428,11 +2461,11 @@ describe('browser units', () => {
     // A restore that turns the feature on with no session in it
     // leaves none standing, as a manual turn-on does.
     const S4 = loadStore().settings;
-    S4.setFeature('sessionRestore', true);
+    
     const emptySnap = plain(S4.snapshotData());
     S4.reset();
     assert.equal(S4.restoreData(emptySnap).persisted, true);
-    assert.equal(S4.getFeatures().sessionRestore, true);
+    assert.equal(S4.load().features.sessionRestore, true);
     assert.equal(S4.getSession(), null,
       'no session restored: the shell saves the open tabs');
   });
@@ -2569,9 +2602,9 @@ describe('browser units', () => {
     assert.equal(
       S.grantPermissions('https://example.com', ['camera'], null), true);
 
-    // Corrupt settings over readable lists: the gates are
-    // unknown, not shut. Ordinary saves refuse instead of
-    // overwriting the unreadable value or clearing a list as
+    // Corrupt settings over readable lists: the session-restore
+    // gate is unknown, not shut. Ordinary saves refuse instead
+    // of overwriting the unreadable value or clearing a list as
     // stale, counts name the readable entries, export includes
     // them flagged, and reset/import undo restores the
     // unreadable value and the lists exactly.
@@ -2605,10 +2638,9 @@ describe('browser units', () => {
       assert.equal(SL.setTheme('dark'), false,
         'a theme change does not overwrite the unreadable value');
       assert.equal(SL.setTabLayout('vertical'), false);
-      assert.equal(SL.setMaxTabs(10), false);
-      assert.equal(SL.setFeature('bookmarks', true), false,
-        'turning a feature on does not clear its readable list');
-      assert.equal(SL.setFeature('bookmarks', false), false);
+      assert.equal(SL.setSessionRestore(true), false,
+        'turning session restore on does not clear its readable list');
+      assert.equal(SL.setSessionRestore(false), false);
       assert.equal(SL.addEngine(
         { name: 'E', template: 'https://e.example/?q=%s' }).ok,
         false, 'adding an engine does not save over it either');
@@ -2632,11 +2664,10 @@ describe('browser units', () => {
       assert.equal(exported.closedTabs.length, 1);
       assert.equal(exported.downloads.length, 1);
       assert.equal(exported.session.tabs.length, 1);
-      assert.deepEqual(exported.settings.features, {
-        bookmarks: true, closedTabs: true,
-        sessionRestore: true, downloads: true,
-      }, 'features holding standing data are marked on, so ' +
-        'importing the export keeps the lists');
+      assert.deepEqual(exported.settings.features,
+        { sessionRestore: true },
+        'the defaults hold session restore on, so importing ' +
+        'the export keeps the standing session');
       const reimported = SL.validateImport(exported);
       assert.equal(reimported.ok, true,
         JSON.stringify(reimported.errors));
@@ -2674,15 +2705,13 @@ describe('browser units', () => {
       assert.equal(lists.get('yoroxy:settings'), stored);
       assert.equal(SL.featureCount('bookmarks'), 1);
 
-      // Discarding keeps the standing data live: defaults are
-      // saved with exactly its features on, and a later setting
-      // change saves without losing the lists.
+      // Discarding keeps the standing data live: the defaults
+      // are saved, session restore on among them, and a later
+      // setting change saves without losing the lists.
       assert.equal(SL.discardUnreadable(), true);
       assert.equal(SL.loadError(), null);
-      assert.deepEqual(plain(SL.getFeatures()), {
-        bookmarks: true, closedTabs: true,
-        sessionRestore: true, downloads: true,
-      });
+      assert.deepEqual(plain(SL.load().features),
+        { sessionRestore: true });
       assert.equal(SL.getBookmarks().length, 1);
       assert.equal(SL.getSession().tabs.length, 1);
       assert.equal(SL.setTheme('dark'), true);
@@ -2695,10 +2724,6 @@ describe('browser units', () => {
     const Y = load(...SETTINGS_FILES);
     const S = Y.settings;
     const P = Y.settingsPersistence;
-    for (const feature of
-      ['bookmarks', 'closedTabs', 'sessionRestore', 'downloads']) {
-      S.setFeature(feature, true);
-    }
     const raw = {
       bookmarks: 'not json',
       closedTabs: '{"x":1}',
@@ -2831,19 +2856,18 @@ describe('browser units', () => {
     assert.equal(S.unreadableList('downloads'), '');
     assert.equal(S.discardUnreadableList('downloads'), true);
 
-    // A value under a shut gate is stale, not unreadable data:
-    // turning the feature on clears it and recording works.
-    S.setFeature('downloads', false);
-    P.writeKey(keys.downloads, 'not json');
-    assert.equal(S.unreadableList('downloads'), null);
-    S.setFeature('downloads', true);
-    assert.equal(S.unreadableList('downloads'), null);
-    assert.ok(S.recordDownload({
-      filename: 'b.txt', url: null, source: 'Yoroxy',
-    }));
+    // A value under the shut session gate is stale, not
+    // unreadable data: turning it on clears it and saving works.
+    assert.equal(S.setSessionRestore(false), true);
+    P.writeKey(keys.sessionRestore, 'not json');
+    assert.equal(S.unreadableList('sessionRestore'), null);
+    assert.equal(S.setSessionRestore(true), true);
+    assert.equal(S.unreadableList('sessionRestore'), null);
+    assert.equal(S.saveSession(
+      [{ url: 'https://b.example/', title: 'B' }], 0), true);
 
-    // Settings themselves unreadable: the feature gate's state
-    // is unknown, not shut, so an unreadable list is still
+    // Settings themselves unreadable: the gate's state is
+    // unknown, not shut, so an unreadable list is still
     // shown, kept and named in the export instead of being
     // treated as a stale value under a shut gate.
     const backing = new Map([
@@ -2874,7 +2898,6 @@ describe('browser units', () => {
 
   it('R-UNIT-37: toggleBookmark removes by the stripped form, adds never', () => {
     const S = load(...SETTINGS_FILES).settings;
-    S.setFeature('bookmarks', true);
     assert.equal(S.toggleBookmark('https://example.com/page', 'Page'),
       'added');
     assert.equal(
@@ -2922,9 +2945,6 @@ describe('browser units', () => {
     assert.equal(S.toggleBookmark(expanding, 'Wide'), null);
     assert.equal(S.getBookmarks().length, before);
     assert.equal(S.unreadableList('bookmarks'), null);
-    S.setFeature('closedTabs', true);
-    S.setFeature('sessionRestore', true);
-    S.setFeature('downloads', true);
     assert.equal(S.recordClosedTab(expanding, 'Wide'), false);
     assert.equal(S.saveSession(
       [{ url: expanding, title: 'Wide' }], 0), false);
@@ -2936,7 +2956,7 @@ describe('browser units', () => {
       'address does');
     const checkedWide = S.validateImport({
       format: 'yoroxy-export', version: 1,
-      settings: { features: { bookmarks: true } },
+      settings: {},
       bookmarks: [{ url: expanding, title: 'Wide', at: 1 }],
     });
     assert.equal(checkedWide.ok, false,
@@ -3025,11 +3045,14 @@ describe('browser units', () => {
     assert.equal(adjusted.data.settings.search.defaultEngineId,
       'startpage');
     assert.deepEqual(plain(adjusted.adjustments), {
-      unknownFields: 4,
+      // futureFile, futureTop, futureEngine and the bookmarks
+      // and downloads switches the file states, which no
+      // setting answers to any more.
+      unknownFields: 6,
       trimmedEngineValues: 1,
-      // tabLayout, theme, maxTabs, the closedTabs switch and
-      // permissions are not stated and take their defaults.
-      defaultedSettings: 5,
+      // tabLayout, theme and permissions are not stated and
+      // take their defaults.
+      defaultedSettings: 3,
       defaultEngineFallback: 1,
       normalizedAddresses: 1,
       adjustedTitles: 1,
@@ -3048,9 +3071,8 @@ describe('browser units', () => {
     const clean = S.validateImport({
       format: 'yoroxy-export', version: 1,
       settings: {
-        tabLayout: 'horizontal', theme: 'system', maxTabs: 50,
-        features: { bookmarks: true, closedTabs: false,
-          sessionRestore: false, downloads: false },
+        tabLayout: 'horizontal', theme: 'system',
+        features: { sessionRestore: false },
         search: { defaultEngineId: 'startpage', customEngines: [] },
         permissions: [],
       },
@@ -3066,9 +3088,8 @@ describe('browser units', () => {
     const grants = S.validateImport({
       format: 'yoroxy-export', version: 1,
       settings: {
-        tabLayout: 'horizontal', theme: 'system', maxTabs: 50,
-        features: { bookmarks: false, closedTabs: false,
-          sessionRestore: false, downloads: false },
+        tabLayout: 'horizontal', theme: 'system',
+        features: { sessionRestore: false },
         search: { defaultEngineId: 'startpage', customEngines: [] },
         permissions: [
           { origin: 'https://a.example', feature: 'camera' },
@@ -3112,9 +3133,8 @@ describe('browser units', () => {
     const duplicated = S.validateImport({
       format: 'yoroxy-export', version: 1,
       settings: {
-        tabLayout: 'horizontal', theme: 'system', maxTabs: 50,
-        features: { bookmarks: false, closedTabs: false,
-          sessionRestore: false, downloads: false },
+        tabLayout: 'horizontal', theme: 'system',
+        features: { sessionRestore: false },
         search: { defaultEngineId: 'startpage', customEngines: [] },
         permissions: Array.from({ length: 5 }, () => ({
           origin: 'https://a.example', feature: 'camera',
@@ -3572,9 +3592,8 @@ describe('browser units', () => {
     assert.equal(notice.classList.contains('is-error'), false,
       'a later success does not keep the failure marking');
 
-    assert.equal(P.featureOnText('sessionRestore'),
+    assert.equal(P.sessionRestoreOnText(),
       'Session restore is on. Open web tabs are saved as they change.');
-    assert.match(P.featureOnText('downloads'), /Downloads are recorded/);
     assert.equal(P.matchesQuery('example camera',
       ['https://example.com', 'Camera']), true,
       'every search word must match');
@@ -5195,7 +5214,6 @@ describe('browser units', () => {
      * bridge and patch copies pinned by their anchors below. */
     const Y = load(...SETTINGS_FILES);
     const S = Y.settings;
-    S.setFeature('downloads', true);
     const recordedName = (filename) => {
       S.recordDownload({ filename, url: null, source: 'example.com' });
       return S.getDownloads()[0].filename;
@@ -5303,7 +5321,7 @@ describe('browser units', () => {
      * overrides. */
     const imported = S.validateImport({
       format: 'yoroxy-export', version: 1,
-      settings: { features: { downloads: true } },
+      settings: {},
       downloads: [{
         filename: 'x.bin',
         url: 'https://user:secret@example.com/x.bin',
@@ -5321,7 +5339,6 @@ describe('browser units', () => {
     // A saved title carries no control, bidi-override,
     // zero-width or unpaired-surrogate characters, as the
     // other saved text fields do not.
-    S.setFeature('bookmarks', true);
     assert.equal(S.toggleBookmark('https://t.example/',
       'A\u0007B\u202EC\u200bD\ud800E'), 'added');
     assert.equal(S.getBookmarks()[0].title, 'ABCDE');
@@ -5331,7 +5348,7 @@ describe('browser units', () => {
     // import wrote is the list that reads back.
     const surrogates = S.validateImport({
       format: 'yoroxy-export', version: 1,
-      settings: { features: { downloads: true } },
+      settings: {},
       downloads: Array.from({ length: 200 }, (_, i) => ({
         id: '\ud800'.repeat(64),
         filename: 'f' + i + '.bin',
@@ -5919,8 +5936,8 @@ describe('browser units', () => {
     assert.equal(S.listAccessUnreadable('bookmarks'), true);
     // No ordinary change overwrites or deletes the unseen values.
     assert.equal(S.setTheme('light'), false);
-    assert.equal(S.setFeature('bookmarks', true), false);
-    assert.equal(S.setFeature('bookmarks', false), false);
+    assert.equal(S.setSessionRestore(true), false);
+    assert.equal(S.setSessionRestore(false), false);
     assert.equal(S.toggleBookmark('https://new.example/', 'New'), null);
     assert.equal(
       S.grantPermissions('https://example.com', ['microphone'], null),
@@ -5930,12 +5947,12 @@ describe('browser units', () => {
     const exported = plain(S.exportData());
     assert.equal(exported.settingsUnreadable, true);
     assert.ok(exported.unreadableLists.includes('bookmarks'));
-    // The confirmed discard replaces the settings and keeps the
-    // lists live: every feature that may hold data turns on, and
-    // recording stays refused while the list cannot be read.
+    // The confirmed discard replaces the settings with the
+    // defaults and keeps the lists live; recording stays
+    // refused while the list cannot be read.
     assert.equal(S.discardUnreadable(), true);
     assert.equal(S.loadError(), null);
-    assert.equal(S.getFeatures().bookmarks, true);
+    assert.equal(S.load().features.sessionRestore, true);
     assert.equal(backing.get('yoroxy:bookmarks'), savedBookmarks,
       'the unseen list was not deleted as stale');
     assert.equal(S.toggleBookmark('https://new.example/', 'New'), null);
@@ -5956,9 +5973,15 @@ describe('browser units', () => {
     const savedBookmarks = JSON.stringify([
       { url: 'https://kept.example/', title: 'Kept', at: 1 },
     ]);
+    const savedSession = JSON.stringify({
+      tabs: [{ url: 'https://kept.example/', title: 'Kept',
+        pinned: false }],
+      activeIndex: 0, at: 1,
+    });
     const backing = new Map([
       ['yoroxy:settings', savedSettings],
       ['yoroxy:bookmarks', savedBookmarks],
+      ['yoroxy:session', savedSession],
     ]);
     let quota = true;
     const storage = {
@@ -5986,11 +6009,13 @@ describe('browser units', () => {
       .persisted, false);
     assert.equal(S.saveSession(
       [{ url: 'https://new.example/', title: 'New' }], 0), false);
-    // Turning a feature off must not delete its list in storage
-    // while the shut gate cannot be saved there.
-    assert.equal(S.setFeature('bookmarks', false), false);
-    assert.equal(S.getFeatures().bookmarks, true,
-      'rolled back whole: the feature stands as it did');
+    // Turning session restore off must not delete the saved
+    // session in storage while the shut gate cannot be saved
+    // there.
+    assert.equal(S.setSessionRestore(false), false);
+    assert.equal(S.load().features.sessionRestore, true,
+      'rolled back whole: the switch stands as it did');
+    assert.equal(backing.get('yoroxy:session'), savedSession);
     assert.equal(backing.get('yoroxy:bookmarks'), savedBookmarks);
     assert.equal(backing.get('yoroxy:settings'), savedSettings);
     // Import applies whole or not at all; reset deletes first,
@@ -5999,8 +6024,7 @@ describe('browser units', () => {
     // and is reported so instead of not applying at all.
     const checked = S.validateImport({
       format: 'yoroxy-export', version: 1,
-      settings: { theme: 'light',
-        features: { bookmarks: true } },
+      settings: { theme: 'light' },
       bookmarks: [{ url: 'https://imported.example/',
         title: 'Imported', at: 2 }],
     });
@@ -6017,9 +6041,9 @@ describe('browser units', () => {
       'the confirmed deletions stand');
     // With room again the same switch-off lands whole.
     quota = false;
-    assert.equal(S.setFeature('bookmarks', false), true);
-    assert.equal(S.getFeatures().bookmarks, false);
-    assert.equal(backing.has('yoroxy:bookmarks'), false);
+    assert.equal(S.setSessionRestore(false), true);
+    assert.equal(S.load().features.sessionRestore, false);
+    assert.equal(backing.has('yoroxy:session'), false);
   });
 
   it('R-UNIT-65: damaged, oversize and unknown saved values are kept, not overwritten', () => {

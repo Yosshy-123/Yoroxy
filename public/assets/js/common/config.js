@@ -3,8 +3,8 @@
  * document, or the documents) must agree on. A bound that only one
  * module uses stays in that module, next to the code it bounds; the
  * few single-reader values here stand beside a shared sibling they
- * are only read against (the maxTabs default between its bounds, the
- * background sync interval against the active one).
+ * are only read against (the background sync interval against the
+ * active one).
  */
 (function (global) {
   'use strict';
@@ -13,13 +13,13 @@
 
   var config = {
     APP_VERSION: '1.0.0',
-    /* tabs: MAX_TABS is the hard cap the protocol and the iframe pool
-     * are sized for; the number of tabs a user may open is a setting
-     * (settings.maxTabs, at most this). Inactive tabs stay alive, so
-     * the cap is a memory bound, not a layout one: the tab bar scrolls. */
+    /* tabs: MAX_TABS is the fixed cap on open tabs, and the size
+     * the protocol and the iframe pool are built for. Inactive
+     * tabs stay alive, so the cap is a memory bound, not a layout
+     * one: the tab bar scrolls. 100 is a design choice, not a
+     * measured optimum; it bounds what a page opening tabs
+     * without limit can make the shell hold. */
     MAX_TABS: 100,
-    DEFAULT_MAX_TABS: 50,
-    MIN_MAX_TABS: 5,
     SYNC_ACTIVE_MS: 500,
     SYNC_BACKGROUND_MS: 2000,
     LOADING_TIMEOUT_MS: 45000,

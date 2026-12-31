@@ -371,16 +371,6 @@
       return;
     }
     if (action === 'bookmark') {
-      if (!Y.settings.load().features.bookmarks) {
-        toast({
-          kind: 'warning',
-          message: 'Bookmarks are off. Turn them on in Settings to save pages.',
-          actionLabel: 'Open Settings',
-          timeout: 10000,
-          onAction: function () { openSettingsAt('#features'); }
-        });
-        return;
-      }
       var before = Y.settings.getBookmarks();
       var removedAt = -1;
       var removedEntry = null;
@@ -432,8 +422,8 @@
               });
             } else {
               /* The undo is spent either way; say it did not
-               * restore (the feature went off, or the list
-               * filled) instead of silently doing nothing. A
+               * restore (the list filled) instead of silently
+               * doing nothing. A
                * bookmark already back counts as restored. */
               toast({
                 message: 'The bookmark could not be restored.',
@@ -541,7 +531,7 @@
         var openStanding = captureTabStanding(tab);
         toast({
           kind: 'error',
-          message: 'Tab limit reached (' + tabs.tabLimit() + '). The address was not opened.',
+          message: 'Tab limit reached (' + C.MAX_TABS + '). The address was not opened.',
           actionLabel: 'Open here',
           timeout: 10000,
           onAction: function () {
@@ -593,8 +583,8 @@
 
   /* Closing tabs the user asked to close: a snapshot is kept in
    * memory for the undo toast (url, title, history, position), and
-   * a web tab is recorded in the closed-tabs list when that
-   * feature is on. Tabs a page closes itself are not recorded
+   * a web tab is recorded in the closed-tabs list. Tabs a page
+   * closes itself are not recorded
    * here. Restoring reopens the address with its history; a tab
    * whose current address is stored truncated is restored to its
    * history position without loading the truncated form. */
@@ -873,7 +863,6 @@
       var url = webUrlOf(tab);
       if (url && url.length <= C.MAX_STORED_URL &&
           !Y.url.hasCredentials(url) &&
-          Y.settings.load().features.closedTabs &&
           !Y.settings.recordClosedTab(url, tab.title,
             copySandboxRestrictions(tab.sandboxRestrictions))) {
         closedTabUnsaved = true;
@@ -2504,7 +2493,7 @@
   }
 
   /* Settings changed (in a Settings tab, or another window): the
-   * layout, the bookmark star and the tab limit all follow. */
+   * layout and the bookmark star follow. */
   var sessionRestoreWasOn = Y.settings.load().features.sessionRestore;
   /* The pending debounced session save (saveSessionSoon below) and
    * the saved session as this shell last saw it. A session change
@@ -2714,7 +2703,7 @@
      * stands, as one an undo just restored does (the restore writes
      * it before opening the gate), which the current tabs must not
      * overwrite. A manual turn-on clears any stale session before
-     * opening the gate (setFeature), so it still saves at once.
+     * opening the gate (setSessionRestore), so it still saves at once.
      * The was-on flag moves first: saving announces itself, and
      * the nested settingsChanged must not read the toggle as
      * newly on again. */
@@ -3028,8 +3017,8 @@
     if (suppressLimitToast) return;
     toast({
       kind: 'error',
-      message: 'Tab limit reached (' + tabs.tabLimit() +
-        '). Close a tab to open a new one, or raise the limit in Settings.'
+      message: 'Tab limit reached (' + C.MAX_TABS +
+        '). Close a tab to open a new one.'
     });
   });
   tabs.on('notice', function (notice) {
@@ -3057,8 +3046,8 @@
 
   /*
    * Address suggestions for the address bar and the New Tab page,
-   * from what is already on this device: bookmarks and closed
-   * tabs (while those features are on) and the open tabs'
+   * from what is already on this device: bookmarks, closed
+   * tabs and the open tabs'
    * history entries. Nothing is sent to a search engine or any
    * other service. Every word of the query must appear in the
    * title or the address, as the internal pages' list search
@@ -3709,12 +3698,12 @@
     clearTimeout(geometryTimer);
     var target = initialTarget();
     if (target.kind === 'internal' && target.name === 'newtab') {
-      /* No address was handed over: restore the saved session when
-       * that feature is on and a session was saved. */
+      /* No address was handed over: restore the saved session
+       * when session restore is on and a session was saved. */
       var session = null;
       try { session = Y.settings.getSession(); } catch (err) { /* no session */ }
       if (session && session.tabs.length) {
-        var limit = tabs.tabLimit();
+        var limit = C.MAX_TABS;
         var restored = session.tabs.slice(0, limit);
         /* Past the tab limit, and any tab that could not be
          * created at all, stays in the saved session instead
@@ -3755,8 +3744,8 @@
               session.tabs.length + ' saved tab(s); ' +
               unopenedSessionTabs.length + ' could not be opened ' +
               '(the tab limit is ' + limit + ') and remain in the ' +
-              'saved session. Close tabs or raise the limit in ' +
-              'Settings, then restore them from History.',
+              'saved session. Close tabs, then restore them ' +
+              'from History.',
             timeout: 15000
           });
         }

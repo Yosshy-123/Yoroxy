@@ -411,8 +411,7 @@ describe('proxied-page compatibility', () => {
   it('NEW-T33: Unicode downloads, Shift_JIS pages and accept-charset forms', async () => {
     await withShellTest({
       settingsOverrides: {
-        features: { bookmarks: false, closedTabs: false,
-          sessionRestore: false, downloads: true },
+        features: { sessionRestore: false },
       },
       contextOptions: { locale: 'ja-JP', acceptDownloads: true },
     }, async (page, { fixtureBase }) => {

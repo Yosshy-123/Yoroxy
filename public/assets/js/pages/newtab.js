@@ -101,9 +101,8 @@
   });
   input.addEventListener('blur', hideSuggestions);
 
-  /* Bookmarks, closed tabs and the saved session, while those
-   * features are on: a way back to a page without typing it.
-   * With every feature off, nothing is shown here. */
+  /* Bookmarks, closed tabs and the saved session (while session
+   * restore is on): a way back to a page without typing it. */
   var SAVED_LIMIT = 12;
   function pageLink(name, hash, text) {
     var link = document.createElement('a');
@@ -162,21 +161,14 @@
     var host = document.getElementById('saved');
     var capturedFocus = captureSavedLinkFocus(host);
     host.textContent = '';
-    var features = Y.settings.getFeatures();
-    var groups = [];
-    if (features.bookmarks) {
-      groups.push({
-        label: 'Bookmarks', page: 'bookmarks', hash: '',
-        items: Y.settings.getBookmarks()
-      });
-    }
-    if (features.closedTabs) {
-      groups.push({
-        label: 'Closed tabs', page: 'history', hash: '#closed-tabs',
-        items: Y.settings.getClosedTabs()
-      });
-    }
-    if (features.sessionRestore) {
+    var groups = [{
+      label: 'Bookmarks', page: 'bookmarks', hash: '',
+      items: Y.settings.getBookmarks()
+    }, {
+      label: 'Closed tabs', page: 'history', hash: '#closed-tabs',
+      items: Y.settings.getClosedTabs()
+    }];
+    if (Y.settings.load().features.sessionRestore) {
       var session = Y.settings.getSession();
       groups.push({
         label: 'Saved session', page: 'history', hash: '#session',

@@ -141,20 +141,15 @@
     return taken;
   }
 
-  /* Opt-in features, each off until the user turns it on in
-   * Settings: bookmarks, restoring closed tabs, restoring the
-   * previous session's tabs, and the download list. Nothing is
-   * stored for a feature that is off, and turning one off deletes
-   * what it stored. */
-  var FEATURES = ['bookmarks', 'closedTabs', 'sessionRestore', 'downloads'];
-
+  /* Session restore is the one saved-pages switch: on unless the
+   * user turns it off in Settings, and turning it off deletes
+   * the saved session. Bookmarks, restoring closed tabs and the
+   * download list have no switch and are always kept. */
   function defaults() {
     return {
       tabLayout: 'horizontal',
       theme: 'system',
-      maxTabs: C.DEFAULT_MAX_TABS,
-      features: { bookmarks: false, closedTabs: false, sessionRestore: false,
-        downloads: false },
+      features: { sessionRestore: true },
       search: { defaultEngineId: DEFAULT_ENGINE_ID, customEngines: [] },
       permissions: []
     };
@@ -182,15 +177,15 @@
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
     if (LAYOUTS.indexOf(raw.tabLayout) !== -1) out.tabLayout = raw.tabLayout;
     if (THEMES.indexOf(raw.theme) !== -1) out.theme = raw.theme;
-    if (typeof raw.maxTabs === 'number' && isFinite(raw.maxTabs)) {
-      out.maxTabs = Math.max(C.MIN_MAX_TABS,
-        Math.min(C.MAX_TABS, Math.floor(raw.maxTabs)));
-    }
+    /* A stored session-restore choice stands as stated: only an
+     * explicit false turns it off, so a value that does not state
+     * it takes the default (on). Keys this schema does not know -
+     * a stored maximum-tabs value, a switch for a list that has
+     * none - are not read and do not survive a save. */
     if (raw.features && typeof raw.features === 'object' &&
-        !Array.isArray(raw.features)) {
-      FEATURES.forEach(function (feature) {
-        out.features[feature] = raw.features[feature] === true;
-      });
+        !Array.isArray(raw.features) &&
+        typeof raw.features.sessionRestore === 'boolean') {
+      out.features.sessionRestore = raw.features.sessionRestore;
     }
 
     /* Permission entries keep exactly their fields: anything else on an
@@ -303,7 +298,6 @@
     MAX_SCANNED_PERMISSIONS: MAX_SCANNED_PERMISSIONS,
     MAX_SCANNED_ENGINES: MAX_SCANNED_ENGINES,
     PERMISSION_TTL_MS: PERMISSION_TTL_MS,
-    FEATURES: FEATURES,
     SETTINGS_KEYS: SETTINGS_KEYS,
     isPermissionOrigin: isPermissionOrigin,
     isPermissionFeature: isPermissionFeature,
