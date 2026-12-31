@@ -505,6 +505,25 @@ describe('run report', () => {
       path.join(scratch, 'test/reports/junit.xml'), 'utf8')
       .includes('scratch-visual-pass'), 'the JUnit report was written');
 
+    // A filter or serial pin matching no spec file refuses
+    // to start, even beside a filter that does match:
+    // ignoring the unmatched one would silently run a
+    // narrower set, or lose the serial placement, than the
+    // one asked for.
+    run = spawnScratch('test/run-all.mjs',
+      ['pass-specs', 'no-such-spec-xyz']);
+    assert.equal(run.status, 1,
+      `run-all refuses an unmatched filter substring${shown(run)}`);
+    assert.match(run.stderr,
+      /Filter substring\(s\) match no spec file: "no-such-spec-xyz"/);
+
+    run = spawnScratch('test/run-all.mjs', ['pass-specs'],
+      { YOROXY_TEST_SERIAL_FILES: 'no-such-serial-xyz' });
+    assert.equal(run.status, 1,
+      `run-all refuses an unmatched serial pin${shown(run)}`);
+    assert.match(run.stderr,
+      /YOROXY_TEST_SERIAL_FILES substring\(s\) match no spec file: "no-such-serial-xyz"/);
+
     run = spawnScratch('test/run-all.mjs', ['fail-mixed']);
     assert.equal(run.status, 1,
       `run-all exits non-zero on a failing test${shown(run)}`);

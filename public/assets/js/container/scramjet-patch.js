@@ -15335,7 +15335,8 @@
 
     /* ---- unrewritten URL attributes -------------------------------------- */
     /*
-     * background, cite, longdesc and the html manifest attribute
+     * background, cite, longdesc, the html manifest attribute and
+     * an install element's installurl / manifestid
      * are rewritten with the document (the vendor attribute table),
      * so a background is never fetched as written while parsing.
      * usemap, a meta URL address (og:image, og:url and kin, the
@@ -15363,6 +15364,7 @@
      */
     install(function () {
       var ATTRS = ['background', 'cite', 'longdesc', 'usemap', 'manifest',
+        'installurl', 'manifestid',
         'code', 'object', 'icon', 'altimg', 'profile', 'vrml',
         'datasrc'];
       function scrubAttr(el, name) {

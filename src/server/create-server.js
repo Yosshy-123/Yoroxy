@@ -1436,7 +1436,9 @@ export function createServer({
    * handler already answered, produce no further data event to
    * arm on and would otherwise sit until the header or request
    * timeout. So received bytes are accounted here, in arrival
-   * order, against the requests Node emits: a header block ends
+   * order, against the requests Node emits: empty lines before
+   * a request line are the parser's to ignore and are consumed
+   * as no request's bytes, a header block ends
    * at its blank line, a Content-Length body is that many bytes,
    * and whatever is left over is the next request's bytes.
    * Node remains the only validator - this accounting decides
@@ -1804,6 +1806,35 @@ export function createServer({
       }
       if (!state.headersAwaitingInfo) {
         if (state.bufferLength === 0) return;
+        // Empty lines ahead of the request line are ignored by
+        // Node's parser, so they are no header block of their
+        // own: left in, the blank-line search below would take
+        // the first pair as a block and leave the real block
+        // accounted as a further request Node never emits,
+        // arming the deadline against an idle socket and
+        // holding the shutdown sweep off it. Only the complete
+        // forms the parser ignores are consumed ("\n" and
+        // "\r\n", repeated); a trailing lone "\r" may still
+        // become the second form or a malformed line, so it
+        // stays outstanding until the next byte decides.
+        let emptyLines = 0;
+        for (;;) {
+          const first = bufferedByteAt(
+            state, state.chunkHead, 0, emptyLines);
+          if (first === 0x0a) {
+            emptyLines += 1;
+          } else if (first === 0x0d &&
+              bufferedByteAt(state, state.chunkHead, 0,
+                emptyLines + 1) === 0x0a) {
+            emptyLines += 2;
+          } else {
+            break;
+          }
+        }
+        if (emptyLines > 0) {
+          consumeBuffered(state, emptyLines);
+          if (state.bufferLength === 0) return;
+        }
         const headerEnd = findHeaderEnd(state);
         if (headerEnd === -1) return;
         consumeBuffered(state, headerEnd);

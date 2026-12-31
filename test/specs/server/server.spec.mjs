@@ -845,7 +845,7 @@ describe('server: createServer', () => {
     const statuses = (c) =>
       [...c.data.matchAll(/HTTP\/1\.1 (\d+)/g)].map((m) => m[1]).join(',');
     try {
-      const [pipelined, body, idle, complete, chunked] = [
+      const [pipelined, body, idle, complete, chunked, leading, leadingPipelined] = [
         // A partial second header pipelined in the same chunk as
         // the first request: no later data event arms anything.
         runCase(`GET /container.html HTTP/1.1\r\nHost: ${host}\r\n\r\nGET /container.html HTTP/1.1\r\nHost: x\r\n`),
@@ -867,6 +867,17 @@ describe('server: createServer', () => {
           `POST /container.html HTTP/1.1\r\nHost: ${host}\r\nTransfer-Encoding: chunked\r\n\r\n` +
           `3\r\nabc\r\n0\r\n\r\nGET /nope HTTP/1.1\r\nHost: ${host}\r\n\r\n`,
         ),
+        // Empty lines before the request line, which Node's
+        // parser ignores: accounted as a header block of
+        // their own, the real block would stand as a further
+        // request Node never emits and the idle socket would
+        // close at the deadline below.
+        runCase(`\r\n\r\n\nGET /container.html HTTP/1.1\r\nHost: ${host}\r\n\r\n`),
+        // The same ahead of a pipelined second request.
+        runCase(
+          `GET /container.html HTTP/1.1\r\nHost: ${host}\r\n\r\n` +
+          `\n\r\nGET /nope HTTP/1.1\r\nHost: ${host}\r\n\r\n`,
+        ),
       ];
       await pollUntil(
         () => ({
@@ -875,22 +886,27 @@ describe('server: createServer', () => {
           idle: statuses(idle),
           complete: statuses(complete),
           chunked: [statuses(chunked), chunked.closed],
+          leading: statuses(leading),
+          leadingPipelined: statuses(leadingPipelined),
         }),
         (v) => v.pipelined[0] === '200' && v.pipelined[1] &&
           v.body[0] === '405' && v.body[1] &&
           v.idle === '200' && v.complete === '200,404' &&
-          v.chunked[0] === '405' && v.chunked[1],
+          v.chunked[0] === '405' && v.chunked[1] &&
+          v.leading === '200' && v.leadingPipelined === '200,404',
         { timeoutMs: 10000, message: 'every case is answered and the incomplete ones close at the deadline' },
       );
       // The deadline has demonstrably fired (the three sockets
       // above closed at it); the two complete cases must stay
       // open through another full deadline window, read
       // throughout rather than once at its end.
-      await assertStable(() => [idle.closed, complete.closed], {
-        windowMs: 500,
-        expected: [false, false],
-        message: 'idle keep-alive and complete pipelining are not closed at the deadline',
-      });
+      await assertStable(
+        () => [idle.closed, complete.closed, leading.closed,
+          leadingPipelined.closed], {
+          windowMs: 500,
+          expected: [false, false, false, false],
+          message: 'idle keep-alive, complete pipelining and ignored leading empty lines are not closed at the deadline',
+        });
       // Two chunked requests pipelined in one chunk: the first
       // answer already says Connection: close, so the socket
       // closes with it and no later request is answered on it -
@@ -939,7 +955,7 @@ describe('server: createServer', () => {
         { timeoutMs: 10000, message: 'the copied remainder completes as the second request' },
       );
       padded.socket.destroy();
-      for (const c of [pipelined, body, idle, complete, chunked]) c.socket.destroy();
+      for (const c of [pipelined, body, idle, complete, chunked, leading, leadingPipelined]) c.socket.destroy();
 
       // A header just under the 16 KiB cap whose final bytes
       // arrive a byte at a time: the accounting retains the
@@ -997,6 +1013,81 @@ describe('server: createServer', () => {
         socket.destroy();
       } finally {
         await dripApp.close();
+      }
+
+      // Leading empty lines split across chunks, a lone
+      // trailing "\r" included: each piece is accounted as
+      // it completes, the request behind them is answered,
+      // and the socket then stands idle past the deadline
+      // and serves a further request, with no header
+      // deadline counted for it.
+      resetMetrics();
+      const split = runCase('');
+      for (const piece of ['\r', '\n\r', '\n\n']) {
+        split.socket.write(piece);
+        await new Promise((turn) => setImmediate(turn));
+      }
+      split.socket.write(
+        `GET /container.html HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
+      await pollUntil(
+        () => statuses(split),
+        (v) => v === '200',
+        { timeoutMs: 10000, message: 'the request behind split leading empty lines is answered' },
+      );
+      await assertStable(() => split.closed, {
+        windowMs: 500,
+        expected: false,
+        message: 'split leading empty lines leave nothing to arm the deadline',
+      });
+      assert.equal(metricsSnapshot().http_header_deadline, undefined,
+        'ignored leading empty lines count no header deadline');
+      split.socket.write(
+        `GET /nope HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+      await pollUntil(
+        () => statuses(split),
+        (v) => v === '200,404',
+        { timeoutMs: 10000, message: 'the split socket serves a later request' },
+      );
+      split.socket.destroy();
+      resetMetrics();
+
+      // Shutdown over a socket whose only accounted bytes
+      // were ignored leading empty lines: it is idle, so
+      // the sweep ends it at once instead of close()
+      // waiting out the ending deadline (set far past the
+      // bound below, as in SRV-T2b2d).
+      const shutdownApp = await start(
+        { testOnly: { headerDeadlineMs: 10000 } });
+      try {
+        const socket = net.connect(
+          { port: shutdownApp.port, host: '127.0.0.1', allowHalfOpen: true });
+        socket.on('error', () => {});
+        let data = '';
+        socket.on('data', (d) => { data += d.toString(); });
+        await new Promise((resolve) => socket.once('connect', resolve));
+        socket.write(
+          `\r\n\r\nGET /container.html HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${shutdownApp.port}\r\n\r\n`);
+        await pollUntil(
+          () => data,
+          (v) => /HTTP\/1\.1 200/.test(v) && v.includes('\r\n\r\n'),
+          { timeoutMs: 10000, message: 'the shutdown case is answered first' },
+        );
+        const closeStartedAt = Date.now();
+        let closingTimer = null;
+        await Promise.race([
+          shutdownApp.close(),
+          new Promise((resolve, reject) => {
+            closingTimer = setTimeout(
+              () => reject(new Error(
+                'close held by ignored leading empty lines')), 5000);
+          }),
+        ]).finally(() => clearTimeout(closingTimer));
+        assert.ok(Date.now() - closeStartedAt < 5000,
+          'close does not wait out the deadline over an idle socket');
+        socket.destroy();
+      } finally {
+        await shutdownApp.close();
       }
     } finally {
       await app.close();

@@ -6,7 +6,7 @@
     "public/scramjet/controller.sw.js": "5b11489e7170927634d55388802b0004e792e626e74efe19b3960b498dadcf35",
     "public/scramjet/libcurl.js": "1ff53807c2bba1d3e4d068c4f173e1877e4930ba4cfa6120347fce98c8c1d115",
     "public/scramjet/libcurl.wasm": "6a7d769e903e65d93d0f6103fd4632a11368d3ab1868aa3d0abcef47a117030a",
-    "public/scramjet/scramjet.js": "4eb0c823ff4db575a1098e0688fafc2eaf24d45754a21b3a6d42fe1d68ea1567",
+    "public/scramjet/scramjet.js": "d3385ae792ec646c467b1ca67fc73f8cb17a9d70a3e995638b4eab2278022d37",
     "public/scramjet/scramjet.wasm": "eebfdac7435e8f4939c9109e3834fb7f3a67e7c3780f46a3ff61f7a68ddc01cd",
     "public/scramjet/sw.js": "b9f9c43422b908e25ea6d0dc091d7ea0b2dd9ffc2ad53fd6995d5b75d01d81ae",
     "src/server/wisp/logging.js": "838f7704032282265b8686ad061a3c6ed3277cb9a18bb4a1f43f902df9702dc7",

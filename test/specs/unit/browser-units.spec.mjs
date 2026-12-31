@@ -4038,6 +4038,9 @@ describe('browser units', () => {
       '<img attributionsrc="https://example.com/attr ' +
       'https://example.com/attr2" src="/i.png">' +
       '<a attributionsrc="https://example.com/attr3" href="/x">a</a>' +
+      '<link attributionsrc="https://example.com/attr4">' +
+      '<install installurl="https://example.com/install" ' +
+      'manifestid="https://example.com/manifest-id"></install>' +
       '<a href="/rel?blockedkeyword=youtube-rel">rel</a>' +
       '<script>var kwInline = "blockedkeyword-youtube-inline";</script>' +
       '<iframe src="blob:https://example.com/uuid-2"></iframe>' +
@@ -4109,6 +4112,9 @@ describe('browser units', () => {
       'attributionsrc="https://example.com/attr ' +
         'https://example.com/attr2"',
       'attributionsrc="https://example.com/attr3"',
+      'attributionsrc="https://example.com/attr4"',
+      'installurl="https://example.com/install"',
+      'manifestid="https://example.com/manifest-id"',
       'src="/i.png"',
       'href="/rel?blockedkeyword=youtube-rel"',
       'var kwInline = "blockedkeyword-youtube-inline";',
