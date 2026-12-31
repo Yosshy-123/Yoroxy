@@ -338,6 +338,10 @@ describe('structure', () => {
       'register(Y);',
       'globalThis.Yoroxy.x = 1;',
       'window . Yoroxy . x = 1;',
+      // self is the same global object under its other name.
+      'self.Yoroxy.x = 1;',
+      "self['Yoroxy'].x = 1;",
+      'Object.assign(self, { Yoroxy: {} });',
       "Object.defineProperty(Y, 'x', { value: 1 });",
       "Object.defineProperty(globalThis, 'Yoroxy', { value: {} });",
       "globalThis['Yoroxy'].x = 1;",

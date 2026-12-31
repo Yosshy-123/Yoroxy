@@ -20,12 +20,21 @@
  * have run under. Other NODE_OPTIONS (a heap size, say)
  * reach the child unchanged.
  *
+ * The spec files are enumerated here, not named by glob:
+ * node --test reads a glob matching nothing as no files and
+ * exits 0, so a category renamed or emptied would shrink
+ * the gate green. A category holding no spec file refuses
+ * instead, and the walk is the runner's own shape
+ * (test/run-all.mjs): recursive, and a symlink or other
+ * non-regular file refused rather than skipped.
+ *
  * No command-line arguments are defined; one passed anyway
  * is a usage error, not silently ignored or forwarded as a
  * test filter. A single spec run directly under node --test
  * remains the diagnostic route.
  */
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { refuseRunAlteringFlags } from '../test/support/run-report.mjs';
@@ -49,11 +58,41 @@ try {
 }
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function specFiles(category) {
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (!entry.isFile()) {
+        throw new Error(
+          `${path.relative(repoRoot, full)}: not a regular file; a symlink in a ` +
+          'spec tree stands outside the runner that enumerates it');
+      } else if (entry.name.endsWith('.spec.mjs')) found.push(full);
+    }
+  };
+  walk(path.join(repoRoot, 'test', 'specs', category));
+  if (found.length === 0) {
+    throw new Error(
+      `test/specs/${category}/ holds no spec file; the test:node ` +
+      'gate would run without that category');
+  }
+  return found.sort();
+}
+
+let files;
+try {
+  files = ['server', 'static', 'unit'].flatMap(specFiles);
+} catch (err) {
+  if (err?.constructor !== Error) throw err;
+  console.error('FAIL: ' + err.message);
+  process.exit(1);
+}
+
 const child = spawn(process.execPath, [
   '--test', '--test-concurrency=2', '--test-timeout=120000',
-  'test/specs/server/*.spec.mjs',
-  'test/specs/static/*.spec.mjs',
-  'test/specs/unit/*.spec.mjs',
+  ...files,
 ], { cwd: repoRoot, stdio: 'inherit' });
 
 // The gate's exit is the child's: its code where it exited,

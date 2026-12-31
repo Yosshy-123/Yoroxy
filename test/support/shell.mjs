@@ -519,7 +519,22 @@ export async function typeAddress(page, text, { alt = false, ...unknownOptions }
  * so it cannot close over test-side variables: pass any value it
  * needs as `opts.arg`.
  */
+/*
+ * The waits below read only `timeout` from opts (waitForActiveTab
+ * also `arg`): Playwright ignores an option key it does not know,
+ * and the polling interval stands after the spread, so a mistyped
+ * timeout - or a polling the caller meant to set - would silently
+ * wait on the stated terms instead of the asked ones.
+ */
+function refuseUnknownWaitOptions(name, opts, allowed) {
+  const unknown = Object.keys(opts).filter((key) => !allowed.includes(key));
+  if (unknown.length > 0) {
+    throw new Error(`unknown ${name} option(s): ${unknown.join(', ')}`);
+  }
+}
+
 export function waitForActiveTab(page, predicate, opts = {}) {
+  refuseUnknownWaitOptions('waitForActiveTab', opts, ['arg', 'timeout']);
   const { arg, ...waitOpts } = opts;
   return page.waitForFunction(
     ({ src, arg }) => {
@@ -534,6 +549,7 @@ export function waitForActiveTab(page, predicate, opts = {}) {
 
 /** Resolves once the shell has exactly `n` tabs. */
 export function waitForTabCount(page, n, opts = {}) {
+  refuseUnknownWaitOptions('waitForTabCount', opts, ['timeout']);
   return page.waitForFunction((n) => window.Yoroxy.shell.tabs.getTabs().length === n, n, {
     timeout: 15000,
     ...opts,
@@ -548,6 +564,7 @@ export function waitForTabCount(page, n, opts = {}) {
  * after it races the drop handling.
  */
 export function waitForTabOrder(page, ids, opts = {}) {
+  refuseUnknownWaitOptions('waitForTabOrder', opts, ['timeout']);
   return page.waitForFunction(
     (want) => window.Yoroxy.shell.tabs.getTabs().map((t) => t.id).join(',') === want,
     ids.join(','),
@@ -557,6 +574,7 @@ export function waitForTabOrder(page, ids, opts = {}) {
 
 /** Resolves once some tab (any tab) has the given title and isn't loading. */
 export function waitForTabTitle(page, title, opts = {}) {
+  refuseUnknownWaitOptions('waitForTabTitle', opts, ['timeout']);
   return page.waitForFunction(
     (title) => window.Yoroxy.shell.tabs.getTabs().some((t) => t.title === title && t.loadState !== 'loading'),
     title,

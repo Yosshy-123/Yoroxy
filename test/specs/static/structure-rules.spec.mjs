@@ -262,15 +262,15 @@
  *           Every *.spec.* file under test/ outside the generated
  *           test/reports/ tree stands where a runner discovers
  *           it: run-all and R-STR-04/05 recurse
- *           specs/, visual/ and a11y/ for *.spec.mjs, and the
- *           test:node globs take only the top level of their
- *           directories, so a spec outside those trees, under
- *           another extension, or nested under a test:node
- *           directory would run nowhere it is counted on. A
- *           dotfile basename in those trees (.hidden.spec.mjs)
- *           is refused the same way: run-all's walk takes it
- *           and the test:node globs do not, so it would run in
- *           one counted run and silently not the other. A
+ *           specs/, visual/ and a11y/ for *.spec.mjs, and
+ *           test:node enumerates the same way under the
+ *           category directories it names, so a spec outside
+ *           those trees or under another extension would run
+ *           nowhere it is counted on. A dotfile basename in
+ *           those trees (.hidden.spec.mjs) is refused the
+ *           same way: both walks take it, but it stands
+ *           hidden from an ordinary listing of the tree it
+ *           runs from. A
  *           non-spec file under those trees is refused the
  *           same way, the visual baseline PNGs excepted:
  *           helpers live in test/support/, scanned whole by
@@ -2450,15 +2450,14 @@ describe('structure rules', () => {
   it('R-STR-06: every spec file stands where a runner discovers it', () => {
     // run-all discovers *.spec.mjs recursively under specs/,
     // visual/ and a11y/, and R-STR-04/05 scan the same trees;
-    // test:node's globs take only the top level of the
-    // directories they name (read from scripts/test-node.mjs,
-    // the gate behind the npm command, so a glob added there
-    // moves the depth bound with it). A spec file
-    // outside those trees (test/orphan.spec.mjs), under another
-    // extension (test/specs/zzz.spec.js), or nested under a
-    // test:node directory runs in no run that counts on it -
-    // the nested one in the full run only, silently absent
-    // from test:node - and is refused here instead. Any other
+    // test:node enumerates recursively under the category
+    // directories it names (read from scripts/test-node.mjs,
+    // the gate behind the npm command, so a category added
+    // or dropped there is judged here). A spec file
+    // outside those trees (test/orphan.spec.mjs) or under
+    // another extension (test/specs/zzz.spec.js) runs in no
+    // run that counts on it and is refused here instead.
+    // Any other
     // file under those trees is refused the same way, whatever
     // its name: a non-spec source there (a helper, a fixture)
     // runs in no run, so helpers live in
@@ -2468,28 +2467,27 @@ describe('structure rules', () => {
     // never enters it (test/support/repo-files.mjs), so a spec
     // file placed there is outside this claim, as the header
     // states; it is run output, not a tree specs stand in.
-    const nodeDirs = [...withoutComments(read('scripts/test-node.mjs'))
-      .matchAll(/'(test\/[^']+)\/\*\.spec\.mjs'/g)]
-      .map((m) => m[1]);
-    assert.ok(nodeDirs.length > 0, 'test:node spec directories were read');
+    const categories = withoutComments(read('scripts/test-node.mjs'))
+      .match(/\[([^\]]+)\]\.flatMap\(specFiles\)/);
+    assert.ok(categories, 'test:node spec categories were read');
+    assert.deepEqual(
+      [...categories[1].matchAll(/'([^']+)'/g)].map((m) => m[1]),
+      ['server', 'static', 'unit'],
+      'the test:node gate enumerates the server, static and unit categories');
     const undiscovered = walk('test', (f) => /\.spec\./.test(f))
       .filter((f) =>
         !/^test\/(specs|visual|a11y)\//.test(f) ||
-        !f.endsWith('.spec.mjs') ||
-        nodeDirs.some((dir) => f.startsWith(`${dir}/`) &&
-          f.slice(dir.length + 1).includes('/')));
+        !f.endsWith('.spec.mjs'));
     const treeFiles = ['test/specs', 'test/visual', 'test/a11y']
       .flatMap((dir) => walk(dir, () => true));
     const nonSpec = treeFiles
       .filter((f) => !f.endsWith('.spec.mjs') &&
         !/^test\/visual\/baselines\/[^/]+\.png$/.test(f));
     // A dotfile basename (.hidden.spec.mjs) is taken by
-    // run-all's recursive walk and missed by the test:node
-    // globs, which do not match a leading dot, so it would
-    // run in the full run and silently not in test:node;
-    // refused whatever its extension, a baseline PNG
-    // included, since the asymmetry is the name's, not the
-    // kind's.
+    // both runners' walks and hidden from an ordinary
+    // listing of the tree; refused whatever its extension,
+    // a baseline PNG included, since the hiding is the
+    // name's, not the kind's.
     // The executed spec set is the pinned inventory (header
     // comment): discovery alone proves a file standing in
     // these trees runs, not that the set is the one intended,

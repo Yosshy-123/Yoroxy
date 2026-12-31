@@ -191,11 +191,13 @@ function is_valid_hostname(hostname) {
   // Length is judged on the raw name with a trailing dot set
   // aside - the dot is not part of the 253 characters a name
   // may hold, so a 253-character name spelled with one is the
-  // same name - and before any conversion: domainToASCII on an
-  // over-long name is work spent on a name that can never be
-  // valid (the encoded form is never shorter than the raw
-  // one). A CONNECT hostname too long to decode to a valid
-  // name at all never reaches here as a string (packet.js).
+  // same name - and before any conversion, bounding the input
+  // domainToASCII is asked to convert. A raw spelling over the
+  // limit is therefore refused even when IDNA mapping would
+  // remove ignored code points and produce a shorter encoded
+  // name; the encoded spelling is judged by the same bound. A
+  // CONNECT hostname too long to decode to a valid name at all
+  // never reaches here as a string (packet.js).
   // A percent is never part of a DNS name; in an address it would be
   // a zone id, which names a local interface, not a destination.
   let name = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;

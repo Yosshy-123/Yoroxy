@@ -21,7 +21,14 @@
 import { EventEmitter } from 'node:events';
 
 export class FakeWs extends EventEmitter {
-  constructor({ closeHolds = false, deferCallbacks = false } = {}) {
+  constructor({ closeHolds = false, deferCallbacks = false, ...unknownOptions } = {}) {
+    // An option not read here is a typo, not a no-op: a mistyped
+    // closeHolds would run the case against a socket that closes
+    // at once instead of the held one it asked for.
+    const unknown = Object.keys(unknownOptions);
+    if (unknown.length > 0) {
+      throw new Error(`unknown FakeWs option(s): ${unknown.join(', ')}`);
+    }
     super();
     this.CONNECTING = 0;
     this.OPEN = 1;

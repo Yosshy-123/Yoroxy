@@ -238,14 +238,14 @@ function blankCommentsAndStrings(source, file, keepStrings = false) {
  * plain-assignment reader below would not count.
  */
 function unseenForm(blanked, stringsKept) {
-  for (const m of stringsKept.matchAll(/\bdefinePropert(?:y|ies)\s*\(\s*(?:global|window|globalThis)\s*,/g)) {
+  for (const m of stringsKept.matchAll(/\bdefinePropert(?:y|ies)\s*\(\s*(?:global|window|globalThis|self)\s*,/g)) {
     const rest = stringsKept.slice(m.index + m[0].length);
     const literal = rest.match(/^\s*(['"])((?:(?!\1)[^\\]|\\.)*)\1\s*,/);
     if (!literal || literal[2] === 'Yoroxy') {
       return 'defining the Yoroxy namespace onto the global object, or defining onto it under a computed name';
     }
   }
-  for (const m of stringsKept.matchAll(/\b(?:global|window|globalThis)\s*\[([^\]]*)\]/g)) {
+  for (const m of stringsKept.matchAll(/\b(?:global|window|globalThis|self)\s*\[([^\]]*)\]/g)) {
     const name = m[1].trim();
     if (!/['"`]/.test(name)) continue; // a computed read; see above
     const parts = name.split('+').map((part) => part.trim());
@@ -257,16 +257,16 @@ function unseenForm(blanked, stringsKept) {
     }
   }
   if (new RegExp(
-    `\\b(?:global|window|globalThis)\\s*\\[[^\\]]*\\]\\s*` +
+    `\\b(?:global|window|globalThis|self)\\s*\\[[^\\]]*\\]\\s*` +
     `(?:\\.\\s*${MEMBER}\\s*|\\[[^\\]]*\\]\\s*)?` +
     `(?:=(?!=)|\\|\\|=|&&=|\\?\\?=|\\+\\+|--|[-+*/%&|^]=)`
   ).test(blanked)) {
     return 'writing through bracket access to the global object';
   }
-  if (/\bObject\s*\.\s*assign\s*\(\s*(?:global|window|globalThis)\b/.test(blanked)) {
+  if (/\bObject\s*\.\s*assign\s*\(\s*(?:global|window|globalThis|self)\b/.test(blanked)) {
     return 'assigning onto the global object';
   }
-  if (/\bReflect\s*\.\s*(?:defineProperty|set)\s*\(\s*(?:global|window|globalThis)\b/.test(blanked)) {
+  if (/\bReflect\s*\.\s*(?:defineProperty|set)\s*\(\s*(?:global|window|globalThis|self)\b/.test(blanked)) {
     return 'defining onto the global object through Reflect';
   }
   // The same defining forms one level down: Y.ui is a modelled
@@ -296,7 +296,7 @@ function unseenForm(blanked, stringsKept) {
     .replace(/\bvar\s+Y\s*=\s*global\s*\.\s*Yoroxy\s*;/g, ' ')
     .replace(/\bdelete\s+global\s*\.\s*Yoroxy\s*;/g, ' ')
     .replace(new RegExp(`\\bY\\s*\\.\\s*${MEMBER}(?:\\s*\\.\\s*${MEMBER})?`, 'g'), ' ')
-    .replace(/\b(?:global|window|globalThis)\s*\.\s*Yoroxy\b/g, ' Yoroxy ')
+    .replace(/\b(?:global|window|globalThis|self)\s*\.\s*Yoroxy\b/g, ' Yoroxy ')
     .replace(/\.\s*(?:Y|Yoroxy)\b/g, '.prop')
     .replace(/([{,]\s*)(?:Y|Yoroxy)(\s*:)/g, '$1key$2');
   if (/\bY\b/.test(rest)) return 'using the Y namespace itself as a value';
