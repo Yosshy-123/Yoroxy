@@ -87,6 +87,15 @@ describe('settings and internal pages', () => {
             () => document.querySelectorAll('#bookmark-list .saved-row').length === 2, null, { polling: 100 },
           );
 
+          // A saved session stands: a real web tab, saved by
+          // the shell itself (a planted value races the
+          // shell's debounced save of the tabs open now).
+          await loadFixturePath(page, fixtureBase, '/a');
+          await page.waitForFunction(() => {
+            const raw = localStorage.getItem('yoroxy:session');
+            return raw && JSON.parse(raw).tabs.length === 1;
+          }, null, { timeout: 15000, polling: 100 });
+
           // Session restore is the one switch, on by default;
           // the lists that are always kept and the fixed tab
           // cap have no setting here.
@@ -100,24 +109,12 @@ describe('settings and internal pages', () => {
             await settings.isChecked('#feature-session-restore'), true,
             'session restore is on by default');
 
-          // A saved session stands (planted now, after the
-          // shell's own saves, so it is the one counted).
-          await page.evaluate((base) => {
-            localStorage.setItem('yoroxy:session', JSON.stringify({
-              tabs: [
-                { url: `${base}/a`, title: 'A page', pinned: false },
-                { url: `${base}/b`, title: 'B page', pinned: false },
-              ],
-              activeIndex: 0, at: 1,
-            }));
-          }, fixtureBase);
-
           // Turning it off asks, naming the count; cancelling
           // keeps all.
           await settings.click('#feature-session-restore');
           await settings.waitForSelector('#confirm-dialog[open]');
           assert.match(await settings.textContent('#confirm-text'),
-            /2 tabs in the saved session/);
+            /1 tab in the saved session/);
           await settings.click('#confirm-dialog button[value="cancel"]');
           assert.equal(
             await settings.isChecked('#feature-session-restore'), true);
@@ -144,7 +141,7 @@ describe('settings and internal pages', () => {
           assert.equal(
             await page.evaluate(() =>
               JSON.parse(localStorage.getItem('yoroxy:session')).tabs.length),
-            2, 'undo brings the saved session back',
+            1, 'undo brings the saved session back',
           );
           const bookmarks = await openInternal(page, 'yoroxy://bookmarks');
           await bookmarks.waitForFunction(
