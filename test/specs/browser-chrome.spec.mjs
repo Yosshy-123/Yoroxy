@@ -161,8 +161,12 @@ describe('browser chrome', () => {
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn').getAttribute('aria-pressed') === 'true', null, { polling: 100 },
           );
-          assert.equal(await page.getAttribute('#bookmark-btn', 'aria-label'), 'Remove bookmark');
+          assert.equal(await page.getAttribute('#bookmark-btn', 'aria-label'), 'Edit bookmark');
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          await page.click('#bookmark-popup-done');
           await page.click('#bookmark-btn');
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          await page.click('#bookmark-popup-remove');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn').getAttribute('aria-pressed') === 'false', null, { polling: 100 },
           );

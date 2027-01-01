@@ -191,6 +191,32 @@ describe('internal pages', () => {
           await frame.fill('#bookmark-edit-url', `${fixtureBase}/b`);
           await frame.click('.saved-edit-form button[type="submit"]');
           await frame.waitForSelector('#bookmark-edit-error:not([hidden])');
+          assert.equal(await frame.getAttribute(
+            '#bookmark-edit-url', 'aria-invalid'), 'true',
+          'the address refusal marks the address invalid');
+          // A rebuild under the refusal (a bookmark added
+          // elsewhere) stands the mark back up with its text;
+          // editing another field then clears both together.
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.addBookmark(
+              `${base}/c`, 'C page', null);
+          }, fixtureBase);
+          await frame.waitForFunction(() =>
+            document.querySelectorAll('#bookmark-list .saved-row')
+              .length === 3, null, { polling: 100 });
+          assert.equal(await frame.getAttribute(
+            '#bookmark-edit-url', 'aria-invalid'), 'true',
+          'the rebuilt editor keeps the invalid mark');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.removeBookmark(`${base}/c`);
+          }, fixtureBase);
+          await frame.waitForFunction(() =>
+            document.querySelectorAll('#bookmark-list .saved-row')
+              .length === 2, null, { polling: 100 });
+          await frame.fill('#bookmark-edit-title', 'Renamed');
+          assert.equal(await frame.getAttribute(
+            '#bookmark-edit-url', 'aria-invalid'), null,
+          'clearing the refusal clears the invalid mark with it');
           // A modified Escape is not the form's; plain Escape
           // cancels, returning focus to the Edit button.
           await frame.press('#bookmark-edit-url', 'Shift+Escape');
@@ -396,6 +422,33 @@ describe('internal pages', () => {
         const text = await frame.textContent('#history-list');
         assert.match(text, /Target Home/);
         assert.match(text, /Page 2/);
+        // The search box is capped at the query length the
+        // shell receives, so the open-tabs list and the saved
+        // lists are judged by the same query text.
+        assert.equal(await frame.evaluate(() =>
+          document.getElementById('history-search').maxLength),
+        await frame.evaluate(() =>
+          window.Yoroxy.config.MAX_HISTORY_QUERY),
+        'the history search cap is the shell query cap');
+        // The title itself opens the entry, as in a
+        // browser's history list: no separate Go button.
+        assert.equal(await frame.evaluate(() =>
+          [...document.querySelectorAll('#history-list button')]
+            .some((b) => b.textContent.trim() === 'Go')), false,
+        'no Go button stands beside the entries');
+        await frame.evaluate(() => {
+          [...document.querySelectorAll(
+            '#history-list button.saved-title')]
+            .find((b) => b.textContent.includes('Target Home'))
+            .click();
+        });
+        await pollUntil(
+          async () => (await tabsInfo(page))
+            .find((t) => t.active)?.url,
+          (url) => url === `${fixtureBase}/`,
+          { timeoutMs: 15000, pollMs: 250,
+            message: 'clicking the history title goes to it' },
+        );
       });
     });
   });

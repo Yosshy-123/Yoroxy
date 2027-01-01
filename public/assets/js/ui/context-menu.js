@@ -14,7 +14,7 @@
  *   Y.ui.showContextMenu(x, y, items, opts?)
  *   items: [{ label, action, disabled?, hint?, checked?, radio?,
  *             detail?, icon?, ariaLabel?, contextAction?,
- *             middleAction? } | { separator: true } |
+ *             middleAction?, submenu? } | { separator: true } |
  *          action(ev) runs on the row's click, with the click
  *          event, so a row can tell a modifier click from a
  *          plain one; contextAction(x, y) replaces the menu
@@ -34,17 +34,24 @@
  *          not visual-only;
  *          checked marks the current choice (menuitemradio when
  *          radio is set, as for a list with one current entry,
- *          menuitemcheckbox otherwise); detail is a second line
+ *          menuitemcheckbox otherwise); submenu marks an item
+ *          whose action replaces this menu with another (it
+ *          carries aria-haspopup and a chevron, and ArrowRight
+ *          opens it as Enter does); detail is a second line
  *          under the label (a host, an address); icon names an
  *          icon from common/icons.js, or is a data: image URL.
  *   opts: { onClose(), returnFocus, key, anchorEl, align,
- *           focusChecked }
+ *           focusChecked, focusLabel, onBack() }
  *          key names the menu for Y.ui.contextMenuKey(), so the
  *          control that opened it can close it on a second press;
  *          anchorEl is that control (a press on it does not count
  *          as an outside press); align is 'left' or 'right' for a
  *          menu anchored to a control's edge; focusChecked starts
- *          focus on the checked item instead of the first.
+ *          focus on the checked item instead of the first, and
+ *          focusLabel on the item with that label; onBack marks
+ *          this menu a submenu: ArrowLeft and Escape close it
+ *          back to its parent menu through onBack (which shows
+ *          that menu again) instead of closing the whole menu.
  *   Y.ui.hideContextMenu(restoreFocus?)
  *                            close it if it is open, restoring
  *                            focus unless restoreFocus is false -
@@ -75,6 +82,7 @@
   var menuKey = null;
   var menuAnchorEl = null;
   var menuAlign = null;
+  var menuOnBack = null;
   /* The open menu's zoom row, for updateContextZoom. */
   var menuZoom = null;
 
@@ -189,11 +197,16 @@
       }
       if (!releaseClickSuppress[ev.pointerId]) return;
       var ownerId = ev.pointerId;
-      /* After the click this release produces, as the
-       * toolbar's suppression clears (ui/toolbar.js). */
+      /* After the click this release produces: the
+       * compatibility mouse sequence is dispatched in a
+       * later task than this pointerup (measured ~2ms
+       * after it), so a zero timeout clears the suppression
+       * before the mousedown it exists to swallow. A
+       * genuine mouse or pen press in the window is judged
+       * by its own pointerdown above, not swallowed. */
       setTimeout(function () {
         delete releaseClickSuppress[ownerId];
-      }, 0);
+      }, 100);
     });
   });
 
@@ -223,6 +236,7 @@
     menuKey = null;
     menuAnchorEl = null;
     menuAlign = null;
+    menuOnBack = null;
     menuZoom = null;
     if (menuEl) {
       menuEl.hidden = true;
@@ -298,6 +312,7 @@
     menuKey = (opts && opts.key) || null;
     menuAnchorEl = (opts && opts.anchorEl) || null;
     menuAlign = (opts && opts.align) || null;
+    menuOnBack = (opts && opts.onBack) || null;
     /* The rows' long-press timers, cancelled when this menu
      * closes: a press still standing when the menu goes - by
      * Escape, an outside press, a permission prompt, or the
@@ -396,6 +411,11 @@
       if (item.checked !== undefined) {
         b.setAttribute('aria-checked', item.checked ? 'true' : 'false');
       }
+      if (item.submenu) {
+        b.setAttribute('aria-haspopup', 'menu');
+        b.setAttribute('aria-expanded', 'false');
+      }
+      b.__item = item;
       itemIndex++;
       b.setAttribute('aria-posinset', String(itemIndex));
       b.setAttribute('aria-setsize', String(itemCount));
@@ -444,6 +464,13 @@
         hint.setAttribute('aria-hidden', 'true');
         hint.textContent = item.hint;
         b.appendChild(hint);
+      }
+      if (item.submenu) {
+        var chevron = document.createElement('span');
+        chevron.className = 'ctx-submenu';
+        chevron.setAttribute('aria-hidden', 'true');
+        chevron.textContent = '\u203a';
+        b.appendChild(chevron);
       }
       b.title = item.detail ? item.label + '\n' + item.detail : item.label;
       /* A touch or pen long press on a row with a
@@ -560,6 +587,13 @@
         initial = buttons[buttonIndex];
       }
     }
+    if (opts && opts.focusLabel) {
+      var labelled = buttons.find(function (b) {
+        return b.__item && b.__item.label === opts.focusLabel &&
+          !b.disabled;
+      });
+      if (labelled) initial = labelled;
+    }
     var typeBuffer = '';
     var typeAt = 0;
     /* With no enabled item the menu itself takes focus, so Escape still
@@ -574,7 +608,11 @@
           !ev.metaKey && !ev.shiftKey) {
         ev.preventDefault();
         ev.stopPropagation();
-        hideContextMenu(true);
+        if (menuOnBack) {
+          var back = menuOnBack;
+          hideContextMenu(false);
+          back();
+        } else hideContextMenu(true);
         return;
       }
       /* A zoom chord runs while the menu is open (the menu's zoom
@@ -606,6 +644,29 @@
         enabled[next].focus();
         return;
       }
+      /* A submenu opens to the right and closes back to the
+       * left, as in a native menu: ArrowRight on its item
+       * runs it (the action replaces this menu), and
+       * ArrowLeft in the submenu returns to the parent. */
+      if (ev.key === 'ArrowLeft' && !ev.shiftKey && menuOnBack) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var goBack = menuOnBack;
+        hideContextMenu(false);
+        goBack();
+        return;
+      }
+      if (ev.key === 'ArrowRight' && !ev.shiftKey) {
+        var focused = document.activeElement;
+        if (focused && focused.__item && focused.__item.submenu &&
+            !focused.disabled) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          hideContextMenu(true);
+          focused.__item.action(ev);
+        }
+        return;
+      }
       if (!enabled.length) return;
       /* Type-ahead: printable keys build a prefix and move to the
        * next item whose label starts with it (wrapping), so a long
@@ -633,7 +694,10 @@
           /* The zoom buttons carry their name in aria-label, not
            * a label span, and it starts with the visible symbol:
            * past that symbol, "z" reaches Zoom out, then Zoom in. */
-          var name = text ? text.textContent
+          /* A nested folder's label stands indented (the
+           * bookmarks bar's Move to folder list): the
+           * indent is not part of the name typed for. */
+          var name = text ? text.textContent.replace(/^\s+/, '')
             : (candidate.getAttribute('aria-label') || '')
               .replace(/^[^\p{L}\p{N}]+/u, '');
           if (name.toLowerCase().indexOf(typeBuffer) === 0) {
@@ -643,6 +707,11 @@
         }
         return;
       }
+      /* Shift beside a navigation key is another chord, not
+       * menu movement, as in a bookmark folder panel; it
+       * stands for the type-ahead above (capital letters)
+       * and Shift+Tab, which already ran. */
+      if (ev.shiftKey) return;
       var i = enabled.indexOf(document.activeElement);
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
         ev.preventDefault();
@@ -712,6 +781,7 @@
   }
 
   Y.ui.showContextMenu = showContextMenu;
+  Y.ui.suppressReleaseClick = suppressReleaseClick;
   /* Re-place the open menu (interface zoom changed its size). */
   Y.ui.placeContextMenu = place;
   Y.ui.hideContextMenu = function (restoreFocus) {

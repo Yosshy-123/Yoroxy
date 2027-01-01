@@ -20,3 +20,4 @@ internal-pages
 settings-pages
 tabs-zoom
 tabs-find
+bookmarks-manager

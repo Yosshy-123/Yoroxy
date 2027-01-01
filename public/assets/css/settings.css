@@ -22,8 +22,8 @@ body {
   margin: 0 auto;
   padding: clamp(20px, 4vw, 40px) clamp(16px, 4vw, 24px) 64px;
   display: grid;
-  grid-template-columns: 248px minmax(0, 680px);
-  column-gap: 48px;
+  grid-template-columns: 232px minmax(0, 760px);
+  column-gap: 40px;
   justify-content: center;
   align-items: start;
 }
@@ -126,9 +126,11 @@ body {
   }
 
   .page-header h1 {
-    margin: 0 0 14px;
+    margin: 0 0 10px;
     padding: 0;
+    order: -2;
   }
+  .internal-nav { order: -1; }
 }
 
 .settings-search input {
@@ -137,10 +139,10 @@ body {
   min-height: 44px;
   width: 100%;
   box-sizing: border-box;
-  height: 48px;
-  padding: 0 20px;
+  height: 44px;
+  padding: 0 16px;
   border: 1px solid var(--color-border);
-  border-radius: 999px;
+  border-radius: 12px;
   background: var(--color-bg-elevated);
   box-shadow: var(--shadow-soft);
   color: inherit;
@@ -163,7 +165,7 @@ input::placeholder {
 }
 
 .settings-search .btn {
-  border-radius: 999px;
+  border-radius: 12px;
 }
 
 .shortcut-list {
@@ -235,7 +237,7 @@ input::placeholder {
 /* ---- section card ---- */
 
 .section {
-  padding: 20px clamp(16px, 3vw, 24px);
+  padding: 16px clamp(14px, 3vw, 20px);
   border-radius: calc(var(--radius) + 2px);
   border: 1px solid var(--color-border);
   background: var(--color-glass-bg);
@@ -866,14 +868,32 @@ input::placeholder {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  min-height: 52px;
-  padding: 8px 4px;
+  gap: 10px;
+  min-height: 48px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--color-border);
+  border-radius: 8px;
+}
+.saved-row:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+.saved-row.is-dragging { opacity: .45; }
+.saved-row.drop-before { box-shadow: inset 0 3px 0 var(--color-accent-strong); }
+.saved-row.drop-after { box-shadow: inset 0 -3px 0 var(--color-accent-strong); }
+.saved-row.drop-into {
+  background: var(--color-hover);
+  outline: 2px solid var(--color-accent-strong);
+  outline-offset: -2px;
 }
 
 .saved-row:hover {
   background: var(--color-hover);
+}
+.saved-list.drop-into {
+  outline: 2px solid var(--color-accent-strong);
+  outline-offset: -2px;
+  border-radius: 8px;
 }
 
 .saved-list > .saved-row:last-child {
@@ -884,7 +904,10 @@ input::placeholder {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 10px;
+  row-gap: 1px;
 }
 
 .saved-title {
@@ -893,25 +916,38 @@ input::placeholder {
   font-weight: 600;
   color: var(--color-accent-text-on-tint);
   text-decoration: none;
-  overflow-wrap: anywhere;
-  white-space: normal;
+  white-space: nowrap;
+  max-width: 100%;
+  min-width: 0;
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 .saved-url {
+  flex: 1 1 12rem;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--color-text-secondary);
   font-size: 0.8125rem;
-  overflow-wrap: anywhere;
-  white-space: normal;
+  white-space: nowrap;
 }
+.saved-main .saved-meta { flex: 1 1 100%; }
 
 .history-tab-title {
-  margin: 12px 0 2px;
+  margin: 14px 0 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--color-bg-subtle);
   font-weight: 600;
-  font-size: 0.9375rem;
+  font-size: 0.875rem;
   overflow-wrap: anywhere;
 }
+.history-tab-title:first-child { margin-top: 0; }
 
 .permission-tools {
   display: flex;
@@ -1168,16 +1204,34 @@ label.btn {
 .saved-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 2px;
   margin-left: auto;
+  flex: 0 0 auto;
+}
+.saved-actions .btn {
+  border-color: transparent;
+  background: transparent;
+}
+.saved-actions .btn:hover {
+  border-color: var(--color-border);
+  background: var(--color-hover);
+}
+.saved-actions .btn-danger:hover {
+  border-color: color-mix(in srgb, var(--color-danger) 45%, transparent);
+  background: color-mix(in srgb, var(--color-danger) 10%, transparent);
 }
 
 .saved-empty {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 10px;
+  padding: 28px 16px;
+  color: var(--color-text-secondary);
+  text-align: center;
 }
+.saved-empty p { margin: 0; }
 
 /* ---- permissions ---- */
 
@@ -1338,7 +1392,18 @@ label.btn {
   gap: 10px;
 }
 .saved-edit-form .field { display: grid; gap: 4px; }
-.saved-edit-form label { font-size: 13px; font-weight: 600; }
+.saved-edit-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 600; }
+.saved-edit-form select {
+  font: inherit;
+  padding: 7px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
 .saved-edit-form input[type="text"] {
   font: inherit;
   padding: 7px 10px;
@@ -1393,4 +1458,138 @@ label.btn {
   .saved-edit-form input[type="text"] {
     min-height: 44px;
   }
+}
+
+
+/* ---- bookmark manager ---- */
+.bookmark-manager {
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.bookmark-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-right: 12px;
+  border-right: 1px solid var(--color-border);
+  min-width: 0;
+}
+.bookmark-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+.bookmark-tree-toggle {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+  padding: 0;
+}
+button.bookmark-tree-toggle:hover { background: var(--color-hover); }
+.bookmark-tree-name {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.bookmark-tree-name:hover { background: var(--color-hover); }
+.bookmark-tree-name.is-selected {
+  background: var(--color-selected);
+  color: var(--color-accent-text-on-tint);
+  font-weight: 600;
+}
+.bookmark-tree-name.drop-into {
+  outline: 2px solid var(--color-accent-strong);
+  outline-offset: -2px;
+}
+.bookmark-pane { min-width: 0; }
+.bookmark-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+.bookmark-toolbar .btn { white-space: nowrap; }
+.bookmark-breadcrumb {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: 0.9375rem;
+}
+.bookmark-toolbar-spacer { flex: 1; }
+.bookmark-row-icon {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  color: var(--color-text-secondary);
+}
+.bookmark-folder-row .bookmark-row-icon {
+  color: var(--color-accent-strong);
+}
+.bookmark-row-icon svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+@media (max-width: 640px) {
+  .bookmark-manager { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .bookmark-tree {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-right: 0;
+    padding-bottom: 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+  .bookmark-tree-row { padding-left: 0 !important; flex: 0 0 auto; }
+  .bookmark-tree-name { flex: 0 0 auto; }
+  /* The row's icon and text stand on one line and its
+   * actions take the next, right-aligned, instead of the
+   * icon stranding on a line of its own. */
+  .saved-row { align-items: flex-start; }
+  .bookmark-row-icon { margin-top: 2px; }
+  .saved-main { flex: 1 1 0; }
+  .saved-actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+    margin-left: 0;
+  }
+}
+@media (pointer: coarse) {
+  .bookmark-tree-name, .bookmark-tree-toggle { min-height: 44px; }
+  .bookmark-tree-toggle { flex-basis: 44px; width: 44px; }
+  .saved-edit-form select { min-height: 44px; }
 }

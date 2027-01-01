@@ -33,7 +33,7 @@
   }
 
   function formatWhen(at) {
-    if (!at) return '';
+    if (!at || at < 0) return '';
     var date = new Date(at);
     return isNaN(date.getTime()) ? '' : date.toLocaleString();
   }
@@ -46,6 +46,7 @@
         function () { return true; },
         function () { return false; });
     }
+    var active = document.activeElement;
     var field = el('textarea');
     field.value = text;
     field.setAttribute('readonly', '');
@@ -55,6 +56,9 @@
     var copied = false;
     try { copied = document.execCommand('copy'); } catch (err) { /* below */ }
     field.remove();
+    /* Selecting took focus; hand it back where it stood. */
+    if (active && active.focus && document.contains(active) &&
+        document.activeElement !== active) active.focus();
     return Promise.resolve(copied);
   }
 
@@ -63,10 +67,12 @@
    * knows which its message is, so it says so with `failed`. */
   function showStatus(node, message, failed) {
     if (!node) return;
+    /* The role stands before the text lands in it, so the
+     * announcement is made as the kind it is. */
+    node.setAttribute('role', failed && message ? 'alert' : 'status');
     node.textContent = message || '';
     node.hidden = !message;
     node.classList.toggle('is-error', !!failed && !!message);
-    node.setAttribute('role', failed && message ? 'alert' : 'status');
   }
 
   /* Opens an address through the shell, so a web page opens
@@ -507,21 +513,27 @@
    * open-in-new-tab, drag and copy-link routes land in a shell
    * that opens the page proxied; a plain or modifier click is
    * routed through this shell instead. The real address stands
-   * as the row's text and the link's title. Its saved date and
-   * actions sit beside it. */
+   * as the row's text and the title's tooltip. Its saved date
+   * and actions sit beside it. */
   function savedRow(item, opts) {
     opts = opts || {};
     var row = el('div', 'saved-row');
     row.__savedIdentity = opts.identity || savedIdentity(item);
     var main = el('div', 'saved-main');
-    var link = el('a', 'saved-title', item.title || item.url);
     /* A restricted entry (a closed tab or saved session tab
      * closed under sandbox restrictions) has no goto hand-off:
      * following it, dragging it or copying it would reopen the
-     * address without its restrictions. It opens only through
+     * address without its restrictions, so its title is a
+     * button, not a link to nowhere: it opens only through
      * the row's own action, which carries them. */
-    link.href = item.sandboxRestrictions ? '#'
-      : Y.urlCodec.gotoTarget(item.url);
+    var link;
+    if (item.sandboxRestrictions) {
+      link = el('button', 'saved-title', item.title || item.url);
+      link.type = 'button';
+    } else {
+      link = el('a', 'saved-title', item.title || item.url);
+      link.href = Y.urlCodec.gotoTarget(item.url);
+    }
     link.title = (item.title || item.url) + '\n' + item.url;
     link.setAttribute('aria-label', 'Open ' + (item.title || item.url));
     link.setAttribute('data-focus-control', 'open');
@@ -613,6 +625,10 @@
     var rows = listEl.querySelectorAll('.saved-row');
     function controlIn(row) {
       if (!row) return null;
+      /* Focus stood on the row itself (the Bookmarks
+       * manager's rows are Tab stops): it stands there
+       * again, not on the row's Delete button. */
+      if (!captured.control && row.tabIndex >= 0) return row;
       var controls = row.querySelectorAll('[data-focus-control]');
       for (var i = 0; i < controls.length; i++) {
         if (controls[i].getAttribute('data-focus-control') ===
@@ -643,7 +659,11 @@
       if (neighbour) { neighbour.focus(); return; }
     }
     var turnOn = listEl.querySelector('.saved-empty button');
-    if (turnOn) turnOn.focus();
+    if (turnOn) { turnOn.focus(); return; }
+    /* Nothing in the list can take it: the section, not
+     * the page body. */
+    var section = listEl.closest ? listEl.closest('section') : null;
+    if (section) section.focus();
   }
 
   /* Focus on a list page's non-row control (the session Turn on, a clear /
@@ -672,7 +692,7 @@
   function restoreControlFocus(captured) {
     if (!captured) return;
     var control = captured.control;
-    if (document.contains(control) &&
+    if (document.contains(control) && !control.disabled &&
         !(control.closest && control.closest('[hidden]'))) return;
     var section = $(captured.sectionId);
     if (section) section.focus();
@@ -733,7 +753,6 @@
       listEl.appendChild(savedRow(item, {
         identity: base + '#' + occurrence,
         meta: opts.meta ? opts.meta(item, index) : '',
-        onStatus: opts.onStatus,
         onOpen: opts.onOpen
           ? function (entry, newTab) {
               return opts.onOpen(entry, index, newTab);
@@ -785,37 +804,24 @@
   }
 
   /* The storage warning as a banner at the top of the page,
-   * rebuilt only when its text changes. */
+   * standing in the markup as a live region and filled
+   * only when its text changes. */
   function renderStorageWarning() {
-    var main = document.querySelector('main');
-    if (!main) return;
-    var text = storageWarningText();
     var banner = $('storage-warning');
-    if (!text) {
-      if (banner) banner.remove();
-      return;
+    if (!banner) return;
+    var text = storageWarningText();
+    banner.hidden = !text;
+    if (text && banner.textContent !== text) {
+      banner.textContent = text;
     }
-    if (!banner) {
-      banner = el('div', 'banner');
-      banner.id = 'storage-warning';
-      banner.setAttribute('role', 'alert');
-      main.insertBefore(banner, main.firstChild);
-    }
-    if (banner.textContent !== text) banner.textContent = text;
   }
 
+  /* The status element stands in the page's markup, as
+   * every other live region does: one created and filled
+   * in the same task may never be announced. */
   function savedStatus(sectionId) {
     return function (message, failed) {
-      var node = $(sectionId + '-status');
-      if (!node) {
-        node = el('p', 'notice');
-        node.id = sectionId + '-status';
-        node.setAttribute('role', 'status');
-        var section = $(sectionId);
-        if (!section) return;
-        section.insertBefore(node, section.querySelector('.saved-list'));
-      }
-      showStatus(node, message, failed);
+      showStatus($(sectionId + '-status'), message, failed);
     };
   }
 

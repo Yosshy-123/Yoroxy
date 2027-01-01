@@ -608,13 +608,13 @@
     }
 
     /* The star is filled while the active page is bookmarked, and
-     * says so; pressing it then removes the bookmark. */
+     * says so; pressing it then opens the bookmark popup. */
     function setBookmarked(value) {
       if (!els.bookmark) return;
       value = !!value;
       els.bookmark.classList.toggle('is-bookmarked', value);
       els.bookmark.setAttribute('aria-pressed', value ? 'true' : 'false');
-      var label = value ? 'Remove bookmark' : 'Bookmark this page';
+      var label = value ? 'Edit bookmark' : 'Bookmark this page';
       els.bookmark.title = label +
         ' (Alt+Shift+B; Alt+B lists bookmarks)';
       els.bookmark.setAttribute('aria-label', label);

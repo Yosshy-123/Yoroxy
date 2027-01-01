@@ -187,7 +187,8 @@
         var tiers = [
           ['ui:focusAddress', 'ui:suggestions', 'ui:shortcut',
             'ui:permissionCancel', 'ui:historyEntries',
-            'ui:findResult', 'ui:bookmarks', 'ui:bookmarkEditResult'],
+            'ui:findResult', 'ui:bookmarks', 'ui:bookmarkEditResult',
+            'ui:bookmarkPopup'],
           ['ui:update', 'ui:layout'],
           ['ui:tabs', 'ui:active'],
           ['ui:toast', 'ui:permissionRequest']

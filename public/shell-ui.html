@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy interface</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=8d39344716c0" />
+  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=c64c51484f64" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -82,7 +82,7 @@
           <button id="address-clear" class="address-clear" type="button" title="Clear address bar" aria-label="Clear address bar" hidden>
             <span class="icon" data-icon="close"></span>
           </button>
-          <button id="bookmark-btn" class="tool-btn" type="button" title="Bookmark this page (Alt+Shift+B; Alt+B lists bookmarks)" aria-label="Bookmark this page" aria-pressed="false" aria-keyshortcuts="Alt+Shift+B">
+          <button id="bookmark-btn" class="tool-btn" type="button" title="Bookmark this page (Alt+Shift+B; Alt+B lists bookmarks)" aria-label="Bookmark this page" aria-pressed="false" aria-haspopup="dialog" aria-expanded="false" aria-controls="bookmark-popup" aria-keyshortcuts="Alt+Shift+B">
           <span class="icon" data-icon="star"></span>
           </button>
         </form>
@@ -98,7 +98,7 @@
       <div id="bookmark-bar" class="bookmark-bar" role="navigation" aria-label="Bookmarks">
         <span id="bookmark-empty" class="bookmark-empty">No bookmarks yet</span>
         <div id="bookmark-items" class="bookmark-items"></div>
-        <button id="bookmark-overflow" class="bookmark-overflow" type="button" title="More bookmarks" aria-label="More bookmarks" aria-haspopup="menu" aria-expanded="false" aria-controls="ctxmenu" hidden>
+        <button id="bookmark-overflow" class="bookmark-overflow" type="button" title="More bookmarks" aria-label="More bookmarks" aria-haspopup="menu" aria-expanded="false" hidden>
           <span class="icon" data-icon="chevrons-right"></span>
         </button>
       </div>
@@ -107,14 +107,28 @@
        bar handles Enter itself for the same reason). -->
       <div id="bookmark-edit" class="bookmark-edit" role="group" aria-label="Edit bookmark" tabindex="-1" hidden>
         <label class="bookmark-edit-field">Name
-          <input id="bookmark-edit-title" type="text" autocomplete="off" spellcheck="false" />
+          <input id="bookmark-edit-title" type="text" autocomplete="off" spellcheck="false" aria-describedby="bookmark-edit-error" />
         </label>
         <label class="bookmark-edit-field bookmark-edit-address-field">Address
           <input id="bookmark-edit-address" type="text" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" aria-describedby="bookmark-edit-error" />
         </label>
+        <label class="bookmark-edit-field">Folder
+          <select id="bookmark-edit-folder" aria-describedby="bookmark-edit-error"></select>
+        </label>
         <p id="bookmark-edit-error" class="bookmark-edit-error" role="alert" hidden></p>
         <button id="bookmark-edit-save" class="bookmark-edit-btn bookmark-edit-save" type="button">Save</button>
         <button id="bookmark-edit-cancel" class="bookmark-edit-btn" type="button">Cancel</button>
+      </div>
+      <div id="bookmark-folder-edit" class="bookmark-edit" role="group" aria-label="Edit folder" tabindex="-1" hidden>
+        <label class="bookmark-edit-field">Folder name
+          <input id="bookmark-folder-name" type="text" autocomplete="off" spellcheck="false" aria-describedby="bookmark-folder-error" />
+        </label>
+        <label class="bookmark-edit-field">Folder
+          <select id="bookmark-folder-parent" aria-describedby="bookmark-folder-error"></select>
+        </label>
+        <p id="bookmark-folder-error" class="bookmark-edit-error" role="alert" hidden></p>
+        <button id="bookmark-folder-save" class="bookmark-edit-btn bookmark-edit-save" type="button">Save</button>
+        <button id="bookmark-folder-cancel" class="bookmark-edit-btn" type="button">Cancel</button>
       </div>
       <div id="find-bar" class="find-bar" role="search" aria-label="Find in page" hidden>
         <div class="find-box">
@@ -154,6 +168,25 @@
     </div>
   </div>
 
+  <div id="bookmark-popup" class="bookmark-popup" role="dialog" aria-label="Bookmark" hidden>
+    <p class="bookmark-popup-title">Bookmark</p>
+    <label class="bookmark-popup-field">Name
+      <input id="bookmark-popup-name" type="text" autocomplete="off" spellcheck="false" />
+    </label>
+    <label class="bookmark-popup-field">Folder
+      <select id="bookmark-popup-folder"></select>
+    </label>
+    <label class="bookmark-popup-field" id="bookmark-popup-folder-name-field" hidden>Folder name
+      <input id="bookmark-popup-folder-name" type="text" autocomplete="off" spellcheck="false" />
+    </label>
+    <div class="bookmark-popup-actions">
+      <button id="bookmark-popup-new-folder" class="bookmark-edit-btn" type="button">New folder</button>
+      <span class="bookmark-popup-spacer"></span>
+      <button id="bookmark-popup-remove" class="bookmark-edit-btn bookmark-popup-remove" type="button">Remove</button>
+      <button id="bookmark-popup-done" class="bookmark-edit-btn bookmark-edit-save" type="button">Done</button>
+    </div>
+  </div>
+  <div id="bookmark-panels" class="bookmark-panels"></div>
   <div id="drawer-backdrop" class="drawer-backdrop"></div>
   <div id="ctxmenu" class="ctxmenu" role="menu" aria-label="Menu" tabindex="-1" hidden></div>
   <!-- The zoom level's announcer, outside the menu (a live region is
@@ -161,6 +194,6 @@
        #main inert, and a menu over the drawer still steps zoom). -->
   <p id="zoom-status" class="visually-hidden" role="status" aria-live="polite"></p>
 
-  <script src="/assets/dist/shell-ui.js?v=21b9e997f4f4"></script>
+  <script src="/assets/dist/shell-ui.js?v=d313a2d12adf"></script>
 </body>
 </html>

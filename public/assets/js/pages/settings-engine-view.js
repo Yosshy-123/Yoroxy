@@ -47,7 +47,9 @@
 
   function create(opts) {
     var editingId = null;
-    /* Unsaved edit-form state: { id, name, template, errors } or null. */
+    /* Unsaved edit-form state: { id, name, template, errors,
+     * original } or null. original is the engine as the form
+     * opened, so an untouched field is told from a typed one. */
     var draft = null;
     /* The next render is the one that opens the edit form: focus its first
      * field then, and only then (later renders keep the user's focus). */
@@ -143,8 +145,25 @@
           'aria-label': 'Edit ' + engine.name, 'data-focus-key': 'edit:' + engine.id
         });
         edit.addEventListener('click', function () {
+          /* A typed draft is not thrown away by opening
+           * another engine's editor over it, as on the
+           * Bookmarks page: it stands, with focus back in
+           * it, until saved or cancelled. An untouched
+           * draft switches freely. */
+          if (editingId && editingId !== engine.id && draft &&
+              draft.original &&
+              (draft.name !== draft.original.name ||
+               draft.template !== draft.original.template)) {
+            opts.showNotice('Finish or cancel the current ' +
+              'edit first; its draft stands.', null, null, true);
+            var standing = opts.listEl.querySelector(
+              '[data-focus-key="edit-name"]');
+            if (standing) standing.focus();
+            return;
+          }
           editingId = engine.id;
-          draft = { id: engine.id, name: engine.name, template: engine.template, errors: {} };
+          draft = { id: engine.id, name: engine.name, template: engine.template, errors: {},
+            original: { name: engine.name, template: engine.template } };
           focusEditOnRender = true;
           opts.rerender();
         });
@@ -198,7 +217,8 @@
 
     function renderEditRow(engine) {
       if (!draft || draft.id !== engine.id) {
-        draft = { id: engine.id, name: engine.name, template: engine.template, errors: {} };
+        draft = { id: engine.id, name: engine.name, template: engine.template, errors: {},
+          original: { name: engine.name, template: engine.template } };
       }
       var nameInput = elWithAttrs('input', { type: 'text', id: 'edit-name', value: draft.name, maxlength: String(C.MAX_ENGINE_NAME), autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-name-error', 'data-focus-key': 'edit-name' });
       var urlInput = elWithAttrs('input', { type: 'text', id: 'edit-url', value: draft.template, maxlength: String(C.MAX_ENGINE_TEMPLATE), autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'edit-url-warning edit-url-error', 'data-focus-key': 'edit-url' });
@@ -212,11 +232,7 @@
         urlWarning.textContent = warning ? 'Warning: ' + warning : '';
         urlWarning.hidden = !warning;
       }
-      nameInput.addEventListener('input', function () { draft.name = nameInput.value; });
-      urlInput.addEventListener('input', function () {
-        draft.template = urlInput.value;
-        refreshWarning();
-      });
+      if (!draft.touched) draft.touched = {};
       function applyErrors() {
         showError(nameError, draft.errors.name);
         showError(urlError, draft.errors.template);
@@ -224,6 +240,27 @@
         setInvalid(nameInput, !!draft.errors.name);
         setInvalid(urlInput, !!draft.errors.template);
       }
+      /* Any field's change takes the refusal down, as in the
+       * bookmark editors: an error and its aria-invalid must
+       * not stand over the corrected field until the next
+       * save re-judges it. */
+      function clearErrors() {
+        if (!draft.errors.name && !draft.errors.template &&
+            !draft.errors.general) return;
+        draft.errors = {};
+        applyErrors();
+      }
+      nameInput.addEventListener('input', function () {
+        draft.touched.name = true;
+        draft.name = nameInput.value;
+        clearErrors();
+      });
+      urlInput.addEventListener('input', function () {
+        draft.touched.template = true;
+        draft.template = urlInput.value;
+        clearErrors();
+        refreshWarning();
+      });
       applyErrors();
       refreshWarning();
 
@@ -244,7 +281,33 @@
 
       form.addEventListener('submit', function (ev) {
         ev.preventDefault();
-        var res = S.updateEngine(engine.id, { name: nameInput.value, template: urlInput.value });
+        /* An untouched form saves nothing, and a field the
+         * user did not change takes the engine's standing
+         * value: writing the values the form opened with
+         * back would undo a change made elsewhere while
+         * it stood, as in the bookmark editors. */
+        var original = draft.original;
+        if (!draft.touched.name && !draft.touched.template &&
+            nameInput.value === original.name &&
+            urlInput.value === original.template &&
+            !draft.errors.name && !draft.errors.template &&
+            !draft.errors.general) {
+          stopEditing();
+          opts.rerender();
+          focusEditButton(engine.id);
+          return;
+        }
+        var fresh = S.getEngines(S.load()).find(function (e) {
+          return e.id === engine.id;
+        });
+        var res = S.updateEngine(engine.id, {
+          name: draft.touched.name ||
+            nameInput.value !== original.name || !fresh
+            ? nameInput.value : fresh.name,
+          template: draft.touched.template ||
+            urlInput.value !== original.template || !fresh
+            ? urlInput.value : fresh.template
+        });
         if (res.ok) {
           stopEditing();
           opts.rerender();
@@ -358,8 +421,21 @@
     function renderEngines(settings) {
       var engines = S.getEngines(settings);
       /* The engine being edited is gone (deleted elsewhere): end the edit
-       * rather than keep a draft nothing can save. */
-      if (editingId && !engines.some(function (e) { return e.id === editingId; })) stopEditing();
+       * rather than keep a draft nothing can save. A typed draft
+       * thrown away with it is named, as a bookmark gone under
+       * its popup is; an untouched form closes silently. */
+      if (editingId && !engines.some(function (e) { return e.id === editingId; })) {
+        var discarded = draft && draft.original &&
+          (draft.name !== draft.original.name ||
+           draft.template !== draft.original.template)
+          ? draft.original.name : null;
+        stopEditing();
+        if (discarded !== null) {
+          opts.showNotice('Search engine "' + discarded +
+            '" is no longer saved, so its edit draft was ' +
+            'discarded.', null, null, true);
+        }
+      }
       var captured = captureFocus();
       var fragment = document.createDocumentFragment();
       engines.forEach(function (engine) {

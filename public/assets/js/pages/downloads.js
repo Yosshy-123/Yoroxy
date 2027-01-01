@@ -39,7 +39,8 @@
     if (item.url) {
       main.appendChild(el('span', 'saved-url', item.url));
     }
-    var meta = ['Started ' + P.formatWhen(item.at)];
+    var started = P.formatWhen(item.at);
+    var meta = started ? ['Started ' + started] : [];
     if (item.source) meta.push('from ' + item.source);
     if (!item.url) meta.push('page-generated file, no address to fetch again');
     main.appendChild(el('span', 'saved-meta', meta.join(' · ')));
@@ -84,7 +85,8 @@
           status('Download restored in this window only: the ' +
             'change could not be saved to storage.', true);
         } else if (!restored) {
-          status('"' + item.filename +
+          status(P.listBlockedText('downloads') ||
+            '"' + item.filename +
             '" could not be restored to the download list.', true);
         }
       });
@@ -108,7 +110,6 @@
     /* The non-row controls this render can hide or replace:
      * Clear and the search box. */
     var capturedControl = P.captureControlFocus([
-      [listEl.querySelector('.saved-empty button'), 'downloads'],
       [$('download-clear'), 'downloads'],
       [document.querySelector('.settings-search'), 'downloads']
     ]);
@@ -116,7 +117,7 @@
     if (!shown.length) {
       var empty = el('div', 'saved-empty');
       empty.appendChild(el('p', 'row-desc',
-        query && downloads.length
+        query
           ? 'No download matches "' + queryText + '".'
           : 'No downloads yet.'));
       listEl.appendChild(empty);

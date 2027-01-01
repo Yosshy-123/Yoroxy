@@ -2525,6 +2525,7 @@ describe('structure rules', () => {
       .filter((f) => f.endsWith('.spec.mjs')).sort();
     assert.deepEqual(specFiles, [
       'test/a11y/scan.a11y.spec.mjs',
+      'test/specs/bookmarks-manager.spec.mjs',
       'test/specs/browser-chrome.spec.mjs',
       'test/specs/controller-prewarm.spec.mjs',
       'test/specs/discord-cta.spec.mjs',
@@ -2626,6 +2627,7 @@ describe('structure rules', () => {
       specFiles.filter((file) =>
         subsetLines.some((line) => file.includes(line))),
       [
+        'test/specs/bookmarks-manager.spec.mjs',
         'test/specs/browser-chrome.spec.mjs',
         'test/specs/discord-cta.spec.mjs',
         'test/specs/i18n-english-ui.spec.mjs',

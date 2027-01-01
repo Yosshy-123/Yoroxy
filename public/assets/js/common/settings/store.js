@@ -31,7 +31,6 @@
    * common/text.js truncate, so a ZWJ sequence, a flag or a
    * letter with its combining marks is never stored halved. */
   var storableUrl = Y.storedAddress.storableUrl;
-  var stripCredentials = Y.storedAddress.stripCredentials;
   var truncateText = Y.text.truncate;
   var stripControlBidi = Y.text.stripControlBidi;
 
@@ -920,6 +919,7 @@
           ['id', 'filename', 'url', 'source', 'at']);
       });
     }
+    if (feature === 'bookmarks') return bookmarkNodesDamaged(parsed);
     var seen = Object.create(null);
     return parsed.some(function (item) {
       if (entryDamaged(item, feature === 'closedTabs'
@@ -998,6 +998,152 @@
     return landed;
   }
 
+  /* Bookmarks are a tree in one flat list, in sibling order:
+   * a bookmark { url, title, at, parent? } and a folder
+   * { id, folder: true, title, at, parent? }, parent naming a
+   * folder's id and absent at the root (the bookmarks bar).
+   * A list written before folders existed is already this
+   * shape - every entry a root bookmark - so it reads as it
+   * stands and is only rewritten in the new shape when a
+   * folder or a parent first appears. The cap counts folders
+   * with bookmarks: the stored value's size bound
+   * (listMaxLength) is the reason for the cap, and a folder
+   * entry is smaller than the bookmark entry it bounds by. */
+  function validFolderId(id) {
+    return typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id);
+  }
+  function cleanFolderTitle(title) {
+    var text = typeof title === 'string'
+      ? stripControlBidi(title).trim() : '';
+    return truncateText(text || 'New folder', C.MAX_STORED_TITLE);
+  }
+  function bookmarkNodesDamaged(parsed) {
+    var urls = Object.create(null);
+    var folders = Object.create(null);
+    var damaged = parsed.some(function (item) {
+      if (entryDamaged(item,
+          ['url', 'title', 'at', 'parent', 'id', 'folder'])) return true;
+      if (item.parent !== undefined && !validFolderId(item.parent)) {
+        return true;
+      }
+      if (item.folder === true) {
+        if (!validFolderId(item.id) || folders[item.id] ||
+            item.url !== undefined) return true;
+        folders[item.id] = item;
+        return false;
+      }
+      if (item.folder !== undefined || item.id !== undefined) return true;
+      var url = storableUrl(item.url);
+      if (!url || urls[url]) return true;
+      urls[url] = true;
+      return false;
+    });
+    if (damaged) return true;
+    return parsed.some(function (item) {
+      var seen = Object.create(null);
+      var at = item;
+      while (at && at.parent !== undefined) {
+        if (!folders[at.parent] || seen[at.parent]) return true;
+        seen[at.parent] = true;
+        at = folders[at.parent];
+      }
+      return false;
+    });
+  }
+  /* The readable bookmark tree: folders and bookmarks in
+   * stored order, a parent naming no standing folder read as
+   * the root, a folder cycle broken at the root - the
+   * projection parseList makes for the other lists. */
+  function parseBookmarkNodes() {
+    var text = Persistence.readKey(LIST_KEYS.bookmarks);
+    if (!text || text.length > listMaxLength('bookmarks')) return [];
+    var parsed;
+    try { parsed = JSON.parse(text); } catch (err) { return []; }
+    if (!Array.isArray(parsed)) return [];
+    var folders = Object.create(null);
+    parsed.forEach(function (item) {
+      if (item && item.folder === true && validFolderId(item.id) &&
+          !folders[item.id]) folders[item.id] = item;
+    });
+    function parentOf(item) {
+      var seen = Object.create(null);
+      var parent = item.parent;
+      while (parent !== undefined) {
+        if (!folders[parent] || seen[parent]) return undefined;
+        seen[parent] = true;
+        parent = folders[parent].parent;
+      }
+      return item.parent;
+    }
+    var out = [];
+    var seenUrls = Object.create(null);
+    var seenFolders = Object.create(null);
+    parsed.forEach(function (item) {
+      if (out.length >= MAX_BOOKMARKS || !item ||
+          typeof item !== 'object') return;
+      var at = typeof item.at === 'number' && isFinite(item.at)
+        ? item.at : 0;
+      if (item.folder === true) {
+        if (!validFolderId(item.id) || seenFolders[item.id]) return;
+        seenFolders[item.id] = true;
+        var folder = { id: item.id, folder: true,
+          title: cleanFolderTitle(item.title), at: at };
+        var fp = parentOf(item);
+        if (fp && fp !== item.id) folder.parent = fp;
+        out.push(folder);
+        return;
+      }
+      var url = storableUrl(item.url);
+      if (!url || seenUrls[url]) return;
+      seenUrls[url] = true;
+      var entry = { url: url, title: cleanTitle(item.title, url),
+        at: at };
+      var bp = parentOf(item);
+      if (bp) entry.parent = bp;
+      out.push(entry);
+    });
+    return out;
+  }
+  function getBookmarkNodes() { return parseBookmarkNodes(); }
+  function folderStanding(nodes, id) {
+    return !!id && nodes.some(function (n) {
+      return n.folder && n.id === id;
+    });
+  }
+  /* A parent argument as stored: a standing folder's id, or
+   * undefined for the root. False when it names no folder. */
+  function cleanParent(nodes, parent) {
+    if (parent === undefined || parent === null || parent === '') {
+      return undefined;
+    }
+    return folderStanding(nodes, parent) ? parent : false;
+  }
+  function nodeRefIndex(nodes, ref) {
+    if (!ref) return -1;
+    for (var i = 0; i < nodes.length; i++) {
+      if (ref.folderId ? (nodes[i].folder && nodes[i].id === ref.folderId)
+          : (!nodes[i].folder && nodes[i].url === ref.url)) return i;
+    }
+    return -1;
+  }
+  /* Insert node among parent's children at index (the end
+   * when index is past them), keeping the flat order the
+   * sibling order. */
+  function insertNode(nodes, node, parent, index) {
+    var children = [];
+    nodes.forEach(function (n, i) {
+      if ((n.parent || undefined) === parent) children.push(i);
+    });
+    var at = typeof index === 'number' && isFinite(index)
+      ? Math.max(0, Math.min(children.length, Math.floor(index)))
+      : children.length;
+    if (parent) node.parent = parent; else delete node.parent;
+    if (at < children.length) nodes.splice(children[at], 0, node);
+    else if (children.length) {
+      nodes.splice(children[children.length - 1] + 1, 0, node);
+    } else nodes.push(node);
+  }
+
   /* The readable entries standing in storage: counts, export
    * and undo snapshots name them while the settings value is
    * unreadable and the session gate is unknown. The
@@ -1054,131 +1200,286 @@
     return parseList(feature, cap);
   }
 
-  function getBookmarks() { return readList('bookmarks', MAX_BOOKMARKS); }
-
-  /* Adds a bookmark, or removes it when it is already there.
-   * Returns 'added' or 'removed' when the change reached
-   * localStorage, 'added-unsaved' or 'removed-unsaved' when it
-   * applies in this window's memory only, or null when the URL
-   * may not be stored. Removal stores nothing, so an
-   * address that may not be stored (it carries credentials, or
-   * is past the stored-URL cap) still removes the bookmark
-   * standing under its stripped, normalised form; adding that
-   * same address stays refused. Over an unreadable stored
-   * list (listBlocked) both directions refuse: the readable
-   * entries are a projection of the stored value, and writing
-   * that projection back - adding, or removing the one entry
-   * asked for - would silently drop the part that could not
-   * be read. The value stands until it is discarded in
-   * Settings, confirmed as such. */
-  function toggleBookmark(url, title) {
+  function getBookmarks() {
+    return getBookmarkNodes().filter(function (n) { return !n.folder; });
+  }
+  /* Adds a bookmark at the end of a folder (the root when
+   * parent names none), or returns the standing one when the
+   * address is already bookmarked. Null when the address may
+   * not be stored, the folder does not stand, the cap is
+   * reached, or the stored list is unreadable. The returned
+   * entry carries persisted, as updateBookmark's does. */
+  function addBookmark(url, title, parent) {
     if (listBlocked('bookmarks')) return null;
     var clean = storableUrl(url);
-    var target = clean || stripCredentials(url);
-    var list = getBookmarks();
-    var at = -1;
-    if (target) {
-      list.forEach(function (b, i) { if (b.url === target) at = i; });
-    }
-    if (at !== -1) {
-      list.splice(at, 1);
-      return writeList('bookmarks', list) ? 'removed' : 'removed-unsaved';
-    }
     if (!clean) return null;
-    if (list.length >= MAX_BOOKMARKS) return null;
-    list.unshift({ url: clean, title: cleanTitle(title, clean), at: Date.now() });
-    return writeList('bookmarks', list) ? 'added' : 'added-unsaved';
+    var nodes = getBookmarkNodes();
+    var standing = null;
+    nodes.forEach(function (n) {
+      if (!n.folder && n.url === clean) standing = n;
+    });
+    if (standing) {
+      standing.persisted = standingListPersisted('bookmarks');
+      standing.existing = true;
+      return standing;
+    }
+    var into = cleanParent(nodes, parent);
+    if (into === false || nodes.length >= MAX_BOOKMARKS) return null;
+    var entry = { url: clean, title: cleanTitle(title, clean),
+      at: Date.now() };
+    insertNode(nodes, entry, into);
+    entry.persisted = writeList('bookmarks', nodes);
+    return entry;
   }
 
   /* Puts a removed bookmark back where it was (the undo of a
-   * removal). 'restored' when the bookmark stands in the list
-   * again in storage - put back here, or already there again,
-   * which is the state the undo asked for and not a failure;
-   * 'restored-unsaved' when it stands in this window's memory
-   * only, as toggleBookmark's unsaved forms name it, so every
-   * undo path warns the same way instead of reading the
-   * memory-only write as a failure or passing it in silence;
-   * null only when it could not be put back: the address may
-   * not be stored, the list is unreadable, the list filled
-   * meanwhile, or the address stands again under another
-   * title - that bookmark is not this entry restored, as a
-   * closed tab standing under other restrictions is not
-   * (restoreClosedTab): standing counts as restored only
-   * when the entry standing is this one in content, its
-   * recording time aside, the one rule every restore here
-   * and in engines.js judges by. */
+   * removal), in its folder while that folder stands, at the
+   * root when it went meanwhile. Outcomes as before:
+   * 'restored', 'restored-unsaved', or null when it could not
+   * be put back - including standing again under another
+   * title or in another folder, which is not this entry
+   * restored. */
   function restoreBookmark(entry, index) {
     if (!entry) return null;
     if (listBlocked('bookmarks')) return null;
     var clean = storableUrl(entry.url);
     if (!clean) return null;
-    var list = getBookmarks();
+    var nodes = getBookmarkNodes();
     var standing = null;
-    list.forEach(function (b) { if (b.url === clean) standing = b; });
+    nodes.forEach(function (n) {
+      if (!n.folder && n.url === clean) standing = n;
+    });
     if (standing) {
-      if (standing.title !== cleanTitle(entry.title, clean)) {
+      if (standing.title !== cleanTitle(entry.title, clean) ||
+          (standing.parent || null) !== (entry.parent || null)) {
         return null;
       }
       return standingListPersisted('bookmarks')
         ? 'restored' : 'restored-unsaved';
     }
-    if (list.length >= MAX_BOOKMARKS) return null;
+    if (nodes.length >= MAX_BOOKMARKS) return null;
+    var parent = folderStanding(nodes, entry.parent)
+      ? entry.parent : undefined;
+    var node = { url: clean, title: cleanTitle(entry.title, clean),
+      at: typeof entry.at === 'number' && isFinite(entry.at)
+        ? entry.at : Date.now() };
+    if (parent) node.parent = parent;
     var at = typeof index === 'number' && isFinite(index)
-      ? Math.max(0, Math.min(list.length, Math.floor(index))) : 0;
-    list.splice(at, 0, {
-      url: clean,
-      title: cleanTitle(entry.title, clean),
-      at: typeof entry.at === 'number' && isFinite(entry.at) ? entry.at : Date.now()
-    });
-    return writeList('bookmarks', list)
+      ? Math.max(0, Math.min(nodes.length, Math.floor(index))) : 0;
+    nodes.splice(at, 0, node);
+    return writeList('bookmarks', nodes)
       ? 'restored' : 'restored-unsaved';
   }
 
-  /* False when nothing was removed - no such bookmark stands,
-   * or the stored list is unreadable
-   * and removing a readable entry would drop the unreadable
-   * rest with it (listBlocked, as toggleBookmark) - and false
-   * when the removal stands in this window's memory only. The
-   * caller tells the two apart by the list as it then stands. */
+  /* False when nothing was removed, and false when the
+   * removal stands in this window's memory only; the caller
+   * tells the two apart by the list as it then stands. */
   function removeBookmark(url) {
     if (listBlocked('bookmarks')) return false;
-    var list = getBookmarks();
-    var kept = list.filter(function (b) { return b.url !== url; });
-    if (kept.length === list.length) return false;
+    var nodes = getBookmarkNodes();
+    var kept = nodes.filter(function (n) {
+      return n.folder || n.url !== url;
+    });
+    if (kept.length === nodes.length) return false;
     return writeList('bookmarks', kept);
   }
 
-  /* Edits a bookmark's title and address in place. Returns the
-   * edited entry, or null when the new address may not be stored,
-   * another bookmark already holds it, or the stored list is
-   * unreadable (listBlocked: writing the
-   * readable projection back would drop the unreadable rest). */
+  /* Edits a bookmark's title and address in place, and its
+   * folder when changes.parent is stated (null: the root),
+   * landing at that folder's end as every filing path does.
+   * Returns the edited entry, or null when the new address
+   * may not be stored, another bookmark already holds it,
+   * the folder does not stand, or the list is unreadable. */
   function updateBookmark(url, changes) {
     if (!changes) return null;
     if (listBlocked('bookmarks')) return null;
     var clean = storableUrl(changes.url);
     if (!clean) return null;
-    var list = getBookmarks();
-    var at = -1;
-    list.forEach(function (b, i) { if (b.url === url) at = i; });
+    var nodes = getBookmarkNodes();
+    var at = nodeRefIndex(nodes, { url: url });
     if (at === -1) return null;
-    if (list.some(function (b, i) { return i !== at && b.url === clean; })) {
+    if (nodes.some(function (n, i) {
+      return i !== at && !n.folder && n.url === clean;
+    })) return null;
+    var parent = changes.parent === undefined
+      ? nodes[at].parent : cleanParent(nodes, changes.parent);
+    if (parent === false) return null;
+    var entry = { url: clean,
+      title: cleanTitle(changes.title, clean), at: nodes[at].at };
+    if ((nodes[at].parent || undefined) === parent) {
+      if (parent) entry.parent = parent;
+      nodes[at] = entry;
+    } else {
+      nodes.splice(at, 1);
+      insertNode(nodes, entry, parent);
+    }
+    entry.persisted = writeList('bookmarks', nodes);
+    return entry;
+  }
+
+  /* A new folder at the end of its parent. The caller may
+   * name its id (the interface does, so it can select the
+   * folder it just made before the list comes back); an id
+   * already standing, a parent that does not stand, the cap
+   * and an unreadable list all refuse with null. */
+  function createBookmarkFolder(title, parent, id) {
+    if (listBlocked('bookmarks')) return null;
+    var nodes = getBookmarkNodes();
+    var into = cleanParent(nodes, parent);
+    if (into === false || nodes.length >= MAX_BOOKMARKS) return null;
+    var folderId = id === undefined
+      ? 'f' + Date.now().toString(36) + Math.floor(
+          Math.random() * 0xffffffff).toString(36) : id;
+    if (!validFolderId(folderId) || folderStanding(nodes, folderId)) {
       return null;
     }
-    list[at] = {
-      url: clean,
-      title: cleanTitle(changes.title, clean),
-      at: list[at].at
-    };
-    list[at].persisted = writeList('bookmarks', list);
-    return list[at];
+    var folder = { id: folderId, folder: true,
+      title: cleanFolderTitle(title), at: Date.now() };
+    insertNode(nodes, folder, into);
+    folder.persisted = writeList('bookmarks', nodes);
+    return folder;
+  }
+
+  function renameBookmarkFolder(id, title) {
+    if (listBlocked('bookmarks')) return null;
+    var nodes = getBookmarkNodes();
+    var at = nodeRefIndex(nodes, { folderId: id });
+    if (at === -1) return null;
+    nodes[at].title = cleanFolderTitle(title);
+    nodes[at].persisted = writeList('bookmarks', nodes);
+    return nodes[at];
+  }
+
+  /* Deletes a folder with everything in it, as a browser
+   * does. Returns { removed: [{ node, index }], persisted }
+   * for the undo, or null when no such folder stands. */
+  function deleteBookmarkFolder(id) {
+    if (listBlocked('bookmarks')) return null;
+    var nodes = getBookmarkNodes();
+    if (!folderStanding(nodes, id)) return null;
+    var gone = Object.create(null);
+    gone[id] = true;
+    var grew = true;
+    while (grew) {
+      grew = false;
+      nodes.forEach(function (n) {
+        if (n.folder && n.parent && gone[n.parent] && !gone[n.id]) {
+          gone[n.id] = true;
+          grew = true;
+        }
+      });
+    }
+    var removed = [];
+    var kept = [];
+    nodes.forEach(function (n, i) {
+      if ((n.folder && gone[n.id]) ||
+          (!n.folder && n.parent && gone[n.parent])) {
+        removed.push({ node: n, index: i });
+      } else kept.push(n);
+    });
+    return { removed: removed,
+      persisted: writeList('bookmarks', kept) };
+  }
+
+  /* The undo of a folder deletion: put the removed nodes
+   * back at their places, skipping any standing again.
+   * Whole or not at all: 'restored', 'restored-unsaved',
+   * or null with nothing put back when some could not be
+   * (the cap, an unreadable list). */
+  function restoreBookmarkNodes(removed) {
+    if (!Array.isArray(removed) || !removed.length) return null;
+    if (listBlocked('bookmarks')) return null;
+    var nodes = getBookmarkNodes();
+    var missing = 0;
+    removed.slice().sort(function (a, b) {
+      return a.index - b.index;
+    }).forEach(function (pair) {
+      var node = pair && pair.node;
+      if (!node) { missing++; return; }
+      var ref = node.folder ? { folderId: node.id } : { url: node.url };
+      var standingAt = nodeRefIndex(nodes, ref);
+      if (standingAt !== -1) {
+        /* Standing again is this node restored only when it
+         * is this node in content, as restoreBookmark and
+         * the bulk merge judge it: another folder under the
+         * id, or the address under another title or in
+         * another folder, is not the deletion undone. */
+        var standing = nodes[standingAt];
+        if (standing.title !== node.title ||
+            (standing.parent || null) !== (node.parent || null)) {
+          missing++;
+        }
+        return;
+      }
+      if (nodes.length >= MAX_BOOKMARKS) { missing++; return; }
+      var copy = JSON.parse(JSON.stringify(node));
+      if (copy.parent && !folderStanding(nodes, copy.parent) &&
+          !removed.some(function (other) {
+            return other.node && other.node.folder &&
+              other.node.id === copy.parent;
+          })) delete copy.parent;
+      var at = Math.max(0, Math.min(nodes.length, pair.index || 0));
+      nodes.splice(at, 0, copy);
+    });
+    if (missing) return null;
+    return writeList('bookmarks', nodes)
+      ? 'restored' : 'restored-unsaved';
+  }
+
+  /* Moves a bookmark or folder into a parent (null: the
+   * root) at a place among its new siblings - the drag, the
+   * keyboard move and the folder picker all land here.
+   * Moving a folder into itself or its own subtree refuses,
+   * as does a parent that does not stand. True/false is
+   * whether the move reached storage; null is a refusal. */
+  function moveBookmarkNode(ref, parent, index) {
+    if (listBlocked('bookmarks')) return null;
+    var nodes = getBookmarkNodes();
+    var at = nodeRefIndex(nodes, ref);
+    if (at === -1) return null;
+    var into = cleanParent(nodes, parent);
+    if (into === false) return null;
+    var node = nodes[at];
+    if (node.folder && into) {
+      var up = into;
+      var seen = Object.create(null);
+      while (up && !seen[up]) {
+        if (up === node.id) return null;
+        seen[up] = true;
+        var holder = null;
+        nodes.forEach(function (n) {
+          if (n.folder && n.id === up) holder = n;
+        });
+        up = holder ? holder.parent : undefined;
+      }
+    }
+    nodes.splice(at, 1);
+    insertNode(nodes, node, into, index);
+    return writeList('bookmarks', nodes);
+  }
+
+  /* Sorts one folder's children by name, folders first, as
+   * the bookmark manager's sort does. */
+  function sortBookmarks(parent) {
+    if (listBlocked('bookmarks')) return null;
+    var nodes = getBookmarkNodes();
+    var into = cleanParent(nodes, parent);
+    if (into === false) return null;
+    var children = nodes.filter(function (n) {
+      return (n.parent || undefined) === into;
+    });
+    children.sort(function (a, b) {
+      if (!!a.folder !== !!b.folder) return a.folder ? -1 : 1;
+      return a.title.localeCompare(b.title);
+    });
+    var queue = children.slice();
+    var out = nodes.map(function (n) {
+      return (n.parent || undefined) === into ? queue.shift() : n;
+    });
+    return writeList('bookmarks', out);
   }
 
   function clearBookmarks() {
-    /* While the settings value is unreadable the list is not
-     * shown, so nothing may clear it behind a count of zero;
-     * an unreadable or read-blocked list is discarded only
-     * through discardUnreadableList, confirmed as such. */
     if (loadError() || listBlocked('bookmarks')) return false;
     var landed = Persistence.removeKey(LIST_KEYS.bookmarks);
     notify();
@@ -1742,7 +2043,7 @@
    * again are not duplicated. */
   function snapshotFeature(feature) {
     if (LISTS.indexOf(feature) === -1) return null;
-    if (feature === 'bookmarks') return { feature: feature, list: getBookmarks() };
+    if (feature === 'bookmarks') return { feature: feature, list: getBookmarkNodes() };
     if (feature === 'closedTabs') return { feature: feature, list: getClosedTabs() };
     if (feature === 'downloads') return { feature: feature, list: getDownloads() };
     return { feature: feature, session: getSession() };
@@ -1888,10 +2189,15 @@
     };
     var identity = feature === 'downloads'
       ? function (entry) { return entry.id; }
-      : function (entry) { return entry.url; };
+      : feature === 'bookmarks'
+        ? function (entry) {
+            return entry.folder ? 'folder:' + entry.id
+              : 'url:' + entry.url;
+          }
+        : function (entry) { return entry.url; };
     var present = Object.create(null);
     var merged = [];
-    var standing = feature === 'bookmarks' ? getBookmarks()
+    var standing = feature === 'bookmarks' ? getBookmarkNodes()
       : feature === 'closedTabs' ? getClosedTabs() : getDownloads();
     standing.forEach(function (entry) {
       var key = identity(entry);
@@ -1919,6 +2225,10 @@
             standingEntry.url === entry.url &&
             standingEntry.source === entry.source
           : standingEntry.title === entry.title &&
+            (feature !== 'bookmarks' ||
+              (!!standingEntry.folder === !!entry.folder &&
+               (standingEntry.parent || null) ===
+                 (entry.parent || null))) &&
             (feature !== 'closedTabs' ||
               JSON.stringify(
                 standingEntry.sandboxRestrictions || null) ===
@@ -1930,6 +2240,26 @@
       present[key] = true;
       merged.push(entry);
     });
+    if (feature === 'bookmarks') {
+      /* A restored entry whose folder did not come back
+       * with it - the cap took the child first, as the flat
+       * order can name a child before its folder - stands
+       * at the root, as a single restore puts it there.
+       * Written with its parent naming no folder, the whole
+       * list would read damaged and refuse every change. */
+      var mergedFolders = Object.create(null);
+      merged.forEach(function (entry) {
+        if (entry.folder) mergedFolders[entry.id] = true;
+      });
+      merged = merged.map(function (entry) {
+        if (!entry.parent || mergedFolders[entry.parent]) {
+          return entry;
+        }
+        var rooted = Object.assign({}, entry);
+        delete rooted.parent;
+        return rooted;
+      });
+    }
     return { missing: listMissing, landed: put(merged) };
   }
 
@@ -1938,7 +2268,7 @@
 
   /* How many readable entries stand in storage for one list. */
   function readableCount(feature) {
-    if (feature === 'bookmarks') return parseList(feature, MAX_BOOKMARKS).length;
+    if (feature === 'bookmarks') return parseBookmarkNodes().length;
     if (feature === 'closedTabs') return parseList(feature, MAX_CLOSED_TABS).length;
     if (feature === 'downloads') return parseDownloads().length;
     var session = parseSession();
@@ -2012,7 +2342,7 @@
       version: 1,
       exportedAt: new Date().toISOString(),
       settings: settings,
-      bookmarks: parseList('bookmarks', MAX_BOOKMARKS),
+      bookmarks: parseBookmarkNodes(),
       closedTabs: parseList('closedTabs', MAX_CLOSED_TABS),
       downloads: parseDownloads(),
       session: session
@@ -2119,6 +2449,99 @@
       if (restrictions) entry.sandboxRestrictions = restrictions;
       out.push(entry);
     });
+    return out;
+  }
+
+  /* An import's bookmarks: the tree as stored, folders and
+   * parents included; a list from before folders is root
+   * bookmarks and imports as it stands. A parent naming no
+   * folder in the list, a folder cycle, a repeated folder id
+   * or address are errors, as a duplicate address merging is
+   * counted for the other lists. */
+  function cleanBookmarkList(value, errors, adjustments) {
+    if (value === undefined) return [];
+    if (!Array.isArray(value)) {
+      errors.push('Bookmarks must be a list.');
+      return [];
+    }
+    if (value.length > MAX_BOOKMARKS) {
+      errors.push('Bookmarks holds more than ' + MAX_BOOKMARKS +
+        ' entries.');
+      return [];
+    }
+    var out = [];
+    var seenUrls = Object.create(null);
+    var seenFolders = Object.create(null);
+    value.forEach(function (item, i) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        errors.push('Bookmarks entry ' + (i + 1) + ' is not an object.');
+        return;
+      }
+      countUnknownFields(item,
+        ['url', 'title', 'at', 'parent', 'id', 'folder'], adjustments);
+      var parent = item.parent === undefined ? undefined : item.parent;
+      if (parent !== undefined && !validFolderId(parent)) {
+        errors.push('Bookmarks entry ' + (i + 1) +
+          ' names a folder that is not in the list.');
+        return;
+      }
+      if (item.folder === true) {
+        if (item.url !== undefined) {
+          errors.push('Bookmarks entry ' + (i + 1) +
+            ' is a folder carrying an address.');
+          return;
+        }
+        if (!validFolderId(item.id)) {
+          errors.push('Bookmarks entry ' + (i + 1) +
+            ' is a folder with no usable id.');
+          return;
+        }
+        if (seenFolders[item.id]) {
+          bumpAdjustment(adjustments, 'duplicateEntries');
+          return;
+        }
+        seenFolders[item.id] = true;
+        var folder = { id: item.id, folder: true,
+          title: cleanFolderTitle(item.title),
+          at: adjustedAt(item.at, adjustments) };
+        if (item.title !== undefined && folder.title !== item.title) {
+          bumpAdjustment(adjustments, 'adjustedTitles');
+        }
+        if (parent) folder.parent = parent;
+        out.push(folder);
+        return;
+      }
+      if (item.folder !== undefined || item.id !== undefined) {
+        errors.push('Bookmarks entry ' + (i + 1) +
+          ' is a bookmark carrying a folder id or flag.');
+        return;
+      }
+      var url = storableUrl(item.url);
+      if (!url) {
+        errors.push('Bookmarks entry ' + (i + 1) +
+          ' has no usable address (http/https, no credentials, at most ' +
+          C.MAX_STORED_URL + ' characters as stored).');
+        return;
+      }
+      if (url !== item.url) {
+        bumpAdjustment(adjustments, 'normalizedAddresses');
+      }
+      if (seenUrls[url]) {
+        bumpAdjustment(adjustments, 'duplicateEntries');
+        return;
+      }
+      seenUrls[url] = true;
+      var entry = { url: url,
+        title: adjustedTitle(item.title, url, adjustments),
+        at: adjustedAt(item.at, adjustments) };
+      if (parent) entry.parent = parent;
+      out.push(entry);
+    });
+    if (bookmarkNodesDamaged(out)) {
+      errors.push('Bookmarks folders do not form a tree ' +
+        '(a parent is missing, or folders contain each other).');
+      return [];
+    }
     return out;
   }
 
@@ -2394,8 +2817,8 @@
         }
       });
     }
-    var bookmarks = cleanEntryList(data.bookmarks, MAX_BOOKMARKS,
-      'Bookmarks', errors, adjustments);
+    var bookmarks = cleanBookmarkList(data.bookmarks, errors,
+      adjustments);
     var closedTabs = cleanEntryList(data.closedTabs, MAX_CLOSED_TABS,
       'Closed tabs', errors, adjustments, true);
     var downloads = [];
@@ -2530,7 +2953,12 @@
       counts: {
         customEngines: settings.search.customEngines.length,
         permissions: settings.permissions.length,
-        bookmarks: bookmarks.length,
+        bookmarks: bookmarks.filter(function (b) {
+          return !b.folder;
+        }).length,
+        bookmarkFolders: bookmarks.filter(function (b) {
+          return !!b.folder;
+        }).length,
         closedTabs: closedTabs.length,
         downloads: downloads.length,
         sessionTabs: settings.features.sessionRestore && session
@@ -2699,6 +3127,7 @@
     if (LISTS.indexOf(feature) === -1) return 0;
     if (feature === 'sessionRestore' &&
         !load().features.sessionRestore && !loadProblem) return 0;
+    if (feature === 'bookmarks') return getBookmarks().length;
     return readableCount(feature);
   }
 
@@ -2725,7 +3154,14 @@
     setTheme: setTheme,
     setSessionRestore: setSessionRestore,
     getBookmarks: getBookmarks,
-    toggleBookmark: toggleBookmark,
+    getBookmarkNodes: getBookmarkNodes,
+    addBookmark: addBookmark,
+    createBookmarkFolder: createBookmarkFolder,
+    renameBookmarkFolder: renameBookmarkFolder,
+    deleteBookmarkFolder: deleteBookmarkFolder,
+    restoreBookmarkNodes: restoreBookmarkNodes,
+    moveBookmarkNode: moveBookmarkNode,
+    sortBookmarks: sortBookmarks,
     removeBookmark: removeBookmark,
     updateBookmark: updateBookmark,
     restoreBookmark: restoreBookmark,

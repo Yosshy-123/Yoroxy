@@ -117,9 +117,15 @@
   var pendingBookmarkUndos = Object.create(null);
   function refreshBookmarks() {
     bookmarkedUrls = Object.create(null);
-    var items = Y.settings.getBookmarks().map(function (b) {
-      bookmarkedUrls[b.url] = true;
-      return { url: b.url, title: b.title || '' };
+    var items = Y.settings.getBookmarkNodes().map(function (n) {
+      if (!n.folder) bookmarkedUrls[n.url] = true;
+      return {
+        kind: n.folder ? 'folder' : 'bookmark',
+        id: n.folder ? n.id : '',
+        url: n.folder ? '' : n.url,
+        title: n.title || '',
+        parent: n.parent || ''
+      };
     });
     Object.keys(pendingBookmarkUndos).forEach(function (url) {
       if (bookmarkedUrls[url]) dismissBookmarkUndo(url);
@@ -127,7 +133,10 @@
     /* The bookmarks bar shows the same list. Before the
      * interface has announced itself there is nobody to send
      * to; 'ui:ready' sends it fresh. */
-    if (uiReady) sendToUi({ type: 'ui:bookmarks', items: items });
+    if (uiReady) {
+      sendToUi({ type: 'ui:bookmarks', items: items,
+        blocked: Y.settings.listBlockedText('bookmarks') });
+    }
   }
   refreshBookmarks();
 
@@ -259,7 +268,10 @@
       message: message,
       kind: unsaved ? 'warning' : 'info',
       actionLabel: 'Undo',
-      timeout: 10000,
+      /* As long as the Bookmarks page's undo bar stands
+       * (internal-common.js): the same deletion offers
+       * its undo for the same span on either surface. */
+      timeout: 30000,
       dedupeKey: 'bookmark-undo\n' + entry.url,
       onAction: function () {
         delete pendingBookmarkUndos[entry.url];
@@ -437,48 +449,42 @@
       return;
     }
     if (action === 'bookmark') {
-      var before = Y.settings.getBookmarks();
-      var removedAt = -1;
-      var removedEntry = null;
-      before.forEach(function (b, i) {
-        if (b.url === Y.url.stripCredentials(url)) {
-          removedAt = i;
-          removedEntry = b;
-        }
+      /* The star, as in a browser: a page not yet bookmarked
+       * is bookmarked at the end of the bar and the popup
+       * opens over it to name it, file it or remove it; a
+       * bookmarked page's popup edits the standing bookmark.
+       * Removal is the popup's Remove (with its undo), never
+       * a second press of the star. */
+      var blockedText = Y.settings.listBlockedText('bookmarks');
+      if (blockedText) {
+        toast({ kind: 'error', message: blockedText });
+        return;
+      }
+      var standing = null;
+      Y.settings.getBookmarks().forEach(function (b) {
+        if (b.url === Y.url.stripCredentials(url)) standing = b;
       });
-      var result = Y.settings.toggleBookmark(url, target.title);
+      if (standing) {
+        refreshBookmarks();
+        sendToUi({ type: 'ui:bookmarkPopup', url: standing.url });
+        return;
+      }
+      var added = Y.settings.addBookmark(url, target.title, null);
       refreshBookmarks();
       sendTabs('ui:tabs');
-      if (result === 'added') {
-        /* Nothing to announce: the star and the bookmarks bar
-         * already show it. */
-      } else if (result === 'removed' ||
-          result === 'removed-unsaved') {
-        /* A removal can lose a custom title and the bookmark's
-         * place, so it carries the same Undo a deletion from
-         * the bar or the Bookmarks page does; the unsaved form
-         * warns that the removal itself may not stand. */
-        bookmarkUndoToast(result === 'removed'
-          ? 'Bookmark removed.'
-          : 'Bookmark removed. The removal could not be ' +
-            'saved to storage, so the bookmark may return when ' +
-            'this window closes.',
-          result === 'removed-unsaved', removedEntry, removedAt);
-      } else if (result === 'added-unsaved') {
-        toast({
-          message: 'Bookmarked: ' + (target.title || Y.url.hostOf(url)) +
-            ' It could not be saved to storage, so it ' +
-            'stands in this window only and is lost when ' +
-            'the window closes.',
-          kind: 'warning'
-        });
-      }
-      else {
-        /* An unreadable list refuses both directions, removal
-         * included, so it is named before the address itself:
-         * a credential address standing bookmarked under its
-         * stripped form was refused for the list, not for the
-         * credentials. */
+      if (added) {
+        if (added.persisted === false) {
+          toast({
+            message: 'Bookmarked: ' +
+              (target.title || Y.url.hostOf(url)) +
+              ' It could not be saved to storage, so it ' +
+              'stands in this window only and is lost when ' +
+              'the window closes.',
+            kind: 'warning'
+          });
+        }
+        sendToUi({ type: 'ui:bookmarkPopup', url: added.url });
+      } else {
         toast({
           kind: 'error',
           message: Y.settings.listBlockedText('bookmarks') ||
@@ -539,6 +545,43 @@
     return;
   }
 
+  /* Opening a list of bookmark addresses in new tabs, in
+   * order after the tabs already open - the bookmarks bar's
+   * folder and the manager's Open all alike. What could not
+   * be opened is counted and said in one toast, with the
+   * reason the caller names: the bar's addresses stand in the
+   * saved list, so only the tab limit stops them, while the
+   * manager's cross a message and an address that may not be
+   * stored is skipped too. */
+  function openBookmarkUrls(urls, skippedReason) {
+    var opened = 0;
+    var skipped = 0;
+    withoutLimitToast(function () {
+      (urls || []).forEach(function (url) {
+        var clean = Y.url.stripCredentials(url);
+        if (!clean || clean !== url) { skipped++; return; }
+        var created;
+        try {
+          created = tabs.createTab({
+            target: { kind: 'web', url: clean, via: 'url' },
+            active: false, origin: 'user'
+          });
+        } catch (err) { created = null; }
+        if (created) opened++;
+        else skipped++;
+      });
+    });
+    if (skipped) {
+      toast({
+        kind: 'warning',
+        message: 'Opened ' + opened + ' of ' +
+          (opened + skipped) + ' bookmark(s); ' + skipped +
+          ' could not be opened (' + skippedReason + ').',
+        timeout: 10000
+      });
+    }
+  }
+
   /* A bookmarks-bar action (ui/bookmark-bar.js): the bookmark
    * is named by address and checked against the saved list as
    * it stands now, so a stale bar or menu opens, edits and
@@ -546,38 +589,264 @@
    * every other navigation does; the address itself is never
    * handed to the interface as a link target. */
   function bookmarkBarAction(m) {
-    var list = Y.settings.getBookmarks();
-    var at = -1;
-    list.forEach(function (b, i) { if (b.url === m.url) at = i; });
-    if (at === -1) {
+    var nodes = Y.settings.getBookmarkNodes();
+    function refuseEdit(message) {
+      sendToUi({
+        type: 'ui:bookmarkEditResult', url: m.url, ok: false,
+        address: '', message: message
+      });
+    }
+    function blockedToast() {
+      var blocked = Y.settings.listBlockedText('bookmarks');
+      if (blocked) toast({ kind: 'error', message: blocked });
+      return !!blocked;
+    }
+    function unsavedToast(what) {
+      toast({
+        kind: 'warning',
+        message: what + ' in this window only: the change ' +
+          'could not be saved to storage.'
+      });
+    }
+    if (m.action === 'addFolder') {
+      var folder = Y.settings.createBookmarkFolder(
+        m.title, m.parent || null, m.id);
       refreshBookmarks();
-      /* An edit form stands until its answer arrives: the
-       * bookmark it names is gone, and that refusal is named
-       * in the form with the draft standing, not in silence
-       * over a form that closed. The other actions act on
-       * nothing and say nothing, as a stale menu does. */
-      if (m.action === 'edit') {
-        sendToUi({
-          type: 'ui:bookmarkEditResult', url: m.url, ok: false,
-          address: '',
-          message: 'That bookmark is no longer saved, so ' +
-            'nothing was changed.'
-        });
+      if (!folder && !blockedToast()) {
+        toast({ kind: 'error',
+          message: nodes.length >= C.MAX_BOOKMARKS
+            ? 'The folder could not be created ' +
+              '(the bookmark limit is reached).'
+            : 'The folder could not be created: the folder it ' +
+              'was to stand in is no longer saved.' });
+      } else if (folder && folder.persisted === false) {
+        unsavedToast('Folder created');
       }
       return;
     }
-    var entry = list[at];
+    if (m.action === 'addCurrent') {
+      var active = tabs.getActive();
+      var url = active ? webUrlOf(active) : null;
+      if (!url) {
+        toast({ kind: 'warning',
+          message: 'That action needs a web page tab.' });
+        return;
+      }
+      if (m.parent && !nodes.some(function (n) {
+        return n.folder && n.id === m.parent;
+      })) {
+        toast({ kind: 'error',
+          message: 'That folder is no longer saved, so the ' +
+            'page was not bookmarked.' });
+        refreshBookmarks();
+        return;
+      }
+      var added = Y.settings.addBookmark(
+        url, active.title, m.parent || null);
+      refreshBookmarks();
+      sendTabs('ui:tabs');
+      if (!added && !blockedToast()) {
+        toast({ kind: 'error',
+          message: Y.url.hasCredentials(url)
+            ? 'This address contains credentials, so it was not bookmarked.'
+            : 'This page could not be bookmarked (the address is too long, or the bookmark limit is reached).' });
+      } else if (added && added.existing) {
+        /* Filing into a chosen folder did not happen when
+         * the bookmark already stands elsewhere: name both
+         * folders instead of leaving the press looking as
+         * if it filed the page where it was asked to. */
+        var standingIn = added.parent
+          ? nodes.find(function (n) {
+              return n.folder && n.id === added.parent;
+            }) : null;
+        var askedIn = m.parent
+          ? nodes.find(function (n) {
+              return n.folder && n.id === m.parent;
+            }) : null;
+        toast({ message: (m.parent &&
+            (added.parent || '') !== m.parent)
+          ? 'Already bookmarked ' + (standingIn
+              ? 'in "' + (standingIn.title || 'New folder') + '"'
+              : 'on the bookmarks bar') +
+            ', so it was not filed ' + (askedIn
+              ? 'in "' + (askedIn.title || 'New folder') + '".'
+              : 'there.')
+          : 'Already bookmarked: ' + added.title });
+      } else if (added && added.persisted === false) {
+        unsavedToast('Bookmarked');
+      }
+      return;
+    }
+    if (m.action === 'sort') {
+      var sorted = Y.settings.sortBookmarks(m.parent || null);
+      refreshBookmarks();
+      if (sorted === false) unsavedToast('Bookmarks sorted');
+      else if (sorted === null && !blockedToast()) {
+        toast({ kind: 'error',
+          message: 'Bookmarks could not be sorted: that ' +
+            'folder is no longer saved.' });
+      }
+      return;
+    }
+    if (m.id) {
+      var folderAt = -1;
+      nodes.forEach(function (n, i) {
+        if (n.folder && n.id === m.id) folderAt = i;
+      });
+      if (folderAt === -1) {
+        /* The folder went meanwhile (deleted in another
+         * window): the action does nothing, and says so, as
+         * the manager names an already-removed folder. */
+        refreshBookmarks();
+        toast(m.action === 'deleteFolder'
+          ? { message: 'That folder was already removed.' }
+          : { kind: 'error',
+              message: 'That folder is no longer saved.' });
+        return;
+      }
+      var folderNode = nodes[folderAt];
+      if (m.action === 'renameFolder') {
+        var renamed = Y.settings.renameBookmarkFolder(m.id, m.title);
+        refreshBookmarks();
+        if (renamed && renamed.persisted === false) {
+          unsavedToast('Folder renamed');
+        } else if (!renamed) blockedToast();
+        return;
+      }
+      if (m.action === 'deleteFolder') {
+        if (blockedToast()) { refreshBookmarks(); return; }
+        var deleted = Y.settings.deleteBookmarkFolder(m.id);
+        refreshBookmarks();
+        sendTabs('ui:tabs');
+        if (!deleted) return;
+        var count = deleted.removed.filter(function (pair) {
+          return !pair.node.folder;
+        }).length;
+        toast({
+          message: 'Folder "' + folderNode.title + '" deleted' +
+            (count ? ' with ' + count +
+              (count === 1 ? ' bookmark.' : ' bookmarks.') : '.') +
+            (deleted.persisted ? '' :
+              ' The deletion could not be saved to storage, ' +
+              'so it may return when this window closes.'),
+          kind: deleted.persisted ? 'info' : 'warning',
+          actionLabel: 'Undo',
+          timeout: 30000,
+          onAction: function () {
+            var restored =
+              Y.settings.restoreBookmarkNodes(deleted.removed);
+            refreshBookmarks();
+            sendTabs('ui:tabs');
+            if (restored === 'restored-unsaved') {
+              unsavedToast('Folder restored');
+            } else if (!restored) {
+              toast({ kind: 'error',
+                message: Y.settings.listBlockedText('bookmarks') ||
+                  'The folder could not be restored.' });
+            }
+          }
+        });
+        return;
+      }
+      if (m.action === 'openAll') {
+        var urlsIn = function (list) {
+          var inside = Object.create(null);
+          inside[m.id] = true;
+          var grew = true;
+          while (grew) {
+            grew = false;
+            list.forEach(function (n) {
+              if (n.folder && n.parent && inside[n.parent] &&
+                  !inside[n.id]) { inside[n.id] = true; grew = true; }
+            });
+          }
+          return list.filter(function (n) {
+            return !n.folder && n.parent && inside[n.parent];
+          }).map(function (n) { return n.url; });
+        };
+        var urls = urlsIn(nodes);
+        if (!urls.length) {
+          toast({ message: 'That folder holds no bookmarks.' });
+          return;
+        }
+        /* Asked first, as the manager's Open all is: a folder
+         * can hold every bookmark there is, and a hundred tabs
+         * opened by one press (a middle-click included) have
+         * no undo. The confirmation is the shell's toast, and
+         * what opens is the folder as it stands at the answer,
+         * not as it stood when it was asked. A second asking
+         * for the same folder replaces the first, so two
+         * standing answers cannot open it twice. */
+        toasts.dismissKey('bookmark-open-all\n' + m.id);
+        toast({
+          message: 'Open ' + urls.length +
+            (urls.length === 1 ? ' bookmark' : ' bookmarks') +
+            ' in "' + folderNode.title + '" in new tabs?',
+          actionLabel: 'Open all',
+          timeout: 30000,
+          dedupeKey: 'bookmark-open-all\n' + m.id,
+          onAction: function () {
+            var fresh = Y.settings.getBookmarkNodes();
+            if (!fresh.some(function (n) {
+              return n.folder && n.id === m.id;
+            })) {
+              toast({ kind: 'error',
+                message: 'That folder is no longer saved.' });
+              return;
+            }
+            var freshUrls = urlsIn(fresh);
+            if (!freshUrls.length) {
+              toast({ message: 'That folder holds no bookmarks.' });
+              return;
+            }
+            openBookmarkUrls(freshUrls, 'tab limit reached');
+          }
+        });
+        return;
+      }
+      if (m.action === 'move') {
+        var movedFolder = Y.settings.moveBookmarkNode(
+          { folderId: m.id }, m.parent || null,
+          m.index === -1 ? undefined : m.index);
+        refreshBookmarks();
+        if (movedFolder === false) unsavedToast('Folder moved');
+        else if (movedFolder === null && !blockedToast()) {
+          toast({ kind: 'error',
+            message: 'That folder cannot be moved there.' });
+        }
+        return;
+      }
+      return;
+    }
+    var at = -1;
+    nodes.forEach(function (n, i) {
+      if (!n.folder && n.url === m.url) at = i;
+    });
+    if (at === -1) {
+      refreshBookmarks();
+      if (m.action === 'edit') {
+        refuseEdit('That bookmark is no longer saved, so ' +
+          'nothing was changed.');
+      } else {
+        toast(m.action === 'delete'
+          ? { message: 'That bookmark was already removed.' }
+          : { kind: 'error',
+              message: 'That bookmark is no longer saved.' });
+      }
+      return;
+    }
+    var entry = nodes[at];
     if (m.action === 'open' || m.action === 'openNew') {
       var desc = { kind: 'web', url: entry.url, via: 'url' };
       if (m.action === 'openNew') {
-        var active = tabs.getActive();
-        var created = withoutLimitToast(function () {
+        var activeTab = tabs.getActive();
+        var createdTab = withoutLimitToast(function () {
           return tabs.createTab({
             target: desc, active: true, origin: 'user',
-            index: active ? tabs.indexOf(active.id) + 1 : undefined
+            index: activeTab ? tabs.indexOf(activeTab.id) + 1 : undefined
           });
         });
-        if (!created) {
+        if (!createdTab) {
           toast({
             kind: 'error',
             message: 'Tab limit reached (' + C.MAX_TABS +
@@ -593,39 +862,45 @@
     }
     if (m.action === 'edit') {
       var updated = Y.settings.updateBookmark(entry.url, {
-        title: m.title, url: m.address
+        title: m.title, url: m.address,
+        parent: m.parent === ':keep' ? undefined
+          : (m.parent || null)
       });
       refreshBookmarks();
       sendTabs('ui:tabs');
-      /* The form stands until this answer: a refusal is named
-       * there with the draft standing, as on the Bookmarks
-       * page, and only a change that landed in memory alone
-       * is also toasted, there being no form left to name it
-       * in once the edit closes. */
       sendToUi({
         type: 'ui:bookmarkEditResult', url: entry.url,
         ok: !!updated,
         address: updated ? updated.url : '',
         message: updated ? ''
           : Y.settings.listBlockedText('bookmarks') ||
-            Y.storedAddress.bookmarkEditRefusalText()
+            (m.parent && m.parent !== ':keep' &&
+              !nodes.some(function (n) {
+                return n.folder && n.id === m.parent;
+              })
+              ? 'That folder is no longer saved, so nothing ' +
+                'was changed.'
+              : Y.storedAddress.bookmarkEditRefusalText())
       });
       if (updated && updated.persisted === false) {
-        toast({
-          kind: 'warning',
-          message: 'Bookmark changed in this window only: the ' +
-            'change could not be saved to storage.'
-        });
+        unsavedToast('Bookmark changed');
+      }
+      return;
+    }
+    if (m.action === 'move') {
+      var moved = Y.settings.moveBookmarkNode(
+        { url: entry.url }, m.parent || null,
+        m.index === -1 ? undefined : m.index);
+      refreshBookmarks();
+      if (moved === false) unsavedToast('Bookmark moved');
+      else if (moved === null && !blockedToast()) {
+        toast({ kind: 'error',
+          message: 'That bookmark cannot be moved there.' });
       }
       return;
     }
     /* delete, with the same undo the Bookmarks page offers */
-    var blocked = Y.settings.listBlockedText('bookmarks');
-    if (blocked) {
-      refreshBookmarks();
-      toast({ kind: 'error', message: blocked });
-      return;
-    }
+    if (blockedToast()) { refreshBookmarks(); return; }
     var removed = Y.settings.removeBookmark(entry.url);
     refreshBookmarks();
     sendTabs('ui:tabs');
@@ -3496,35 +3771,9 @@
          * open, as a session restore opens its tabs: one bulk
          * message, so no address is dropped by the per-page
          * message budget and none lands beside the Bookmarks tab
-         * reversing the list. What could not be opened is
-         * counted here and said in one toast. */
-        var opened = 0;
-        var skipped = 0;
-        withoutLimitToast(function () {
-          (urls || []).forEach(function (url) {
-            var clean = Y.url.stripCredentials(url);
-            if (!clean || clean !== url) { skipped++; return; }
-            var created;
-            try {
-              created = tabs.createTab({
-                target: { kind: 'web', url: clean, via: 'url' },
-                active: false, origin: 'user'
-              });
-            } catch (err) { created = null; }
-            if (created) opened++;
-            else skipped++;
-          });
-        });
-        if (skipped) {
-          toast({
-            kind: 'warning',
-            message: 'Opened ' + opened + ' of ' +
-              (opened + skipped) + ' bookmark(s); ' + skipped +
-              ' could not be opened (tab limit reached, or an ' +
-              'address that may not be stored).',
-            timeout: 10000
-          });
-        }
+         * reversing the list. */
+        openBookmarkUrls(urls,
+          'tab limit reached, or an address that may not be stored');
       },
       newTab: newTab,
       settingsChanged: settingsChanged,

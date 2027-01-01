@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Bookmarks</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/settings.css?v=20ce0cd6c3e0" />
+  <link rel="stylesheet" href="/assets/dist/settings.css?v=de18fce47a7f" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -22,11 +22,25 @@
     </header>
 
     <main class="sections">
+      <div id="storage-warning" class="banner" role="alert" hidden></div>
       <section id="bookmarks" class="section" tabindex="-1" aria-label="Bookmarks">
-        <div id="bookmark-list" class="saved-list"></div>
-        <div class="actions actions-end">
-          <button type="button" id="bookmark-restore-all" class="btn" hidden>Open all in new tabs</button>
-          <button type="button" id="bookmark-clear" class="btn btn-danger" hidden>Delete all bookmarks</button>
+        <div class="bookmark-manager">
+          <nav id="bookmark-tree" class="bookmark-tree" aria-label="Bookmark folders"></nav>
+          <div class="bookmark-pane">
+            <div class="bookmark-toolbar">
+              <p id="bookmark-breadcrumb" class="bookmark-breadcrumb"></p>
+              <span class="bookmark-toolbar-spacer"></span>
+              <button type="button" id="bookmark-new-folder" class="btn btn-small">New folder</button>
+              <button type="button" id="bookmark-add" class="btn btn-small">Add bookmark</button>
+              <button type="button" id="bookmark-sort" class="btn btn-small">Sort by name</button>
+            </div>
+            <p id="bookmarks-status" class="notice" role="status" hidden></p>
+            <div id="bookmark-list" class="saved-list"></div>
+            <div class="actions actions-end">
+              <button type="button" id="bookmark-restore-all" class="btn" hidden>Open all in new tabs</button>
+              <button type="button" id="bookmark-clear" class="btn btn-danger" hidden>Delete all bookmarks</button>
+            </div>
+          </div>
         </div>
       </section>
     </main>
@@ -51,6 +65,6 @@
     </form>
   </dialog>
 
-  <script src="/assets/dist/bookmarks.js?v=add64ce68eb5"></script>
+  <script src="/assets/dist/bookmarks.js?v=c26d5ae1617e"></script>
 </body>
 </html>

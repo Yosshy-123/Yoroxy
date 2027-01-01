@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Settings</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/settings.css?v=20ce0cd6c3e0" />
+  <link rel="stylesheet" href="/assets/dist/settings.css?v=de18fce47a7f" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -170,7 +170,7 @@
           <div><dt><kbd>Alt+R</kbd> / <kbd>F5</kbd></dt><dd>Reload</dd></div>
           <div><dt><kbd>Alt+Home</kbd></dt><dd>Home</dd></div>
           <div><dt><kbd>Alt+B</kbd></dt><dd>Bookmarks (opens or switches to its tab)</dd></div>
-          <div><dt><kbd>Alt+Shift+B</kbd></dt><dd>Bookmark this page / remove bookmark</dd></div>
+          <div><dt><kbd>Alt+Shift+B</kbd></dt><dd>Bookmark this page / edit its bookmark</dd></div>
           <div><dt><kbd>Alt+H</kbd></dt><dd>History (opens or switches to its tab)</dd></div>
           <div><dt><kbd>Alt+J</kbd></dt><dd>Downloads (opens or switches to its tab)</dd></div>
           <div><dt><kbd>Alt+Z</kbd></dt><dd>Use the newest notification action</dd></div>
@@ -183,7 +183,7 @@
           <div><dt><kbd>Ctrl+P</kbd></dt><dd>Print the page</dd></div>
           <div><dt><kbd>F3</kbd> / <kbd>Shift+F3</kbd></dt><dd>Next / previous match</dd></div>
           <div><dt>Mouse back / forward</dt><dd>Back / forward in the active tab</dd></div>
-          <div><dt><kbd>Escape</kbd></dt><dd>Close the frontmost layer: the tab drawer, else whichever of the site panel and the find bar holds the focus, else the other, else stop loading (in a page, Escape is the page's first; unclaimed, it does the same)</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Close the frontmost layer: the tab drawer, else whichever of the site panel and the find bar holds the focus, else the find bar, the bookmark popup, a folder panel or an edit form, else the site panel, else stop loading (in a page, Escape is the page's first; unclaimed, it does the same)</dd></div>
         </dl>
 
         <h3>Find bar</h3>
@@ -222,12 +222,34 @@
           <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>First / last menu item</dd></div>
           <div><dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt><dd>Choose the menu item or press the focused button</dd></div>
           <div><dt><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></dt><dd>Move through the menu items, wrapping at the ends; the menu stays open</dd></div>
-          <div><dt><kbd>Escape</kbd></dt><dd>Close, returning focus to the control that opened it</dd></div>
+          <div><dt><kbd>PageUp</kbd> / <kbd>PageDown</kbd></dt><dd>Move through the menu items by ten</dd></div>
+          <div><dt>Typing</dt><dd>Jump to the next menu item whose name starts with what was typed</dd></div>
+          <div><dt><kbd>ArrowRight</kbd> / <kbd>ArrowLeft</kbd></dt><dd>Open a submenu / return from it to its parent menu</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Close, returning focus to the control that opened it (from a submenu, return to its parent menu)</dd></div>
+        </dl>
+
+        <h3>Bookmarks bar and folder panels</h3>
+        <dl class="shortcut-list">
+          <div><dt><kbd>ArrowLeft</kbd> / <kbd>ArrowRight</kbd></dt><dd>Previous / next item on the bar</dd></div>
+          <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>First / last item on the bar</dd></div>
+          <div><dt><kbd>ArrowDown</kbd></dt><dd>Open the focused folder (or the overflow panel)</dd></div>
+          <div><dt><kbd>ArrowUp</kbd> / <kbd>ArrowDown</kbd></dt><dd>Move through a folder panel</dd></div>
+          <div><dt><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></dt><dd>Move through a folder panel, wrapping at the ends; the panel stays open</dd></div>
+          <div><dt><kbd>PageUp</kbd> / <kbd>PageDown</kbd></dt><dd>Move through a folder panel by ten</dd></div>
+          <div><dt>Typing</dt><dd>Jump to the next panel item whose name starts with what was typed</dd></div>
+          <div><dt><kbd>ArrowRight</kbd> / <kbd>ArrowLeft</kbd></dt><dd>Open / close one folder level in a panel</dd></div>
+          <div><dt><kbd>Alt+Arrow</kbd></dt><dd>Move the focused bookmark or folder among its siblings</dd></div>
+          <div><dt><kbd>Delete</kbd></dt><dd>Delete the focused bookmark or folder (with Undo)</dd></div>
+          <div><dt><kbd>Shift+F10</kbd> / Menu key</dt><dd>Open the focused item's menu</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Close one folder level, the popup, or the edit form</dd></div>
         </dl>
 
         <h3>History, Bookmarks, Downloads and Settings pages</h3>
         <dl class="shortcut-list">
           <div><dt><kbd>Ctrl+Z</kbd> / <kbd>Cmd+Z</kbd></dt><dd>Undo the newest undoable change on that page (outside a text field, where it is the field's own undo)</dd></div>
+          <div><dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt><dd>Open the focused bookmark or folder in the Bookmarks manager</dd></div>
+          <div><dt><kbd>Alt+ArrowUp</kbd> / <kbd>Alt+ArrowDown</kbd></dt><dd>Move the focused bookmark or folder in the Bookmarks manager</dd></div>
+          <div><dt><kbd>Delete</kbd></dt><dd>Delete the focused bookmark or folder in the Bookmarks manager (with Undo)</dd></div>
         </dl>
       </section>
 
@@ -269,6 +291,6 @@
     </form>
   </dialog>
 
-  <script src="/assets/dist/settings.js?v=0077e0ac8867"></script>
+  <script src="/assets/dist/settings.js?v=ecc555ebc230"></script>
 </body>
 </html>
