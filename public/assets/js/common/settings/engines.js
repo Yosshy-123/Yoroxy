@@ -1,7 +1,10 @@
 /*
  * Yoroxy search-engine API: listing, lookup, URL building and custom-engine
  * CRUD. Created with the store's load/save so it never touches storage
- * directly:  Y.settingsEngines.create({ load: fn, save: fn }).
+ * directly:  Y.settingsEngines.create({ load: fn, save: fn,
+ * standingPersisted: fn }) - standingPersisted judges whether
+ * the settings as they stand reached storage, for a restore
+ * that finds its engine already standing.
  */
 (function (global) {
   'use strict';
@@ -111,14 +114,44 @@
     /* Puts back a deleted custom engine exactly as it was, id
      * and place included (the undo of a deletion in Settings):
      * at its old index among the custom engines, clamped to the
-     * list as it stands now. Without an index it goes last. */
+     * list as it stands now. Without an index it goes last.
+     * The outcomes are the store restores' three: 'restored'
+     * in storage, 'restored-unsaved' in this window's memory
+     * only, null when it could not be put back. An engine
+     * already standing under its id is restored only when
+     * it is this engine in content - name and template, and
+     * the default standing as the undo asks - as every
+     * store restore judges a standing entry
+     * (store.js restoreBookmark); another engine under the
+     * id is not this one restored. */
     function restoreEngine(engine, makeDefault, index) {
-      if (!engine || typeof engine.id !== 'string') return false;
+      if (!engine || typeof engine.id !== 'string') return null;
       var s = store.load();
-      if (Schema.engineExists(s, engine.id)) return false;
-      if (s.search.customEngines.length >= C.MAX_CUSTOM_ENGINES) return false;
+      var standing = null;
+      s.search.customEngines.forEach(function (e) {
+        if (e.id === engine.id) standing = e;
+      });
+      if (standing) {
+        var name = String(engine.name != null ? engine.name : '').trim();
+        var template = String(
+          engine.template != null ? engine.template : '').trim();
+        if (standing.name !== name ||
+            standing.template !== template) return null;
+        if (makeDefault &&
+            s.search.defaultEngineId !== engine.id) {
+          s.search.defaultEngineId = engine.id;
+          var madeDefault = store.save(s);
+          if (!madeDefault) return null;
+          return madeDefault.persisted
+            ? 'restored' : 'restored-unsaved';
+        }
+        return store.standingPersisted()
+          ? 'restored' : 'restored-unsaved';
+      }
+      if (Schema.engineExists(s, engine.id)) return null;
+      if (s.search.customEngines.length >= C.MAX_CUSTOM_ENGINES) return null;
       var v = validateEngine(engine, s, null);
-      if (!v.ok) return false;
+      if (!v.ok) return null;
       var at = typeof index === 'number' && isFinite(index)
         ? Math.max(0, Math.min(Math.floor(index),
             s.search.customEngines.length))
@@ -127,7 +160,8 @@
         { id: engine.id, name: v.name, template: v.template });
       if (makeDefault) s.search.defaultEngineId = engine.id;
       var saved = store.save(s);
-      return !!saved && saved.persisted;
+      if (!saved) return null;
+      return saved.persisted ? 'restored' : 'restored-unsaved';
     }
 
     /* Moves a custom engine one place among the custom engines. */

@@ -1,5 +1,6 @@
 /*
- * The browser interface (shell-ui.html): tab bar, toolbar, find bar,
+ * The browser interface (shell-ui.html): tab bar, toolbar,
+ * bookmarks bar, find bar,
  * context menu, toasts, keyboard shortcuts. It runs in a sandboxed iframe with an opaque
  * origin and holds no tabs and no logic about them: it shows the state the
  * container sends (ui-channel.js) and reports what the user does.
@@ -30,6 +31,7 @@
 
   var tabsView = []; // last list of tab views from the container
   var findBar = null; // created with the toolbar, below
+  var bookmarkBar = null; // created with the toolbar, below
   var activeId = null;
   /* The Back / Forward list asked for and not yet answered:
    * { direction, id } naming the press that sent
@@ -109,7 +111,15 @@
       'ui:findResult': function (m) { if (findBar) findBar.result(m); },
       'ui:shortcut': runShortcut,
       'ui:permissionRequest': requestPermission,
-      'ui:permissionCancel': function (m) { if (permissionPrompt) permissionPrompt.cancel(m.id); }
+      'ui:permissionCancel': function (m) { if (permissionPrompt) permissionPrompt.cancel(m.id); },
+      'ui:bookmarks': function (m) {
+        if (bookmarkBar) bookmarkBar.setBookmarks(m.items);
+      },
+      /* The answer to the bookmarks bar's locked edit form
+       * (ui/bookmark-bar.js editResult). */
+      'ui:bookmarkEditResult': function (m) {
+        bookmarkBar.editResult(m);
+      }
     }
   });
 
@@ -505,6 +515,17 @@
   /* The find bar (ui/find-bar.js) holds the per-tab bar state;
    * the container searches. Closing sends the close that clears
    * the highlights and returns focus to the page. */
+  bookmarkBar = Y.ui.createBookmarkBar({
+    send: function (action, item, fields) {
+      send('ui:bookmark', {
+        action: action,
+        url: item.url,
+        title: fields ? fields.title : '',
+        address: fields ? fields.address : ''
+      });
+    }
+  });
+
   findBar = Y.createFindBar({
     bar: $('find-bar'),
     input: $('find-input'),
@@ -529,9 +550,98 @@
     }
   });
 
-  $('new-tab-btn').addEventListener('click', function () { closeDrawer(); send('ui:new'); });
+  /* A touch or pen long press on the New Tab button opens the
+   * strip menu, as a long press on a tab opens the tab menu
+   * (ui/tab-bar.js): the contextmenu event alone is not fired
+   * by every touch browser. The release must not also open a
+   * tab, a contextmenu arriving after the timer must not open
+   * the menu twice, and a contextmenu arriving first cancels
+   * the timer and arms the same release suppression. The
+   * suppression clears after the pressing pointer's release
+   * anywhere, as a tab's does, and a suppression left
+   * standing by a release in another document is discarded
+   * at the next press on the button. */
+  var newTabPressTimer = null;
+  var newTabPressId = null;
+  var newTabPressX = 0;
+  var newTabPressY = 0;
+  var newTabLongPressedId = null;
+  function cancelNewTabPress() {
+    if (newTabPressTimer !== null) {
+      clearTimeout(newTabPressTimer);
+      newTabPressTimer = null;
+    }
+    newTabPressId = null;
+  }
+  ['pointerup', 'pointercancel'].forEach(function (type) {
+    document.addEventListener(type, function (ev) {
+      if (ev.pointerId !== newTabLongPressedId) return;
+      var ownerId = ev.pointerId;
+      setTimeout(function () {
+        if (newTabLongPressedId === ownerId) {
+          newTabLongPressedId = null;
+        }
+      }, 0);
+    });
+  });
+  $('new-tab-btn').addEventListener('click', function (ev) {
+    if (newTabLongPressedId !== null) {
+      if (ev.pointerId === newTabLongPressedId) {
+        newTabLongPressedId = null;
+      }
+      return;
+    }
+    closeDrawer();
+    send('ui:new');
+  });
+  $('new-tab-btn').addEventListener('pointerdown', function (ev) {
+    if (newTabLongPressedId !== null &&
+        newTabPressId !== newTabLongPressedId) {
+      newTabLongPressedId = null;
+    } else if (newTabLongPressedId !== null &&
+        ev.pointerId === newTabLongPressedId) {
+      newTabLongPressedId = null;
+      cancelNewTabPress();
+    }
+    if (ev.pointerType === 'mouse' || ev.button !== 0) return;
+    if (newTabPressId !== null) return;
+    newTabPressId = ev.pointerId;
+    newTabPressX = ev.clientX;
+    newTabPressY = ev.clientY;
+    newTabPressTimer = setTimeout(function () {
+      newTabPressTimer = null;
+      newTabLongPressedId = newTabPressId;
+      openStripMenu(newTabPressX, newTabPressY, $('new-tab-btn'));
+    }, 500);
+  });
+  $('new-tab-btn').addEventListener('pointermove', function (ev) {
+    if (newTabPressTimer !== null &&
+        ev.pointerId === newTabPressId &&
+        (Math.abs(ev.clientX - newTabPressX) > 10 ||
+         Math.abs(ev.clientY - newTabPressY) > 10)) {
+      cancelNewTabPress();
+    }
+  });
+  $('new-tab-btn').addEventListener('pointerleave', function (ev) {
+    if (ev.pointerId === newTabPressId) cancelNewTabPress();
+  });
+  ['pointerup', 'pointercancel'].forEach(function (type) {
+    $('new-tab-btn').addEventListener(type, function (ev) {
+      if (ev.pointerId === newTabPressId) cancelNewTabPress();
+    });
+  });
   $('new-tab-btn').addEventListener('contextmenu', function (ev) {
     ev.preventDefault();
+    /* The long-press timer already opened this menu. */
+    if (newTabLongPressedId !== null) return;
+    /* A touch or pen press standing behind this event
+     * releases onto the button, as the timer's does; a mouse
+     * right-click has no press standing and its release
+     * produces no click to suppress. */
+    if (newTabPressId !== null) {
+      newTabLongPressedId = newTabPressId;
+    }
+    cancelNewTabPress();
     /* Keyboard invocation reports no pointer position; anchor the
      * menu to the button and return focus to it. */
     if (ev.clientX || ev.clientY) {
@@ -582,9 +692,68 @@
         send('ui:new');
       }
     });
+    /* A touch or pen long press on the empty strip opens its
+     * menu, as on the list's own empty area (ui/tab-bar.js):
+     * the release click there runs nothing, so the flag only
+     * keeps a contextmenu arriving after the timer from
+     * opening the menu twice, and a contextmenu arriving
+     * first cancels the timer. */
+    var stripPressTimer = null;
+    var stripPressId = null;
+    var stripPressX = 0;
+    var stripPressY = 0;
+    var stripLongPressedId = null;
+    function cancelStripPress() {
+      if (stripPressTimer !== null) {
+        clearTimeout(stripPressTimer);
+        stripPressTimer = null;
+      }
+      stripPressId = null;
+    }
+    bar.addEventListener('pointerdown', function (ev) {
+      if (!onEmpty(ev) || ev.pointerType === 'mouse' ||
+          ev.button !== 0) return;
+      if (stripPressId !== null) return;
+      stripLongPressedId = null;
+      stripPressId = ev.pointerId;
+      stripPressX = ev.clientX;
+      stripPressY = ev.clientY;
+      stripPressTimer = setTimeout(function () {
+        stripPressTimer = null;
+        stripLongPressedId = stripPressId;
+        openStripMenu(stripPressX, stripPressY);
+      }, 500);
+    });
+    bar.addEventListener('pointermove', function (ev) {
+      if (stripPressTimer !== null &&
+          ev.pointerId === stripPressId &&
+          (Math.abs(ev.clientX - stripPressX) > 10 ||
+           Math.abs(ev.clientY - stripPressY) > 10)) {
+        cancelStripPress();
+      }
+    });
+    bar.addEventListener('pointerleave', function (ev) {
+      if (ev.pointerId === stripPressId) cancelStripPress();
+    });
+    ['pointerup', 'pointercancel'].forEach(function (type) {
+      bar.addEventListener(type, function (ev) {
+        if (ev.pointerId !== stripPressId) return;
+        var ownerId = stripPressId;
+        cancelStripPress();
+        if (stripLongPressedId === ownerId) {
+          setTimeout(function () {
+            if (stripLongPressedId === ownerId) {
+              stripLongPressedId = null;
+            }
+          }, 0);
+        }
+      });
+    });
     bar.addEventListener('contextmenu', function (ev) {
       if (onEmpty(ev)) {
         ev.preventDefault();
+        if (stripLongPressedId !== null) return;
+        cancelStripPress();
         openStripMenu(ev.clientX, ev.clientY);
       }
     });
@@ -748,13 +917,17 @@
       if (Y.ui.useNewestToastAction) Y.ui.useNewestToastAction();
     },
     /* Escape's layers, frontmost first: the modal drawer, then
-     * whichever of the site panel and the find bar holds the
-     * focus (the one the user is in closes first, not the one
-     * behind it), then the other of the two, then the site
-     * panel or stopping the load. Escape forwarded from a
-     * tab's page, which did not claim it, runs the same layers;
-     * focus is in the page then, so neither bar holds it and
-     * the find bar closes before the panel, as before. */
+     * the site panel while it holds the focus (the layer the
+     * user is in closes first, not the one behind it), then
+     * the find bar, then the bookmarks bar's edit form, then
+     * the site panel or stopping the load. The edit form
+     * stands behind the find bar in this order: closing it throws its draft away, so
+     * a find bar standing with it closes first; with focus in
+     * the form itself its own Escape closes it before this
+     * handler runs. Escape forwarded from a tab's page, which
+     * did not claim it, runs the same layers; focus is in the
+     * page then, so neither bar holds it and the find bar
+     * closes before the panel, as before. */
     escape: function () {
       if (closeDrawer()) return;
       var panel = $('site-panel');
@@ -772,6 +945,7 @@
         return;
       }
       if (findBar && findBar.close()) return;
+      if (bookmarkBar && bookmarkBar.closeEdit()) return;
       shortcutActions.stopLoading();
     }
   };
@@ -1188,7 +1362,10 @@
       }
     });
     /* Null when the toast was dropped over plainer ones'
-     * betters: its onClose already ran above. */
+     * betters: its onClose already ran above. A plain
+     * repetition folded into a standing toast returns that
+     * toast's handle, so this id names the same showing and
+     * a dismissal of either id takes it down, reporting both. */
     if (handle) shownToasts[m.id] = handle;
   }
 

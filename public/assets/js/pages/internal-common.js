@@ -468,12 +468,10 @@
 
   /* -------------------------------------------------------- saved rows */
 
-  var FEATURE_NAMES = {
-    bookmarks: 'Bookmarks',
-    closedTabs: 'Restore closed tabs',
-    sessionRestore: 'Session restore',
-    downloads: 'Download list'
-  };
+  /* The lists' names and the blocked-list wording are the
+   * store's (settings/store.js), shared with the shell. */
+  var FEATURE_NAMES = S.featureNames;
+  var listBlockedText = S.listBlockedText;
 
   /* What turning session restore on means, said the same way
    * in Settings and on the History page's Turn on button. */
@@ -821,30 +819,6 @@
     };
   }
 
-  /* Why a saved list cannot be changed at all right now, or
-   * '': its stored value could not be read whole (or cannot
-   * be read from storage), so recording, removing and editing
-   * all refuse rather than drop the unreadable part, and the
-   * way out is discarding the value in Settings. The list
-   * pages name this instead of reporting a deletion that
-   * never happened, and offer no undo for it. */
-  function listBlockedText(feature) {
-    if (S.unreadableList(feature) !== null) {
-      return 'Saved data for ' + FEATURE_NAMES[feature] +
-        ' could not be read whole, so nothing was changed: ' +
-        'the unreadable value is kept as it stands until it ' +
-        'is copied or discarded in Settings.';
-    }
-    if (S.listAccessUnreadable(feature)) {
-      return 'Saved data for ' + FEATURE_NAMES[feature] +
-        ' cannot be read from storage, so nothing was ' +
-        'changed: what is saved is kept as it stands until ' +
-        'storage can be read again or the saved value is ' +
-        'discarded in Settings.';
-    }
-    return '';
-  }
-
   /* Bulk deletion: asks first, and what was deleted can be put
    * back from the undo bar. The undo is scoped to the one feature
    * cleared (opts.feature): it merges that list back and leaves
@@ -872,6 +846,18 @@
           return;
         }
         var snapshot = S.snapshotFeature(opts.feature);
+        var standing = snapshot && (snapshot.session
+          ? snapshot.session.tabs.length
+          : (snapshot.list || []).length);
+        if (!standing) {
+          /* Emptied elsewhere while the confirmation stood:
+           * this press removed nothing, so no Undo stands
+           * for it. */
+          savedStatus(opts.sectionId)(opts.alreadyText, false);
+          var emptySection = $(opts.sectionId);
+          if (emptySection) emptySection.focus();
+          return;
+        }
         var cleared = opts.clear();
         showUndo(cleared === false
           ? opts.doneText + ' The deletion could not be saved ' +

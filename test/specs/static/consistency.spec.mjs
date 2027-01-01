@@ -14,13 +14,16 @@
  *          scramjet-patch.js restates for the page realm match
  *          common/config.js.
  * CONS-T6  The headline numbers the documents state - the tab
- *          cap, the Node floor and
+ *          cap and the other user-facing caps README.md states
+ *          (bookmarks, closed tabs, downloads, suggestions,
+ *          history window, find, custom engines, zoom levels),
+ *          the Node and browser floors and
  *          quickstart port, the Scramjet version, and the socket
  *          sizing breakdown with its file-descriptor inequality -
  *          match the code, and the bridge surface SECURITY.md
- *          tables is the pinned one. Internal constants are not
- *          restated in the documents, so they are not pinned here;
- *          their one home is the code.
+ *          tables is the pinned one. Constants the documents do
+ *          not restate are not pinned here; their one home is
+ *          the code.
  * CONS-T7  The app version, Discord invite, and Corresponding
  *          Source repository stated in more than one place agree,
  *          README.md's Discord statements included.
@@ -421,7 +424,10 @@ describe('consistency', () => {
       'SECURITY.md in-flight caps'
     );
 
-    const queue = numericConstant(container, 'MAX_PERMISSION_QUEUE');
+    // The queue cap is config's one definition: the
+    // container refuses past it and the protocol bounds a
+    // tab's permissionWaiting by it.
+    const queue = Number(codeMatchOne(config, /MAX_PERMISSION_QUEUE: (\d+)/, 'MAX_PERMISSION_QUEUE')[1]);
     assert.ok(
       security.includes(`at most ${queue} distinct requests are showing or queued`),
       'SECURITY.md queue cap'
@@ -493,21 +499,91 @@ describe('consistency', () => {
     const config = read('public/assets/js/common/config.js');
     const configValue = (name) => Number(codeMatchOne(config, new RegExp(`\\b${name}: (\\d+)`), name)[1]);
 
-    // The numbers a user or operator reads first: the tab cap,
-    // the Node floor and quickstart
-    // port (CONS-T8 pins the configuration table's port), and the
-    // Scramjet version vendor/scramjet/UPSTREAM.md records.
+    // The numbers a user or operator reads first: the tab cap
+    // and the other user-facing caps below, the Node floor and
+    // quickstart port (CONS-T8 pins the configuration table's
+    // port), and the Scramjet version
+    // vendor/scramjet/UPSTREAM.md records.
     assert.ok(
       readme.includes(
         `at most ${configValue('MAX_TABS')} open at once. The cap is fixed, not a setting: ${configValue('MAX_TABS')} is a design choice`
       ),
       'README.md tab cap'
     );
+    // The other caps a user meets, stated in README.md's shell
+    // description: each phrase is built from the constant that
+    // enforces it (common/config.js, and the settings store for
+    // the two list caps that live there), so moving a cap in
+    // code alone, or restating it wrongly in README.md, fails.
+    const store = read('public/assets/js/common/settings/store.js');
+    const zoomLevels = codeMatchOne(
+      config, /ZOOM_LEVELS: Object\.freeze\(\[([^\]]*)\]\)/, 'ZOOM_LEVELS')[1]
+      .match(/\d+/g);
+    const userCaps = [
+      [`The in-memory reopen stack holds the last ` +
+        `${configValue('MAX_CLOSED_STACK')} close actions`,
+        'reopen stack cap'],
+      [`The last ${configValue('MAX_CLOSED_STACK')} close actions ` +
+        'can be reopened', 'reopen stack cap restated'],
+      [`Page zoom steps through ${zoomLevels.slice(0, -1).join(', ')} ` +
+        `and ${zoomLevels.at(-1)}%`, 'zoom levels'],
+      [`At most ${configValue('MAX_FIND_MATCHES')} matches are ` +
+        'highlighted and counted', 'find match cap'],
+      [`The query is at most ${configValue('MAX_FIND_QUERY')} characters`,
+        'find query cap'],
+      [`bookmarks (at most ${configValue('MAX_BOOKMARKS')},`,
+        'bookmark cap'],
+      [`restoring closed tabs (the last ` +
+        `${numericConstant(store, 'MAX_CLOSED_TABS')} distinct addresses`,
+        'closed-tab cap'],
+      [`the download list (the last ` +
+        `${numericConstant(store, 'MAX_DOWNLOADS')} downloads started`,
+        'download list cap'],
+      [`longer than ${configValue('MAX_STORED_URL')} characters ` +
+        'are never stored', 'stored address cap'],
+      [`The saved session holds at most ${configValue('MAX_TABS')} ` +
+        'tabs in all', 'saved session cap'],
+      [`suggestions (at most ${configValue('MAX_SUGGESTIONS')};`,
+        'suggestion cap'],
+      [`the ${configValue('MAX_HISTORY_LIST_ENTRIES')} most recent ` +
+        'matches per tab are shown', 'history search window'],
+      [`it shows a ${configValue('MAX_HISTORY_LIST_ENTRIES')}-entry window`,
+        'history window'],
+      [`Custom engines can be added (at most ` +
+        `${configValue('MAX_CUSTOM_ENGINES')}; name at most ` +
+        `${configValue('MAX_ENGINE_NAME')} characters; template at most ` +
+        `${configValue('MAX_ENGINE_TEMPLATE')} characters`,
+        'custom engine caps'],
+    ];
+    for (const [phrase, what] of userCaps) {
+      assert.ok(readme.includes(phrase), `README.md ${what}: ${phrase}`);
+    }
     const pkg = JSON.parse(read('package.json'));
     const nodeFloor = matchOne(pkg.engines.node, />=([\d.]+)/, 'engines floor')[1]
       .replace(/\.0$/, '');
     assert.ok(readme.includes(`Requires Node.js ${nodeFloor} or later.`),
       'README.md Node floor matches engines');
+    // The browser floor stands in three places: the build's
+    // BROWSER_TARGET (its one home), README.md's stated
+    // targets, and the eslint post-floor API list's comment.
+    // Both restatements are built from the target here, so
+    // moving the floor in one place alone fails.
+    const browserFloor = quoted(codeMatchOne(
+      read('scripts/build-assets.mjs'),
+      /const BROWSER_TARGET = \[([^\]]*)\];/, 'BROWSER_TARGET')[1])
+      .map((target) => {
+        const m = matchOne(target, /^([a-z]+)([\d.]+)$/,
+          'browser target');
+        return m[1][0].toUpperCase() + m[1].slice(1) + ' ' + m[2];
+      });
+    assert.ok(readme.includes(
+      'The build targets ' +
+      browserFloor.map((floor) => floor + '+').join(', ')
+        .replace(/, ([^,]*)$/, ', and $1') + '.'),
+    'README.md browser floor matches BROWSER_TARGET');
+    assert.ok(read('eslint.config.js').includes(
+      '(' + browserFloor.join(', ') + ';'),
+    'eslint.config.js browser floor matches BROWSER_TARGET');
     // The development floor README.md states is the server's
     // floor in the 22 line: the lint toolchain's engines range
     // sets it, with the a11y scan's floor just under it.
@@ -536,27 +612,43 @@ describe('consistency', () => {
       'README.md Scramjet version matches vendor/scramjet/UPSTREAM.md'
     );
 
-    // The socket sizing README.md provisions from: the breakdown
-    // follows from the standard-profile caps, and the stated
+    // The socket sizing README.md provisions from: each
+    // profile's breakdown follows from its caps, and the stated
     // file-descriptor limit exceeds the socket total. The figure
     // itself is provisioning guidance, so the inequality is what
-    // is pinned, not the figure.
-    const limits = resolveLimits('standard');
-    const sockets = limits.maxHttpConnections + 2 * limits.maxWispConnectionsTotal
-      + limits.streamLimitGlobal + limits.connectingLimitGlobal;
+    // is pinned, not the figure. The limits stand in profile
+    // order (standard, then small), with the small figure
+    // restated in the LIMIT_PROFILE row (CONS-T8's row).
+    const fdLimits = [...readme.matchAll(
+      /file-descriptor limit of at least ([\d,]+)/g)]
+      .map((m) => Number(m[1].replaceAll(',', '')));
+    assert.equal(fdLimits.length, 3,
+      'README.md states a file-descriptor limit per profile, ' +
+      'the small one restated in its row');
+    const socketTotals = {};
+    ['standard', 'small'].forEach((profile, i) => {
+      const limits = resolveLimits(profile);
+      const sockets = limits.maxHttpConnections +
+        2 * limits.maxWispConnectionsTotal +
+        limits.streamLimitGlobal + limits.connectingLimitGlobal;
+      socketTotals[profile] = sockets;
+      assert.ok(
+        readme.includes(
+          `${grouped(limits.maxHttpConnections)} + 2\u00d7${grouped(limits.maxWispConnectionsTotal)} + ` +
+          `${grouped(limits.streamLimitGlobal)} + ${grouped(limits.connectingLimitGlobal)} = ${grouped(sockets)} sockets`
+        ),
+        `README.md ${profile} socket total follows from the caps`
+      );
+      assert.ok(fdLimits[i] > sockets,
+        `the stated ${profile} file-descriptor limit ` +
+        `(${fdLimits[i]}) exceeds the socket total (${sockets})`);
+    });
+    assert.equal(fdLimits[2], fdLimits[1],
+      'the LIMIT_PROFILE row restates the small file-descriptor limit');
     assert.ok(
       readme.includes(
-        `${grouped(limits.maxHttpConnections)} + 2\u00d7${grouped(limits.maxWispConnectionsTotal)} + ` +
-        `${grouped(limits.streamLimitGlobal)} + ${grouped(limits.connectingLimitGlobal)} = ${grouped(sockets)} sockets`
-      ),
-      'README.md socket total follows from the caps'
-    );
-    const fdLimit = Number(
-      matchOne(readme, /file-descriptor limit of at least ([\d,]+)/, 'README.md file-descriptor limit')[1]
-        .replaceAll(',', '')
-    );
-    assert.ok(fdLimit > sockets,
-      `the stated file-descriptor limit (${fdLimit}) exceeds the socket total (${sockets})`);
+        `about ${grouped(socketTotals.small)} sockets by the sizing formula`),
+      'the LIMIT_PROFILE row restates the small socket total');
 
     // The bridge surface: the SECURITY.md table, the object
     // bridge-proxy.js returns, and the exposure spec's pinned list

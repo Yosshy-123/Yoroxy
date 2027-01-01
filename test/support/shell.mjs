@@ -239,8 +239,14 @@ function collectLogs(page, logs = []) {
  * substring must be a non-empty string: an empty one would match
  * every message, and a non-string is a caller bug, so both throw
  * here instead of silently excusing everything; anything else
- * excuses none). Console entries never fail the gate: proxied
- * pages log them legitimately.
+ * excuses none). Console entries do not fail the gate, proxied
+ * pages logging them legitimately, with one exception: the
+ * shell bundle's own source load failure, logged as a console
+ * error in the exact form "[yoroxy] <source> failed to load"
+ * (scripts/build-assets.mjs), fails it as a pageerror does,
+ * excused the same way - a source that threw while loading
+ * leaves the shell partly built, and no proxied page logs in
+ * that form.
  *
  * Attach it before the first page is opened, or pages opened
  * earlier are outside the gate. The judgement is made when
@@ -275,15 +281,23 @@ export function guardPageErrors(context, allowPageErrors = false) {
     logs,
     assertNoUnexpectedPageErrors() {
       const unexpected = logs.filter((line) => {
-        if (!line.startsWith('pageerror: ')) return false;
+        let message;
+        if (line.startsWith('pageerror: ')) {
+          message = line.slice('pageerror: '.length);
+        } else if (/^error: \[yoroxy\] \S+ failed to load(?:\s|$)/
+            .test(line)) {
+          message = line.slice('error: '.length);
+        } else {
+          return false;
+        }
         if (allowPageErrors === true) return false;
-        const message = line.slice('pageerror: '.length);
         return !allowed.some((substring) => message.includes(substring));
       });
       assert.deepEqual(
         unexpected,
         [],
-        'uncaught page error(s) during the test (allowPageErrors opts out for expected ones)'
+        'uncaught page error(s) or shell source load failure(s) ' +
+          'during the test (allowPageErrors opts out for expected ones)'
       );
     },
   };
@@ -737,7 +751,11 @@ export async function readStoredSettings(page) {
  *                               matching none of them still fail. Console
  *                               errors/warnings are collected in env.logs
  *                               and the failure artifacts but do not fail
- *                               a test: proxied pages log them legitimately.
+ *                               a test - proxied pages log them
+ *                               legitimately - except the shell bundle's
+ *                               "[yoroxy] <source> failed to load" console
+ *                               error, which fails as a pageerror does
+ *                               (see guardPageErrors).
  *                               The gate is judged once, immediately
  *                               after `fn` resolves (see
  *                               guardPageErrors): a pageerror thrown

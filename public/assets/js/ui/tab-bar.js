@@ -24,7 +24,8 @@
  * path to the same action.
  *
  * The empty strip behaves as a browser's does: double-click or
- * middle-click opens a new tab, right-click offers the strip menu,
+ * middle-click opens a new tab, right-click or a touch / pen
+ * long press offers the strip menu,
  * the wheel scrolls an overflowing horizontal strip, and dropping
  * text or a link opens it (on a tab, in that tab; on the empty
  * strip, in a new one).
@@ -76,6 +77,21 @@
      * would answer lookups like "constructor" or "toString" with inherited
      * values instead of "no such tab". */
     var elements = Object.create(null); // tab id -> element
+    /* Long-press click suppression, cleared as the toolbar's
+     * is (ui/toolbar.js): the pressing pointer's release
+     * anywhere schedules the clearing after the click that
+     * release produces, so a pen dragged off the tab before
+     * release cannot leave the flag standing over the next
+     * genuine click. Keyed by pointer. */
+    var suppressClear = Object.create(null);
+    ['pointerup', 'pointercancel'].forEach(function (type) {
+      document.addEventListener(type, function (ev) {
+        var clear = suppressClear[ev.pointerId];
+        if (!clear) return;
+        delete suppressClear[ev.pointerId];
+        setTimeout(clear, 0);
+      });
+    });
     var layout = 'horizontal';
     var dragId = null;
     var lastScrolledId = null;
@@ -158,6 +174,10 @@
       el.appendChild(audio);
       audio.addEventListener('click', function (ev) {
         ev.stopPropagation();
+        /* The release of a long press on the speaker itself
+         * (below) opens the tab menu and must not also toggle
+         * the mute. */
+        if (releaseClickSuppressed(ev)) return;
         if (handlers.onToggleMute) {
           handlers.onToggleMute(tab.id, !el.tabMuted);
         }
@@ -193,6 +213,10 @@
 
       close.addEventListener('click', function (ev) {
         ev.stopPropagation();
+        /* The release of a long press on the close button
+         * itself (below) opens the tab menu and must not also
+         * close the tab. */
+        if (releaseClickSuppressed(ev)) return;
         handlers.onClose(tab.id);
       });
       /* preventDefault as well: an aria-hidden control must not take focus. */
@@ -205,15 +229,28 @@
        * press on Back / Forward opens the history list: the
        * contextmenu event alone is not fired by every touch
        * browser. The mouse keeps right-click and drag reorder,
-       * so it gets no timer. A press that opens the menu must
-       * not also activate the tab on release, and a contextmenu
-       * arriving after the timer must not open the menu twice;
-       * a contextmenu arriving first cancels the timer. */
+       * so it gets no timer. The press may stand on the tab,
+       * its close button or its speaker button alike - each
+       * answers a right-click with the tab menu, so each
+       * answers a long press with it too. A press that opens
+       * the menu must not also activate the tab, close it or
+       * toggle its mute on release, and a contextmenu arriving
+       * after the timer must not open the menu twice; a
+       * contextmenu arriving first cancels the timer and arms
+       * the same release suppression, the press still standing
+       * behind it. */
       var pressTimer = null;
       var pressId = null;
       var pressX = 0;
       var pressY = 0;
-      var longPressed = false;
+      /* The pointer whose long press stands, or null: only
+       * its own release (through suppressClear) or its own
+       * click clears the suppression, as the toolbar's
+       * suppressId names its pointer (ui/toolbar.js). Another
+       * pointer's click while it stands is swallowed without
+       * clearing it, so the owner's release click is still
+       * the one suppressed. */
+      var longPressedId = null;
       function cancelPress() {
         if (pressTimer !== null) {
           clearTimeout(pressTimer);
@@ -221,21 +258,52 @@
         }
         pressId = null;
       }
+      /* Arm the release suppression for the pressing pointer,
+       * whichever of the timer and a contextmenu opened the
+       * menu. */
+      function armSuppression(ownerId) {
+        longPressedId = ownerId;
+        suppressClear[ownerId] = function () {
+          if (longPressedId === ownerId) longPressedId = null;
+        };
+      }
+      /* Whether this click is the long press's release (or
+       * another pointer's click while that release is still
+       * to come, swallowed without clearing it). */
+      function releaseClickSuppressed(ev) {
+        if (longPressedId === null) return false;
+        if (ev.pointerId === longPressedId) longPressedId = null;
+        return true;
+      }
       el.addEventListener('pointerdown', function (ev) {
+        /* A suppression left standing by a release that ended
+         * in another document - no pointerup reached this
+         * one to clear it - is discarded at the next press,
+         * a mouse press included, so it cannot swallow that
+         * press's click. While the long-pressing pointer may
+         * still be held (its press stands) another pointer's
+         * press discards nothing; a press reusing its id
+         * proves the old press ended, and discards it. */
+        if (longPressedId !== null && pressId !== longPressedId) {
+          delete suppressClear[longPressedId];
+          longPressedId = null;
+        } else if (longPressedId !== null &&
+            ev.pointerId === longPressedId) {
+          delete suppressClear[longPressedId];
+          longPressedId = null;
+          cancelPress();
+        }
         if (ev.pointerType === 'mouse' || ev.button !== 0) return;
-        /* The close and speaker buttons answer their own press. */
-        if (ev.target.closest && ev.target.closest('button')) return;
         /* One press at a time: a second pointer neither restarts
          * the timer at its own point nor, on release, cancels the
          * first pointer's press. */
         if (pressId !== null) return;
-        longPressed = false;
         pressId = ev.pointerId;
         pressX = ev.clientX;
         pressY = ev.clientY;
         pressTimer = setTimeout(function () {
           pressTimer = null;
-          longPressed = true;
+          armSuppression(pressId);
           handlers.onContext(tab.id, pressX, pressY);
         }, 500);
       });
@@ -256,21 +324,11 @@
       });
       ['pointerup', 'pointercancel'].forEach(function (type) {
         el.addEventListener(type, function (ev) {
-          if (ev.pointerId !== pressId) return;
-          cancelPress();
-          /* The flag belongs to this release: clear it after
-           * the click the release produces, so a release with
-           * no click cannot swallow the next genuine press. */
-          if (longPressed) {
-            setTimeout(function () { longPressed = false; }, 0);
-          }
+          if (ev.pointerId === pressId) cancelPress();
         });
       });
-      el.addEventListener('click', function () {
-        if (longPressed) {
-          longPressed = false;
-          return;
-        }
+      el.addEventListener('click', function (ev) {
+        if (releaseClickSuppressed(ev)) return;
         /* A click focuses the tab it activates, so keyboard use
          * continues from the tab the pointer chose. */
         hit.focus();
@@ -289,7 +347,13 @@
       el.addEventListener('contextmenu', function (ev) {
         ev.preventDefault();
         /* The long-press timer already opened this menu. */
-        if (longPressed) return;
+        if (longPressedId !== null) return;
+        /* A touch or pen press standing behind this event
+         * releases onto the tab (or its close or speaker
+         * button), as the timer's does; a mouse right-click
+         * has no press standing and its release produces no
+         * click to suppress. */
+        if (pressId !== null) armSuppression(pressId);
         cancelPress();
         /* Keyboard invocation (Shift+F10 / Menu key) reports no pointer
          * position in some browsers; anchor the menu to the tab then. */
@@ -757,9 +821,71 @@
     listEl.addEventListener('mousedown', function (ev) {
       if (ev.button === 1 && ev.target === listEl) ev.preventDefault();
     });
+    /* A touch or pen long press on the empty strip opens its
+     * menu, as a long press on a tab opens the tab menu: the
+     * contextmenu event alone is not fired by every touch
+     * browser. The release click on the empty strip runs
+     * nothing, so no release suppression stands; the flag
+     * only keeps a contextmenu arriving after the timer from
+     * opening the menu twice, and a contextmenu arriving
+     * first cancels the timer. */
+    var stripPressTimer = null;
+    var stripPressId = null;
+    var stripPressX = 0;
+    var stripPressY = 0;
+    var stripLongPressedId = null;
+    function cancelStripPress() {
+      if (stripPressTimer !== null) {
+        clearTimeout(stripPressTimer);
+        stripPressTimer = null;
+      }
+      stripPressId = null;
+    }
+    listEl.addEventListener('pointerdown', function (ev) {
+      if (ev.target !== listEl || !handlers.onEmptyContext ||
+          ev.pointerType === 'mouse' || ev.button !== 0) return;
+      if (stripPressId !== null) return;
+      stripLongPressedId = null;
+      stripPressId = ev.pointerId;
+      stripPressX = ev.clientX;
+      stripPressY = ev.clientY;
+      stripPressTimer = setTimeout(function () {
+        stripPressTimer = null;
+        stripLongPressedId = stripPressId;
+        handlers.onEmptyContext(stripPressX, stripPressY);
+      }, 500);
+    });
+    listEl.addEventListener('pointermove', function (ev) {
+      if (stripPressTimer !== null && ev.pointerId === stripPressId &&
+          (Math.abs(ev.clientX - stripPressX) > 10 ||
+           Math.abs(ev.clientY - stripPressY) > 10)) {
+        cancelStripPress();
+      }
+    });
+    listEl.addEventListener('pointerleave', function (ev) {
+      if (ev.pointerId === stripPressId) cancelStripPress();
+    });
+    ['pointerup', 'pointercancel'].forEach(function (type) {
+      listEl.addEventListener(type, function (ev) {
+        if (ev.pointerId !== stripPressId) return;
+        var ownerId = stripPressId;
+        cancelStripPress();
+        if (stripLongPressedId === ownerId) {
+          /* After a contextmenu this release may still
+           * produce, as a tab's suppression clears. */
+          setTimeout(function () {
+            if (stripLongPressedId === ownerId) {
+              stripLongPressedId = null;
+            }
+          }, 0);
+        }
+      });
+    });
     listEl.addEventListener('contextmenu', function (ev) {
       if (ev.target === listEl && handlers.onEmptyContext) {
         ev.preventDefault();
+        if (stripLongPressedId !== null) return;
+        cancelStripPress();
         handlers.onEmptyContext(ev.clientX, ev.clientY);
       }
     });

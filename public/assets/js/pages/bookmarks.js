@@ -32,7 +32,11 @@
    * not throw the typed text, the field being edited, or its
    * selection away. */
   var editingUrl = null;
-  var editDraft = null; // { url, title, address, error, focusId, start, end, fresh }
+  var editDraft = null; // { url, title, address, error, focusId, start, end, fresh, shownIndex }
+  /* Named in the editor when its bookmark goes, as the
+   * bookmarks bar names it in its form (ui/bookmark-bar.js). */
+  var EDIT_GONE_TEXT = 'That bookmark is no longer saved, ' +
+    'so nothing was changed.';
 
   function editRow(item) {
     var row = el('div', 'saved-row saved-edit');
@@ -94,29 +98,54 @@
     var cancel = el('button', 'btn', 'Cancel');
     cancel.type = 'button';
     cancel.id = 'bookmark-edit-cancel';
-    cancel.addEventListener('click', function () {
+    function cancelEdit() {
+      var shownIndex = editDraft ? editDraft.shownIndex : null;
       editingUrl = null;
       editDraft = null;
       render();
-      focusEditButton(item.url);
-    });
+      focusEditButton(item.url, shownIndex);
+    }
+    cancel.addEventListener('click', cancelEdit);
     actions.appendChild(save);
     actions.appendChild(cancel);
     form.appendChild(titleField);
     form.appendChild(urlField);
     form.appendChild(error);
     form.appendChild(actions);
+    /* Plain Escape cancels, as the bar's edit form closes on
+     * it (ui/bookmark-bar.js); a modified Escape, and an IME
+     * composition's, are not this form's. */
+    form.addEventListener('keydown', function (ev) {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey &&
+          !ev.metaKey && !ev.shiftKey) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cancelEdit();
+      }
+    });
     form.addEventListener('submit', function (ev) {
       ev.preventDefault();
+      /* The bookmark went while the editor stood: the
+       * refusal names that, with the draft standing, as
+       * the bar's form is answered (ui/bookmark-bar.js). */
+      if (!S.getBookmarks().some(function (b) {
+        return b.url === item.url;
+      })) {
+        error.textContent = EDIT_GONE_TEXT;
+        error.hidden = false;
+        if (editDraft) editDraft.error = error.textContent;
+        urlInput.setAttribute('aria-invalid', 'true');
+        urlInput.focus();
+        return;
+      }
       var updated = S.updateBookmark(item.url, {
         title: titleInput.value,
         url: urlInput.value.trim()
       });
       if (!updated) {
         error.textContent = P.listBlockedText('bookmarks') ||
-          'That address cannot be saved: it must ' +
-          'be an http or https address without credentials, at most ' +
-          '8192 characters as stored, and not already bookmarked.';
+          Y.storedAddress.bookmarkEditRefusalText();
         error.hidden = false;
         if (editDraft) editDraft.error = error.textContent;
         urlInput.setAttribute('aria-invalid', 'true');
@@ -136,7 +165,7 @@
     return { row: row, titleInput: titleInput };
   }
 
-  function focusEditButton(url) {
+  function focusEditButton(url, shownIndex) {
     var buttons = $('bookmark-list')
       .querySelectorAll('[data-edit-url]');
     for (var i = 0; i < buttons.length; i++) {
@@ -144,6 +173,14 @@
         buttons[i].focus();
         return;
       }
+    }
+    /* The bookmark is gone: its neighbour takes the focus,
+     * as after a deletion, not the body or the section
+     * heading while rows stand beside where it was. */
+    if (typeof shownIndex === 'number') {
+      P.focusAfterDelete($('bookmark-list'), shownIndex,
+        'bookmarks');
+      return;
     }
     $('bookmarks').focus();
   }
@@ -156,14 +193,25 @@
       return P.matchesQuery(query, [item.title, item.url]);
     });
     /* The bookmark being edited is gone (deleted in another
-     * tab): the edit ends with it, draft and
-     * all. One merely hidden by the filter keeps its draft, so
-     * clearing the filter brings the editor back as it was. */
-    if (editingUrl && !bookmarks.some(function (item) {
+     * tab): the editor and its draft stand where the row
+     * was, named as gone, for the user to copy or cancel -
+     * as the bookmarks bar's form stands (ui/bookmark-bar.js)
+     * - not closed in silence over the draft with focus
+     * dropped to the body. It stands even under a filter
+     * its draft would not match: the draft is the user's
+     * text, not a list entry the filter judges. One merely
+     * hidden by the filter keeps its draft out of sight, so
+     * clearing the filter brings the editor back as it was.
+     * If the bookmark stands again (an undo elsewhere), the
+     * naming goes with the disappearance it named. */
+    var editGone = !!editingUrl && !bookmarks.some(function (item) {
       return item.url === editingUrl;
-    })) {
-      editingUrl = null;
-      editDraft = null;
+    });
+    if (editDraft) {
+      if (editGone) editDraft.error = EDIT_GONE_TEXT;
+      else if (editDraft.error === EDIT_GONE_TEXT) {
+        editDraft.error = '';
+      }
     }
 
     var listEl = $('bookmark-list');
@@ -176,8 +224,12 @@
       [$('bookmark-clear'), 'bookmarks'],
       [document.querySelector('.settings-search'), 'bookmarks']
     ]);
-    /* Where the edit was, if a re-render is about to rebuild it. */
-    if (editDraft && listEl.contains(document.activeElement)) {
+    /* Where the edit was, if a re-render is about to rebuild it:
+     * focus inside the editor itself, not on a row beside it
+     * (that focus is captureSavedFocus's to put back). */
+    if (editDraft && listEl.contains(document.activeElement) &&
+        document.activeElement.closest &&
+        document.activeElement.closest('.saved-edit')) {
       editDraft.focusId = document.activeElement.id || null;
       try {
         editDraft.start = document.activeElement.selectionStart;
@@ -189,7 +241,18 @@
       editDraft.focusId = null;
     }
     var editRendered = false;
-    if (!shown.length) {
+    /* The rows drawn: the shown bookmarks, with the gone
+     * bookmark's editor (a null row) standing where its row
+     * was. */
+    var rows = shown.slice();
+    if (editGone) {
+      var goneAt = editDraft &&
+          typeof editDraft.shownIndex === 'number'
+        ? Math.min(Math.max(editDraft.shownIndex, 0), rows.length)
+        : rows.length;
+      rows.splice(goneAt, 0, null);
+    }
+    if (!rows.length) {
       P.renderSavedList('bookmark-list', [], {
         emptyText: query && bookmarks.length
           ? 'No bookmark matches "' + queryText + '".'
@@ -198,10 +261,14 @@
       });
     } else {
       listEl.textContent = '';
-      shown.forEach(function (item, shownIndex) {
-        if (editingUrl === item.url) {
+      rows.forEach(function (item, shownIndex) {
+        if (item === null || editingUrl === item.url) {
           editRendered = true;
-          var edit = editRow(item);
+          if (editDraft) editDraft.shownIndex = shownIndex;
+          var edit = editRow(item || {
+            url: editingUrl,
+            title: editDraft ? editDraft.title : ''
+          });
           listEl.appendChild(edit.row);
           if (editDraft && editDraft.fresh) {
             /* Only the render that opened the editor takes focus
@@ -236,7 +303,8 @@
               editDraft = {
                 url: item.url, title: item.title || '',
                 address: item.url, error: '', focusId: null,
-                start: null, end: null, fresh: true
+                start: null, end: null, fresh: true,
+                shownIndex: null
               };
               render();
             }
@@ -250,6 +318,15 @@
             var index = S.getBookmarks().findIndex(function (b) {
               return b.url === item.url;
             });
+            if (index === -1) {
+              /* Removed elsewhere since the list was drawn:
+               * this press removed nothing, so no Undo stands
+               * for it (as a stale grant Remove in Settings). */
+              P.savedStatus('bookmarks')(
+                'That bookmark was already removed.', false);
+              render();
+              return;
+            }
             var removed = S.removeBookmark(item.url);
             if (editingUrl === item.url) {
               editingUrl = null;
@@ -260,9 +337,19 @@
                 ' The deletion could not be saved to storage, ' +
                 'so it may return when this window closes.'),
               function () {
-              if (!S.restoreBookmark(item, index)) {
-                P.savedStatus('bookmarks')('Bookmark "' +
-                  (item.title || item.url) +
+              /* The three restore outcomes, named as the
+               * shell's undo toasts name them: restored in
+               * silence, restored in this window only with a
+               * warning, or not restored with the reason. */
+              var restored = S.restoreBookmark(item, index);
+              if (restored === 'restored-unsaved') {
+                P.savedStatus('bookmarks')(
+                  'Bookmark restored in this window only: the ' +
+                  'change could not be saved to storage.', true);
+              } else if (!restored) {
+                P.savedStatus('bookmarks')(
+                  P.listBlockedText('bookmarks') ||
+                  'Bookmark "' + (item.title || item.url) +
                   '" could not be restored.', true);
               }
             });
@@ -284,8 +371,13 @@
     }
     /* The editor restores its own focus above, when it was
      * actually drawn; ordinary rows get theirs back by identity,
-     * including while the editor stands hidden by the filter. */
-    if (!editRendered) P.restoreSavedFocus(listEl, capturedFocus);
+     * including while the editor stands hidden by the filter
+     * or drawn beside the row that held the focus (a captured
+     * row focus is never the editor's: its row carries no
+     * saved identity). */
+    if (!editRendered || capturedFocus) {
+      P.restoreSavedFocus(listEl, capturedFocus);
+    }
     $('bookmark-clear').hidden = !bookmarks.length;
     document.querySelector('.settings-search').hidden =
       !bookmarks.length && !query;
@@ -314,6 +406,7 @@
       },
       confirmLabel: 'Delete all',
       doneText: 'All bookmarks deleted.',
+      alreadyText: 'All bookmarks were already deleted.',
       sectionId: 'bookmarks',
       feature: 'bookmarks',
       clear: function () {

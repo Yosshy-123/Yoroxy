@@ -169,10 +169,8 @@
  *            page it simply stands, to another guarded page
  *            the question is asked again, and that fresh
  *            answer, the tab unchanged, closes it.
- *   NEW-T112  a load-timeout Retry answered after the tab
- *            navigated to a page that loaded reloads nothing,
- *            and the same Retry with the tab unchanged reloads
- *            it; history.length counts the shell tab's entries
+ *   NEW-T112  a load past the loading timeout settles as
+ *            failed with no notice; history.length counts the shell tab's entries
  *            (the New Tab page included) through a navigation
  *            and a pushState, and a tab reusing a closed tab's
  *            frame counts its own entries, not the closed
@@ -3270,7 +3268,7 @@ describe('proxied-page behaviour', () => {
     });
   });
 
-  it('NEW-T112: a stale load-timeout Retry reloads nothing, and history.length counts the shell tab entries', async () => {
+  it('NEW-T112: a load past the timeout settles failed with no notice, and history.length counts the shell tab entries', async () => {
     await withShellTest({ loadPath: '/' }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('NEW-T112', page, async () => {
         const direct = watchDirect(page, fixtureBase);
@@ -3302,31 +3300,21 @@ describe('proxied-page behaviour', () => {
         assert.equal(wrongReceiver, 'TypeError',
           'the length getter brand-checks its receiver');
 
-        /* A load that timed out is told, with a Retry. The
-         * timeout is reached by standing the load's start past
-         * it; the notice itself is the shell's own. */
-        const raiseTimeoutToast = async () => {
-          await page.evaluate(() => {
-            const t = window.Yoroxy.shell.tabs.getActive();
-            t.loadState = 'loading';
-            t.loadStarted = performance.now() - 46000;
-          });
-          await page.ui.waitForFunction(
-            () => document.getElementById('toasts').textContent
-              .includes('Retry'),
-            null, { timeout: 15000, polling: 100 });
-        };
-        const answerRetry = async () => {
-          await page.ui.evaluate(() => {
-            const button = [...document.querySelectorAll('#toasts button')]
-              .find((b) => b.textContent.includes('Retry'));
-            if (button) button.click();
-          });
-        };
-        await raiseTimeoutToast();
-        /* The tab navigates to a page that loads while the
-         * toast stands: the Retry named the timed-out load,
-         * not this page, so answering it reloads nothing. */
+        /* A load past the loading timeout settles as failed:
+         * the spinner stops and no notice is shown. The timeout
+         * is reached by standing the load's start past it. */
+        await page.evaluate(() => {
+          const t = window.Yoroxy.shell.tabs.getActive();
+          t.loadState = 'loading';
+          t.loadStarted = performance.now() - 46000;
+        });
+        await pollUntil(tabState,
+          (s) => s && s.loadState === 'failed',
+          { timeoutMs: 15000,
+            message: 'the timed-out load settles as failed' });
+        assert.equal(await page.ui.evaluate(() =>
+          document.getElementById('toasts').textContent.trim()), '',
+          'no timeout notice is shown');
         let frame = await activeFrame(page);
         await frame.click('#self');
         await pollUntil(tabState,
@@ -3336,27 +3324,11 @@ describe('proxied-page behaviour', () => {
         assert.equal(await pageLength(), 3,
           'history.length follows the navigation');
         frame = await activeFrame(page);
-        await frame.evaluate(() => { window.__t112 = 42; });
-        await answerRetry();
-        await assertStable(async () => (await tabState()).marker,
-          { windowMs: 1000, expected: 42,
-            message: 'the stale Retry reloads nothing' });
-        assert.equal((await tabState()).url, fixtureBase + '/p2');
-
-        /* The same Retry with the tab unchanged since the
-         * toast reloads it. */
-        await raiseTimeoutToast();
-        await answerRetry();
-        await pollUntil(tabState,
-          (s) => s && s.url.endsWith('/p2') &&
-            s.loadState === 'loaded' && s.marker === undefined,
-          { timeoutMs: 15000,
-            message: 'the fresh Retry reloads the unchanged tab' });
-        frame = await activeFrame(page);
-        assert.equal(await frame.evaluate(() => {
+        await frame.evaluate(() => {
           history.pushState({}, '', '/p2?x=1');
-          return history.length;
-        }), 4, 'history.length follows a pushState at once');
+        });
+        assert.equal(await pageLength(), 4,
+          'history.length follows a pushState at once');
 
         /* Closing the tab and loading a page in the tab that
          * reuses its frame: the count is the new tab's own,

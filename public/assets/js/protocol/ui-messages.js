@@ -63,13 +63,7 @@
   var MAX_PERMISSION_FEATURES = C.MAX_PERMISSION_FEATURES;
   var PERMISSION_FEATURE = V.oneOf(C.PERMISSION_FEATURES);
   var ORIGIN = function (v) {
-    if (typeof v !== 'string' || v.length > MAX_PERMISSION_ORIGIN) return NO;
-    try {
-      var u = new URL(v);
-      return (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === v ? ok(v) : NO;
-    } catch (err) {
-      return NO;
-    }
+    return Y.permissionDetail.isOrigin(v) ? ok(v) : NO;
   };
 
   /*
@@ -77,21 +71,27 @@
    * the canonical detail object for the one feature it names. The
    * validator here only bounds the shape that crosses the wire - a
    * plain object of at most the known keys, strings, booleans and
-   * short string lists within the config caps - and the entry check
-   * below runs the one definition over it, so what reaches the
-   * prompt is exactly the detail the container validated.
+   * string lists within the config caps, each list's entries
+   * under the cap its key carries there (an origin list's
+   * entries under the origin cap, an XR list's under the item
+   * cap) - and the entry check below runs the one definition
+   * over it, so what reaches the prompt is exactly the detail
+   * the container validated.
    */
   var DETAIL_KEYS = Y.permissionDetail.keys;
-  var DETAIL_VALUE = function (v) {
+  var DETAIL_VALUE = function (key, v) {
     if (typeof v === 'boolean') return ok(v);
     if (typeof v === 'string') {
       return v.length <= MAX_PERMISSION_ORIGIN ? ok(v) : NO;
     }
     if (Array.isArray(v)) {
       if (v.length > C.MAX_PERMISSION_DETAIL_LIST) return NO;
+      var itemCap = key === 'paymentMethods' ||
+        key === 'identityProviders'
+        ? MAX_PERMISSION_ORIGIN : C.MAX_PERMISSION_DETAIL_ITEM;
       for (var i = 0; i < v.length; i++) {
         if (typeof v[i] !== 'string' ||
-            v[i].length > C.MAX_PERMISSION_DETAIL_ITEM) return NO;
+            v[i].length > itemCap) return NO;
       }
       return ok(v.slice());
     }
@@ -104,7 +104,7 @@
     var out = {};
     for (var i = 0; i < keys.length; i++) {
       if (DETAIL_KEYS.indexOf(keys[i]) === -1) return NO;
-      var r = DETAIL_VALUE(v[keys[i]]);
+      var r = DETAIL_VALUE(keys[i], v[keys[i]]);
       if (!r.ok) return NO;
       out[keys[i]] = r.value;
     }
@@ -161,7 +161,7 @@
     canGoForward: V.bool,
     address: V.str(C.MAX_BRIDGE_URL),
     bookmarked: V.bool,
-    permissionWaiting: V.int(0, 8),
+    permissionWaiting: V.int(0, C.MAX_PERMISSION_QUEUE),
     pinned: V.bool,
     muted: V.bool,
     audible: V.bool,
@@ -252,6 +252,26 @@
       action: V.oneOf(['bookmark', 'copy', 'share', 'site'])
     },
     'ui:reopenClosed': NONE,
+    /* A bookmarks-bar action on one saved bookmark, named by
+     * its address: open it in this tab or a new one, edit its
+     * title and address, or delete it. title and address stand
+     * only for an edit (the new values); every other action
+     * carries them empty. The container checks the address
+     * against the saved list as it then stands, so a stale bar
+     * or menu acts on nothing. */
+    'ui:bookmark': entry(
+      {
+        action: V.oneOf(['open', 'openNew', 'edit', 'delete']),
+        url: V.str(C.MAX_STORED_URL),
+        title: V.str(C.MAX_STORED_TITLE),
+        address: V.str(C.MAX_STORED_URL)
+      },
+      function (msg) {
+        return msg.action === 'edit'
+          ? msg.address !== ''
+          : msg.title === '' && msg.address === '';
+      }
+    ),
     /* Zoom the active tab's page one level in or out, or back to
      * 100%. The tab is the active one, never named: the menu, the
      * address-bar zoom button and the shortcuts all act on the
@@ -311,7 +331,12 @@
           if (seen[msg.features[i]]) return false;
           seen[msg.features[i]] = true;
         }
-        return true;
+        /* An allowing answer names at least one feature it
+         * allows (the prompt cannot answer allow with none
+         * checked); block and dismiss allow none. */
+        return msg.decision === 'allow' || msg.decision === 'always'
+          ? msg.features.length > 0
+          : msg.features.length === 0;
       }
     ),
     /* The prompt closed with focus still in it and no place in
@@ -329,7 +354,7 @@
     'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']),
       theme: V.oneOf(['system', 'light', 'dark']) },
     'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT,
-      kind: V.oneOf(['info', 'success', 'warning', 'error']) },
+      kind: V.oneOf(['info', 'warning', 'error']) },
     /* The container taking a toast down itself (the tab a
      * confirmation named was closed, say): the interface
      * dismisses that toast, and its own dismissal report for
@@ -404,7 +429,41 @@
     'ui:permissionRequest': PERMISSION_REQUEST,
     /* The requesting tab went away or moved on: withdraw the request. The
      * interface closes it without sending a decision. */
-    'ui:permissionCancel': { id: PERMISSION_ID }
+    'ui:permissionCancel': { id: PERMISSION_ID },
+    /* The saved bookmarks, for the bookmarks bar: title and
+     * address in list order, within the store's own caps. The
+     * interface shows the title and names the address back in
+     * 'ui:bookmark'; it never places the address where the
+     * browser would load it directly. */
+    'ui:bookmarks': {
+      items: V.list(V.obj({
+        url: V.str(C.MAX_STORED_URL),
+        title: V.str(C.MAX_STORED_TITLE)
+      }), C.MAX_BOOKMARKS)
+    },
+    /* The answer to a bookmarks-bar edit ('ui:bookmark' with
+     * action 'edit'): the edit form stands until this arrives,
+     * so a refusal only the container can see - the saved list
+     * unreadable, the new address bookmarked meanwhile, the
+     * bookmark gone - is named in the form with the draft
+     * standing, as on the Bookmarks page, instead of closing
+     * the form over it. url names the bookmark as it stood,
+     * address the one it stands under now (empty on a
+     * refusal), and message the refusal (empty when the edit
+     * landed), within the toast message cap. */
+    'ui:bookmarkEditResult': entry(
+      {
+        url: V.str(C.MAX_STORED_URL),
+        ok: V.bool,
+        address: V.str(C.MAX_STORED_URL),
+        message: V.str(C.MAX_TOAST_MESSAGE)
+      },
+      function (msg) {
+        return msg.ok
+          ? msg.address !== '' && msg.message === ''
+          : msg.address === '' && msg.message !== '';
+      }
+    )
   };
 
   Y.uiMessages = Object.freeze({ FROM_UI: FROM_UI, FROM_CONTAINER: FROM_CONTAINER, SHORTCUT_ACTIONS: SHORTCUT_ACTIONS, SHORTCUT: SHORTCUT });

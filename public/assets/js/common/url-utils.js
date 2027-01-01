@@ -11,7 +11,8 @@
  *   proxyPath()        real URL + frame prefix -> proxied path
  *   decodeProxyPath()  proxied path -> the real URL, or null
  *   stripPassword()    URL -> the form that may be shown (no password)
- *   stripCredentials() URL -> the form that may be stored or shared
+ *   stripCredentials() common/stored-address.js's, re-exported:
+ *                      URL -> its credential-stripped form
  *   hasCredentials()   whether a URL carries a user name or password
  *   hostOf()           URL -> its host name, or ''
  *   abs()              site-relative path -> absolute URL
@@ -667,25 +668,17 @@
     }
   }
 
-  /* The form of a URL that may be stored (bookmarks, closed tabs, a
-   * saved session) or shared (a #goto= link): http(s) with no user
-   * name and no password, or null when the URL is not that. A stored
-   * or shared credential would outlive the visit that typed it. */
-  function stripCredentials(url) {
-    try {
-      var u = new URL(url);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      u.username = '';
-      u.password = '';
-      return u.href;
-    } catch (err) {
-      return null;
-    }
-  }
+  /* The credential-stripped form is judged in
+   * common/stored-address.js, loaded before this file in
+   * every bundle that carries it (the container and New Tab
+   * bundles); re-exported here as Y.url.stripCredentials for
+   * the callers that read it beside the other URL forms. */
+  var stripCredentials = Y.storedAddress.stripCredentials;
 
   /* Whether a URL carries a user name or password. One that
-   * does not parse answers true, as stripPassword() and
-   * stripCredentials() refuse it rather than pass it on: every
+   * does not parse answers true, as stripPassword() refuses
+   * it and stripCredentials() answers null rather than pass
+   * it on: every
    * caller uses this as a guard (exclude, skip, warn), and a
    * guard that cannot read its input must not wave it through
    * on the chance it carries no credential. */

@@ -699,6 +699,12 @@ input::placeholder {
 
 /* ---- site permissions ---- */
 
+/* One bordered list, grouped by site: the site heading is a
+ * tinted band that separates its group from the one above, and
+ * each grant is a single compact row - the feature first, its
+ * expiry after it in secondary text, Remove at the right edge.
+ * At a narrow width the expiry wraps under the feature and
+ * Remove wraps under both, rather than either being cut off. */
 .permission-list {
   border: 1px solid var(--color-border);
   border-radius: 12px;
@@ -714,8 +720,9 @@ input::placeholder {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 12px;
+  min-height: 44px;
+  padding: 4px 8px 4px 14px;
 }
 
 .permission-row + .permission-row {
@@ -724,15 +731,22 @@ input::placeholder {
 
 .permission-main {
   flex: 1;
-  min-width: 0;
+  /* Below this the row wraps Remove under the grant instead
+   * of crushing the feature into a sliver. At 320px the
+   * wider floor wrapped every row and doubled its height;
+   * this one keeps Remove beside the grant there, the
+   * expiry wrapping under the feature instead. */
+  min-width: min(8.5rem, 100%);
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 10px;
+  row-gap: 0;
 }
 
 .permission-feature {
-  color: var(--color-text-secondary);
-  font-size: 0.8125rem;
+  font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 .permission-remove {
@@ -740,7 +754,7 @@ input::placeholder {
 }
 
 .permission-actions {
-  margin-top: 12px;
+  margin-top: 10px;
 }
 
 .btn:disabled {
@@ -762,7 +776,17 @@ input::placeholder {
 /* ---- permission list extras ---- */
 
 .permission-cap {
-  margin: 0 0 12px;
+  margin: 0 0 10px;
+}
+
+#opaque-delete-desc {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--color-border);
+}
+
+#permission-empty {
+  margin: 0;
 }
 
 /* ---- narrow viewports ---- */
@@ -805,12 +829,7 @@ input::placeholder {
     margin-left: auto;
   }
 
-  .permission-row {
-    flex-wrap: wrap;
-  }
-
   .permission-remove {
-    margin-left: auto;
     min-height: 36px;
   }
 
@@ -898,7 +917,7 @@ input::placeholder {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin: 10px 0;
+  margin: 0 0 10px;
 }
 
 .permission-tools input {
@@ -917,6 +936,7 @@ input::placeholder {
 .permission-expiry {
   color: var(--color-text-secondary);
   font-size: 0.8125rem;
+  overflow-wrap: anywhere;
 }
 
 .site-origin {
@@ -1161,12 +1181,27 @@ label.btn {
 
 /* ---- permissions ---- */
 
-.permission-site {
+/* The site heading inside the list: a tinted band, so a group
+ * reads as one block and the next site starts visibly. The
+ * same class heads "Sites with data" below the list, where it
+ * stands as a plain sub-heading instead. */
+.permission-list .permission-site {
   margin: 0;
-  padding: 10px 12px 2px;
+  padding: 7px 14px;
+  background: var(--color-bg-subtle);
   font-family: var(--font-mono);
   font-size: 0.8125rem;
+  font-weight: 600;
   overflow-wrap: anywhere;
+}
+
+.permission-list .permission-site:not(:first-child) {
+  border-top: 1px solid var(--color-border);
+}
+
+#permissions > .permission-site {
+  margin: 20px 0 8px;
+  font-size: 0.9375rem;
 }
 
 .notice-action {

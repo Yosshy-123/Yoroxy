@@ -28,8 +28,9 @@
  *         itself rather than a multiple of it, and a value
  *         whose comparison or formatting throws; a read that
  *         throws an AssertionError is retried like any other.
- * TST-T7: the pageerror gate rejects an uncaught page error, and
- *         an allowPageErrors substring excuses only the errors it
+ * TST-T7: the pageerror gate rejects an uncaught page error and
+ *         the shell bundle's source load failure, and an
+ *         allowPageErrors substring excuses only the errors it
  *         matches.
  * TST-T8: unknown options, contradictory or mistyped options,
  *         prototype-named values, and stray script arguments are
@@ -598,7 +599,7 @@ try {
     );
   });
 
-  it('TST-T7: the pageerror gate rejects a thrown page error; only a matching substring is excused', () => {
+  it('TST-T7: the pageerror gate rejects a thrown page error and a shell source load failure; only a matching substring is excused', () => {
     // The gate's contract with Playwright is two event sources:
     // context 'page', then each page's 'console' / 'pageerror'.
     const fakeContext = () => {
@@ -615,7 +616,15 @@ try {
     const plainGate = guardPageErrors(plain.context);
     const page = plain.openPage();
     page.emit('console', { type: () => 'error', text: () => 'a console error is not a pageerror' });
+    // Only the shell bundle's exact load-failure form fails
+    // the gate: another [yoroxy] error, and that form as a
+    // warning, do not.
+    page.emit('console', { type: () => 'error', text: () => '[yoroxy] something else failed' });
+    page.emit('console', { type: () => 'warning', text: () => '[yoroxy] assets/js/ui/tab-bar.js failed to load TypeError' });
     plainGate.assertNoUnexpectedPageErrors();
+    page.emit('console', { type: () => 'error', text: () => '[yoroxy] assets/js/ui/tab-bar.js failed to load TypeError' });
+    assert.throws(() => plainGate.assertNoUnexpectedPageErrors(),
+      /\[yoroxy\] assets\/js\/ui\/tab-bar\.js failed to load/);
     page.emit('pageerror', new Error('boom'));
     assert.throws(() => plainGate.assertNoUnexpectedPageErrors(), /pageerror: boom/);
 

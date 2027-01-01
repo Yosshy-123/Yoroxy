@@ -62,7 +62,7 @@ button.primary:hover {
   color: var(--color-danger);
   font-size: 0.875rem;
 }
-/* The success colour the shell's success toasts use. */
+/* A success message, in the accent colour. */
 .action-error.is-success {
   color: var(--color-accent-strong);
 }

@@ -149,9 +149,10 @@ describe('sandbox depth', () => {
     const win = { crypto: webcrypto, addEventListener: () => {} };
     const Y = load(win, [
       'common/config.js', 'common/permission-detail.js',
-      'common/text.js', 'common/url-codec.js', 'common/url-utils.js',
+      'common/text.js', 'common/url-codec.js', 'common/stored-address.js', 'common/url-utils.js',
       'common/settings/schema.js', 'common/settings/persistence.js',
-      'common/settings/engines.js', 'common/settings/store.js',
+      'common/settings/engines.js', 'common/stored-address.js',
+      'common/settings/store.js',
       'protocol/validators.js', 'protocol/ui-messages.js',
       'container/postmessage-guard.js', 'container/window-handle.js',
       'container/bridge-proxy.js',
@@ -218,7 +219,7 @@ describe('sandbox depth', () => {
   it('SBX-T6: a window handle resolves relative URLs against the standing document, not the pending destination', () => {
     const win = { crypto: webcrypto, addEventListener: () => {} };
     const Y = load(win, [
-      'common/config.js', 'common/url-codec.js', 'common/url-utils.js',
+      'common/config.js', 'common/url-codec.js', 'common/stored-address.js', 'common/url-utils.js',
       'container/window-handle.js',
     ]);
     const navigated = [];

@@ -795,6 +795,136 @@ describe('server: connecting budget', () => {
     }
   });
 
+  it('SEC-T6p8: the stream and connecting budgets step the per-client cap down as the aggregate fills', async () => {
+    // effectiveCap (limits.js) is shared, but each budget in
+    // wisp-gateway.js wires it to its own totals: the stream
+    // budget to totalStreams, the connecting budget to
+    // totalConnecting. Driven here at small limits through
+    // the budget the gateway hands a connection, for both
+    // wirings: at half full the per-client cap halves, at
+    // three quarters it quarters, at nine tenths it falls to
+    // an eighth, a client already above the stepped cap
+    // keeps what it holds, and a per-client cap at or above
+    // the aggregate never steps down.
+    const kinds = [
+      {
+        name: 'streams',
+        limits: (perClient, global) => ({
+          streamLimitPerClient: perClient, streamLimitGlobal: global,
+        }),
+        acquire: (budget) => budget.tryAcquire('example.com'),
+        release: (budget) => budget.release('example.com'),
+        gauge: (gateway) => gateway.gauges().wisp_streams_current,
+      },
+      {
+        name: 'connecting',
+        limits: (perClient, global) => ({
+          connectingLimitPerClient: perClient,
+          connectingLimitGlobal: global,
+        }),
+        acquire: (budget) => budget.tryAcquireConnecting(),
+        release: (budget) => budget.releaseConnecting(),
+        gauge: (gateway) => gateway.gauges().wisp_streams_connecting_current,
+      },
+    ];
+    for (const kind of kinds) {
+      const open = (perClient, global) => {
+        const gateway = createWispGateway({
+          limiter: null,
+          limits: resolveLimits('standard', kind.limits(perClient, global)),
+        });
+        let seq = 0;
+        const budgets = [];
+        const client = () => {
+          seq += 1;
+          const budget = gateway.streamBudgetFor(`203.0.113.${seq}`);
+          budgets.push(budget);
+          return budget;
+        };
+        const take = (budget, count, want, why) => {
+          for (let i = 0; i < count; i += 1) {
+            assert.equal(kind.acquire(budget), want,
+              `${kind.name}: ${why}`);
+          }
+        };
+        const close = async () => {
+          for (const budget of budgets) budget.dispose();
+          await gateway.close();
+        };
+        return { gateway, client, take, close };
+      };
+
+      // Below half full the whole per-client cap stands.
+      {
+        const { client, take, close } = open(8, 20);
+        const a = client();
+        take(a, 8, true, 'the whole cap below half full');
+        take(a, 1, false, 'the per-client cap itself binds');
+        await close();
+      }
+
+      // The step-downs, at an aggregate of 20 and a cap of 8:
+      // half full (10) steps to 4, three quarters (15) to 2,
+      // nine tenths (18) to 1.
+      {
+        const { gateway, client, take, close } = open(8, 20);
+        const a = client();
+        const b = client();
+        take(a, 4, true, 'A below half full');
+        take(b, 6, true, 'B fills the aggregate to half');
+        assert.equal(kind.gauge(gateway), 10);
+        take(a, 1, false, 'at half full A stands at the halved cap');
+        take(b, 1, false, 'B above the halved cap cannot add');
+        const c = client();
+        take(c, 1, true, 'a fresh client still gets in at half full');
+        const fillers = [];
+        for (let i = 0; i < 4; i += 1) {
+          const filler = client();
+          fillers.push(filler);
+          take(filler, 1, true, 'fillers reach three quarters');
+        }
+        assert.equal(kind.gauge(gateway), 15);
+        take(a, 1, false, 'at three quarters A is above the quartered cap');
+        take(c, 1, true, 'C under the quartered cap may still add');
+        take(c, 1, false, 'C at the quartered cap cannot add');
+        for (let i = 0; i < 2; i += 1) {
+          const filler = client();
+          fillers.push(filler);
+          take(filler, 1, true, 'fillers reach nine tenths');
+        }
+        assert.equal(kind.gauge(gateway), 18);
+        take(a, 1, false, 'at nine tenths A is above the eighth cap');
+        take(c, 1, false, 'C above the eighth cap cannot add');
+        const j = client();
+        take(j, 1, true, 'a fresh client still gets in at nine tenths');
+        take(j, 1, false,
+          'the eighth cap binds before the aggregate is full');
+        assert.equal(kind.gauge(gateway), 19,
+          'nobody above a stepped cap was revoked: every holding stands');
+        // Draining restores the cap: B and the fillers let
+        // go, the aggregate falls below half, and A adds again.
+        for (let i = 0; i < 6; i += 1) kind.release(b);
+        take(a, 1, false, 'still past half full, at the halved cap');
+        for (const filler of fillers) kind.release(filler);
+        assert.equal(kind.gauge(gateway), 7);
+        take(a, 1, true, 'below half full A may add again');
+        await close();
+      }
+
+      // A per-client cap at or above the aggregate never
+      // steps down: one client may hold the whole aggregate,
+      // crossing every fill threshold on the way.
+      for (const perClient of [4, 8]) {
+        const { client, take, close } = open(perClient, 4);
+        const a = client();
+        take(a, 4, true,
+          `per-client ${perClient} at or above the aggregate holds it all`);
+        take(a, 1, false, 'the aggregate itself still binds');
+        await close();
+      }
+    }
+  });
+
   it('SEC-T6o3: a failed stream evicts only the DNS answer it used, not a newer cached one', async () => {
     resetMetrics();
     try {

@@ -108,11 +108,26 @@
    * a settings change), not on every view: views are built on every
    * tab update, and the list lives in storage. */
   var bookmarkedUrls = Object.create(null);
+  /* The addresses a standing bookmark-undo toast names
+   * (bookmarkUndoToast below): a bookmark standing again -
+   * re-added by the star, edited back to the address, put
+   * back from the Bookmarks page or another window - ends
+   * the removal its Undo would undo, so the toast is taken
+   * down here instead of standing stale over it. */
+  var pendingBookmarkUndos = Object.create(null);
   function refreshBookmarks() {
     bookmarkedUrls = Object.create(null);
-    Y.settings.getBookmarks().forEach(function (b) {
+    var items = Y.settings.getBookmarks().map(function (b) {
       bookmarkedUrls[b.url] = true;
+      return { url: b.url, title: b.title || '' };
     });
+    Object.keys(pendingBookmarkUndos).forEach(function (url) {
+      if (bookmarkedUrls[url]) dismissBookmarkUndo(url);
+    });
+    /* The bookmarks bar shows the same list. Before the
+     * interface has announced itself there is nobody to send
+     * to; 'ui:ready' sends it fresh. */
+    if (uiReady) sendToUi({ type: 'ui:bookmarks', items: items });
   }
   refreshBookmarks();
 
@@ -156,9 +171,9 @@
    * until the restored interface announces itself again nothing is sent
    * to the frame - tab state must not reach a document that is not the
    * interface - and nothing it sends is acted on. Toasts raised in the
-   * meantime are held for the restored interface; tab state, layout and
-   * focus requests are not, because the restored interface is sent all
-   * of those fresh when it announces itself. A permission cancel is
+   * meantime are held for the restored interface; tab state, layout,
+   * bookmarks and focus requests are not, because the restored
+   * interface is sent all of those fresh when it announces itself. A permission cancel is
    * held too: the channel counts the request outstanding until the
    * cancel is sent, and the restored interface simply has no such
    * dialog to close.
@@ -219,6 +234,57 @@
 
   var toasts = Y.toastRegistry.create(sendToUi);
   var toast = toasts.toast;
+
+  /* The Undo a bookmark removal carries, the same from the
+   * star and from the bookmarks bar: the removal is named,
+   * a removal that could not be saved to storage warns, and
+   * the undo's three outcomes are named the same way (the
+   * Bookmarks page names them so too) - restored in silence,
+   * restored in this window only with a warning, or not
+   * restored as an error naming why. One toast per address:
+   * a second removal of the same bookmark takes the first
+   * toast down and shows its own fresh (the entry and place
+   * it would restore are the new removal's), rather than
+   * stacking identical text or dropping the fresh undo as a
+   * repetition of the stale one, and refreshBookmarks takes
+   * it down when the bookmark stands again. */
+  function dismissBookmarkUndo(url) {
+    delete pendingBookmarkUndos[url];
+    toasts.dismissKey('bookmark-undo\n' + url);
+  }
+  function bookmarkUndoToast(message, unsaved, entry, at) {
+    dismissBookmarkUndo(entry.url);
+    pendingBookmarkUndos[entry.url] = true;
+    toast({
+      message: message,
+      kind: unsaved ? 'warning' : 'info',
+      actionLabel: 'Undo',
+      timeout: 10000,
+      dedupeKey: 'bookmark-undo\n' + entry.url,
+      onAction: function () {
+        delete pendingBookmarkUndos[entry.url];
+        var restored = Y.settings.restoreBookmark(entry, at);
+        refreshBookmarks();
+        sendTabs('ui:tabs');
+        if (restored === 'restored-unsaved') {
+          toast({
+            message: 'Bookmark restored in this window ' +
+              'only: the change could not be saved to storage.',
+            kind: 'warning'
+          });
+        } else if (!restored) {
+          toast({
+            message: Y.settings.listBlockedText('bookmarks') ||
+              'The bookmark could not be restored.',
+            kind: 'error'
+          });
+        }
+      },
+      onDismiss: function () {
+        delete pendingBookmarkUndos[entry.url];
+      }
+    });
+  }
 
   /* A toast stands for seconds while its tab may navigate, so an
    * action that reloads, retries or navigates the tab it was
@@ -383,67 +449,42 @@
       var result = Y.settings.toggleBookmark(url, target.title);
       refreshBookmarks();
       sendTabs('ui:tabs');
-      if (result === 'added' || result === 'added-unsaved') {
-        toast({
-          message: 'Bookmarked: ' + (target.title || Y.url.hostOf(url)) +
-            (result === 'added-unsaved'
-              ? ' It could not be saved to storage, so it ' +
-                'stands in this window only and is lost when ' +
-                'the window closes.'
-              : ''),
-          kind: result === 'added' ? 'success' : 'warning'
-        });
+      if (result === 'added') {
+        /* Nothing to announce: the star and the bookmarks bar
+         * already show it. */
       } else if (result === 'removed' ||
           result === 'removed-unsaved') {
+        /* A removal can lose a custom title and the bookmark's
+         * place, so it carries the same Undo a deletion from
+         * the bar or the Bookmarks page does; the unsaved form
+         * warns that the removal itself may not stand. */
+        bookmarkUndoToast(result === 'removed'
+          ? 'Bookmark removed.'
+          : 'Bookmark removed. The removal could not be ' +
+            'saved to storage, so the bookmark may return when ' +
+            'this window closes.',
+          result === 'removed-unsaved', removedEntry, removedAt);
+      } else if (result === 'added-unsaved') {
         toast({
-          message: 'Bookmark removed.' +
-            (result === 'removed-unsaved'
-              ? ' The removal could not be saved to storage, ' +
-                'so the bookmark may return when this window ' +
-                'closes.'
-              : ''),
-          kind: 'info',
-          actionLabel: 'Undo',
-          timeout: 10000,
-          onAction: function () {
-            if (removedEntry &&
-                Y.settings.restoreBookmark(removedEntry, removedAt)) {
-              refreshBookmarks();
-              sendTabs('ui:tabs');
-              toast({ message: 'Bookmark restored.', kind: 'success' });
-            } else if (removedEntry && Y.settings.getBookmarks()
-                .some(function (b) { return b.url === removedEntry.url; })) {
-              refreshBookmarks();
-              sendTabs('ui:tabs');
-              toast({
-                message: 'Bookmark restored in this window ' +
-                  'only: the change could not be saved to storage.',
-                kind: 'warning'
-              });
-            } else {
-              /* The undo is spent either way; say it did not
-               * restore (the list filled) instead of silently
-               * doing nothing. A
-               * bookmark already back counts as restored. */
-              toast({
-                message: 'The bookmark could not be restored.',
-                kind: 'warning'
-              });
-            }
-          }
+          message: 'Bookmarked: ' + (target.title || Y.url.hostOf(url)) +
+            ' It could not be saved to storage, so it ' +
+            'stands in this window only and is lost when ' +
+            'the window closes.',
+          kind: 'warning'
         });
       }
       else {
+        /* An unreadable list refuses both directions, removal
+         * included, so it is named before the address itself:
+         * a credential address standing bookmarked under its
+         * stripped form was refused for the list, not for the
+         * credentials. */
         toast({
           kind: 'error',
-          message: Y.url.hasCredentials(url)
-            ? 'This address contains credentials, so it was not bookmarked.'
-            : Y.settings.unreadableList &&
-                Y.settings.unreadableList('bookmarks') !== null
-              ? 'Saved bookmarks could not be read, so nothing new ' +
-                'is recorded until the unreadable value is copied ' +
-                'or discarded in Settings.'
-              : 'This page could not be bookmarked (the address is too long, or the bookmark limit is reached).'
+          message: Y.settings.listBlockedText('bookmarks') ||
+            (Y.url.hasCredentials(url)
+              ? 'This address contains credentials, so it was not bookmarked.'
+              : 'This page could not be bookmarked (the address is too long, or the bookmark limit is reached).')
         });
       }
       return;
@@ -456,7 +497,7 @@
       if (global.navigator && global.navigator.clipboard &&
           global.navigator.clipboard.writeText) {
         global.navigator.clipboard.writeText(full).then(function () {
-          toast({ message: 'Address copied.', kind: 'success' });
+          /* Copied: nothing to announce. */
         }, function () {
           toast({
             kind: 'error',
@@ -496,6 +537,102 @@
     openSettingsAt('#site=' +
       encodeURIComponent(Y.urlCodec.encode(origin)));
     return;
+  }
+
+  /* A bookmarks-bar action (ui/bookmark-bar.js): the bookmark
+   * is named by address and checked against the saved list as
+   * it stands now, so a stale bar or menu opens, edits and
+   * deletes nothing. Opening navigates through the shell, as
+   * every other navigation does; the address itself is never
+   * handed to the interface as a link target. */
+  function bookmarkBarAction(m) {
+    var list = Y.settings.getBookmarks();
+    var at = -1;
+    list.forEach(function (b, i) { if (b.url === m.url) at = i; });
+    if (at === -1) {
+      refreshBookmarks();
+      /* An edit form stands until its answer arrives: the
+       * bookmark it names is gone, and that refusal is named
+       * in the form with the draft standing, not in silence
+       * over a form that closed. The other actions act on
+       * nothing and say nothing, as a stale menu does. */
+      if (m.action === 'edit') {
+        sendToUi({
+          type: 'ui:bookmarkEditResult', url: m.url, ok: false,
+          address: '',
+          message: 'That bookmark is no longer saved, so ' +
+            'nothing was changed.'
+        });
+      }
+      return;
+    }
+    var entry = list[at];
+    if (m.action === 'open' || m.action === 'openNew') {
+      var desc = { kind: 'web', url: entry.url, via: 'url' };
+      if (m.action === 'openNew') {
+        var active = tabs.getActive();
+        var created = withoutLimitToast(function () {
+          return tabs.createTab({
+            target: desc, active: true, origin: 'user',
+            index: active ? tabs.indexOf(active.id) + 1 : undefined
+          });
+        });
+        if (!created) {
+          toast({
+            kind: 'error',
+            message: 'Tab limit reached (' + C.MAX_TABS +
+              '). The bookmark was not opened.'
+          });
+          return;
+        }
+      } else {
+        withActive(function (t) { tabs.navigate(t, desc); });
+      }
+      focusContent(tabs.getActive());
+      return;
+    }
+    if (m.action === 'edit') {
+      var updated = Y.settings.updateBookmark(entry.url, {
+        title: m.title, url: m.address
+      });
+      refreshBookmarks();
+      sendTabs('ui:tabs');
+      /* The form stands until this answer: a refusal is named
+       * there with the draft standing, as on the Bookmarks
+       * page, and only a change that landed in memory alone
+       * is also toasted, there being no form left to name it
+       * in once the edit closes. */
+      sendToUi({
+        type: 'ui:bookmarkEditResult', url: entry.url,
+        ok: !!updated,
+        address: updated ? updated.url : '',
+        message: updated ? ''
+          : Y.settings.listBlockedText('bookmarks') ||
+            Y.storedAddress.bookmarkEditRefusalText()
+      });
+      if (updated && updated.persisted === false) {
+        toast({
+          kind: 'warning',
+          message: 'Bookmark changed in this window only: the ' +
+            'change could not be saved to storage.'
+        });
+      }
+      return;
+    }
+    /* delete, with the same undo the Bookmarks page offers */
+    var blocked = Y.settings.listBlockedText('bookmarks');
+    if (blocked) {
+      refreshBookmarks();
+      toast({ kind: 'error', message: blocked });
+      return;
+    }
+    var removed = Y.settings.removeBookmark(entry.url);
+    refreshBookmarks();
+    sendTabs('ui:tabs');
+    bookmarkUndoToast('Bookmark deleted.' + (removed ? '' :
+      ' The deletion could not be saved to storage, so it ' +
+      'may return when this window closes.'),
+      !removed, entry, at);
   }
 
   function submitText(text, tab, newTab) {
@@ -582,7 +719,7 @@
   }
 
   /* Closing tabs the user asked to close: a snapshot is kept in
-   * memory for the undo toast (url, title, history, position), and
+   * memory for reopening (url, title, history, position), and
    * a web tab is recorded in the closed-tabs list. Tabs a page
    * closes itself are not recorded
    * here. Restoring reopens the address with its history; a tab
@@ -654,11 +791,14 @@
    * One entry is one close
    * action, so closing
    * several tabs at once reopens them together. An entry is a
-   * record, { snapshots }, shared by the stack and the close's
-   * Undo toast: whichever of Undo and reopening reaches it
-   * first consumes it (restoreClosedRecord), so the other
-   * cannot restore the same tabs again, and a partial restore
-   * leaves the rest in the same record for the other. */
+   * record, { snapshots }, shared by the stack and, for a
+   * close only part of which can be restored, that close's
+   * warning toast with its Undo: whichever of Undo and
+   * reopening reaches it first consumes it
+   * (restoreClosedRecord), so the other cannot restore the
+   * same tabs again, and a partial restore leaves the rest
+   * in the same record for the other. A close that can be
+   * reopened whole raises no toast. */
   var closedStack = [];
 
   /* A snapshot whose address is past this length is not kept for
@@ -748,8 +888,8 @@
   }
 
   /*
-   * The one place a closed-tab record is consumed, by its Undo
-   * toast and by reopening alike. The record leaves the stack,
+   * The one place a closed-tab record is consumed, by a
+   * partial close's Undo toast and by reopening alike. The record leaves the stack,
    * its snapshots are taken out of it before any tab is
    * restored, and what did not fit goes back into the same
    * record, in the record's place on the stack (the top, for a
@@ -893,20 +1033,6 @@
     }
     var undoable = snapshots.filter(restorable);
     var total = snapshots.length;
-    var text = message;
-    if (undoable.length === total) {
-      text += total === 1
-        ? ' Undo restores it.'
-        : ' Undo restores all ' + total + '.';
-    } else if (undoable.length) {
-      text += ' Undo restores ' + undoable.length + ' of ' + total +
-        '; ' + (total - undoable.length) +
-        ' cannot be restored (the address is too long).';
-    } else {
-      text += total === 1
-        ? ' It cannot be restored (the address is too long).'
-        : ' None of them can be restored (the addresses are too long).';
-    }
     var record = undoable.length ? { snapshots: undoable } : null;
     if (record) {
       closedStack.push(record);
@@ -914,20 +1040,28 @@
     }
     /* The reopen count in the menus follows the stack. */
     sendTabs('ui:tabs');
-    toast({
-      message: text,
-      kind: undoable.length === total ? 'info' : 'warning',
-      actionLabel: undoable.length ? 'Undo' : undefined,
-      timeout: 10000,
-      onAction: record ? function () {
-        if (!restoreClosedRecord(record, false, false)) {
-          toast({
-            message: 'Those tabs were already reopened.',
-            kind: 'info'
-          });
-        }
-      } : undefined
-    });
+    /* A close that can be reopened whole says nothing: the tab
+     * is gone from the strip, and Alt+Shift+T and the menus
+     * reopen it. Only a close some of which cannot be restored
+     * warns, with Undo for the rest. */
+    if (undoable.length < total) {
+      toast({
+        message: message + (undoable.length
+          ? ' Undo restores ' + undoable.length + ' of ' + total +
+            '; ' + (total - undoable.length) +
+            ' cannot be restored (the address is too long).'
+          : total === 1
+            ? ' It cannot be restored (the address is too long).'
+            : ' None of them can be restored (the addresses are ' +
+              'too long).'),
+        kind: 'warning',
+        actionLabel: undoable.length ? 'Undo' : undefined,
+        timeout: 10000,
+        onAction: record ? function () {
+          restoreClosedRecord(record, false, false);
+        } : undefined
+      });
+    }
     if (afterClose) afterClose();
   }
 
@@ -939,7 +1073,7 @@
     }
     /* What did not fit stays in the record on top of the stack:
      * closing a tab to make room and reopening again reaches
-     * it, and the close's Undo toast, if it is still up,
+     * it, and a partial close's Undo toast, if it is still up,
      * restores that remainder and nothing already reopened. */
     restoreClosedRecord(record, true, true);
   }
@@ -1271,7 +1405,8 @@
    *
    * "Always allow" is stored by the settings store
    * (common/settings/store.js, in this bundle) as
-   *   settings.permissions = [ { origin, feature, detail? }, ... ]
+   *   settings.permissions =
+   *     [ { origin, feature, detail?, expiresAt? }, ... ]
    * where an entry covers a request only when its detail is exactly
    * the request's (an entry with no detail covers a request with
    * none).
@@ -1290,7 +1425,7 @@
    * namespace, not this origin's localStorage.
    */
   var PERMISSION_FEATURES = C.PERMISSION_FEATURES;
-  var MAX_PERMISSION_QUEUE = 8;
+  var MAX_PERMISSION_QUEUE = C.MAX_PERMISSION_QUEUE;
   var PERMISSION_DIALOG_TIMEOUT_MS = 120000;
   /* A request waits at most this long with its tab in the
    * background for the tab to come forward; after that it is
@@ -1391,7 +1526,7 @@
   }
 
   function validPermissionOrigin(origin) {
-    return Y.settingsSchema.isPermissionOrigin(origin);
+    return Y.permissionDetail.isOrigin(origin);
   }
 
   /* The canonical form of a feature list, or null when it is not a
@@ -1430,14 +1565,17 @@
     });
   }
 
-  /* Remember an "always" answer through the store. False when it could
-   * not be stored (the grant cap, the stored-detail caps, damaged
-   * settings): the answer then stands as allow-once. */
+  /* Remember an "always" answer through the store, in its
+   * three outcomes (store.js grantPermissions): 'granted',
+   * 'granted-unsaved' standing in this window only, or null
+   * when it could not be stored at all (the grant cap, the
+   * stored-detail caps, damaged settings) and the answer
+   * stands as allow-once. */
   function saveAlwaysAllow(origin, features, detail) {
     try {
       return Y.settings.grantPermissions(origin, features, detail);
     } catch (err) {
-      return false;
+      return null;
     }
   }
 
@@ -1648,16 +1786,26 @@
       noteBlockCooldown(entry.origin, refused, entry.detail);
     }
     if (current && decision === 'always' && allowed.length) {
-      var saved = entry.origin.indexOf('https://') === 0 &&
-        saveAlwaysAllow(entry.origin, allowed, entry.detail);
-      if (!saved) {
+      var saved = entry.origin.indexOf('https://') === 0
+        ? saveAlwaysAllow(entry.origin, allowed, entry.detail)
+        : null;
+      if (saved !== 'granted') {
         toast({
           kind: 'warning',
-          message: entry.origin.indexOf('https://') === 0
-            ? 'Always allow could not be saved, so this site will ask again next time.'
-            : 'Always allow is not saved for http sites, so this site will ask again next time.',
+          message: saved === 'granted-unsaved'
+            ? 'Always allow stands in this window only: it ' +
+              'could not be saved to storage, so this site ' +
+              'will ask again when this window closes.'
+            : entry.origin.indexOf('https://') === 0
+              ? 'Always allow could not be saved, so this site will ask again next time.'
+              : 'Always allow is not saved for http sites, so this site will ask again next time.',
           timeout: 10000,
-          dedupeKey: 'permission-save'
+          /* The origin stands in the key: the wording names
+           * no site, so another origin's same wording is a
+           * different showing, not a repetition. (The three
+           * wordings differ in the message itself, which the
+           * registry's identity carries.) */
+          dedupeKey: 'permission-save\n' + entry.origin
         });
       }
     }
@@ -2015,8 +2163,16 @@
         document: document,
         origin: req.origin,
         /* The top page's origin, for the prompt: a request from an
-         * embedded frame is attributed to both. */
-        topOrigin: documentOrigin(topDocument),
+         * embedded frame is attributed to both. It is display
+         * only - no grant is keyed by it - so one past the
+         * origin cap the wire carries is dropped to null
+         * rather than refusing the whole request over the
+         * attribution line: the prompt then names the asking
+         * origin alone, as for a top-page request. */
+        topOrigin: (function () {
+          var top = documentOrigin(topDocument);
+          return top && Y.permissionDetail.isOrigin(top) ? top : null;
+        })(),
         requested: features.slice(),
         features: ask,
         detail: detail,
@@ -2227,6 +2383,7 @@
        * tab, so no highlights or search state outlive it here. */
       find.closeAll();
       sendLayout();
+      refreshBookmarks();
       sendTabs('ui:active');
       pumpPermissionQueue();
       maybePrewarmController();
@@ -2331,6 +2488,7 @@
       });
     },
     'ui:submit': function (m) { withActive(function (t) { submitText(m.text, t, m.newTab); }); },
+    'ui:bookmark': bookmarkBarAction,
     'ui:addressInput': function (m) {
       sendToUi({ type: 'ui:suggestions', text: m.text, items: suggestionsFor(m.text) });
     },
@@ -2919,9 +3077,7 @@
    * it may be the capped form, and navigating to that would
    * open a truncated address. A new load clears the once-per-
    * landing mark, so a retry that fails the same way is told
-   * again. Returns whether the tab stands on that document, so
-   * the loading-timeout notice below does not also claim the
-   * page may still finish.
+   * again. Returns whether the tab stands on that document.
    */
   var browserErrorNotified = new WeakSet();
   function noteBrowserErrorDocument(tab) {
@@ -2981,35 +3137,7 @@
     /* A navigation or reload under an open find bar re-searches
      * the new document (container/tab-find.js). */
     find.refresh(tab);
-    var onBrowserError = noteBrowserErrorDocument(tab);
-    if (tab.loadTimeoutNotice) {
-      tab.loadTimeoutNotice = false;
-      var mayHaveStayed = tab.loadTimeoutBeforeUnload;
-      tab.loadTimeoutBeforeUnload = false;
-      /* On the browser error document the notice above already
-       * named the failure and its retry; this one would claim
-       * the load may still finish, which it cannot. */
-      var standing = captureTabStanding(tab);
-      if (!onBrowserError) toast({
-        kind: 'warning',
-        /* A load that left a beforeunload document may never have
-         * started: the user may have chosen to stay. The notice
-         * says so instead of claiming a page is still loading. */
-        message: mayHaveStayed
-          ? 'This page did not finish loading. If you chose to stay ' +
-            'on the page, nothing is loading; otherwise it may still ' +
-            'finish, or you can reload.'
-          : 'This page is taking too long to load. It may still ' +
-            'finish, or you can try again.',
-        actionLabel: mayHaveStayed ? 'Reload' : 'Retry',
-        timeout: 15000,
-        dedupeKey: 'load-timeout\n' + tab.id + '\n' +
-          standing.navToken + '/' + standing.loadStarted,
-        onAction: function () {
-          if (tabStillStands(standing)) tabs.reload(tab);
-        }
-      });
-    }
+    noteBrowserErrorDocument(tab);
     sendToUi({ type: 'ui:update', tab: viewOf(tab), activeId: activeId() });
     saveSessionSoon();
   });
@@ -3025,10 +3153,8 @@
     var tab = notice.tab;
     var host = Y.url.hostOf(tab.url) || 'This site';
     toast({
-      message: notice.kind === 'fullscreen'
-        ? host + ' is now fullscreen. Press Esc to exit.'
-        : host + ' left fullscreen.',
-      dedupeKey: 'notice\n' + tab.id + '\n' + notice.kind + '\n'
+      message: host + ' is now fullscreen. Press Esc to exit.',
+      dedupeKey: 'notice\n' + tab.id + '\nfullscreen\n'
     });
   });
   tabs.on('truncated', function () {
@@ -3303,10 +3429,6 @@
         if (result && result.tab) {
           tabs.activate(result.tab.id);
           focusContent(result.tab);
-          toast({
-            kind: 'success',
-            message: 'Restored 1 saved tab(s).'
-          });
         } else {
           toast({
             kind: 'warning',
@@ -3367,11 +3489,6 @@
                 : '.'),
             timeout: 10000
           });
-        } else if (opened.length) {
-          toast({
-            kind: 'success',
-            message: 'Restored ' + opened.length + ' saved tab(s).'
-          });
         }
       },
       openAll: function (urls) {
@@ -3406,12 +3523,6 @@
               ' could not be opened (tab limit reached, or an ' +
               'address that may not be stored).',
             timeout: 10000
-          });
-        } else if (opened) {
-          toast({
-            kind: 'success',
-            message: 'Opened ' + opened +
-              ' bookmark(s) in new tabs.'
           });
         }
       },
@@ -3660,7 +3771,6 @@
           if (active && !active.closed && active.kind === 'web') {
             tabs.reload(active);
           }
-          toast({ message: 'Reconnected.', kind: 'success' });
         }, function () {
           toast({
             kind: 'error',

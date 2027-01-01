@@ -1,14 +1,15 @@
 /*
  * The internal pages as a set: theme choice, the New Tab empty state,
  * destructive-action confirmations with a stacking undo, reset and
- * import undo, session restore saving at once and restoring, and the
- * error page's way out.
+ * import undo, session restore saving at once and restoring, the
+ * Site permissions list (grouping, expiry, search, removing
+ * grants with undo), and the error page's way out.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
-import { pollUntil } from '../support/stable.mjs';
+import { assertStable, pollUntil } from '../support/stable.mjs';
 import {
   activeFrame,
   loadFixturePath,
@@ -807,6 +808,326 @@ describe('settings and internal pages', () => {
         await history.waitForFunction(
           () => document.getElementById('history-search').value === '',
           null, { polling: 100 });
+      });
+    });
+  });
+
+  it('PAGES-T19: Site permissions groups grants by site, names expiry, searches, and removes grants with undo', async () => {
+    await withShellTest({ injected: true }, async (page) => {
+      await withFailureArtifacts('PAGES-T19', page, async () => {
+        // Seed after the shell has booted, so its first save
+        // does not prune the expired grant before the list
+        // can count it: two grants on one site (one expiring
+        // in two calendar days, one with no expiry) with
+        // another site's grant saved between them, so only
+        // grouping by site - not gathering consecutive runs -
+        // stands both under one heading; one expiring today,
+        // one tomorrow, and one already expired.
+        await page.evaluate(() => {
+          const stored = JSON.parse(
+            localStorage.getItem('yoroxy:settings'));
+          const inTwoDays = new Date();
+          inTwoDays.setDate(inTwoDays.getDate() + 2);
+          inTwoDays.setHours(12, 0, 0, 0);
+          const today = new Date();
+          today.setHours(23, 59, 59, 999);
+          const tomorrow = new Date();
+          tomorrow.setDate(tomorrow.getDate() + 1);
+          tomorrow.setHours(12, 0, 0, 0);
+          stored.permissions = [
+            {
+              origin: 'https://alpha.example', feature: 'camera',
+              expiresAt: inTwoDays.getTime(),
+            },
+            { origin: 'https://beta.example', feature: 'microphone' },
+            { origin: 'https://alpha.example', feature: 'microphone' },
+            {
+              origin: 'https://delta.example', feature: 'camera',
+              expiresAt: today.getTime(),
+            },
+            {
+              origin: 'https://epsilon.example', feature: 'camera',
+              expiresAt: tomorrow.getTime(),
+            },
+            {
+              origin: 'https://gamma.example',
+              feature: 'geolocation', expiresAt: Date.now() - 1000,
+            },
+          ];
+          localStorage.setItem(
+            'yoroxy:settings', JSON.stringify(stored));
+        });
+        const settings = await openSettings(page);
+        await settings.waitForSelector(
+          '#permission-list .permission-row');
+        const listText = await settings.textContent('#permission-list');
+        assert.match(listText, /alpha\.example/,
+          'the expiring grant stands under its site');
+        assert.match(listText, /beta\.example/,
+          'the standing grant stands under its site');
+        assert.doesNotMatch(listText, /gamma\.example/,
+          'the expired grant is not listed as standing');
+        assert.match(listText, /Expires in 2 days/,
+          'the expiry names its calendar days');
+        assert.match(listText, /Expires today/,
+          'an expiry later today names today');
+        assert.match(listText, /Expires tomorrow/,
+          'an expiry tomorrow names tomorrow');
+        assert.match(listText, /No expiry/,
+          'a grant without expiry says so');
+        assert.equal(await settings.evaluate(() =>
+          document.querySelectorAll(
+            '#permission-list .permission-site').length), 4,
+        'grants are grouped under one heading per site');
+        // The grouping itself, row by row: alpha's heading
+        // stands once, over both its grants in saved order
+        // though beta's grant was saved between them, and
+        // each other heading over its one - a flat list, a
+        // heading per grant, or gathering only consecutive
+        // runs of one site fails here.
+        assert.deepEqual(await settings.evaluate(() =>
+          [...document.querySelectorAll(
+            '#permission-list .permission-site, ' +
+            '#permission-list .permission-row')].map((node) =>
+            node.classList.contains('permission-site')
+              ? 'site:' + node.textContent
+              : node.getAttribute('data-origin') + ' ' +
+                node.getAttribute('data-feature'))),
+        [
+          'site:https://alpha.example',
+          'https://alpha.example camera',
+          'https://alpha.example microphone',
+          'site:https://beta.example',
+          'https://beta.example microphone',
+          'site:https://delta.example',
+          'https://delta.example camera',
+          'site:https://epsilon.example',
+          'https://epsilon.example camera',
+        ], 'each site heading stands over exactly its grants');
+        assert.equal(
+          await settings.textContent('#permission-prune'),
+          'Remove expired (1)',
+          'the expired grant is counted for removal');
+
+        // Search narrows to the grants naming every word,
+        // and clearing it stands the whole list again.
+        await settings.fill('#permission-filter', 'alpha camera');
+        await settings.waitForFunction(
+          () => document.querySelectorAll(
+            '#permission-list .permission-row').length === 1,
+          null, { polling: 100 });
+        assert.equal(await settings.evaluate(() =>
+          document.querySelectorAll(
+            '#permission-list .permission-site').length), 1,
+        'search leaves only the matching site standing');
+        // Every word must match one grant: beta names a site
+        // and camera a feature, but no grant is both, so the
+        // intersection is empty - an OR search would leave
+        // four rows standing.
+        await settings.fill('#permission-filter', 'beta camera');
+        await settings.waitForFunction(
+          () => document.querySelectorAll(
+            '#permission-list .permission-row').length === 0,
+          null, { polling: 100 });
+        assert.match(
+          await settings.textContent('#permission-empty'),
+          /No saved permission matches "beta camera"/,
+          'the empty intersection is named as no match');
+        await settings.click('#permission-filter-clear');
+        await settings.waitForFunction(
+          () => document.querySelectorAll(
+            '#permission-list .permission-row').length === 5,
+          null, { polling: 100 });
+
+        // Removing the expired takes the confirmation, then
+        // the grant is gone from storage and the offer with
+        // it. This stands before the stale Remove below: any
+        // save prunes expired grants from storage, so the
+        // offer would not survive one.
+        // Cancelling the confirmation removes nothing: the
+        // offer and the expired grant both stand, and no
+        // Undo is offered for a removal that did not happen.
+        await settings.click('#permission-prune');
+        await settings.waitForSelector('#confirm-dialog[open]');
+        await settings.click(
+          '#confirm-dialog button[value="cancel"]');
+        await settings.waitForSelector('#confirm-dialog',
+          { state: 'hidden' });
+        assert.equal(
+          await settings.textContent('#permission-prune'),
+          'Remove expired (1)',
+          'cancelling leaves the expired grant counted');
+        assert.ok((await readStoredSettings(page)).permissions.some(
+          (g) => g.origin === 'https://gamma.example'),
+        'cancelling leaves the expired grant in storage');
+        assert.equal(await settings.evaluate(() =>
+          document.getElementById('undo-bar').hidden), true,
+        'cancelling offers no Undo');
+        await settings.click('#permission-prune');
+        await settings.waitForSelector('#confirm-dialog[open]');
+        await settings.click(
+          '#confirm-dialog button[value="confirm"]');
+        await settings.waitForFunction(
+          () => document.getElementById('permission-prune').hidden,
+          null, { polling: 100 });
+        assert.match(
+          await settings.textContent('#permission-status'),
+          /1 expired permission removed/,
+          'the removal is reported');
+        assert.equal(await settings.evaluate(() =>
+          document.getElementById('undo-bar').hidden), true,
+        'pruning the expired offers no Undo');
+        // Exactly the expired grant is gone: the standing
+        // set in storage is the five seeded grants, whole.
+        const stored = await readStoredSettings(page);
+        assert.deepEqual(
+          stored.permissions.map((g) => g.origin + ' ' + g.feature)
+            .sort(),
+          [
+            'https://alpha.example camera',
+            'https://alpha.example microphone',
+            'https://beta.example microphone',
+            'https://delta.example camera',
+            'https://epsilon.example camera',
+          ],
+          'only the expired grant left storage');
+
+        // A grant removed elsewhere since the list was drawn
+        // offers no Undo when its stale Remove is pressed:
+        // the press removed nothing.
+        await settings.evaluate(() => {
+          const stale = document.querySelector(
+            '.permission-row[data-origin="https://beta.example"] ' +
+            '.permission-remove');
+          window.Yoroxy.settings.revokePermission(
+            'https://beta.example', 'microphone', null);
+          stale.click();
+        });
+        assert.match(
+          await settings.textContent('#permission-status'),
+          /already removed/,
+          'a stale Remove says the grant was already removed');
+        assert.equal(await settings.evaluate(() =>
+          document.getElementById('undo-bar').hidden), true,
+        'a stale Remove offers no Undo');
+
+        // A standing grant's own Remove takes it out of
+        // storage and offers Undo; Undo stands it again.
+        const standingGrants = async () =>
+          (await readStoredSettings(page)).permissions
+            .map((g) => g.origin + ' ' + g.feature).sort();
+        await settings.click(
+          '.permission-row[data-origin="https://alpha.example"]' +
+          '[data-feature="camera"] .permission-remove');
+        await settings.waitForFunction(
+          () => !document.getElementById('undo-bar').hidden,
+          null, { polling: 100 });
+        assert.deepEqual(await standingGrants(), [
+          'https://alpha.example microphone',
+          'https://delta.example camera',
+          'https://epsilon.example camera',
+        ], 'Remove takes the grant out of storage');
+        await settings.click('#undo-btn');
+        await settings.waitForFunction(
+          () => document.querySelectorAll(
+            '#permission-list .permission-row').length === 4,
+          null, { polling: 100 });
+        assert.deepEqual(await standingGrants(), [
+          'https://alpha.example camera',
+          'https://alpha.example microphone',
+          'https://delta.example camera',
+          'https://epsilon.example camera',
+        ], 'Undo stands the removed grant again');
+
+        // Remove all takes the confirmation, clears every
+        // grant from storage, and its Undo stands them all
+        // again.
+        await settings.click('#permission-clear-all');
+        await settings.waitForSelector('#confirm-dialog[open]');
+        await settings.click(
+          '#confirm-dialog button[value="confirm"]');
+        await settings.waitForFunction(
+          () => !document.getElementById('undo-bar').hidden &&
+            document.querySelectorAll(
+              '#permission-list .permission-row').length === 0,
+          null, { polling: 100 });
+        assert.deepEqual(await standingGrants(), [],
+          'Remove all clears every grant from storage');
+        await settings.click('#undo-btn');
+        await settings.waitForFunction(
+          () => document.querySelectorAll(
+            '#permission-list .permission-row').length === 4,
+          null, { polling: 100 });
+        assert.deepEqual(await standingGrants(), [
+          'https://alpha.example camera',
+          'https://alpha.example microphone',
+          'https://delta.example camera',
+          'https://epsilon.example camera',
+        ], 'Undo stands every removed grant again');
+      });
+    });
+  });
+  it('PAGES-T20: a sites-with-data refresh landing late does not draw over a newer one', async () => {
+    await withShellTest({ injected: true }, async (page) => {
+      await withFailureArtifacts('PAGES-T20', page, async () => {
+        await page.evaluate(() => {
+          localStorage.setItem('https://alpha.example@k', 'a');
+          localStorage.setItem('https://beta.example@k', 'b');
+        });
+        const frame = await openSettings(page);
+        const hosts = () => frame.evaluate(() =>
+          [...document.querySelectorAll('#sites-with-data [data-host]')]
+            .map((b) => b.getAttribute('data-host')).join(','));
+        await pollUntil(hosts,
+          (h) => h === 'alpha.example,beta.example',
+          { timeoutMs: 15000, message: 'both sites listed' });
+        // Hold every caches.keys() answer: the refresh a
+        // render starts reads the list as it stands, then
+        // waits on that answer, so its result can be landed
+        // after a newer refresh's.
+        await frame.evaluate(() => {
+          window.__cacheKeyResolvers = [];
+          Object.defineProperty(window, 'caches', {
+            configurable: true,
+            value: {
+              keys: () => new Promise((resolve) => {
+                window.__cacheKeyResolvers.push(resolve);
+              }),
+              delete: () => Promise.resolve(true),
+            },
+          });
+          window.Yoroxy.settings.setTheme('dark');
+        });
+        const held = () => frame.evaluate(
+          () => window.__cacheKeyResolvers.length);
+        await pollUntil(held, (n) => n >= 1,
+          { timeoutMs: 15000, message: 'the first refresh is held' });
+        // Deleting alpha forces a newer refresh once the
+        // deletion lands; the deletion's own caches.keys()
+        // is the second held answer, the newer refresh's
+        // the third.
+        await frame.click('[data-host="alpha.example"]');
+        await frame.waitForSelector('#confirm-dialog[open]');
+        await frame.click('#confirm-dialog button[value="confirm"]');
+        await pollUntil(held, (n) => n >= 2,
+          { timeoutMs: 15000, message: 'the deletion is held' });
+        await frame.evaluate(() =>
+          window.__cacheKeyResolvers[1]([]));
+        await pollUntil(held, (n) => n >= 3,
+          { timeoutMs: 15000, message: 'the newer refresh is held' });
+        await frame.evaluate(() =>
+          window.__cacheKeyResolvers[2]([]));
+        await pollUntil(hosts, (h) => h === 'beta.example',
+          { timeoutMs: 15000, message: 'the newer list stands' });
+        // The older refresh lands last, naming alpha again:
+        // it must not draw over the newer list.
+        await frame.evaluate(() =>
+          window.__cacheKeyResolvers[0]([]));
+        await assertStable(hosts, {
+          windowMs: 700,
+          expected: 'beta.example',
+          message: 'the late refresh does not revive alpha',
+        });
       });
     });
   });

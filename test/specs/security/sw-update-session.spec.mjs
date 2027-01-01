@@ -197,8 +197,7 @@ describe('security: worker update and session lifecycle', () => {
            * its session clone, still without its local. */
           await page.locator('.tab.is-active .tab-close').click();
           await waitForTabCount(page, 2);
-          await page.waitForSelector('#toasts .toast');
-          await page.click('.toast-action');
+          await page.keyboard.press('Alt+Shift+T');
           await waitForTabCount(page, 3);
           await waitLoaded(page);
           assert.deepEqual(await storageOf(await activeFrame(page)),
@@ -235,8 +234,7 @@ describe('security: worker update and session lifecycle', () => {
           });
           await page.locator('.tab .tab-close').first().click();
           await waitForTabCount(page, 1);
-          await page.waitForSelector('#toasts .toast');
-          await page.click('.toast-action');
+          await page.keyboard.press('Alt+Shift+T');
           await waitForTabCount(page, 2);
           await waitLoaded(page);
           assert.deepEqual(

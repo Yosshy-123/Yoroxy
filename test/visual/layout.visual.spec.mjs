@@ -1,5 +1,5 @@
 /*
- * Visual regression coverage (V-01..V-10).
+ * Visual regression coverage (V-01..V-11).
  *
  * Two complementary techniques are used:
  *   - Numeric layout assertions (assert-layout.mjs) for specific layout
@@ -13,8 +13,10 @@
  *     Version page (light and dark); the narrow vertical-layout
  *     drawer, closed and open; many tabs and a pinned-plus-muted pair
  *     on the horizontal strip; the two error pages; History,
- *     Bookmarks, and Downloads; the main menu's Zoom row; and the
- *     find bar. That is the whole screenshot scope - there is no
+ *     Bookmarks, and Downloads; the main menu's Zoom row; the
+ *     find bar; and the bookmarks bar populated past its width,
+ *     the rest behind >>. That is the whole screenshot scope -
+ *     there is no
  *     baseline for, among others, Settings, the vertical layout at
  *     ordinary width, a dark theme for any screen but New Tab and
  *     Version, dialogs, context menus, or toasts, so a layout break
@@ -351,6 +353,35 @@ describe('visual regression', () => {
               !document.getElementById('find-bar').hidden, null, { polling: 100 });
           await pinFonts(page);
           await screenshot(page, 'find-bar');
+        });
+      }
+    );
+  });
+
+  it('V-11: the bookmarks bar populated past its width', async () => {
+    await withShellTest(
+      { contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }) },
+      async (page) => {
+        await withFailureArtifacts('V-11', page, async () => {
+          // Pin the fonts before seeding: how many bookmarks
+          // fit is judged from their widths when the list
+          // lands, and the bar's ResizeObserver watches the
+          // bar, not the items - pinning after seeding would
+          // swap glyph metrics without re-laying the bar out,
+          // so the count in the shot would be the host font's.
+          await pinFonts(page);
+          // Fixed titles and addresses, seeded oldest first so
+          // the bar reads in number order: what the shot shows
+          // is the bar's layout, not a fixture port.
+          await page.evaluate(() => {
+            for (let i = 11; i >= 0; i--) {
+              window.Yoroxy.settings.toggleBookmark(
+                `https://example.com/bookmark-${i}`,
+                `Bookmark number ${i} with a long name`);
+            }
+          });
+          await page.waitForSelector('#bookmark-overflow:not([hidden])');
+          await screenshot(page, 'bookmarks-bar-overflow');
         });
       }
     );

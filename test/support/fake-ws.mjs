@@ -5,8 +5,8 @@
  * and CONNECTING values, send, close, terminate, ping, pong,
  * pause, resume), recording what a spec asserts on - sent
  * frames, close codes, terminations, pauses and resumes,
- * pongs. Recording is unconditional; a spec reads the fields
- * its case is about and the rest stand unused.
+ * pings and pongs. Recording is unconditional; a spec reads
+ * the fields its case is about and the rest stand unused.
  *
  * Two behaviours differ by case and stand as options:
  * closeHolds, where close() moves to CLOSING (readyState 2)
@@ -39,6 +39,7 @@ export class FakeWs extends EventEmitter {
     this.pauses = 0;
     this.resumes = 0;
     this.callbacks = [];
+    this.pings = 0;
     this.pongs = [];
     this.pongCallbacks = [];
     this.closeHolds = closeHolds;
@@ -67,7 +68,7 @@ export class FakeWs extends EventEmitter {
     this.emit('close');
   }
 
-  ping() {}
+  ping() { this.pings += 1; }
 
   pong(data, mask, cb) {
     this.pongs.push([data, mask]);

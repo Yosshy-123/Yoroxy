@@ -17,12 +17,12 @@
  *
  *   Y.ui.toast({ message, actionLabel?, onAction?, onClose?, timeout?,
  *                kind? }) -> { dismiss, element } | null
- * kind is 'info' (default), 'success', 'warning' or 'error': it is
+ * kind is 'info' (default), 'warning' or 'error': it is
  * labelled in the toast, and an error is read assertively. Alt+Z
  * uses the newest toast's action. A warning or an error - a
  * download that failed, say - is not pushed out by plainer
- * toasts, successes carrying an action included; a toast with an
- * action is not pushed out by a plainer one either.
+ * toasts; a toast with an action is not pushed out by a plainer
+ * one either.
  *
  * onClose is called exactly once, however the toast went away.
  * Repetitions are the sender's to fold (the container's toast
@@ -31,7 +31,12 @@
  * here, each with its own action and its own onClose. A plain
  * repetition - same message and kind, no action on either - is
  * folded here instead: the standing toast's time starts again
- * and no second copy stacks or is announced. (The shell's own
+ * and no second copy stacks or is announced. The folded call
+ * returns the standing toast's handle, and its onClose runs
+ * when that toast goes away, not at once: the showing it names
+ * is still on screen, so a dismissal reported now would end
+ * the sender's dedupe window (and any dismissal callback)
+ * against a toast the user can still see. (The shell's own
  * warnings, a dropped file say, reach here without passing the
  * container's registry.)
  */
@@ -49,10 +54,10 @@
   var MAX_TOASTS = 3;
   var DEFAULT_TIMEOUT = 6000;
   var KIND_LABELS = {
-    info: 'Info', success: 'Success', warning: 'Warning', error: 'Error'
+    info: 'Info', warning: 'Warning', error: 'Error'
   };
   var KIND_ICONS = {
-    info: 'info', success: 'check', warning: 'warning', error: 'warning'
+    info: 'info', warning: 'warning', error: 'warning'
   };
 
   /* Alt+Z uses the newest toast action, so an Undo does not need
@@ -110,8 +115,8 @@
         if (!standing.__hasAction && standing.__kind === kind &&
             standing.__message === opts.message && standing.__restart) {
           standing.__restart(opts.timeout || DEFAULT_TIMEOUT);
-          if (opts.onClose) opts.onClose();
-          return null;
+          if (opts.onClose) standing.__closers.push(opts.onClose);
+          return { dismiss: standing.__dismiss, element: standing };
         }
       }
     }
@@ -148,6 +153,9 @@
     el.appendChild(text);
 
     var closed = false;
+    /* Every showing folded into this toast (above) names its
+     * own onClose; all of them run when this toast goes. */
+    el.__closers = opts.onClose ? [opts.onClose] : [];
     var timer = null;
     var remaining = opts.timeout || DEFAULT_TIMEOUT;
     var startedAt = 0;
@@ -202,7 +210,7 @@
           try { target.focus(); } catch (err) { /* ignore */ }
         }
       }
-      if (opts.onClose) opts.onClose();
+      el.__closers.forEach(function (onClose) { onClose(); });
     }
 
     if (opts.actionLabel) {
@@ -253,8 +261,8 @@
     /* Room is made by pushing out the plainest toast first: an
      * error stays over a warning, a warning over a toast carrying
      * an action (an Undo, a View downloads), and that over a plain
-     * one, so a failure is never pushed out by the successes
-     * around it; a plainer toast arriving over three more
+     * one, so a failure is never pushed out by the plainer
+     * toasts around it; a plainer toast arriving over three more
      * important ones is dropped rather than displacing one. */
     function importance(node) {
       return (node.__kind === 'error' ? 4
