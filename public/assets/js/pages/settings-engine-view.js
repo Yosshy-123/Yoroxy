@@ -263,10 +263,24 @@
         else if (draft.errors.template) urlInput.focus();
         else generalError.focus();
       });
-      form.querySelector('[data-action="cancel"]').addEventListener('click', function () {
+      function cancelEdit() {
         stopEditing();
         opts.rerender();
         focusEditButton(engine.id);
+      }
+      form.querySelector('[data-action="cancel"]')
+        .addEventListener('click', cancelEdit);
+      /* Plain Escape cancels, as the Bookmarks page's edit
+       * form does; a modified Escape, and an IME
+       * composition's, are not this form's. */
+      form.addEventListener('keydown', function (ev) {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey &&
+            !ev.metaKey && !ev.shiftKey) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          cancelEdit();
+        }
       });
 
       return elWithAttrs('div', { class: 'engine', 'data-id': engine.id }, [form]);

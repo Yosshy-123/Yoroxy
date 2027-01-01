@@ -28,9 +28,10 @@
  *   F3 / Shift+F3 next / previous match (a held key repeats,
  *                                    as Ctrl+G does)
  *   Escape        close the frontmost layer: the tab drawer,
- *                 else whichever of the site panel and the
- *                 find bar holds the focus, else the other,
- *                 else stop loading
+ *                 else the site panel while it holds the
+ *                 focus, else the find bar, else the
+ *                 bookmarks bar's edit form, else the site
+ *                 panel, else stop loading
  *   mouse back / forward buttons     history back / forward
  *
  *   Y.installShortcuts({ newTab(), closeActive(), focusAddress(),

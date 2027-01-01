@@ -34,10 +34,20 @@
   P.initNav('settings');
   P.initUndo();
 
-  /* "in 12 days (3 Jan 2027)" / "today" for a grant's expiry. */
+  /* "Expires in 12 days (3 Jan 2027)" / "Expires today" for a
+   * grant's expiry, counted in calendar days so the count and
+   * the date beside it name the same day: an expiry tomorrow
+   * evening is tomorrow, however many hours stand before it. */
   function expiryText(expiresAt) {
     if (!expiresAt) return 'No expiry';
-    var days = Math.ceil((expiresAt - Date.now()) / (24 * 60 * 60 * 1000));
+    var startOfDay = function (time) {
+      var day = new Date(time);
+      day.setHours(0, 0, 0, 0);
+      return day.getTime();
+    };
+    var days = Math.round(
+      (startOfDay(expiresAt) - startOfDay(Date.now())) /
+        (24 * 60 * 60 * 1000));
     var date = new Date(expiresAt).toLocaleDateString();
     if (days <= 0) return 'Expires today (' + date + ')';
     if (days === 1) return 'Expires tomorrow (' + date + ')';
@@ -271,12 +281,12 @@
     onDeleted: function (engine, wasDefault, index) {
       showUndo('Search engine "' + engine.name + '" deleted.', function () {
         /* Restoring can fail - the name was taken again, or the
-         * list filled meanwhile - and then the notice says so
-         * instead of the undo silently doing nothing. */
-        if (!S.restoreEngine(engine, wasDefault, index)) {
-          showNotice(S.getEngines().some(function (e) {
-              return e.id === engine.id;
-            })
+         * list filled meanwhile - or land in this window only,
+         * and then the notice says which instead of the undo
+         * silently doing nothing or claiming a save. */
+        var restored = S.restoreEngine(engine, wasDefault, index);
+        if (restored !== 'restored') {
+          showNotice(restored === 'restored-unsaved'
             ? 'Search engine "' + engine.name +
               '" restored in this window only: the change ' +
               'could not be saved to storage.'
@@ -323,11 +333,27 @@
             'in this window only. '
           : ''),
         'Make it the default', function () {
-          var madeDefault = S.setDefaultEngine(engine.id);
-          showNotice('"' + engine.name + '" is now the ' +
-            'default search engine.' + (madeDefault ? '' :
-              ' The change could not be saved to storage.'),
-            null, null, !madeDefault);
+          /* Through applySettingChange, as every other
+           * setting change here: while the saved settings
+           * cannot be read the store refuses the save, and
+           * claiming the engine is now the default over
+           * that refusal would name a change that never
+           * landed. The notice then says what stands: the
+           * engine is the default (saved, or in this window
+           * only), or it could not be made the default at
+           * all (deleted meanwhile, say). */
+          applySettingChange(function () {
+            var madeDefault = S.setDefaultEngine(engine.id);
+            var isDefault =
+              S.load().search.defaultEngineId === engine.id;
+            showNotice(isDefault
+              ? '"' + engine.name + '" is now the ' +
+                'default search engine.' + (madeDefault ? '' :
+                  ' The change could not be saved to storage.')
+              : '"' + engine.name + '" could not be made ' +
+                'the default search engine.',
+              null, null, !madeDefault || !isDefault);
+          });
         }, res.persisted === false);
       /* Adding the engine that reaches the cap disables the add
        * form in the render the addition caused: focus goes to
@@ -437,6 +463,15 @@
         : 'no valid identity provider named');
     }
     return parts.length ? ' (' + parts.join('; ') + ')' : '';
+  }
+
+  /* Whether the grant a Remove button names still stands: it
+   * may have been removed in another window since the list was
+   * drawn, and removing it again must not offer an Undo that
+   * would put back a grant this press never removed. */
+  function grantStanding(grant) {
+    return !!Y.permissionDetail.findGrant(S.getPermissions(),
+      grant.origin, grant.feature, grant.detail || null);
   }
 
   function grantLabel(grant) {
@@ -567,6 +602,18 @@
         confirmLabel: 'Remove all',
         onConfirm: function () {
           var removed = S.getPermissions();
+          if (!removed.length) {
+            /* Removed elsewhere while the confirmation
+             * stood: this press removed nothing, so no Undo
+             * stands for it. */
+            showStatus(status,
+              'All saved site permissions were already removed.',
+              false);
+            permissionsSignature = null;
+            render();
+            permissionsView.section.focus();
+            return;
+          }
           var cleared = S.clearPermissions();
           showUndo('All saved site permissions removed.' +
             (cleared ? '' :
@@ -585,7 +632,7 @@
      * to no site, so no site's detail page can be its way in:
      * this entry stands whether or not any permission is saved,
      * and deleting through it touches no site's own data,
-     * cookies or permissions (deleteSiteData with no origin) -
+     * cookies or permissions (deleteSiteData with no host) -
      * but the cookie database, storage buckets and legacy
      * file-system entries an earlier version saved were never
      * separated by site, so they are deleted whole, for every
@@ -724,8 +771,12 @@
       });
     });
     var expired = S.countExpiredPermissions();
+    /* The day stands in the signature: an expiry counted in
+     * calendar days reads differently after midnight, and a
+     * render that day must not be skipped as unchanged. */
     var signature = JSON.stringify(grants) + '|' + all.length + '|' +
-      expired + '|' + permissionFilterText;
+      expired + '|' + permissionFilterText + '|' +
+      new Date().toDateString();
     if (signature === permissionsSignature) return;
     var focused = document.activeElement;
     var focusKey = null;
@@ -814,16 +865,25 @@
           'Remove ' + grantLabel(grant) + ' permission for ' +
           Y.originDisplay.displayOrigin(grant.origin));
         remove.addEventListener('click', function () {
-          var revoked = S.revokePermission(
-            grant.origin, grant.feature, grant.detail || null);
-          showUndo('Permission removed for ' +
-            Y.originDisplay.displayOrigin(grant.origin) + '.' +
-            (revoked ? '' :
-              ' The removal could not be saved to storage, ' +
-              'so the grant may return when this window closes.'),
-            function () {
-            undoPermissions([grant], false);
-          });
+          if (!grantStanding(grant)) {
+            showStatus(permissionsView.status,
+              'That permission was already removed for ' +
+              Y.originDisplay.displayOrigin(grant.origin) + '.',
+              false);
+            permissionsSignature = null;
+            renderPermissions(S.load());
+          } else {
+            var revoked = S.revokePermission(
+              grant.origin, grant.feature, grant.detail || null);
+            showUndo('Permission removed for ' +
+              Y.originDisplay.displayOrigin(grant.origin) + '.' +
+              (revoked ? '' :
+                ' The removal could not be saved to storage, ' +
+                'so the grant may return when this window closes.'),
+              function () {
+                undoPermissions([grant], false);
+              });
+          }
           var remaining = permissionsView.list
             .querySelectorAll('.permission-remove');
           var next = remaining[Math.min(index, remaining.length - 1)];
@@ -972,10 +1032,19 @@
 
   var sitesSignature = null;
   var sitesRefreshing = false;
+  /* The latest refresh asked for: a forced refresh starts
+   * while an earlier one is still reading storage, and the
+   * earlier answer, landing after the later one, must not
+   * draw its older list over it (or clear the refreshing
+   * flag the later read still stands under). Only the
+   * latest generation draws. */
+  var sitesGeneration = 0;
   function refreshSites(force) {
     if (sitesRefreshing && !force) return;
     sitesRefreshing = true;
+    var generation = ++sitesGeneration;
     sitesWithData().then(function (hosts) {
+      if (generation !== sitesGeneration) return;
       sitesRefreshing = false;
       var signature = hosts.join('\n');
       if (signature === sitesSignature) return;
@@ -992,17 +1061,21 @@
       hosts.forEach(function (host) {
         var row = el('div', 'permission-row');
         var main = el('div', 'permission-main');
-        main.appendChild(el('span', 'permission-feature', host));
+        main.appendChild(el('span', 'permission-feature',
+          Y.originDisplay.displayHost(host)));
         row.appendChild(main);
         var remove = el('button', 'btn btn-small', 'Delete');
         remove.type = 'button';
         remove.setAttribute('data-host', host);
         remove.setAttribute('aria-label',
-          'Delete site data for ' + host);
+          'Delete site data for the host ' +
+          Y.originDisplay.displayHost(host));
         remove.addEventListener('click', function () {
-          confirmDeleteSiteData('https://' + host, function (result) {
+          confirmDeleteSiteData(host, function (result) {
             showStatus(permissionsView.status,
-              deletedSiteDataText(result, host, null),
+              deletedSiteDataText(result,
+                'the host ' + Y.originDisplay.displayHost(host),
+                null),
               !!(result.failures || result.blocked));
             refreshSites(true);
             render();
@@ -1017,14 +1090,17 @@
         if (next) next.focus();
         else permissionsView.section.focus();
       }
-    }, function () { sitesRefreshing = false; });
+    }, function () {
+      if (generation === sitesGeneration) sitesRefreshing = false;
+    });
   }
 
   /* ------------------------------------- session restore and saved lists */
 
   /* The saved lists, by the name the store's list operations
-   * take; only session restore has a switch. */
-  var LISTS = ['bookmarks', 'closedTabs', 'sessionRestore', 'downloads'];
+   * take, read from the store as FEATURE_NAMES is; only
+   * session restore has a switch. */
+  var LISTS = S.lists;
   var FEATURE_NAMES = P.FEATURE_NAMES;
 
   function featureDataText(feature, count) {
@@ -1461,6 +1537,14 @@
         remove.setAttribute('aria-label', 'Remove ' + grantLabel(grant) +
           ' permission for ' + Y.originDisplay.displayOrigin(origin));
         remove.addEventListener('click', function () {
+          if (!grantStanding(grant)) {
+            siteStatusText = 'That permission was already ' +
+              'removed for ' +
+              Y.originDisplay.displayOrigin(origin) + '.';
+            siteStatusFailed = false;
+            render();
+            return;
+          }
           var revoked = S.revokePermission(
             grant.origin, grant.feature, grant.detail || null);
           siteStatusText = 'Removed the ' + grantLabel(grant) +
@@ -1470,6 +1554,11 @@
               ' The removal could not be saved to storage, ' +
               'so the grant may return when this window closes.');
           siteStatusFailed = !revoked;
+          /* The revoke's own change notice re-rendered the
+           * section before this text stood, so it is shown
+           * explicitly rather than left for the next render. */
+          showStatus($('site-status'), siteStatusText,
+            siteStatusFailed);
           showUndo('Permission removed for ' +
             Y.originDisplay.displayOrigin(origin) + '.', function () {
             undoPermissions([grant], true);
@@ -1508,6 +1597,16 @@
             var removed = S.getPermissions().filter(function (g) {
               return g.origin === origin;
             });
+            if (!removed.length) {
+              siteStatusText = 'The saved permissions for ' +
+                Y.originDisplay.displayOrigin(origin) +
+                ' were already removed.';
+              siteStatusFailed = false;
+              showStatus($('site-status'), siteStatusText, false);
+              render();
+              section.focus();
+              return;
+            }
             var allRevoked = true;
             removed.forEach(function (g) {
               if (!S.revokePermission(g.origin, g.feature,
@@ -1521,6 +1620,8 @@
                 ' The removal could not be saved to storage, ' +
                 'so the grants may return when this window closes.');
             siteStatusFailed = !allRevoked;
+            showStatus($('site-status'), siteStatusText,
+              siteStatusFailed);
             showUndo('Saved permissions removed for ' +
               Y.originDisplay.displayOrigin(origin) + '.', function () {
               undoPermissions(removed, true);
@@ -1535,9 +1636,11 @@
     clearData.type = 'button';
     clearData.setAttribute('data-action', 'delete-site-data');
     clearData.addEventListener('click', function () {
-      confirmDeleteSiteData(origin, function (result) {
+      confirmDeleteSiteData(new URL(origin).hostname,
+        function (result) {
         var text = deletedSiteDataText(result,
-          Y.originDisplay.displayOrigin(origin),
+          'the host ' + Y.originDisplay.displayHost(
+            new URL(origin).hostname),
           'the site releases');
         /* The deletion finishes whenever it finishes: the
          * report is shown only while this site is the one
@@ -1605,7 +1708,7 @@
   /* The host deletion's confirmation, shared by the site
    * detail and the sites-with-data list: the same scope,
    * named the same way, whichever entry asked. */
-  function confirmDeleteSiteData(origin, onResult) {
+  function confirmDeleteSiteData(host, onResult) {
     openConfirm({
       danger: true,
       title: 'Delete site data?',
@@ -1613,10 +1716,11 @@
        * for: a request that waited in the queue must name the
        * permissions as they then stand. */
       text: function () {
-        var count = hostPermissions(new URL(origin).hostname).length;
-        return 'Delete stored data for ' + Y.originDisplay.displayOrigin(origin) +
+        var count = hostPermissions(host).length;
+        return 'Delete stored data for the host ' +
+          Y.originDisplay.displayHost(host) +
           '? This removes, for every scheme and port on the ' +
-          'host (not only this origin), its entries in local ' +
+          'host, its entries in local ' +
           'storage, session storage, IndexedDB and Cache ' +
           'Storage, its origin-private file system directory, ' +
           'and its ' +
@@ -1652,13 +1756,13 @@
       },
       confirmLabel: 'Delete site data',
       onConfirm: function () {
-        deleteSiteData(origin).then(onResult);
+        deleteSiteData(host).then(onResult);
       }
     });
   }
 
   /*
-   * Deletes what this origin's storage holds for one site. The
+   * Deletes what one host's storage holds. The
    * proxy namespaces per-site storage by the site's origin -
    * "https://example.com@<name>" in local/session storage keys,
    * IndexedDB and Cache Storage names, the percent-encoded origin
@@ -1678,8 +1782,11 @@
    * deleted through the shell - the host's and its parent
    * domains', which are the cookies sent to the host; a cookie
    * set only for a subdomain is not sent to the host and
-   * stands. Session storage is this window's: another Yoroxy
-   * window's session entries and cookies are not touched. The
+   * stands. Those cookies are deleted in other Yoroxy
+   * windows too, as the confirmation says; the count
+   * reported is this window's. Session storage is this
+   * window's alone: another Yoroxy window's session entries
+   * are not touched. The
    * database an earlier version saved every site's cookies in,
    * and the storage buckets and legacy file-system entries an
    * earlier version saved - none of them separated by site, so
@@ -1690,7 +1797,7 @@
    * and they would accumulate against the quota for good;
    * the sweep takes a still-open sandboxed frame's storage
    * in any window with it, as the confirmation says. With
-   * no origin, only that unattributable part is deleted -
+   * no host, only that unattributable part is deleted -
    * the "null@" namespaces and the earlier version's whole
    * entries - and no site's data, cookies or permissions
    * are touched: that is the entry in Site permissions,
@@ -1732,8 +1839,7 @@
     return legacy.test(name);
   }
 
-  function deleteSiteData(origin, allSites) {
-    var host = origin ? new URL(origin).hostname : null;
+  function deleteSiteData(host, allSites) {
     /* No host and not all sites: a pattern that matches
      * nothing, so only the "null@" namespaces and the
      * whole-entry sweeps below delete anything. All sites:

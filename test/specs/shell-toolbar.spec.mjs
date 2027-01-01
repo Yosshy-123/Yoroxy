@@ -217,7 +217,7 @@ describe('shell toolbar', () => {
     });
   });
 
-  it('LP-T2: a Back long press opens the history list only while the pressing pointer stays', async () => {
+  it('LP-T2: a Back long press opens the history list only while the pressing pointer stays, and its release does not step', async () => {
     await withShellTest({}, async (page, { fixtureBase }) => {
       await withFailureArtifacts('LP-T2', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
@@ -238,6 +238,27 @@ describe('shell toolbar', () => {
           windowMs: 700,
           expected: false,
           message: 'a pen that left Back opens no history list',
+        });
+        // Moving off the press point cancels the long press,
+        // as on a tab: the window runs past the timer.
+        await dispatchPointer(page, '#back-btn', 'pointerdown',
+          { pointerId: 4 });
+        await page.ui.evaluate(() => {
+          const btn = document.getElementById('back-btn');
+          const r = btn.getBoundingClientRect();
+          btn.dispatchEvent(new PointerEvent('pointermove', {
+            bubbles: true, pointerId: 4, pointerType: 'touch',
+            button: 0, clientX: r.left + 55, clientY: r.top + 5,
+          }));
+          btn.dispatchEvent(new PointerEvent('pointerup', {
+            bubbles: true, pointerId: 4, pointerType: 'touch',
+            button: 0, clientX: r.left + 55, clientY: r.top + 5,
+          }));
+        });
+        await assertStable(() => contextMenuOpen(page), {
+          windowMs: 700,
+          expected: false,
+          message: 'moving off Back opens no history list',
         });
         // A second pointer neither restarts the press nor cancels
         // it by releasing or leaving: the list opens on the first
@@ -262,6 +283,19 @@ describe('shell toolbar', () => {
         await pollUntil(() => contextMenuOpen(page), (open) => open,
           { timeoutMs: 5000,
             message: 'the long press opens the history list' });
+        // A contextmenu arriving after the timer (a touch
+        // browser firing both) does not ask again: the
+        // second ask would close the list the timer opened.
+        await page.ui.evaluate(() => {
+          const btn = document.getElementById('back-btn');
+          const r = btn.getBoundingClientRect();
+          btn.dispatchEvent(new MouseEvent('contextmenu', {
+            bubbles: true, cancelable: true,
+            clientX: r.left + 5, clientY: r.top + 5,
+          }));
+        });
+        assert.equal(await contextMenuOpen(page), true,
+          'a contextmenu after the long press does not close the list');
         /* The release and the click it produces, in one task as
          * the browser delivers them: the suppression flag is
          * cleared after that click, not before it. */
@@ -276,6 +310,67 @@ describe('shell toolbar', () => {
         });
         assert.equal((await tabsInfo(page))[0].url, `${fixtureBase}/p2`,
           'releasing a long press does not also step back');
+        const closeList = async () => {
+          await page.keyboard.press('Escape');
+          await pollUntil(() => contextMenuOpen(page),
+            (open) => !open,
+            { timeoutMs: 5000, message: 'Escape closes the history list' });
+        };
+        const releaseOnBack = async (pointerId, pointerType) => {
+          await page.ui.evaluate(([id, kind]) => {
+            const btn = document.getElementById('back-btn');
+            const r = btn.getBoundingClientRect();
+            btn.dispatchEvent(new PointerEvent('pointerup', {
+              bubbles: true, pointerId: id, pointerType: kind,
+              button: 0, clientX: r.left + 5, clientY: r.top + 5,
+            }));
+            btn.dispatchEvent(new PointerEvent('click', {
+              bubbles: true, pointerId: id, pointerType: kind,
+              button: 0, clientX: r.left + 5, clientY: r.top + 5,
+            }));
+          }, [pointerId, pointerType]);
+        };
+        await closeList();
+
+        // A contextmenu arriving before the timer opens the
+        // list and arms the same release suppression: the
+        // release click does not step either.
+        await dispatchPointer(page, '#back-btn', 'pointerdown',
+          { pointerId: 5 });
+        await page.ui.evaluate(() => {
+          const btn = document.getElementById('back-btn');
+          const r = btn.getBoundingClientRect();
+          btn.dispatchEvent(new MouseEvent('contextmenu', {
+            bubbles: true, cancelable: true,
+            clientX: r.left + 5, clientY: r.top + 5,
+          }));
+        });
+        await pollUntil(() => contextMenuOpen(page), (open) => open,
+          { timeoutMs: 5000,
+            message: 'a contextmenu before the timer opens the history list' });
+        await releaseOnBack(5, 'touch');
+        assert.equal((await tabsInfo(page))[0].url, `${fixtureBase}/p2`,
+          'releasing after a contextmenu-first press does not step back');
+        await closeList();
+
+        // A suppression left standing by a release that ended
+        // elsewhere (the pen left Back, no pointerup reached
+        // this document) does not swallow the next press's
+        // click: a mouse press discards it and steps back.
+        await dispatchPointer(page, '#back-btn', 'pointerdown',
+          { pointerId: 6, pointerType: 'pen' });
+        await pollUntil(() => contextMenuOpen(page), (open) => open,
+          { timeoutMs: 5000,
+            message: 'the long press opens the history list' });
+        await dispatchPointer(page, '#back-btn', 'pointerleave',
+          { pointerId: 6, pointerType: 'pen' });
+        await closeList();
+        await dispatchPointer(page, '#back-btn', 'pointerdown',
+          { pointerId: 7, pointerType: 'mouse' });
+        await releaseOnBack(7, 'mouse');
+        await waitForActiveTab(page,
+          (t, arg) => t.url === arg && t.loadState !== 'loading',
+          { arg: `${fixtureBase}/` });
       });
     });
   });

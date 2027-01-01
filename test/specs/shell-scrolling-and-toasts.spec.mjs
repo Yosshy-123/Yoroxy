@@ -1,14 +1,32 @@
 /*
- * SCR-T1..T3  the page area scrolls with the wheel in both tab layouts, also
- *             while a toast is shown or after a menu was closed. (The interface
- *             is never clipped to its parts with a non-rectangular clip-path:
- *             in Chromium that stops wheel scrolling of the page underneath.)
- * TOAST-T1    a toast has a close button and closes on Escape; a closed toast
- *             lets the container forget its action
- * TOAST-T2    nothing of the interface paints over the page area: no clip-path,
- *             a transparent interface document, the toast is a bar in the layout
- * MODAL-T1    the context menu and the drawer cover the pages while they are
- *             open and hand them back when they close
+ * SCR-T1      the page area scrolls with the wheel in both
+ *             tab layouts. (The interface is never clipped
+ *             to its parts with a non-rectangular clip-path:
+ *             in Chromium that stops wheel scrolling of the
+ *             page underneath.)
+ * SCR-T2      ...also while a toast is shown, in both layouts.
+ * SCR-T3      ...and after a context menu was opened and
+ *             closed.
+ * SCR-T4      the tab strip fades at the edge more tabs lie
+ *             beyond.
+ * TOAST-T1    a toast closes with its close button and with
+ *             Escape, and its Open action still opens the
+ *             blocked page.
+ * TOAST-T1b   a toast waits while the pointer is on it.
+ * TOAST-T1c   a full toast bar pushes out the plainest toast,
+ *             and a plainer arrival over three more
+ *             important ones is dropped.
+ * TOAST-T1d   a plain repetition folds into the standing
+ *             toast: no second copy, its onClose waits for
+ *             that toast to go, and its handle names it.
+ * TOAST-T2    nothing of the interface paints over the page
+ *             area, in both layouts: no clip-path, a
+ *             transparent interface document, the toast a
+ *             bar in the layout above the page area.
+ * MODAL-T1    the context menu covers the pages while it is
+ *             open and hands them back when it closes.
+ * MODAL-T2    ...and so does the drawer of the narrow
+ *             vertical layout.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -204,6 +222,91 @@ describe('shell: toasts', () => {
         await page.ui.waitForFunction(
           () => document.querySelectorAll('#toasts .toast').length === 0,
           null, { timeout: 5000, polling: 100 });
+      });
+    });
+  });
+
+  it('TOAST-T1c: a full toast bar pushes out the plainest toast', async () => {
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('TOAST-T1c', page, async () => {
+        // Made directly through the interface's own toast entry
+        // point, with timeouts long enough that nothing expires
+        // during the check: what leaves the bar leaves by being
+        // pushed out.
+        const shown = () => page.ui.evaluate(() =>
+          [...document.querySelectorAll('#toasts .toast-text')]
+            .map((el) => el.textContent));
+        const make = (opts) => page.ui.evaluate((o) =>
+          window.Yoroxy.ui.toast({
+            ...o,
+            onAction: o.actionLabel ? () => {} : undefined,
+          }) !== null, opts);
+        const long = { timeout: 60000 };
+        assert.equal(await make({ ...long, message: 'info with action', actionLabel: 'Undo' }), true);
+        assert.equal(await make({ ...long, message: 'plain one' }), true);
+        assert.equal(await make({ ...long, message: 'plain two' }), true);
+        // A warning outranks a plain toast and one carrying an
+        // action: a plain one goes, the action stands.
+        assert.equal(await make({ ...long, message: 'a warning', kind: 'warning' }), true);
+        assert.deepEqual(await shown(),
+          ['info with action', 'plain two', 'a warning']);
+        // An error outranks the warning and the action alike:
+        // the plain toast still goes first.
+        assert.equal(await make({ ...long, message: 'an error', kind: 'error' }), true);
+        assert.deepEqual(await shown(),
+          ['info with action', 'a warning', 'an error']);
+        // A plainer toast arriving over three more important
+        // ones is dropped rather than displacing one.
+        assert.equal(await make({ ...long, message: 'plain three' }), false);
+        assert.deepEqual(await shown(),
+          ['info with action', 'a warning', 'an error']);
+      });
+    });
+  });
+
+  it('TOAST-T1d: a plain repetition folds into the standing toast and its onClose waits for it', async () => {
+    await withShellTest({ loadPath: '/' }, async (page) => {
+      await withFailureArtifacts('TOAST-T1d', page, async () => {
+        // Made directly through the interface's own toast entry
+        // point, as TOAST-T1c: the container's registry dedupes
+        // first, so a repetition reaching here is one whose
+        // dedupe window has passed while the toast still
+        // stands. Its onClose must not run at the fold - the
+        // container would forget the new id and end its dedupe
+        // window against a toast still on screen - but when
+        // the standing toast goes, and the folded handle names
+        // that toast, so dismissing by it takes the showing
+        // down and reports both closings.
+        const state = await page.ui.evaluate(() => {
+          const closed = [];
+          const first = window.Yoroxy.ui.toast({
+            message: 'Fold probe', timeout: 60000,
+            onClose: () => closed.push('first'),
+          });
+          const folded = window.Yoroxy.ui.toast({
+            message: 'Fold probe', timeout: 60000,
+            onClose: () => closed.push('folded'),
+          });
+          const before = {
+            count: document.querySelectorAll('#toasts .toast').length,
+            sameElement: !!folded && folded.element === first.element,
+            closed: [...closed],
+          };
+          if (folded) folded.dismiss();
+          return {
+            before,
+            after: {
+              count: document.querySelectorAll('#toasts .toast').length,
+              closed: [...closed],
+            },
+          };
+        });
+        assert.deepEqual(state.before, {
+          count: 1, sameElement: true, closed: [],
+        }, 'the repetition stacks no copy and closes nothing yet');
+        assert.deepEqual(state.after, {
+          count: 0, closed: ['first', 'folded'],
+        }, 'dismissing the folded handle ends the showing and both closings run');
       });
     });
   });

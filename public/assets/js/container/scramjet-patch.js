@@ -1584,7 +1584,7 @@
 
     /* An event the shell names for the user, with the real site:
      *   notify({ opener, kind, ... }) -> boolean
-     * kind is clipboard-write / fullscreen / fullscreen-exit /
+     * kind is clipboard-write / fullscreen /
      * download-failed / opaque-navigation-blocked / dialog-suppressed /
      * plaintext-fragment. A failed download carries its filename
      * suggestion as detail; a suppressed dialog its type as detail;
@@ -8666,8 +8666,8 @@
      * and non-joiner stand, as they stand there, and every
      * invisible or reordering character beside them is
      * refused, tag characters included. */
-    function detailItemOk(text) {
-      if (!text || text.length > DETAIL_MAX_ITEM) return false;
+    function detailItemOk(text, maxItem) {
+      if (!text || text.length > (maxItem || DETAIL_MAX_ITEM)) return false;
       for (var i = 0; i < text.length; i++) {
         var code = stringCharCodeAt(text, i);
         if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
@@ -8708,8 +8708,21 @@
           out[keys[i]] = value;
         } else if (arrayIsArray(value)) {
           if (value.length > DETAIL_MAX_LIST) return undefined;
+          /* An origin list's entries stand under the origin
+           * cap, an XR list's under the item cap, as in the
+           * shell's definition; an empty paymentMethods list
+           * is no shape there either. Whether an entry is an
+           * origin is the shell's judgement (isOrigin), made
+           * where the detail is validated whole. */
+          var originList = keys[i] === 'paymentMethods' ||
+            keys[i] === 'identityProviders';
+          if (keys[i] === 'paymentMethods' && !value.length) {
+            return undefined;
+          }
           for (var j = 0; j < value.length; j++) {
-            if (typeof value[j] !== 'string' || !detailItemOk(value[j])) {
+            if (typeof value[j] !== 'string' ||
+                !detailItemOk(value[j],
+                  originList ? DETAIL_MAX_STRING : DETAIL_MAX_ITEM)) {
               return undefined;
             }
           }
@@ -10275,15 +10288,11 @@
      * fullscreen element is the frame holding that page, does not
      * report it a second time. */
     install(function () {
-      var wasFullscreen = false;
       var onFullscreenChange = function () {
         var el = fullscreenElementOf();
+        /* Entry only: leaving fullscreen needs no notice. */
         if (el && localNameOf(el) !== 'iframe') {
-          wasFullscreen = true;
           notifyShell('fullscreen');
-        } else if (!el && wasFullscreen) {
-          wasFullscreen = false;
-          notifyShell('fullscreen-exit');
         }
       };
       callFn(nativeAddEventListener, patchDocument, 'fullscreenchange', onFullscreenChange);

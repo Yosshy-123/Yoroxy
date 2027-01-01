@@ -692,6 +692,255 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 }
 
 /* =========================
+   Bookmarks bar
+   Under the toolbar, above the page, as in a browser: one
+   compact row of bookmark buttons, the ones that do not fit
+   behind the >> button at the right edge (ui/bookmark-bar.js
+   measures and hides them). The edit form is a bar in the
+   layout under it, as the find bar is.
+========================= */
+
+.bookmark-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: .125rem;
+  height: 2.0625rem;
+  padding: 0 min(.5rem, 8px);
+  background: var(--color-bg-elevated);
+  border-bottom: .0625rem solid var(--color-border);
+}
+
+.bookmark-items {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: .125rem;
+  overflow: hidden;
+}
+
+.bookmark-item {
+  flex: 0 0 auto;
+  /* The first item narrows to the bar rather than vanishing
+     behind >> at a very narrow width. */
+  max-width: min(12rem, 100%);
+  min-width: 0;
+  height: 1.625rem;
+  display: inline-flex;
+  align-items: center;
+  gap: .375rem;
+  padding: 0 .5rem;
+  border: 0;
+  border-radius: .375rem;
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: .8125rem;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+  /* A long press opens the item menu; no callout over it. */
+  -webkit-touch-callout: none;
+}
+
+.bookmark-item:hover {
+  background: var(--color-hover);
+}
+
+.bookmark-item:active {
+  background: var(--color-pressed);
+}
+
+.bookmark-item:focus-visible,
+.bookmark-overflow:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -.0625rem;
+}
+
+.bookmark-item[hidden] {
+  display: none;
+}
+
+.bookmark-icon {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  color: var(--color-text-secondary);
+}
+
+.bookmark-icon svg {
+  width: 1rem;
+  height: 1rem;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.bookmark-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bookmark-empty {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--color-text-secondary);
+  font-size: .8125rem;
+  padding: 0 .5rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bookmark-empty[hidden] {
+  display: none;
+}
+
+.bookmark-overflow {
+  flex: 0 0 auto;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  width: 1.75rem;
+  height: 1.625rem;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: .375rem;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.bookmark-overflow:hover {
+  background: var(--color-hover);
+  color: var(--color-text-primary);
+}
+
+.bookmark-overflow[hidden] {
+  display: none;
+}
+
+.bookmark-overflow .icon svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.bookmark-edit {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 25dvh;
+  overflow-y: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: .5rem;
+  padding: min(.5rem, 8px) min(.75rem, 12px);
+  background: var(--color-bg-elevated);
+  border-bottom: .0625rem solid var(--color-border);
+}
+
+.bookmark-edit[hidden] {
+  display: none;
+}
+
+/* With a refusal standing under the address, the cap above
+ * clipped it out of sight at a narrow width or on a coarse
+ * pointer, where the fields and buttons stack: the form
+ * takes a larger share of the screen then, so the error and
+ * the buttons under it stand whole at ordinary heights and
+ * still share a low screen by scrolling. */
+.bookmark-edit:has(.bookmark-edit-error:not([hidden])) {
+  max-height: 50dvh;
+}
+
+.bookmark-edit-field {
+  flex: 1 1 12rem;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: .1875rem;
+  color: var(--color-text-secondary);
+  font-size: .75rem;
+  font-weight: 600;
+}
+
+.bookmark-edit-address-field {
+  flex: 2 1 16rem;
+  min-width: min(16rem, 100%);
+}
+
+.bookmark-edit-field input {
+  width: 100%;
+  min-width: 0;
+  height: 2rem;
+  padding: 0 .625rem;
+  border: .0625rem solid var(--color-border);
+  border-radius: .5rem;
+  background: var(--color-bg-subtle);
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: .875rem;
+  font-weight: 400;
+}
+
+.bookmark-edit-field input:focus-visible {
+  border-color: var(--color-accent-strong);
+  outline: var(--focus-ring);
+  outline-offset: .0625rem;
+}
+
+.bookmark-edit-field input[aria-invalid="true"] {
+  border-color: var(--color-danger);
+}
+
+.bookmark-edit-error {
+  flex: 1 1 100%;
+  margin: 0;
+  color: var(--color-danger);
+  font-size: .8125rem;
+}
+
+.bookmark-edit-error[hidden] {
+  display: none;
+}
+
+.bookmark-edit-btn {
+  height: 2rem;
+  padding: 0 .875rem;
+  border: .0625rem solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: .8125rem;
+  cursor: pointer;
+}
+
+.bookmark-edit-btn:hover {
+  background: var(--color-hover);
+}
+
+.bookmark-edit-save {
+  border-color: transparent;
+  background: var(--color-accent-solid);
+  color: #fff;
+  font-weight: 600;
+}
+
+.bookmark-edit-save:hover {
+  background: var(--color-accent-solid);
+  filter: brightness(1.08);
+}
+
+/* =========================
    Find bar
    A bar in the layout at the top right, under the toolbar, like
    the toasts: it takes room from the page slot instead of
@@ -1198,6 +1447,19 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   .toast {
     flex-wrap: wrap;
     padding-left: .75rem;
+  }
+
+  /* The message takes its own full row and the kind chip,
+   * the action and the close button share the row under it:
+   * wrapping each onto a row of its own stood a short toast
+   * three rows tall at 240px. */
+  .toast-text {
+    order: -1;
+    flex: 1 1 100%;
+  }
+
+  .toast-action {
+    margin-left: auto;
   }
 }
 
@@ -1764,7 +2026,6 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 }
 
 /* Toast kinds */
-.toast-success { border-left-color: var(--color-accent-strong); }
 .toast-warning { border-left-color: var(--color-warning); }
 .toast-error { border-left-color: var(--color-danger); }
 
@@ -1787,7 +2048,6 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
 
 .toast-warning .toast-kind { color: var(--color-warning); }
 .toast-error .toast-kind { color: var(--color-danger); }
-.toast-success .toast-kind { color: var(--color-accent-strong); }
 
 .toast-kind-icon {
   display: inline-grid;
@@ -2034,6 +2294,33 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
     width: 1.25rem;
     height: 1.25rem;
   }
+
+  /* The bookmarks bar grows to the same 44px targets; the
+   * desktop bar stays compact. Empty, it holds no target at
+   * all - only the note where bookmarks will land - so it
+   * keeps the compact height instead of standing 51px of
+   * empty bar on a phone. */
+  .bookmark-bar {
+    height: 3.1875rem;
+  }
+
+  .bookmark-bar:has(.bookmark-empty:not([hidden])) {
+    height: 2.0625rem;
+  }
+
+  .bookmark-item {
+    height: 2.75rem;
+  }
+
+  .bookmark-overflow {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+
+  .bookmark-edit-field input,
+  .bookmark-edit-btn {
+    height: 2.75rem;
+  }
 }
 
 /* Toolbar folding by main width. After the coarse-pointer block
@@ -2233,6 +2520,19 @@ html[data-tab-layout="horizontal"] .tabbar.has-overflow-after::after {
   .site-btn.has-fragment {
     outline: .0625rem solid Highlight;
     outline-offset: -.0625rem;
+  }
+
+  /* Hover is a background elsewhere; forced colours take it
+   * away, so the bar's hover stands as an outline. */
+  .bookmark-item:hover,
+  .bookmark-overflow:hover {
+    outline: .0625rem solid Highlight;
+    outline-offset: -.0625rem;
+  }
+
+  .bookmark-edit-field input[aria-invalid="true"] {
+    outline: .125rem solid Highlight;
+    outline-offset: .0625rem;
   }
 
   .tab.drop-before,

@@ -4,15 +4,20 @@
  * The only module allowed to read or write settings. Used by the
  * container and the internal pages.
  *
- * This file is a thin facade: it composes
+ * It composes
  *   schema.js       defaults, built-in engines, validation
  *   persistence.js  localStorage / in-memory fallback
  *   engines.js      search-engine API and custom-engine CRUD
- * and owns the one thing none of them do: change notification.
+ * and owns the rest itself: loading and saving the settings
+ * value (the unreadable-value refusal included), permanent
+ * permissions, the saved lists (bookmarks, closed tabs,
+ * downloads, the saved session) with their recording,
+ * removal, restore, snapshot, export and import, multi-write
+ * transactions, and change notification.
  *
- * Load order: config.js, permission-detail.js, text.js, then
- * schema.js, persistence.js, engines.js and store.js of this
- * directory.
+ * Load order: config.js, permission-detail.js, text.js and
+ * stored-address.js, then schema.js, persistence.js, engines.js
+ * and store.js of this directory.
  */
 (function (global) {
   'use strict';
@@ -25,6 +30,8 @@
   /* Stored titles, download file names and sources are cut with
    * common/text.js truncate, so a ZWJ sequence, a flag or a
    * letter with its combining marks is never stored halved. */
+  var storableUrl = Y.storedAddress.storableUrl;
+  var stripCredentials = Y.storedAddress.stripCredentials;
   var truncateText = Y.text.truncate;
   var stripControlBidi = Y.text.stripControlBidi;
 
@@ -146,6 +153,25 @@
     return { settings: clean, persisted: persisted };
   }
 
+  /* Whether a value already standing - a grant, a list entry
+   * a restore found in place - stands in localStorage, judged
+   * by writing the standing text itself back: storage already
+   * holding it answers at once, a memory-only value is
+   * retried against a storage that may have recovered, and
+   * one that still refuses is reported unsaved instead of
+   * the standing state being read as a saved one. The text
+   * is the raw standing value, never a re-serialised
+   * projection, so nothing standing is rewritten away. */
+  function standingSettingsPersisted() {
+    var text = Persistence.readRaw();
+    return text !== null && Persistence.writeRaw(text);
+  }
+  function standingListPersisted(feature) {
+    var text = Persistence.readKey(LIST_KEYS[feature]);
+    return text !== null &&
+      Persistence.writeKey(LIST_KEYS[feature], text);
+  }
+
   /* A change made of several writes (reset, import, the session-
    * restore switch and its session) must not half-land: under a full quota
    * a deletion can succeed where a write cannot, and the part
@@ -244,9 +270,8 @@
   }
 
   global.addEventListener('storage', function (ev) {
-    if (ev.key !== null && ev.key !== C.SETTINGS_KEY &&
-        ev.key !== 'yoroxy:bookmarks' && ev.key !== 'yoroxy:closed-tabs' &&
-        ev.key !== 'yoroxy:session' && ev.key !== 'yoroxy:downloads') return;
+    if (ev.key !== null &&
+        knownStorageKeys().indexOf(ev.key) === -1) return;
     notifyListeners();
   });
 
@@ -416,7 +441,7 @@
    * and a detail beside several features is invalid. All or nothing:
    * when the stored grants are at their cap and the new ones do not
    * fit - the entry cap, or the stored-detail size caps - nothing is
-   * written and false is returned, so the caller can treat the answer
+   * written and null is returned, so the caller can treat the answer
    * as allow-once. Invalid input likewise, and so is an http origin
    * and a feature allowed without a prompt, whose entry would never
    * be consulted (schema.js). An unreadable stored settings value
@@ -424,28 +449,33 @@
    * back to defaults over it, and saving those defaults with the
    * grant would destroy the unreadable value the user has not
    * chosen to discard. The caller treats the answer as allow-once.
+   * A grant that stands is 'granted' when it reached localStorage
+   * and 'granted-unsaved' when it stands in this window's memory
+   * only, as restoreBookmark's outcomes name it: the memory grant
+   * covers requests until the window closes, so it is neither
+   * allow-once nor a saved grant, and the caller says which.
    */
   function grantPermissions(origin, features, detail) {
-    if (!Schema.isPermissionOrigin(origin) ||
+    if (!Y.permissionDetail.isOrigin(origin) ||
         origin.indexOf('https://') !== 0 ||
         !Array.isArray(features) || !features.length) {
-      return false;
+      return null;
     }
     var wanted = [];
     for (var i = 0; i < features.length; i++) {
-      if (!Schema.isPermissionFeature(features[i])) return false;
+      if (!Schema.isPermissionFeature(features[i])) return null;
       if (wanted.indexOf(features[i]) === -1) wanted.push(features[i]);
     }
     var canonical = Y.permissionDetail.normalize(
       detail === undefined ? null : detail, wanted);
-    if (canonical === undefined) return false;
+    if (canonical === undefined) return null;
     if (wanted.some(function (feature) {
       return feature === 'screen-wake-lock' ||
         feature === 'speaker-selection' ||
         (feature === 'persistent-storage' && !canonical);
-    })) return false;
+    })) return null;
     var s = load();
-    if (loadProblem) return false;
+    if (loadProblem) return null;
     var expiresAt = Date.now() + Schema.PERMISSION_TTL_MS;
     /* Asking again and being allowed again renews the grant: an
      * existing entry's expiry moves out to the new one (never in,
@@ -462,18 +492,25 @@
       return false;
     });
     if (!missing.length) {
-      if (!renewed) return true;
+      /* Already standing is granted as it stands: in storage,
+       * or in this window's memory only, named the same way a
+       * fresh memory-only grant is. */
+      if (!renewed) {
+        return standingSettingsPersisted()
+          ? 'granted' : 'granted-unsaved';
+      }
       var renewedSave = save(s);
-      return !!renewedSave && renewedSave.persisted;
+      if (!renewedSave) return null;
+      return renewedSave.persisted ? 'granted' : 'granted-unsaved';
     }
-    if (s.permissions.length + missing.length > Schema.MAX_PERMISSIONS) return false;
+    if (s.permissions.length + missing.length > Schema.MAX_PERMISSIONS) return null;
     if (canonical) {
       var detailJson = JSON.stringify(canonical).length;
       var detailTotal = s.permissions.reduce(function (sum, g) {
         return sum + (g.detail ? JSON.stringify(g.detail).length : 0);
       }, 0);
       if (detailJson > C.MAX_PERMISSION_DETAIL_JSON ||
-          detailTotal + detailJson > C.MAX_PERMISSION_DETAIL_TOTAL_JSON) return false;
+          detailTotal + detailJson > C.MAX_PERMISSION_DETAIL_TOTAL_JSON) return null;
     }
     missing.forEach(function (feature) {
       var entry = { origin: origin, feature: feature };
@@ -481,12 +518,9 @@
       entry.expiresAt = expiresAt;
       s.permissions.push(entry);
     });
-    /* True only when the grant reached localStorage: a grant
-     * held in this window's memory alone is reported unsaved,
-     * so the caller treats the answer as allow-once and says
-     * the site will ask again. */
     var saved = save(s);
-    return !!saved && saved.persisted;
+    if (!saved) return null;
+    return saved.persisted ? 'granted' : 'granted-unsaved';
   }
 
   /* Removes the one grant naming this origin, feature and detail
@@ -583,6 +617,12 @@
       wanted.push(entry);
     });
     var persisted = true;
+    if (!wanted.length && restored) {
+      /* Every grant counted was already standing: whether it
+       * stands saved is judged as a fresh write's is, not
+       * assumed from its standing. */
+      persisted = standingSettingsPersisted();
+    }
     if (wanted.length) {
       var saveResult = save(s);
       persisted = !!saveResult && saveResult.persisted;
@@ -633,7 +673,7 @@
       if (!g || typeof g !== 'object' || Array.isArray(g) ||
           typeof g.expiresAt !== 'number' || !isFinite(g.expiresAt) ||
           g.expiresAt > now) return false;
-      if (!Schema.isPermissionOrigin(g.origin) ||
+      if (!Y.permissionDetail.isOrigin(g.origin) ||
           g.origin.indexOf('https://') !== 0 ||
           !Schema.isPermissionFeature(g.feature)) return false;
       var detail = Y.permissionDetail.normalize(
@@ -675,8 +715,19 @@
     sessionRestore: 'yoroxy:session',
     downloads: 'yoroxy:downloads'
   };
-  /* The saved lists, by the name every list operation takes. */
+  /* The saved lists, by the name every list operation takes:
+   * one definition, read by the Settings page for the lists
+   * it names, as FEATURE_NAMES below is. */
   var LISTS = ['bookmarks', 'closedTabs', 'sessionRestore', 'downloads'];
+  /* The lists by the name the pages and the shell call them:
+   * one definition, read by the internal pages for their
+   * headings and status text and by listBlockedText below. */
+  var FEATURE_NAMES = {
+    bookmarks: 'Bookmarks',
+    closedTabs: 'Restore closed tabs',
+    sessionRestore: 'Session restore',
+    downloads: 'Download list'
+  };
   var MAX_BOOKMARKS = C.MAX_BOOKMARKS;
   var MAX_CLOSED_TABS = 25;
   var MAX_DOWNLOADS = 200;
@@ -773,26 +824,6 @@
       pinned: !!item.pinned };
     if (restrictions) entry.sandboxRestrictions = restrictions;
     return entry;
-  }
-
-  /* The cap is on the address as stored, not as handed in:
-   * normalisation can expand it far past the cap (a short
-   * address of characters the URL parser percent-encodes), and
-   * storing that form would write a row the next read drops as
-   * unusable and the list then stands unreadable. Judging the
-   * normalised href is what every recording path shares -
-   * bookmarks, closed tabs, the session, downloads and import
-   * all store through here. */
-  function storableUrl(url) {
-    if (typeof url !== 'string' || url.length > C.MAX_STORED_URL) return null;
-    try {
-      var u = new URL(url);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      if (u.username || u.password) return null;
-      return u.href.length <= C.MAX_STORED_URL ? u.href : null;
-    } catch (err) {
-      return null;
-    }
   }
 
   function cleanTitle(title, url) {
@@ -932,6 +963,31 @@
       listAccessUnreadable(feature);
   }
 
+  /* Why a saved list cannot be changed at all right now, or
+   * '': its stored value could not be read whole (or cannot
+   * be read from storage), so recording, removing and editing
+   * all refuse rather than drop the unreadable part, and the
+   * way out is discarding the value in Settings. One wording,
+   * named the same from the star, the bookmarks bar and the
+   * list pages, instead of reporting a change that never
+   * happened or offering an undo for it. */
+  function listBlockedText(feature) {
+    if (unreadableList(feature) !== null) {
+      return 'Saved data for ' + FEATURE_NAMES[feature] +
+        ' could not be read whole, so nothing was changed: ' +
+        'the unreadable value is kept as it stands until it ' +
+        'is copied or discarded in Settings.';
+    }
+    if (listAccessUnreadable(feature)) {
+      return 'Saved data for ' + FEATURE_NAMES[feature] +
+        ' cannot be read from storage, so nothing was ' +
+        'changed: what is saved is kept as it stands until ' +
+        'storage can be read again or the saved value is ' +
+        'discarded in Settings.';
+    }
+    return '';
+  }
+
   /* The confirmed way out of an unreadable or read-blocked list
    * value: delete it. True only when the deletion reached
    * localStorage. */
@@ -1000,23 +1056,6 @@
 
   function getBookmarks() { return readList('bookmarks', MAX_BOOKMARKS); }
 
-  /* The address with any credentials stripped and the rest
-   * normalised, or null when it is not an http(s) address at
-   * all. Only ever compared against bookmarks already stored;
-   * it is never stored by the removal below. */
-  function strippedUrl(url) {
-    if (typeof url !== 'string') return null;
-    try {
-      var u = new URL(url);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      u.username = '';
-      u.password = '';
-      return u.href;
-    } catch (err) {
-      return null;
-    }
-  }
-
   /* Adds a bookmark, or removes it when it is already there.
    * Returns 'added' or 'removed' when the change reached
    * localStorage, 'added-unsaved' or 'removed-unsaved' when it
@@ -1035,7 +1074,7 @@
   function toggleBookmark(url, title) {
     if (listBlocked('bookmarks')) return null;
     var clean = storableUrl(url);
-    var target = clean || strippedUrl(url);
+    var target = clean || stripCredentials(url);
     var list = getBookmarks();
     var at = -1;
     if (target) {
@@ -1052,19 +1091,38 @@
   }
 
   /* Puts a removed bookmark back where it was (the undo of a
-   * removal). True when the bookmark stands in the list again -
-   * put back here, or already there again, which is the state
-   * the undo asked for and not a failure. False only when it
-   * could not be put back: the address may not be stored, or
-   * the list filled meanwhile. */
+   * removal). 'restored' when the bookmark stands in the list
+   * again in storage - put back here, or already there again,
+   * which is the state the undo asked for and not a failure;
+   * 'restored-unsaved' when it stands in this window's memory
+   * only, as toggleBookmark's unsaved forms name it, so every
+   * undo path warns the same way instead of reading the
+   * memory-only write as a failure or passing it in silence;
+   * null only when it could not be put back: the address may
+   * not be stored, the list is unreadable, the list filled
+   * meanwhile, or the address stands again under another
+   * title - that bookmark is not this entry restored, as a
+   * closed tab standing under other restrictions is not
+   * (restoreClosedTab): standing counts as restored only
+   * when the entry standing is this one in content, its
+   * recording time aside, the one rule every restore here
+   * and in engines.js judges by. */
   function restoreBookmark(entry, index) {
-    if (!entry) return false;
-    if (listBlocked('bookmarks')) return false;
+    if (!entry) return null;
+    if (listBlocked('bookmarks')) return null;
     var clean = storableUrl(entry.url);
-    if (!clean) return false;
+    if (!clean) return null;
     var list = getBookmarks();
-    if (list.some(function (b) { return b.url === clean; })) return true;
-    if (list.length >= MAX_BOOKMARKS) return false;
+    var standing = null;
+    list.forEach(function (b) { if (b.url === clean) standing = b; });
+    if (standing) {
+      if (standing.title !== cleanTitle(entry.title, clean)) {
+        return null;
+      }
+      return standingListPersisted('bookmarks')
+        ? 'restored' : 'restored-unsaved';
+    }
+    if (list.length >= MAX_BOOKMARKS) return null;
     var at = typeof index === 'number' && isFinite(index)
       ? Math.max(0, Math.min(list.length, Math.floor(index))) : 0;
     list.splice(at, 0, {
@@ -1072,7 +1130,8 @@
       title: cleanTitle(entry.title, clean),
       at: typeof entry.at === 'number' && isFinite(entry.at) ? entry.at : Date.now()
     });
-    return writeList('bookmarks', list);
+    return writeList('bookmarks', list)
+      ? 'restored' : 'restored-unsaved';
   }
 
   /* False when nothing was removed - no such bookmark stands,
@@ -1168,29 +1227,35 @@
     return index;
   }
 
-  /* Puts a removed closed-tab entry back where it was (its undo).
-   * True only when the address stands in the list again - put back
-   * here, or recorded again meanwhile, which is not a failure.
-   * False only when it could not be put back: the address may
-   * not be stored, or the list filled. */
+  /* Puts a removed closed-tab entry back where it was (its undo),
+   * in restoreBookmark's three outcomes: 'restored' when the
+   * address stands in the list again in storage - put back here,
+   * or recorded again meanwhile, which is not a failure;
+   * 'restored-unsaved' when it stands in this window's memory
+   * only; null only when it could not be put back: the address
+   * may not be stored, the list is unreadable, or it filled. */
   function restoreClosedTab(entry, index) {
-    if (!entry) return false;
-    if (listBlocked('closedTabs')) return false;
+    if (!entry) return null;
+    if (listBlocked('closedTabs')) return null;
     var clean = storableUrl(entry.url);
-    if (!clean) return false;
+    if (!clean) return null;
     var restrictions = cleanSandboxRestrictions(
       entry.sandboxRestrictions);
-    if (restrictions === false) return false;
+    if (restrictions === false) return null;
     var list = getClosedTabs();
     var standing = null;
     list.forEach(function (t) { if (t.url === clean) standing = t; });
     if (standing) {
-      /* Standing under other restrictions (or none) is not this
-       * entry restored: the address alone is not its identity. */
-      return JSON.stringify(standing.sandboxRestrictions || null) ===
-        JSON.stringify(restrictions);
+      /* Standing under another title, or other restrictions
+       * (or none), is not this entry restored: the address
+       * alone is not its identity (restoreBookmark). */
+      if (standing.title !== cleanTitle(entry.title, clean) ||
+          JSON.stringify(standing.sandboxRestrictions || null) !==
+          JSON.stringify(restrictions)) return null;
+      return standingListPersisted('closedTabs')
+        ? 'restored' : 'restored-unsaved';
     }
-    if (list.length >= MAX_CLOSED_TABS) return false;
+    if (list.length >= MAX_CLOSED_TABS) return null;
     var at = typeof index === 'number' && isFinite(index)
       ? Math.max(0, Math.min(list.length, Math.floor(index))) : 0;
     var restored = {
@@ -1201,7 +1266,8 @@
     };
     if (restrictions) restored.sandboxRestrictions = restrictions;
     list.splice(at, 0, restored);
-    return writeList('closedTabs', list);
+    return writeList('closedTabs', list)
+      ? 'restored' : 'restored-unsaved';
   }
 
   /* ------------------------------------------------------ downloads */
@@ -1434,23 +1500,38 @@
     return writeList('downloads', kept);
   }
 
-  /* Puts a removed download entry back where it was (its undo).
-   * True when its id stands in the list again - put back here,
-   * or recorded again meanwhile, which is not a failure. False
-   * only when it could not be put back: the entry is not
-   * storable, or the list filled meanwhile. */
+  /* Puts a removed download entry back where it was (its undo),
+   * in restoreBookmark's three outcomes: 'restored' when its id
+   * stands in the list again in storage - put back here, or
+   * recorded again meanwhile, which is not a failure;
+   * 'restored-unsaved' when it stands in this window's memory
+   * only; null only when it could not be put back: the entry is
+   * not storable, the list is unreadable, or it filled. */
   function restoreDownload(entry, index) {
-    if (!entry) return false;
-    if (listBlocked('downloads')) return false;
+    if (!entry) return null;
+    if (listBlocked('downloads')) return null;
     var clean = cleanDownload(entry);
-    if (!clean || !clean.id) return false;
+    if (!clean || !clean.id) return null;
     var list = getDownloads();
-    if (list.some(function (d) { return d.id === clean.id; })) return true;
-    if (list.length >= MAX_DOWNLOADS) return false;
+    var standing = null;
+    list.forEach(function (d) {
+      if (d.id === clean.id) standing = d;
+    });
+    if (standing) {
+      /* The id standing over another entry's content is
+       * not this entry restored (restoreBookmark). */
+      if (standing.filename !== clean.filename ||
+          standing.url !== clean.url ||
+          standing.source !== clean.source) return null;
+      return standingListPersisted('downloads')
+        ? 'restored' : 'restored-unsaved';
+    }
+    if (list.length >= MAX_DOWNLOADS) return null;
     var at = typeof index === 'number' && isFinite(index)
       ? Math.max(0, Math.min(list.length, Math.floor(index))) : 0;
     list.splice(at, 0, clean);
-    return writeList('downloads', list);
+    return writeList('downloads', list)
+      ? 'restored' : 'restored-unsaved';
   }
 
   function clearDownloads() {
@@ -1626,19 +1707,21 @@
    * against the session as it now stands - the shell keeps saving
    * it as tabs change, and those changes are not the undo's to
    * revert. `wasActive` names the removed tab as the one that was
-   * active when saved. */
+   * active when saved. The outcomes are restoreBookmark's three:
+   * 'restored', 'restored-unsaved' in this window's memory only,
+   * or null when it could not be put back. */
   function restoreSessionTab(entry, index, wasActive) {
-    if (!load().features.sessionRestore || !entry) return false;
-    if (listBlocked('sessionRestore')) return false;
+    if (!load().features.sessionRestore || !entry) return null;
+    if (listBlocked('sessionRestore')) return null;
     var clean = storableUrl(entry.url);
-    if (!clean) return false;
+    if (!clean) return null;
     var session = getSession();
     var tabs = session ? session.tabs.slice() : [];
-    if (tabs.length >= C.MAX_TABS) return false;
+    if (tabs.length >= C.MAX_TABS) return null;
     var at = typeof index === 'number' && isFinite(index)
       ? Math.max(0, Math.min(tabs.length, Math.floor(index))) : tabs.length;
     var restored = sessionEntry(entry, clean);
-    if (!restored) return false;
+    if (!restored) return null;
     tabs.splice(at, 0, restored);
     var activeIndex = session ? session.activeIndex : -1;
     if (wasActive) activeIndex = at;
@@ -1647,7 +1730,7 @@
       tabs: tabs,
       activeIndex: activeIndex,
       at: session ? session.at : Date.now()
-    });
+    }) ? 'restored' : 'restored-unsaved';
   }
 
   /* One list's stored data alone, for an undo that touches only
@@ -1819,17 +1902,28 @@
     var listMissing = 0;
     (snapshot.list || []).forEach(function (entry) {
       var key = identity(entry);
-      /* Already standing is restored, cap or no cap - for a
-       * closed tab, standing under other sandbox restrictions
-       * (or none) is not the entry restored, and the list holds
-       * one entry per address, so it counts missing rather than
-       * standing beside it or being reported restored. */
+      /* Already standing is restored, cap or no cap, only
+       * when the entry standing is this one in content, its
+       * recording time aside - the single restores' rule
+       * (restoreBookmark): a bookmark under another title, a
+       * closed tab under another title or other sandbox
+       * restrictions (or none), a download id over another
+       * entry's content, is not the entry restored, and the
+       * list holds one entry per identity, so it counts
+       * missing rather than standing beside it or being
+       * reported restored. */
       if (key && present[key]) {
-        if (feature === 'closedTabs' &&
-            JSON.stringify(present[key].sandboxRestrictions || null) !==
-              JSON.stringify(entry.sandboxRestrictions || null)) {
-          listMissing++;
-        }
+        var standingEntry = present[key];
+        var sameContent = feature === 'downloads'
+          ? standingEntry.filename === entry.filename &&
+            standingEntry.url === entry.url &&
+            standingEntry.source === entry.source
+          : standingEntry.title === entry.title &&
+            (feature !== 'closedTabs' ||
+              JSON.stringify(
+                standingEntry.sandboxRestrictions || null) ===
+              JSON.stringify(entry.sandboxRestrictions || null));
+        if (!sameContent) listMissing++;
         return;
       }
       if (!key || merged.length >= caps[feature]) { listMissing++; return; }
@@ -2608,7 +2702,10 @@
     return readableCount(feature);
   }
 
-  var engines = Y.settingsEngines.create({ load: load, save: save });
+  var engines = Y.settingsEngines.create({
+    load: load, save: save,
+    standingPersisted: standingSettingsPersisted
+  });
 
   Y.settings = {
     load: load,
@@ -2668,6 +2765,9 @@
     discardUnreadable: discardUnreadable,
     unreadableList: unreadableList,
     listAccessUnreadable: listAccessUnreadable,
+    listBlockedText: listBlockedText,
+    lists: LISTS,
+    featureNames: FEATURE_NAMES,
     discardUnreadableList: discardUnreadableList,
     unknownStoredKeyCount: unknownStoredKeyCount,
     storageDiverged: Persistence.diverged,

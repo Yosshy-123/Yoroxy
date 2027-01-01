@@ -131,7 +131,7 @@ describe('shell interface', () => {
     });
   });
 
-  it('SHELL-UI-05: Alt+Shift+B bookmarks and removes, Alt+Z undoes the removal', async () => {
+  it('SHELL-UI-05: Alt+Shift+B bookmarks silently and removes with an undo', async () => {
     await withShellTest(
       {},
       async (page, { fixtureBase }) => {
@@ -144,13 +144,19 @@ describe('shell interface', () => {
               .getAttribute('aria-pressed') === 'true', null, { polling: 100 });
           assert.equal(await page.getAttribute('#bookmark-btn', 'aria-label'),
             'Remove bookmark');
+          assert.equal(await page.textContent('#toasts'), '',
+            'adding a bookmark shows no toast');
           await page.keyboard.press('Alt+Shift+b');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn')
               .getAttribute('aria-pressed') === 'false', null, { polling: 100 });
+          // A removal can lose a custom title and the place, so
+          // it offers the same Undo as a bar deletion.
           assert.match(await page.textContent('#toasts'),
-            /Bookmark removed/);
-          await page.keyboard.press('Alt+z');
+            /Bookmark removed\./, 'removing names itself');
+          assert.match(await page.textContent('#toasts'), /Undo/,
+            'removing offers an undo');
+          await page.keyboard.press('Alt+Shift+b');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn')
               .getAttribute('aria-pressed') === 'true', null, { polling: 100 });

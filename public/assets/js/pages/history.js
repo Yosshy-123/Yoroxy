@@ -247,13 +247,27 @@
           P.savedStatus('closed-tabs')(blocked, true);
           return;
         }
+        var standing = S.getClosedTabs().some(function (t) {
+          return t.url === item.url && t.at === item.at;
+        });
+        if (!standing) {
+          P.savedStatus('closed-tabs')(
+            'That closed tab was already removed.', false);
+          render();
+          return;
+        }
         var index = S.removeClosedTab(item.url, item.at);
         P.showUndo('Closed tab "' + (item.title || item.url) +
           '" deleted.' + (S.isPersistent() ? '' :
             ' The deletion could not be saved to storage, so ' +
             'it may return when this window closes.'),
           function () {
-            if (!S.restoreClosedTab(item, index)) {
+            var restored = S.restoreClosedTab(item, index);
+            if (restored === 'restored-unsaved') {
+              P.savedStatus('closed-tabs')(
+                'Closed tab restored in this window only: the ' +
+                'change could not be saved to storage.', true);
+            } else if (!restored) {
               P.savedStatus('closed-tabs')('Closed tab "' +
                 (item.title || item.url) + '" could not be restored.',
                 true);
@@ -313,7 +327,12 @@
             return;
           }
           var current = S.getSession();
-          if (!current) return;
+          if (!current) {
+            P.savedStatus('session')(
+              'That saved session tab was already removed.', false);
+            render();
+            return;
+          }
           /* The row's own place first: current holds fresh objects,
            * and identical tabs differ only by place. If the session
            * moved under the page, fall back to the first tab that
@@ -329,7 +348,12 @@
           if (!same(current.tabs[index])) {
             index = current.tabs.findIndex(same);
           }
-          if (index === -1) return;
+          if (index === -1) {
+            P.savedStatus('session')(
+              'That saved session tab was already removed.', false);
+            render();
+            return;
+          }
           var wasActive = index === current.activeIndex;
           var removedTab = S.removeSessionTab(index);
           P.showUndo('Removed "' + (item.title || item.url) +
@@ -338,7 +362,13 @@
               ? ' The removal could not be saved to storage, ' +
                 'so it may return when this window closes.'
               : ''), function () {
-            if (!S.restoreSessionTab(item, index, wasActive)) {
+            var restored = S.restoreSessionTab(item, index, wasActive);
+            if (restored === 'restored-unsaved') {
+              P.savedStatus('session')(
+                'Saved session tab restored in this window ' +
+                'only: the change could not be saved to ' +
+                'storage.', true);
+            } else if (!restored) {
               P.savedStatus('session')('"' + (item.title || item.url) +
                 '" could not be restored to the saved session.', true);
             }
@@ -376,6 +406,7 @@
       },
       confirmLabel: 'Delete all',
       doneText: 'Closed-tab list deleted.',
+      alreadyText: 'The closed-tab list was already empty.',
       sectionId: 'closed-tabs',
       feature: 'closedTabs',
       clear: function () { return S.clearClosedTabs(); }
@@ -395,6 +426,7 @@
       },
       confirmLabel: 'Delete saved session',
       doneText: 'Saved session deleted.',
+      alreadyText: 'The saved session was already deleted.',
       sectionId: 'session',
       feature: 'sessionRestore',
       clear: function () { return S.clearSession(); }

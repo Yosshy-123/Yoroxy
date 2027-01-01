@@ -120,7 +120,7 @@ export function resolveLimits(profile = 'standard', overrides = {}) {
  */
 export function effectiveCap(cap, total, totalCap) {
   if (cap >= totalCap) return cap;
-  const fill = totalCap > 0 ? total / totalCap : 1;
+  const fill = total / totalCap;
   if (fill < 0.5) return cap;
   if (fill < 0.75) return Math.max(1, Math.ceil(cap / 2));
   if (fill < 0.9) return Math.max(1, Math.ceil(cap / 4));

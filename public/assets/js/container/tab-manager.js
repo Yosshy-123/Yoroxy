@@ -25,7 +25,7 @@
  *         that navigation is the load that landed, failed whether
  *         it landed on an error page), 'limit' (the tab limit was
  *         reached), 'notice' (a page event the shell announces:
- *         fullscreen entered or left), 'truncated' (a history entry
+ *         fullscreen entered), 'truncated' (a history entry
  *         too long to reopen from its stored form),
  *         'focusAddress' (the last tab closed and its replacement is a New
  *         Tab page: focus belongs in the address bar; with
@@ -195,13 +195,13 @@
      * the same step, so no update ever carries the old site's
      * level for the new page. Returns whether anything changed. */
     function refreshTab(tab) {
-      var timedOutBefore = tab.loadTimeoutNotice;
+      var wasLoading = tab.loadState === 'loading';
       var changed = Poller.refresh(tab, registry.rename);
       /* A load that just timed out settles on whatever document
        * stands: its icon is read again, as at a load landing or
        * a Stop, instead of the page being left keeping its icon
        * on a tab that now stands elsewhere (or nowhere). */
-      if (!timedOutBefore && tab.loadTimeoutNotice) {
+      if (wasLoading && tab.loadState === 'failed') {
         Favicon.updateFavicon(tab, onFaviconChange,
           faviconFramePrefix, faviconFetchProxied);
       }
@@ -938,10 +938,10 @@
               var owner = listened.tab;
               if (!owner || owner.closed ||
                   owner.iframe.__yoroxyTab !== owner) return;
-              emit('notice', {
-                tab: owner,
-                kind: doc.fullscreenElement ? 'fullscreen' : 'fullscreen-exit'
-              });
+              /* Entry only: leaving fullscreen needs no notice. */
+              if (doc.fullscreenElement) {
+                emit('notice', { tab: owner, kind: 'fullscreen' });
+              }
             });
           } catch (err) { /* ignore */ }
           watchNavigation(tab, win, listened);
@@ -1433,7 +1433,6 @@
       tab.replaceNextAt = 0;
       tab.lateLoad = null;
       tab.fragmentRecorded = null;
-      tab.loadTimeoutNotice = false;
       tab.loadState = 'loading';
       tab.loadStarted = performance.now();
       tab.reloadLoad = true;
@@ -1514,7 +1513,6 @@
        * after Stop: advancing the token makes the queued run a no-op and
        * its completion stale. */
       tab.navToken = ++navSeq;
-      tab.loadTimeoutNotice = false;
       tab.reloadLoad = false;
       tab.loadState = settledState === 'loaded' ? 'loaded' : 'stopped';
       Model.clearPending(tab);

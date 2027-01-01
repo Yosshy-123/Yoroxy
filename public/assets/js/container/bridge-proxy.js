@@ -122,7 +122,7 @@
  *   notify({ opener, kind, detail }) -> boolean
  *                                 a page event the shell announces:
  *                                 kind is 'clipboard-write',
- *                                 'fullscreen', 'fullscreen-exit',
+ *                                 'fullscreen',
  *                                 'download-failed',
  *                                 'opaque-navigation-blocked',
  *                                 'dialog-suppressed',
@@ -429,8 +429,12 @@
         actionLabel: 'Open',
         timeout: 10000,
         /* The same site retrying the same pop-up is one event: the first
-         * toast and its action stand, repeats inside the window drop. */
-        dedupeKey: 'popup\n' + (openerId || '') + '\n' + target + '\n' + (tabName || ''),
+         * toast and its action stand, repeats inside the window drop.
+         * The asking origin stands in the key: another frame in the
+         * same tab asking for the same target is a different event,
+         * named for its own site and opened as its own navigation. */
+        dedupeKey: 'popup\n' + (openerId || '') + '\n' +
+          (initiator || '') + '\n' + target + '\n' + (tabName || ''),
         onAction: function () {
           var existing = tabName ? tabs.findByName(tabName, groupId) : null;
           if (existing) {
@@ -659,7 +663,9 @@
           kind: 'warning',
           message: 'Pop-up blocked: a form submission to a new tab was blocked.',
           timeout: 10000,
-          dedupeKey: 'popup-form\n' + openerTab.id + '\n' + (name || '')
+          dedupeKey: 'popup-form\n' + openerTab.id + '\n' +
+            (requestingOrigin(options.opener) || '') + '\n' +
+            (name || '')
         });
         return { abort: true };
       }
@@ -1113,7 +1119,7 @@
     }
 
     var NOTICE_KINDS = Object.create(null);
-    ['clipboard-write', 'fullscreen', 'fullscreen-exit', 'download-failed',
+    ['clipboard-write', 'fullscreen', 'download-failed',
       'opaque-navigation-blocked', 'dialog-suppressed',
       'plaintext-fragment', 'file-drop-blocked']
       .forEach(function (kind) { NOTICE_KINDS[kind] = 1; });
@@ -1176,8 +1182,6 @@
         message = host + ' copied to your clipboard.';
       } else if (req.kind === 'fullscreen') {
         message = host + ' is now fullscreen. Press Esc to exit.';
-      } else if (req.kind === 'fullscreen-exit') {
-        message = host + ' left fullscreen.';
       } else if (req.kind === 'opaque-navigation-blocked') {
         message = host + ' tried to open a tab or navigate the top ' +
           'level from an embedded frame, which was blocked.';
@@ -1201,10 +1205,19 @@
         message = 'Download failed' + (detail ? ': ' + detail : '') +
           ' (from ' + host + '). The file was not saved.';
       }
+      /* What the page was stopped from doing, and the
+       * readable fragment, warn as the shell's own file-drop
+       * warning does; a copy or a fullscreen the user can see
+       * happened is plain information. */
       toast({
         message: message,
-        kind: req.kind === 'download-failed' ? 'warning' : undefined,
-        dedupeKey: 'notice\n' + tab.id + '\n' + req.kind + '\n' + detail
+        kind: req.kind === 'clipboard-write' ||
+          req.kind === 'fullscreen' ? undefined : 'warning',
+        /* The origin stands in the key: the same notice from
+         * another frame in the tab names that frame's site,
+         * not the first one's. */
+        dedupeKey: 'notice\n' + tab.id + '\n' + origin + '\n' +
+          req.kind + '\n' + detail
       });
       return true;
     }
@@ -1249,7 +1262,8 @@
           message: (Y.url.hostOf(origin) || origin) +
             ' tried to download more files than a page may start ' +
             'on its own, so the extra downloads were blocked.',
-          dedupeKey: 'notice\n' + tab.id + '\ndownload-blocked'
+          dedupeKey: 'notice\n' + tab.id + '\n' + origin +
+            '\ndownload-blocked'
         });
         return false;
       }
@@ -1293,13 +1307,20 @@
         source: Y.url.hostOf(origin) || origin
       });
       var host = Y.url.hostOf(origin) || origin;
+      /* The origin and whether the toast carries its action
+       * stand in the key: the same file name from another
+       * site, or a showing whose View downloads action the
+       * standing one lacks (or the reverse), is not a repeat
+       * of it. */
+      var hasAction = !!(recorded && shellOpenDownloads);
       toast({
         message: 'Download started: ' + toastFilename(filename) +
           ' (from ' + host + ').',
-        dedupeKey: 'notice\n' + tab.id + '\ndownload\n' + filename,
-        actionLabel: recorded && shellOpenDownloads
-          ? 'View downloads' : undefined,
-        onAction: recorded && shellOpenDownloads
+        dedupeKey: 'notice\n' + tab.id + '\n' + origin +
+          '\ndownload\n' + filename + '\n' +
+          (hasAction ? 'action' : 'no-action'),
+        actionLabel: hasAction ? 'View downloads' : undefined,
+        onAction: hasAction
           ? function () { shellOpenDownloads(); } : undefined
       });
       return true;
@@ -1364,13 +1385,15 @@
           source: Y.url.hostOf(url.origin) || url.origin
         });
         var host = Y.url.hostOf(url.origin) || url.origin;
+        var hasAction = !!(recorded && shellOpenDownloads);
         toast({
           message: 'Download started: ' + toastFilename(filename) +
             ' (from ' + host + ').',
-          dedupeKey: 'notice\n' + tab.id + '\ndownload\n' + filename,
-          actionLabel: recorded && shellOpenDownloads
-            ? 'View downloads' : undefined,
-          onAction: recorded && shellOpenDownloads
+          dedupeKey: 'notice\n' + tab.id + '\n' + url.origin +
+            '\ndownload\n' + filename + '\n' +
+            (hasAction ? 'action' : 'no-action'),
+          actionLabel: hasAction ? 'View downloads' : undefined,
+          onAction: hasAction
             ? function () { shellOpenDownloads(); } : undefined
         });
       }

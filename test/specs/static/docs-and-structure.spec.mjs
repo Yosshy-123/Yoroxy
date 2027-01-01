@@ -63,7 +63,14 @@
  * STRUCT-T4    public/assets/dist/ matches the sources: rebuilding a
  *              bundle reproduces the committed file byte for byte, and
  *              each page references it (and any bundle it prefetches)
- *              by its content hash, in a live tag. Pages with an
+ *              by its content hash, in a live tag. Every real page
+ *              also stands under the build's own tag judgement
+ *              (assertKnownTags: no meta refresh, no real-URL
+ *              href, no tag outside the manifest forms) and the
+ *              real source trees under assertAllSourcesUsed, so
+ *              a page or source the build would refuse fails
+ *              here, in the gate CI runs, not only when someone
+ *              next runs the build. Pages with an
  *              identical CSS source list reference the one shared
  *              stylesheet bundle, not a copy per page. The vendored
  *              bodies are referenced by content hash the same way -
@@ -1052,6 +1059,30 @@ describe('structure', () => {
       [...expectedFiles].sort(),
       'dist/ holds exactly the bundles the manifest produces'
     );
+    // The real tree under the build's own judgements, whole:
+    // every source file in a bundle, and every page's tags in
+    // the manifest forms with no navigation form the CSP
+    // does not govern (a meta refresh, a real address in an
+    // href). The sequences are the bundle references the
+    // pages carry, hashed as the build writes them; the hash
+    // values themselves are pinned above.
+    assert.doesNotThrow(() => assertAllSourcesUsed(),
+      'every real source file stands in a bundle');
+    const hashedRef = (url) => new RegExp(
+      '^' + url.replaceAll('.', '\\.') + '(\\?v=[0-9a-f]+)?$');
+    for (const page of PAGES) {
+      const cssHref = cssHrefByPage.get(page.name);
+      assert.doesNotThrow(() => assertKnownTags(
+        read(`public/${page.html}`), page, {
+          scripts: [[
+            ...(page.vendored ?? []).map(hashedRef),
+            hashedRef(`/assets/dist/${page.name}.js`),
+          ]],
+          stylesheets: [cssHref
+            ? [hashedRef(cssHref.split('?')[0])] : []],
+          prefetches: [(page.prefetch ?? []).map(hashedRef)],
+        }), `${page.html} stands under the build tag judgement`);
+    }
     /* The vendored bodies by content hash (the header above): a stale
      * hash would still serve the current body, but revalidated on
      * every load instead of answered immutable from cache, so each
@@ -1191,9 +1222,11 @@ describe('structure', () => {
     }
 
     // A source file in no bundle would ship unminified or not at all.
+    // (The real tree passing is STRUCT-T4's assertAllSourcesUsed()
+    // with no argument; naming the manifest's own list here
+    // would judge nothing.)
     {
       const listed = PAGES.flatMap((page) => [...page.js, ...page.css]);
-      assert.doesNotThrow(() => assertAllSourcesUsed(listed));
       assert.throws(
         () => assertAllSourcesUsed([...listed, 'assets/js/common/unlisted.js']),
         /sources in no bundle: assets\/js\/common\/unlisted\.js/,

@@ -25,7 +25,8 @@
  * window has written since, and that stored value is newer - reads
  * adopt it instead of letting the stale memory value overwrite it
  * on the next save. A memory value that still differs from its
- * base (or a tombstone) is unflushed: reads prefer it whatever
+ * base (or a tombstone over a stored value, or over one
+ * whose presence is unknown) is unflushed: reads prefer it whatever
  * the write probe last said, because a successful write to a
  * different key does not flush this one. isPersistent() reports
  * whether storage can be both read and written and nothing is
@@ -264,11 +265,23 @@
     return memory;
   }
 
-  /* True when the value reached localStorage, as writeKey. */
+  /* True when the value reached localStorage, as writeKey:
+   * a text storage already holds (or, with no storage, the
+   * memory copy already holds) is not written again, and
+   * that standing flush moves neither canWrite nor the
+   * divergence record - no setItem was attempted, so it
+   * proves nothing about the next write, as writeKey's
+   * same short circuit proves nothing. */
   function writeRaw(text) {
     var holder = memoryHolder();
     holder.rawDeleted = false;
     var base = readStored(C.SETTINGS_KEY, true);
+    if ((base.ok && base.value === text) ||
+        (!ls && holder.raw === text)) {
+      holder.raw = text;
+      holder.rawBase = text;
+      return true;
+    }
     if (ls) {
       try {
         ls.setItem(C.SETTINGS_KEY, text);
@@ -352,7 +365,10 @@
    * A text storage already holds (or, with no storage, the
    * memory copy already holds) is not written again: the value
    * stands where the write would put it, and the memory copy
-   * follows it as a landed write leaves it. A text that stands
+   * follows it as a landed write leaves it; no setItem is
+   * attempted, so canWrite and the divergence record stand
+   * as they were, as writeRaw's short circuit leaves them.
+   * A text that stands
    * only in memory over a different stored base is still
    * attempted, so a recovered storage is retried. */
   function writeKey(key, text) {
@@ -437,11 +453,18 @@
   /* Anything held in memory that storage does not hold yet: an
    * unflushed settings value or list value (it differs from the
    * base it was written over), or a tombstone for a deletion
-   * that could not reach storage. A successful write to one key
-   * clears only that key's entry here. */
+   * that could not reach storage. A tombstone whose base is
+   * null stands over a known absence - the deletion landed
+   * over a value that could not be read, or storage held
+   * nothing to delete - so nothing is left unflushed under
+   * it; counting it would report this window unsaved for
+   * good. A base that could not be read (undefined) may
+   * still hide a stored value, so that tombstone counts.
+   * A successful write to one key clears only that key's
+   * entry here. */
   function hasUnflushed() {
     var holder = memoryHolder();
-    if (holder.rawDeleted) return true;
+    if (holder.rawDeleted && holder.rawBase !== null) return true;
     if (holder.raw !== null && holder.raw !== holder.rawBase) return true;
     var values = holder.values;
     if (values && typeof values === 'object') {
@@ -449,7 +472,8 @@
         ? holder.bases : {};
       for (var key in values) {
         if (Object.prototype.hasOwnProperty.call(values, key) &&
-            (values[key] === null || values[key] !== bases[key])) {
+            ((values[key] === null && bases[key] !== null) ||
+             (values[key] !== null && values[key] !== bases[key]))) {
           return true;
         }
       }

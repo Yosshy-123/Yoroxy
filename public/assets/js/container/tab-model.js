@@ -277,9 +277,6 @@
        * navigation event / poll reporting the same step must not record it
        * a second time */
       fragmentRecorded: null,
-      /* set by the poller when a load runs past the loading timeout;
-       * the shell consumes it to show the timeout notice once */
-      loadTimeoutNotice: false,
       /* when page notices (clipboard, fullscreen, download) were
        * last shown for this tab, for rate limiting */
       noticeTimes: [],
@@ -306,8 +303,6 @@
        * handler, so it may have been cancelled and the old page may
        * still be the one showing */
       pendingBeforeUnload: false,
-      /* the load that timed out had left such a document */
-      loadTimeoutBeforeUnload: false,
       /* the document whose load the shell has recorded in the
        * tab's history (tab-sync-poller.js), and the document a
        * pushState during its load already recorded entries for,

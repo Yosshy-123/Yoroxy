@@ -495,17 +495,10 @@
       } : null;
       tab.replaceNavToken = 0;
       tab.loadState = 'failed';
-      /* Whether this load left a beforeunload document: the timeout
-       * notice must not claim a page is still loading when the user
-       * may have chosen to stay on it. */
-      tab.loadTimeoutBeforeUnload = !!tab.pendingBeforeUnload;
       clearPending(tab);
       tab.replaceNextAt = 0;
       tab.history.cancelTraversal();
       tab.traversalToken = (tab.traversalToken || 0) + 1;
-      /* The shell tells the user the load timed out and offers a
-       * retry; the flag is consumed there (container.js). */
-      tab.loadTimeoutNotice = true;
       loadingTimedOut = true;
     }
 

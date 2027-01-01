@@ -70,7 +70,9 @@
      * schedules its clearing after the click that release
      * produces, so a release off the button (which produces no
      * click on it) cannot leave the next genuine press
-     * swallowed. */
+     * swallowed; a release that ended in another document,
+     * whose pointerup never reached this one, is discarded at
+     * the next press on the button instead (below). */
     var suppressStep = { back: false, forward: false };
     var suppressId = { back: null, forward: null };
     ['pointerup', 'pointercancel'].forEach(function (type) {
@@ -81,7 +83,9 @@
         ['back', 'forward'].forEach(function (direction) {
           if (!suppressStep[direction] ||
               ev.pointerId !== suppressId[direction]) return;
+          var ownerId = ev.pointerId;
           setTimeout(function () {
+            if (suppressId[direction] !== ownerId) return;
             suppressStep[direction] = false;
             suppressId[direction] = null;
           }, 0);
@@ -91,10 +95,16 @@
     /* Back / Forward are never disabled outright: with nowhere to
      * step they still open the history list (the way to the full
      * history), so they carry aria-disabled instead of disabled. */
-    els.back.addEventListener('click', function () {
+    els.back.addEventListener('click', function (ev) {
       if (suppressStep.back) {
-        suppressStep.back = false;
-        suppressId.back = null;
+        /* Only the long-pressing pointer's own click clears
+         * its suppression: another pointer's click is
+         * swallowed without clearing it, so the owner's
+         * release click still does not step. */
+        if (ev.pointerId === suppressId.back) {
+          suppressStep.back = false;
+          suppressId.back = null;
+        }
         return;
       }
       if (els.back.getAttribute('aria-disabled') === 'true') {
@@ -103,10 +113,12 @@
       }
       handlers.onBack();
     });
-    els.forward.addEventListener('click', function () {
+    els.forward.addEventListener('click', function (ev) {
       if (suppressStep.forward) {
-        suppressStep.forward = false;
-        suppressId.forward = null;
+        if (ev.pointerId === suppressId.forward) {
+          suppressStep.forward = false;
+          suppressId.forward = null;
+        }
         return;
       }
       if (els.forward.getAttribute('aria-disabled') === 'true') {
@@ -143,6 +155,8 @@
       var btn = pair[1];
       var pressTimer = null;
       var pressId = null;
+      var pressX = 0;
+      var pressY = 0;
       function cancelPress() {
         if (pressTimer !== null) {
           clearTimeout(pressTimer);
@@ -150,25 +164,68 @@
         }
         pressId = null;
       }
+      /* Arm the release suppression for the pressing pointer,
+       * whichever of the timer and a contextmenu opened the
+       * list. */
+      function armSuppression(ownerId) {
+        suppressStep[direction] = true;
+        suppressId[direction] = ownerId;
+      }
       btn.addEventListener('contextmenu', function (ev) {
         if (!handlers.onHistory) return;
         ev.preventDefault();
+        /* The long-press timer already opened the list, as
+         * on a tab, a bookmark item and a menu row: a
+         * contextmenu arriving after it must not open it
+         * twice (the second press would close it). */
+        if (suppressStep[direction]) return;
+        /* A press standing behind this event releases onto
+         * the button, as the timer's does; a mouse
+         * right-click has no press standing and its release
+         * produces no click to suppress. */
+        if (pressId !== null) armSuppression(pressId);
         cancelPress();
         handlers.onHistory(direction);
       });
       btn.addEventListener('pointerdown', function (ev) {
+        /* A suppression left standing by a release that ended
+         * in another document is discarded at the next press,
+         * as on a tab (ui/tab-bar.js): while the
+         * long-pressing pointer may still be held another
+         * pointer's press discards nothing, and a press
+         * reusing its id proves the old press ended. */
+        if (suppressStep[direction] &&
+            pressId !== suppressId[direction]) {
+          suppressStep[direction] = false;
+          suppressId[direction] = null;
+        } else if (suppressStep[direction] &&
+            ev.pointerId === suppressId[direction]) {
+          suppressStep[direction] = false;
+          suppressId[direction] = null;
+          cancelPress();
+        }
         if (!handlers.onHistory || ev.button !== 0) return;
         /* One press at a time, as on a tab: a second pointer
          * neither restarts the timer nor, on release or leaving,
          * cancels the first pointer's press. */
         if (pressId !== null) return;
         pressId = ev.pointerId;
+        pressX = ev.clientX;
+        pressY = ev.clientY;
         pressTimer = setTimeout(function () {
           pressTimer = null;
-          suppressStep[direction] = true;
-          suppressId[direction] = pressId;
+          armSuppression(pressId);
           handlers.onHistory(direction);
         }, 500);
+      });
+      btn.addEventListener('pointermove', function (ev) {
+        /* Moving off the press point is not a long press, as
+         * on a tab, a bookmark item and a menu row. */
+        if (pressTimer !== null && ev.pointerId === pressId &&
+            (Math.abs(ev.clientX - pressX) > 10 ||
+             Math.abs(ev.clientY - pressY) > 10)) {
+          cancelPress();
+        }
       });
       ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (type) {
         btn.addEventListener(type, function (ev) {
@@ -512,6 +569,11 @@
     /* The tab view's loadState is the one fact: 'loading' is
      * loading, and how the last load ended otherwise. */
     function setLoading(state, silent) {
+      /* A silent sync is a tab switch: the standing status
+       * named the outgoing tab's load, so it is emptied
+       * rather than left to dedupe the incoming tab's own
+       * outcome against the same words. */
+      if (silent && loadingStatus) loadingStatus.textContent = '';
       var value = state === 'loading';
       if (value === loading && state === lastLoadState) return;
       var wasLoading = loading;

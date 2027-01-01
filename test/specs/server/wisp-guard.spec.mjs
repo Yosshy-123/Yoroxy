@@ -963,11 +963,15 @@ describe('server: Wisp cancellation', () => {
           conn.last_pong = performance.now() - 61_000;
           mock.timers.tick(30_000);
           assert.equal(fake.readyState, 1, 'two intervals without a pong does not terminate');
+          assert.equal(fake.pings, 1,
+            'the interval sends its keepalive ping');
           assert.equal(metricsSnapshot().wisp_pong_deadline_close, undefined);
           conn.last_pong = performance.now() - 91_000;
           const pingTask = conn.ping_task;
           mock.timers.tick(30_000);
           assert.equal(fake.readyState, 3, 'no pong within the deadline terminates');
+          assert.equal(fake.pings, 1,
+            'the terminating interval sends no further ping');
           assert.equal(metricsSnapshot().wisp_pong_deadline_close, 1,
             'and the drop is counted');
           assert.equal(conn.ping_task, null,

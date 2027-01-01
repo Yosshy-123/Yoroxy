@@ -352,15 +352,17 @@
     }
 
     function setInert(on) {
-      /* The toolbar, context menu, drawer backdrop, find bar,
-       * suggestions, site panel and toasts stay out of the way,
+      /* The toolbar, bookmarks bar and its edit form, context
+       * menu, drawer backdrop, find bar, suggestions, site
+       * panel and toasts stay out of the way,
        * but the tab bar remains usable while a prompt is shown:
        * switching tabs neither answers it nor leaves it standing
        * over the tab switched to. The parts
        * of #main are named one by one, not #main itself: the
        * drawer owns #main's inert state while it is open. */
-      ['toolbar', 'ctxmenu', 'drawer-backdrop', 'find-bar',
-        'suggestions', 'site-panel', 'toasts'].forEach(function (id) {
+      ['toolbar', 'bookmark-bar', 'bookmark-edit', 'ctxmenu',
+        'drawer-backdrop', 'find-bar', 'suggestions',
+        'site-panel', 'toasts'].forEach(function (id) {
         var node = document.getElementById(id);
         if (!node) return;
         node.inert = on;

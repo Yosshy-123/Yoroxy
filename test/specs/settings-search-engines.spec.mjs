@@ -70,12 +70,59 @@ describe('settings: search engines', () => {
         assert.equal(rows.length, 7);
         assert.ok(rows[6].startsWith('custom-'));
 
+        // Escape cancels the edit form, as on the Bookmarks
+        // page, returning focus to the Edit button and
+        // keeping the saved name.
+        await frame.click('#engine-list .engine:nth-child(7) [data-focus-key^="edit:"]');
+        await frame.fill('#edit-name', 'Renamed');
+        await frame.press('#edit-name', 'Escape');
+        await frame.waitForFunction(() =>
+          !document.querySelector('.engine-edit'),
+        null, { polling: 100 });
+        assert.equal(await frame.evaluate(() =>
+          document.activeElement.getAttribute('aria-label')),
+        'Edit Local', 'Escape returns focus to the Edit button');
+        assert.match(await frame.textContent(
+          '#engine-list .engine:nth-child(7)'), /Local/);
+
         await frame.click('#engine-list .engine:nth-child(7) input');
         await page.click('.tab:nth-child(1)');
         await typeAddress(page, 'hello & bye');
         await waitForActiveTab(page, (t) => t.title.startsWith('Search'));
         const qFrame = await activeFrame(page);
         assert.equal(await qFrame.textContent('#q'), 'hello & bye');
+      });
+    });
+  });
+
+  it('SET-T5: Make it the default over unreadable settings asks first and claims nothing', async () => {
+    await withShellTest({}, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('SET-T5', page, async () => {
+        const frame = await openSettings(page);
+        await addEngine(frame, 'Local', fixtureBase + '/search?q=%s');
+        await frame.waitForSelector('#engine-notice .notice-action');
+        // The saved settings become unreadable (another
+        // window's corrupt write): making the engine the
+        // default is a setting change over that value, so
+        // it asks first, as every other change here does,
+        // instead of claiming a default the store refused.
+        await page.evaluate(() => {
+          localStorage.setItem('yoroxy:settings', '{not json');
+        });
+        await frame.click('#engine-notice .notice-action');
+        await frame.waitForSelector('#confirm-dialog[open]');
+        assert.doesNotMatch(
+          await frame.textContent('#engine-notice'),
+          /is now the default/,
+          'no success is claimed over the refusal');
+        await frame.click('#confirm-dialog button[value="cancel"]');
+        assert.equal(await page.evaluate(() =>
+          localStorage.getItem('yoroxy:settings')), '{not json',
+        'cancelling leaves the unreadable value standing');
+        assert.doesNotMatch(
+          await frame.textContent('#engine-notice'),
+          /is now the default/,
+          'and still claims no default');
       });
     });
   });

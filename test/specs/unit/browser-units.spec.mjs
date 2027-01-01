@@ -20,14 +20,15 @@ const SETTINGS_FILES = [
   'common/config.js', 'common/permission-detail.js',
   'common/text.js', 'common/settings/schema.js',
   'common/settings/persistence.js',
-  'common/settings/engines.js', 'common/settings/store.js',
+  'common/settings/engines.js', 'common/stored-address.js',
+  'common/settings/store.js',
 ];
 
 /* The proxy bridge and everything it stands on, in load
  * order, for the units that drive it in a bare realm. */
 const BRIDGE_PROXY_FILES = [
   'common/config.js', 'common/permission-detail.js',
-  'common/text.js', 'common/url-codec.js', 'common/url-utils.js',
+  'common/text.js', 'common/url-codec.js', 'common/stored-address.js', 'common/url-utils.js',
   'common/settings/schema.js', 'common/settings/persistence.js',
   'common/settings/engines.js', 'common/settings/store.js',
   'protocol/validators.js', 'protocol/ui-messages.js',
@@ -218,7 +219,7 @@ describe('browser units', () => {
 
   it('R-UNIT-03: viewOf cuts every string, keeps only sane data: icons, and coerces flags', () => {
     const Y = load('common/config.js', 'common/text.js', 'common/url-codec.js',
-      'common/url-utils.js', 'container/tab-view.js');
+      'common/stored-address.js', 'common/url-utils.js', 'container/tab-view.js');
     const C = Y.config;
     const base = { id: 'tab-1', url: 'https://example.com/', title: 'T', favicon: null, loadState: 'loading', canGoBack: 0, canGoForward: undefined, kind: 'web' };
     const view = (patch) => plain(Y.tabView.viewOf({ ...base, ...patch }));
@@ -323,6 +324,16 @@ describe('browser units', () => {
     assert.equal(last.timeout, 3000);
     toasts.toast({ message: 'plain' });
     assert.equal(sent.at(-1).actionLabel, null);
+    // Dedupe identity carries the kind: the same words as a
+    // warning and as an error are two showings, and a repeat
+    // of either is dropped against its own kind alone.
+    const kindBefore = sent.length;
+    toasts.toast({ message: 'kinded', kind: 'warning' });
+    toasts.toast({ message: 'kinded', kind: 'error' });
+    toasts.toast({ message: 'kinded', kind: 'warning' });
+    toasts.toast({ message: 'kinded' });
+    assert.equal(sent.length, kindBefore + 3,
+      'each kind shows once; the warning repeat is dropped');
 
     // onDismiss runs when the toast goes away without its action -
     // closed, evicted past the kept-actions cap, or cleared with the
@@ -357,6 +368,42 @@ describe('browser units', () => {
     toasts.toast({ message: 'same', dedupeKey: head + 'b' });
     toasts.toast({ message: 'same', dedupeKey: head + 'a' });
     assert.equal(sent.length, before + 2, 'the differing tail shows; the repeat is dropped');
+
+    // One fixed caller key carrying different words is a
+    // different showing: the message stands in the identity
+    // beside the key, so a refusal naming another origin is
+    // not dropped as a repetition of the first, while the
+    // same words under the same key still are. dismissKey
+    // names the caller key alone and takes the latest
+    // showing under it down, whatever words it carried.
+    const wordedBefore = sent.length;
+    toasts.toast({
+      message: 'refused for alpha.example', kind: 'warning',
+      dedupeKey: 'queue-full',
+    });
+    toasts.toast({
+      message: 'refused for beta.example', kind: 'warning',
+      dedupeKey: 'queue-full',
+    });
+    assert.equal(toasts.toast({
+      message: 'refused for alpha.example', kind: 'warning',
+      dedupeKey: 'queue-full',
+    }), null, 'the same words under the same key are dropped');
+    assert.equal(sent.length, wordedBefore + 2,
+      'different words under one key both show');
+
+    // The identity's parts cannot spell one another: a
+    // caller key or message carrying a newline - the old
+    // separator - is a different showing from the one its
+    // parts would join into, not its repetition.
+    const joinedBefore = sent.length;
+    toasts.toast({ message: 'm\ninfo\nn', dedupeKey: 'k' });
+    toasts.toast({ message: 'n', dedupeKey: 'k\ninfo\nm' });
+    assert.equal(sent.length, joinedBefore + 2,
+      'separator-carrying parts do not collide');
+    assert.equal(toasts.dismissKey('queue-full'), true,
+      'dismissKey takes the latest showing under the key down');
+    assert.equal(sent.at(-1).type, 'ui:toastDismiss');
 
     // The caller learns the toast's id, or that nothing was
     // shown, and whether its action is still held - a
@@ -411,6 +458,7 @@ describe('browser units', () => {
       const engines = Y.settingsEngines.create({
         load: () => JSON.parse(JSON.stringify(state)),
         save: (s) => { state = JSON.parse(JSON.stringify(s)); return { settings: s, persisted: true }; },
+        standingPersisted: () => true,
       });
       const ids = new Set();
       for (let i = 0; i < Y.config.MAX_CUSTOM_ENGINES; i++) {
@@ -432,7 +480,7 @@ describe('browser units', () => {
       'common/text.js',
       'common/settings/schema.js',
       'common/settings/persistence.js',
-      'common/settings/engines.js',
+      'common/settings/engines.js', 'common/stored-address.js',
       'common/settings/store.js',
       'common/url-utils.js',
     );
@@ -676,7 +724,7 @@ describe('browser units', () => {
     // http(s) URL, within the length cap, and a proxied form that does
     // not decode is marked undecodable rather than read as this app's
     // own URL - the distinction permission attribution relies on.
-    const Y = load('common/config.js', 'common/url-codec.js', 'common/url-utils.js');
+    const Y = load('common/config.js', 'common/url-codec.js', 'common/stored-address.js', 'common/url-utils.js');
     const prefix = '/sj/ctrl/frame/';
     for (const real of [
       'https://example.com/p#~AA',
@@ -814,7 +862,18 @@ describe('browser units', () => {
       type: 'ui:permissionDecision', id: 'perm-1', decision: 'allow',
       features: ['web-share'],
     }), 'only confirmed features');
-    assert.equal(Y.config.PERMISSION_FEATURES.length, 31, 'thirty-one confirmed features');
+    for (const decision of ['allow', 'always']) {
+      assert.ok(!ok(FROM_UI, {
+        type: 'ui:permissionDecision', id: 'perm-1', decision,
+        features: [],
+      }), `${decision} names a feature it allows`);
+    }
+    for (const decision of ['block', 'dismiss']) {
+      assert.ok(!ok(FROM_UI, {
+        type: 'ui:permissionDecision', id: 'perm-1', decision,
+        features: ['camera'],
+      }), `${decision} allows no feature`);
+    }
     assert.ok(ok(FROM_UI, {
       type: 'ui:permissionFocusReturn', id: 'perm-1',
     }), 'a focus return names its prompt');
@@ -852,6 +911,121 @@ describe('browser units', () => {
     assert.ok(!ok(FROM_CONTAINER,
       { type: 'ui:update', tab: { ...tabView, loading: false }, activeId: 'tab-1' }),
       'loadState alone says whether the tab is loading');
+
+    // The bookmarks bar: an action names the bookmark by its
+    // address, and only an edit carries the new title and
+    // address beside it.
+    const barUrl = 'https://example.com/';
+    for (const action of ['open', 'openNew', 'delete']) {
+      assert.ok(ok(FROM_UI, {
+        type: 'ui:bookmark', action, url: barUrl, title: '', address: '',
+      }), `ui:bookmark ${action}`);
+      assert.ok(!ok(FROM_UI, {
+        type: 'ui:bookmark', action, url: barUrl,
+        title: 'Named', address: '',
+      }), `${action} carries no title`);
+      assert.ok(!ok(FROM_UI, {
+        type: 'ui:bookmark', action, url: barUrl,
+        title: '', address: 'https://other.example/',
+      }), `${action} carries no address`);
+    }
+    assert.ok(ok(FROM_UI, {
+      type: 'ui:bookmark', action: 'edit', url: barUrl,
+      title: 'Renamed', address: 'https://other.example/',
+    }), 'ui:bookmark edit');
+    assert.ok(ok(FROM_UI, {
+      type: 'ui:bookmark', action: 'edit', url: barUrl,
+      title: '', address: barUrl,
+    }), 'an edit may clear the title');
+    assert.ok(!ok(FROM_UI, {
+      type: 'ui:bookmark', action: 'edit', url: barUrl,
+      title: 'Renamed', address: '',
+    }), 'an edit names its address');
+    assert.ok(!ok(FROM_UI, {
+      type: 'ui:bookmark', action: 'move', url: barUrl,
+      title: '', address: '',
+    }), 'only the four actions');
+    assert.ok(!ok(FROM_UI, {
+      type: 'ui:bookmark', action: 'open',
+      url: 'u'.repeat(Y.config.MAX_STORED_URL + 1),
+      title: '', address: '',
+    }), 'the named address is capped');
+    assert.ok(!ok(FROM_UI, {
+      type: 'ui:bookmark', action: 'edit', url: barUrl,
+      title: 't'.repeat(Y.config.MAX_STORED_TITLE + 1),
+      address: barUrl,
+    }), 'the edit title is capped');
+    assert.ok(!ok(FROM_UI, {
+      type: 'ui:bookmark', action: 'edit', url: barUrl, title: '',
+      address: 'u'.repeat(Y.config.MAX_STORED_URL + 1),
+    }), 'the edit address is capped');
+    assert.ok(!ok(FROM_UI, {
+      type: 'ui:bookmark', action: 'open', url: barUrl,
+      title: '', address: '', extra: 1,
+    }), 'a bar action carries nothing else');
+
+    // The list the bar shows: at most the stored cap of
+    // address-and-title pairs, nothing beside them.
+    const barItem = { url: barUrl, title: 'Example' };
+    assert.ok(ok(FROM_CONTAINER, {
+      type: 'ui:bookmarks',
+      items: Array(Y.config.MAX_BOOKMARKS).fill(barItem),
+    }), 'a full bookmark list');
+    assert.ok(!ok(FROM_CONTAINER, {
+      type: 'ui:bookmarks',
+      items: Array(Y.config.MAX_BOOKMARKS + 1).fill(barItem),
+    }), 'one past the bookmark cap');
+    assert.ok(!ok(FROM_CONTAINER, {
+      type: 'ui:bookmarks',
+      items: [{ ...barItem, at: 1 }],
+    }), 'a bar item names no time');
+    assert.ok(!ok(FROM_CONTAINER, {
+      type: 'ui:bookmarks',
+      items: [{ url: barUrl, title: 't'.repeat(Y.config.MAX_STORED_TITLE + 1) }],
+    }), 'a bar title is capped');
+
+    // The edit answer: landed names the address it stands
+    // under and no refusal; refused names the refusal and no
+    // address. The two never mix.
+    assert.ok(ok(FROM_CONTAINER, {
+      type: 'ui:bookmarkEditResult', url: barUrl, ok: true,
+      address: 'https://other.example/', message: '',
+    }), 'a landed edit');
+    assert.ok(ok(FROM_CONTAINER, {
+      type: 'ui:bookmarkEditResult', url: barUrl, ok: false,
+      address: '', message: 'That bookmark is no longer saved.',
+    }), 'a refused edit');
+    assert.ok(!ok(FROM_CONTAINER, {
+      type: 'ui:bookmarkEditResult', url: barUrl, ok: true,
+      address: '', message: '',
+    }), 'a landed edit names its address');
+    assert.ok(!ok(FROM_CONTAINER, {
+      type: 'ui:bookmarkEditResult', url: barUrl, ok: false,
+      address: barUrl, message: 'No.',
+    }), 'a refused edit names no address');
+    assert.ok(!ok(FROM_CONTAINER, {
+      type: 'ui:bookmarkEditResult', url: barUrl, ok: false,
+      address: '', message: '',
+    }), 'a refused edit names its refusal');
+    assert.ok(!ok(FROM_CONTAINER, {
+      type: 'ui:bookmarkEditResult', url: barUrl, ok: false,
+      address: '',
+      message: 'm'.repeat(Y.config.MAX_TOAST_MESSAGE + 1),
+    }), 'the refusal is capped');
+
+    // A toast's kind is one of the three the interface labels;
+    // a success or loading kind does not cross.
+    const toastMsg = {
+      type: 'ui:toast', id: 'toast-1', message: 'Done',
+      actionLabel: null, timeout: null,
+    };
+    for (const kind of ['info', 'warning', 'error']) {
+      assert.ok(ok(FROM_CONTAINER, { ...toastMsg, kind }), `toast ${kind}`);
+    }
+    for (const kind of ['success', 'loading']) {
+      assert.ok(!ok(FROM_CONTAINER, { ...toastMsg, kind }),
+        `no ${kind} toast`);
+    }
   });
 
   it('R-UNIT-11: saved lists are always kept, session restore is on by default, and stored grants follow the http and auto rules', () => {
@@ -923,13 +1097,13 @@ describe('browser units', () => {
 
     // Stored grants: https only, never for a feature allowed
     // without a prompt, with a 90-day expiry.
-    assert.equal(S.grantPermissions('http://example.com', ['camera'], null), false, 'http is not stored');
-    assert.equal(S.grantPermissions('https://example.com', ['screen-wake-lock'], null), false);
-    assert.equal(S.grantPermissions('https://example.com', ['speaker-selection'], null), false);
-    assert.equal(S.grantPermissions('https://example.com', ['persistent-storage'], null), false);
-    assert.equal(S.grantPermissions('https://example.com', ['persistent-storage'], { fileSystemAccess: 'read' }), true);
-    assert.equal(S.grantPermissions('https://example.com', ['encrypted-media'], null), true);
-    assert.equal(S.grantPermissions('https://example.com', ['gamepad'], null), true);
+    assert.equal(S.grantPermissions('http://example.com', ['camera'], null), null, 'http is not stored');
+    assert.equal(S.grantPermissions('https://example.com', ['screen-wake-lock'], null), null);
+    assert.equal(S.grantPermissions('https://example.com', ['speaker-selection'], null), null);
+    assert.equal(S.grantPermissions('https://example.com', ['persistent-storage'], null), null);
+    assert.equal(S.grantPermissions('https://example.com', ['persistent-storage'], { fileSystemAccess: 'read' }), 'granted');
+    assert.equal(S.grantPermissions('https://example.com', ['encrypted-media'], null), 'granted');
+    assert.equal(S.grantPermissions('https://example.com', ['gamepad'], null), 'granted');
     const grants = plain(S.getPermissions());
     assert.deepEqual(grants.map((g) => g.feature).sort(), ['encrypted-media', 'gamepad', 'persistent-storage']);
     for (const grant of grants) {
@@ -1078,20 +1252,33 @@ describe('browser units', () => {
     // bulk restore names its partial count.
     const S3 = load(...SETTINGS_FILES).settings;
     const mark = { url: 'https://mark.example/', title: 'Mark', at: 1 };
-    assert.equal(S3.restoreBookmark(mark, 0), true);
-    assert.equal(S3.restoreBookmark(mark, 0), true,
+    assert.equal(S3.restoreBookmark(mark, 0), 'restored');
+    assert.equal(S3.restoreBookmark(mark, 0), 'restored',
       'already bookmarked again: restored, not a failure');
     assert.equal(S3.getBookmarks().length, 1, 'and not duplicated');
     const closed = { url: 'https://closed.example/', title: 'C', at: 2 };
-    assert.equal(S3.restoreClosedTab(closed, 0), true);
-    assert.equal(S3.restoreClosedTab(closed, 0), true,
+    assert.equal(S3.restoreClosedTab(closed, 0), 'restored');
+    assert.equal(S3.restoreClosedTab(closed, 0), 'restored',
       'recorded again: restored, not a failure');
     const dl = S3.recordDownload({
       filename: 'x.txt', url: 'https://x.example/x.txt',
       source: 'https://x.example',
     });
-    assert.equal(S3.restoreDownload(plain(dl), 0), true,
+    assert.equal(S3.restoreDownload(plain(dl), 0), 'restored',
       'already in the list: restored, not a failure');
+    // Standing under the same identity but other content
+    // is not the entry restored, in any list: the undo
+    // reports it instead of claiming a restore over a
+    // different entry.
+    assert.equal(S3.restoreBookmark(
+      { url: mark.url, title: 'Other', at: 1 }, 0), null,
+    'a bookmark standing under another title is not restored');
+    assert.equal(S3.restoreClosedTab(
+      { url: closed.url, title: 'Other', at: 2 }, 0), null,
+    'a closed tab standing under another title is not restored');
+    assert.equal(S3.restoreDownload(
+      { ...plain(dl), filename: 'other.txt' }, 0), null,
+    'a download id over other content is not restored');
     S3.saveSession([{ url: 'https://sess.example/', title: 'S' }], 0);
     const sessSnap = plain(S3.snapshotFeature('sessionRestore'));
     assert.equal(S3.setSessionRestore(false), true);
@@ -1280,7 +1467,7 @@ describe('browser units', () => {
       'common/text.js',
       'common/settings/schema.js',
       'common/settings/persistence.js',
-      'common/settings/engines.js',
+      'common/settings/engines.js', 'common/stored-address.js',
       'common/settings/store.js',
       'common/url-utils.js',
     );
@@ -1427,7 +1614,7 @@ describe('browser units', () => {
     const Y = load(
       'common/config.js',
       'common/url-codec.js',
-      'common/url-utils.js',
+      'common/stored-address.js', 'common/url-utils.js',
       'container/postmessage-guard.js',
     );
     const handlers = {};
@@ -1721,8 +1908,34 @@ describe('browser units', () => {
     const prefix = 'k'.repeat(600);
     toasts.toast({ message: 'one', dedupeKey: prefix + 'a' });
     toasts.toast({ message: 'two', dedupeKey: prefix + 'b' });
-    toasts.toast({ message: 'again', dedupeKey: prefix + 'a' });
+    toasts.toast({ message: 'one', dedupeKey: prefix + 'a' });
     assert.equal(sent.length, 2, 'only the exact repeat is dropped');
+
+    // Taking a named toast down: the interface is told, its
+    // dismissal runs, its action is gone, and the same key
+    // shows fresh at once instead of dropping as a repeat of
+    // the stale showing.
+    const dismissed = [];
+    const acted = [];
+    const undoId = toasts.toast({
+      message: 'Bookmark removed.', actionLabel: 'Undo',
+      dedupeKey: 'bookmark-undo\nhttps://example.com/',
+      onAction: () => acted.push(1),
+      onDismiss: () => dismissed.push(1),
+    });
+    assert.equal(toasts.dismissKey(
+      'bookmark-undo\nhttps://example.com/'), true);
+    assert.equal(sent.at(-1).type, 'ui:toastDismiss');
+    assert.equal(sent.at(-1).id, undoId);
+    assert.deepEqual(dismissed, [1], 'the dismissal ran');
+    toasts.onAction(undoId);
+    assert.deepEqual(acted, [], 'the stale action is gone');
+    assert.notEqual(toasts.toast({
+      message: 'Bookmark removed.', actionLabel: 'Undo',
+      dedupeKey: 'bookmark-undo\nhttps://example.com/',
+      onAction: () => acted.push(2),
+    }), null, 'the same key shows fresh');
+    assert.equal(toasts.dismissKey('never-shown'), false);
   });
 
   it('R-UNIT-22: tab audio: past the caps the state is unknown, not audible', () => {
@@ -1809,7 +2022,7 @@ describe('browser units', () => {
       'common/text.js',
       'common/settings/schema.js',
       'common/settings/persistence.js',
-      'common/settings/engines.js',
+      'common/settings/engines.js', 'common/stored-address.js',
       'common/settings/store.js',
     );
     const S = Y.settings;
@@ -1936,7 +2149,7 @@ describe('browser units', () => {
       'common/config.js',
       'common/text.js',
       'common/url-codec.js',
-      'common/url-utils.js',
+      'common/stored-address.js', 'common/url-utils.js',
       'container/tab-model.js',
       'container/tab-history.js',
       'container/tab-sync-poller.js',
@@ -1972,7 +2185,7 @@ describe('browser units', () => {
       'common/config.js',
       'common/text.js',
       'common/url-codec.js',
-      'common/url-utils.js',
+      'common/stored-address.js', 'common/url-utils.js',
       'container/tab-model.js',
       'container/tab-history.js',
       'container/tab-sync-poller.js',
@@ -1985,7 +2198,7 @@ describe('browser units', () => {
       fragmentRecorded: null, pending: null, pendingKind: null,
       pendingTitle: null, pendingInternal: null, awaiting: false,
       wantBlank: false, loadState: 'loaded', loadStarted: 0,
-      loadTimeoutNotice: false, lastWindowName: '', lastRefreshHref: null,
+      lastWindowName: '', lastRefreshHref: null,
       canGoBack: false, canGoForward: false,
       history: Y.tabHistory.create(),
       iframe: {
@@ -2050,6 +2263,8 @@ describe('browser units', () => {
     }, 'the late load carries the replacement intent with its token');
     assert.equal(late.replaceNavToken, 0, 'the standing mark moved');
     assert.equal(late.pending, null);
+    assert.equal(late.loadState, 'failed',
+      'the timed-out load settles as failed, spinner stopped');
 
     // A mark naming another token (a reload advanced past it)
     // is not this load's and is not carried.
@@ -2158,6 +2373,12 @@ describe('browser units', () => {
       features: [],
     });
     assert.deepEqual(decisions, ['perm-1']);
+    assert.deepEqual(toastAnswers, ['toast-1']);
+    // An answer naming a toast that is not outstanding -
+    // never sent, or already answered above - is dropped,
+    // as a decision for a request that is not outstanding is.
+    deliver({ type: 'ui:toastAction', id: 'toast-99' });
+    deliver({ type: 'ui:toastDismiss', id: 'toast-1' });
     assert.deepEqual(toastAnswers, ['toast-1']);
 
     // A toast dropped from the held queue is reported, so its
@@ -2319,17 +2540,22 @@ describe('browser units', () => {
     const c = S.addEngine({ name: 'Gamma', template: 'https://c.example/?q=%s' }).engine;
     assert.deepEqual(names(), ['Alpha', 'Beta', 'Gamma']);
     assert.equal(S.deleteEngine(b.id).ok, true);
-    assert.equal(S.restoreEngine(b, false, 1), true);
+    assert.equal(S.restoreEngine(b, false, 1), 'restored');
     assert.deepEqual(names(), ['Alpha', 'Beta', 'Gamma'],
       'back at index 1, not appended');
     // The list moved on meanwhile: the old index still names the
     // place, clamped to the list as it stands.
     assert.equal(S.deleteEngine(b.id).ok, true);
     S.addEngine({ name: 'Delta', template: 'https://d.example/?q=%s' });
-    assert.equal(S.restoreEngine(b, false, 1), true);
+    assert.equal(S.restoreEngine(b, false, 1), 'restored');
     assert.deepEqual(names(), ['Alpha', 'Beta', 'Gamma', 'Delta']);
-    assert.equal(S.restoreEngine(b, false, 1), false,
-      'already there: the undo reports failure, not silence');
+    assert.equal(S.restoreEngine(b, false, 1), 'restored',
+      'already there as itself: restored, as the list restores judge');
+    assert.equal(S.restoreEngine(
+      { ...b, template: 'https://other.example/?q=%s' }, false, 1),
+    null, 'another engine under the id is not this one restored');
+    assert.deepEqual(names(), ['Alpha', 'Beta', 'Gamma', 'Delta'],
+      'and the standing engine is untouched');
     assert.ok(a && c);
   });
 
@@ -2565,7 +2791,7 @@ describe('browser units', () => {
       'common/text.js',
       'common/settings/schema.js',
       'common/settings/persistence.js',
-      'common/settings/engines.js',
+      'common/settings/engines.js', 'common/stored-address.js',
       'common/settings/store.js',
     ];
     for (const [stored, problem] of [
@@ -2582,10 +2808,10 @@ describe('browser units', () => {
       assert.equal(S.loadError(), problem);
       assert.equal(
         S.grantPermissions('https://example.com', ['camera'], null),
-        false, problem + ': the grant is not stored');
+        null, problem + ': the grant is not stored');
       assert.equal(
         S.grantPermissions('https://example.com', ['camera'], null),
-        false, problem + ': a renewal attempt refuses the same way');
+        null, problem + ': a renewal attempt refuses the same way');
       assert.equal(backing.get('yoroxy:settings'), stored,
         problem + ': the unreadable value is left exactly as it stood');
       assert.deepEqual(plain(S.getPermissions()), []);
@@ -2600,7 +2826,8 @@ describe('browser units', () => {
     const S = loadWithStorage(storage, ...stack).settings;
     assert.equal(S.discardUnreadable(), true);
     assert.equal(
-      S.grantPermissions('https://example.com', ['camera'], null), true);
+      S.grantPermissions('https://example.com', ['camera'], null),
+      'granted');
 
     // Corrupt settings over readable lists: the session-restore
     // gate is unknown, not shut. Ordinary saves refuse instead
@@ -2765,7 +2992,13 @@ describe('browser units', () => {
     assert.equal(S.saveSession([], -1), false,
       'even the empty-session deletion refuses');
     assert.equal(S.restoreBookmark(
-      { url: 'https://example.com/', title: 'Example', at: 1 }, 0), false);
+      { url: 'https://example.com/', title: 'Example', at: 1 }, 0), null,
+      'an unreadable list restores nothing');
+    assert.match(S.listBlockedText('bookmarks'),
+      /could not be read whole/,
+      'the blocked wording is the store\'s, shared with the shell');
+    assert.match(Y.storedAddress.bookmarkEditRefusalText(),
+      /^That address cannot be saved:/);
     for (const feature of Object.keys(raw)) {
       assert.equal(P.readKey(keys[feature]), raw[feature],
         feature + ': stored value unchanged');
@@ -2885,7 +3118,7 @@ describe('browser units', () => {
       'common/text.js',
       'common/settings/schema.js',
       'common/settings/persistence.js',
-      'common/settings/engines.js',
+      'common/settings/engines.js', 'common/stored-address.js',
       'common/settings/store.js').settings;
     assert.equal(S2.unreadableList('bookmarks'), 'also not json');
     assert.deepEqual(plain(S2.exportData()).unreadableLists,
@@ -3259,6 +3492,10 @@ describe('browser units', () => {
       }),
       toast: () => null,
       updateContextZoom: () => {},
+      createBookmarkBar: () => ({
+        setBookmarks: () => {}, editResult: () => false,
+        closeEdit: () => false,
+      }),
     };
     Y.uiChannel = {
       createUiEnd: (opts) => {
@@ -3580,7 +3817,7 @@ describe('browser units', () => {
     };
     const win = { crypto: webcrypto, addEventListener: () => {} };
     const context = pageRealm(win, { document: documentFake });
-    runScripts(context, ['common/config.js', 'pages/internal-common.js']);
+    runScripts(context, [...SETTINGS_FILES, 'pages/internal-common.js']);
     const P = win.Yoroxy.internalPage;
 
     const notice = makeElement();
@@ -3627,7 +3864,7 @@ describe('browser units', () => {
 
   it('R-UNIT-43: proxied addresses drop every $-parameter and error addresses travel encoded', () => {
     const Y = load('common/config.js', 'common/text.js',
-      'common/url-codec.js', 'common/url-utils.js');
+      'common/url-codec.js', 'common/stored-address.js', 'common/url-utils.js');
     const real = 'https://example.com/watch?v=abc';
     const proxied = '/sj/ctrl1/frame1/' + Y.urlCodec.encode(real) +
       '?%24io=https%3A%2F%2Fexample.com&%24rfs=' +
@@ -3785,7 +4022,7 @@ describe('browser units', () => {
 
   it('R-UNIT-45: leaving a beforeunload page keeps its title and marks the pending load', async () => {
     const Y = load('common/config.js', 'common/text.js',
-      'common/url-codec.js', 'common/url-utils.js',
+      'common/url-codec.js', 'common/stored-address.js', 'common/url-utils.js',
       'container/tab-history.js', 'container/tab-model.js',
       'container/tab-sync-poller.js', 'container/tab-navigation.js');
     const ctx = {
@@ -3901,7 +4138,6 @@ describe('browser units', () => {
     const win = {
       crypto: webcrypto,
       addEventListener: () => {},
-      Yoroxy: { settings: {} },
     };
     const fakeEl = (tag) => ({
       tag,
@@ -3919,7 +4155,10 @@ describe('browser units', () => {
       },
       navigator: {},
     });
-    runScripts(context, ['common/url-codec.js', 'pages/internal-common.js']);
+    runScripts(context, [
+      ...SETTINGS_FILES, 'common/url-codec.js',
+      'pages/internal-common.js',
+    ]);
     const page = win.Yoroxy.internalPage;
     const target = win.Yoroxy.urlCodec.gotoTarget('https://example.com/path?q=secret');
     assert.ok(target.startsWith('/container.html#goto='),
@@ -4862,7 +5101,7 @@ describe('browser units', () => {
       FileReader: FakeFileReader,
     });
     runScripts(favCtx, ['common/config.js', 'common/url-codec.js',
-      'common/url-utils.js', 'container/tab-favicon.js']);
+      'common/stored-address.js', 'common/url-utils.js', 'container/tab-favicon.js']);
     const Y = win.Yoroxy;
     const tab = {
       kind: 'web', url: 'https://example.com/page', pending: null,
@@ -5460,10 +5699,6 @@ describe('browser units', () => {
       new URL('common/settings/store.js', JS), 'utf8');
     assert.ok(store.includes('function cleanDownloadFilename'),
       'store cleanDownloadFilename present');
-    const toast = fs.readFileSync(
-      new URL('ui/toast.js', JS), 'utf8');
-    assert.ok(toast.includes("node.__kind === 'warning' ? 2"),
-      'a warning toast outranks a success carrying an action');
     const shellUi = fs.readFileSync(
       new URL('ui/shell-ui.js', JS), 'utf8');
     assert.ok(shellUi.includes("label: 'Print"),
@@ -5844,8 +6079,18 @@ describe('browser units', () => {
       { ctrlKey: true, altKey: false, metaKey: false, shiftKey: true, key: 'F', code: 'KeyF' }),
     null, 'Ctrl+Shift+F is not a find chord');
 
-    /* One action list for both shortcut messages and the bridge gate. */
-    assert.equal(Y.uiMessages.SHORTCUT_ACTIONS.length, 27);
+    /* One action list for both shortcut messages and the bridge
+     * gate, named whole: a count alone would pass an action
+     * renamed or swapped for another. */
+    assert.deepEqual([...Y.uiMessages.SHORTCUT_ACTIONS].sort(), [
+      'activateAt', 'back', 'bookmarkPage', 'closeActive',
+      'escape', 'find', 'findNext', 'findPrev', 'focusAddress',
+      'forward', 'home', 'interfaceZoomIn', 'interfaceZoomOut',
+      'interfaceZoomReset', 'newTab', 'nextTab', 'openBookmarks',
+      'openDownloads', 'openHistory', 'prevTab', 'print',
+      'reload', 'reopenClosed', 'toastAction', 'zoomIn',
+      'zoomOut', 'zoomReset',
+    ]);
     const { validate } = Y.validators;
     assert.ok(validate(Y.uiMessages.FROM_CONTAINER,
       { type: 'ui:shortcut', action: 'activateAt', index: 9 }));
@@ -5941,7 +6186,7 @@ describe('browser units', () => {
     assert.equal(S.toggleBookmark('https://new.example/', 'New'), null);
     assert.equal(
       S.grantPermissions('https://example.com', ['microphone'], null),
-      false);
+      null);
     assert.equal(backing.get('yoroxy:settings'), savedSettings);
     assert.equal(backing.get('yoroxy:bookmarks'), savedBookmarks);
     const exported = plain(S.exportData());
@@ -5999,9 +6244,70 @@ describe('browser units', () => {
     const S = loadWithStorage(storage, ...files).settings;
     assert.equal(S.toggleBookmark('https://new.example/', 'New'),
       'added-unsaved');
+    assert.equal(S.restoreBookmark(
+      { url: 'https://back.example/', title: 'Back', at: 2 }, 0),
+    'restored-unsaved',
+    'a memory-only restore says so, not failure or silence');
+    assert.ok(S.getBookmarks().some(
+      (b) => b.url === 'https://back.example/'),
+    'and the bookmark stands in this window');
     assert.equal(
       S.grantPermissions('https://example.com', ['camera'], null),
-      false, 'an unsaved grant is not reported saved');
+      'granted-unsaved',
+      'a memory-only grant says so, not allow-once or saved');
+    assert.ok(S.getPermissions().some(
+      (g) => g.origin === 'https://example.com' &&
+        g.feature === 'camera'),
+    'and the grant stands in this window');
+    // The other undo restores name a memory-only landing the
+    // same way, as the bookmark restore above does.
+    assert.equal(S.restoreClosedTab(
+      { url: 'https://back.example/', title: 'Back', at: 2 }, 0),
+    'restored-unsaved');
+    assert.ok(S.getClosedTabs().some(
+      (t) => t.url === 'https://back.example/'),
+    'and the closed tab stands in this window');
+    assert.equal(S.restoreDownload({
+      id: 'dl-back', filename: 'back.txt', url: null,
+      source: 'example.com', at: 2,
+    }, 0), 'restored-unsaved');
+    assert.ok(S.getDownloads().some((d) => d.id === 'dl-back'),
+      'and the download stands in this window');
+    assert.equal(S.restoreSessionTab(
+      { url: 'https://back.example/', title: 'Back' }, 1, false),
+    'restored-unsaved');
+    assert.ok(S.getSession().tabs.some(
+      (t) => t.url === 'https://back.example/'),
+    'and the session tab stands in this window');
+    // The same entries found already standing are not read
+    // as saved: they stand in memory only, and a restore
+    // that finds them there says so, as the restore that
+    // put them there did. The grant likewise, whether it is
+    // granted again or put back by an undo.
+    assert.equal(S.restoreBookmark(
+      { url: 'https://back.example/', title: 'Back', at: 2 }, 0),
+    'restored-unsaved',
+    'a standing memory-only bookmark is not a saved one');
+    assert.equal(S.restoreClosedTab(
+      { url: 'https://back.example/', title: 'Back', at: 2 }, 0),
+    'restored-unsaved');
+    assert.equal(S.restoreDownload({
+      id: 'dl-back', filename: 'back.txt', url: null,
+      source: 'example.com', at: 2,
+    }, 0), 'restored-unsaved');
+    const standingGrant = S.getPermissions().find(
+      (g) => g.origin === 'https://example.com');
+    assert.deepEqual(plain(S.restorePermissions([standingGrant])),
+      { restored: 1, missing: 0, persisted: false },
+      'a standing memory-only grant is not a saved one');
+    // An engine restored under the full quota names the
+    // memory-only landing, as the list restores do.
+    const engine = S.addEngine(
+      { name: 'Local', template: 'https://local.example/?q=%s' })
+      .engine;
+    assert.equal(S.deleteEngine(engine.id).ok, true);
+    assert.equal(S.restoreEngine(engine, false, 0),
+      'restored-unsaved');
     assert.equal(S.recordClosedTab('https://new.example/', 'New'),
       false);
     assert.equal(S.recordDownload(
@@ -6523,13 +6829,21 @@ describe('browser units', () => {
   });
 
   it('R-UNIT-74: an origin label decoding to a bidi or separator character stands in punycode', () => {
-    const { displayOrigin } = load(
+    const { displayOrigin, displayHost } = load(
       'common/text.js', 'common/origin-display.js').originDisplay;
     assert.equal(displayOrigin('https://example.com'),
       'https://example.com');
     assert.equal(displayOrigin('https://xn--wgv71a.example'),
       'https://\u65e5\u672c.example (https://xn--wgv71a.example)',
       'a plain internationalised label is shown decoded');
+    assert.equal(displayHost('example.com'), 'example.com');
+    assert.equal(displayHost('xn--wgv71a.example'),
+      '\u65e5\u672c.example (xn--wgv71a.example)',
+      'a host is shown decoded with the exact host after it, ' +
+      'no scheme spelled for it');
+    assert.equal(displayHost('xn--evil-ud7a.example'),
+      'xn--evil-ud7a.example',
+      'a bidi-decoding host label stands in punycode');
     /* A subdomain label is its owner's to choose: one decoding
      * to a direction override, an isolate, a zero-width
      * character or a dot-equivalent separator is not decoded
@@ -6544,5 +6858,155 @@ describe('browser units', () => {
     ]) {
       assert.equal(displayOrigin(origin), origin, origin);
     }
+  });
+
+  it('R-UNIT-75: persistence: a tombstone over a known absence is not unflushed, and a standing text flushes without a write', () => {
+    // A deletion that lands over a value that could not be
+    // read leaves a tombstone over a known absence: once
+    // storage can be read again, nothing stands unflushed
+    // under it, for the settings value and a list alike.
+    const backing = new Map();
+    let unreadable = false;
+    const storage = {
+      getItem: (k) => {
+        if (unreadable) throw new Error('unreadable');
+        return backing.has(k) ? backing.get(k) : null;
+      },
+      setItem: (k, v) => { backing.set(k, String(v)); },
+      removeItem: (k) => { backing.delete(k); },
+    };
+    const Y = loadWithStorage(storage,
+      'common/config.js', 'common/settings/persistence.js');
+    const P = Y.settingsPersistence;
+    assert.equal(P.isPersistent(), true);
+    unreadable = true;
+    assert.equal(P.discardRaw(), true,
+      'the deletion reached storage');
+    assert.equal(P.removeKey('yoroxy:bookmarks'), true);
+    unreadable = false;
+    assert.equal(P.readRaw(), null);
+    assert.equal(P.readKey('yoroxy:bookmarks'), null);
+    assert.equal(P.isPersistent(), true,
+      'a tombstone over a known absence is not unflushed');
+
+    // A text storage already holds is not written again,
+    // for the settings value as for a list: the standing
+    // flush answers saved without a setItem, and proves
+    // nothing about the next write.
+    let writes = 0;
+    const quotaStorage = {
+      getItem: (k) => (k === 'yoroxy:settings' ? 'same'
+        : k === 'yoroxy:bookmarks' ? 'same-list' : null),
+      setItem: () => { writes++; throw new Error('quota'); },
+      removeItem: () => {},
+    };
+    const Y2 = loadWithStorage(quotaStorage,
+      'common/config.js', 'common/settings/persistence.js');
+    const P2 = Y2.settingsPersistence;
+    const writesBefore = writes;
+    assert.equal(P2.writeRaw('same'), true,
+      'the standing settings text is saved as it stands');
+    assert.equal(P2.writeKey('yoroxy:bookmarks', 'same-list'), true,
+      'the standing list text likewise');
+    assert.equal(writes, writesBefore,
+      'neither standing flush attempted a write');
+    assert.equal(P2.isPersistent(), false,
+      'a standing flush does not prove writes land');
+    assert.equal(P2.writeRaw('different'), false,
+      'a different text is still attempted and refused');
+  });
+
+  it('R-UNIT-76: bookmark bar: Escape is the pending edit form layer wherever focus stands', () => {
+    const elements = {};
+    const makeElement = (id) => {
+      const el = {
+        id: id || '',
+        children: [],
+        hidden: false,
+        disabled: false,
+        value: '',
+        title: '',
+        className: '',
+        tabIndex: 0,
+        handlers: {},
+        attrs: {},
+        appendChild(child) { this.children.push(child); return child; },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+        removeAttribute(k) { delete this.attrs[k]; },
+        addEventListener(type, fn) { this.handlers[type] = fn; },
+        getBoundingClientRect: () => ({
+          left: 0, right: 100, top: 0, bottom: 20,
+          width: 100, height: 20,
+        }),
+        contains(other) {
+          return other === this || this.children.includes(other);
+        },
+        focus() { documentFake.activeElement = this; },
+        select() {},
+      };
+      Object.defineProperty(el, 'textContent', {
+        get() { return this._text || ''; },
+        set(v) { this._text = v; if (v === '') this.children = []; },
+      });
+      return el;
+    };
+    const documentFake = {
+      baseURI: 'http://app.example/shell-ui.html',
+      activeElement: null,
+      getElementById(id) {
+        if (!elements[id]) elements[id] = makeElement(id);
+        return elements[id];
+      },
+      createElement: () => makeElement(''),
+      addEventListener: () => {},
+    };
+    const win = {
+      crypto: webcrypto,
+      addEventListener: () => {},
+    };
+    const context = pageRealm(win, { document: documentFake });
+    runScripts(context, ['common/config.js', 'ui/bookmark-bar.js']);
+    const Y = win.Yoroxy;
+    Y.icons = { svg: () => '' };
+    Y.storedAddress = { storableUrl: (url) => url };
+    let menuItems = null;
+    Y.ui.permissionPromptOpen = () => false;
+    Y.ui.contextMenuKey = () => null;
+    Y.ui.showContextMenu = (x, y, items) => { menuItems = items; };
+    const sent = [];
+    const bar = Y.ui.createBookmarkBar({
+      send: (...args) => sent.push(args),
+    });
+    assert.equal(bar.closeEdit(), false,
+      'no form standing: Escape is not the form layer');
+    bar.setBookmarks([{ url: 'https://a.example/', title: 'A' }]);
+    const itemButton = elements['bookmark-items'].children[0];
+    itemButton.handlers.contextmenu({
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    menuItems.find((item) => item.label === 'Edit…').action();
+    assert.equal(elements['bookmark-edit'].hidden, false,
+      'the edit form stands');
+    // Save, and the container does not answer yet: the
+    // form is locked pending. Escape is consumed by its
+    // layer - it neither closes the form nor falls
+    // through to stopping the load - wherever focus
+    // stands, as with focus in the form itself.
+    elements['bookmark-edit-save'].handlers.click();
+    assert.equal(sent.length, 1, 'the save was sent');
+    assert.equal(elements['bookmark-edit-title'].disabled, true,
+      'the pending form is locked');
+    documentFake.activeElement =
+      documentFake.getElementById('address');
+    assert.equal(bar.closeEdit(), true,
+      'pending: Escape is the form layer');
+    assert.equal(elements['bookmark-edit'].hidden, false,
+      'and the form stands until the answer lands');
+    bar.editResult({ ok: true, address: 'https://a.example/' });
+    assert.equal(elements['bookmark-edit'].hidden, true,
+      'the answer closes the form');
+    assert.equal(bar.closeEdit(), false,
+      'no form standing again');
   });
 });

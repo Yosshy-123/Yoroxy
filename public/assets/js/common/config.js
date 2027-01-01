@@ -22,6 +22,11 @@
     MAX_TABS: 100,
     SYNC_ACTIVE_MS: 500,
     SYNC_BACKGROUND_MS: 2000,
+    /* How long a load may stand as loading before the shell
+     * gives up waiting on it (tab-sync-poller.js): the tab
+     * settles as failed and its spinner stops, with no notice;
+     * a load that arrives later is still recorded. 45 seconds
+     * is a design choice, not a measured optimum. */
     LOADING_TIMEOUT_MS: 45000,
     MAX_TAB_TITLE: 512, // page titles are untrusted and can be arbitrarily long
     MAX_FAVICON_BYTES: 64 * 1024, // larger icons are not shown (and not downloaded further)
@@ -99,9 +104,17 @@
     ]),
     MAX_PERMISSION_ORIGIN: 512,
     MAX_PERMISSION_FEATURES: 8,
+    /* The most permission requests showing or queued at
+     * once (container/container.js refuses past it): a tab
+     * view's permissionWaiting counts that tab's share of
+     * them, so the protocol validator bounds it by the
+     * same number from here. */
+    MAX_PERMISSION_QUEUE: 8,
     /* The detail object a request may carry beside its feature list
      * (common/permission-detail.js): a list in it holds at most this many
-     * strings of at most this length, and a stored always-allow entry
+     * entries, an XR feature name in one at most this length (an
+     * origin list's entries stand under MAX_PERMISSION_ORIGIN
+     * above), and a stored always-allow entry
      * keeps a detail only while its JSON form fits the per-entry cap
      * and the total over all entries fits the total cap (the settings
      * schema reserves room for that total). */
@@ -174,7 +187,12 @@
     MAX_TOAST_ACTION_LABEL: 60,
     MAX_TOAST_TIMEOUT_MS: 60000,
 
-    /* community */
+    /* community: the Discord invite, stated here as the
+     * one definition. The New Tab and Version pages restate
+     * it in their markup, so the link works before any
+     * script runs (pages/discord-link.js); no script reads
+     * this copy, and the static consistency check pins the
+     * markup to it. */
     DISCORD_INVITE_URL: 'https://discord.gg/QcrEzNtgVc'
   };
 

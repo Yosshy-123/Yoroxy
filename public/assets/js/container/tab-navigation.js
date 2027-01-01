@@ -137,9 +137,6 @@
     } catch (err) { /* the poller keeps its previous baseline */ }
     tab.awaiting = true;
     tab.wantBlank = desc.kind === 'blank';
-    /* A timeout notice latched for the load this navigation
-     * supersedes must not surface against the new one. */
-    tab.loadTimeoutNotice = false;
     tab.loadState = 'loading';
     tab.loadStarted = performance.now();
     tab.pending = disp.url;
@@ -150,8 +147,7 @@
      * slow load cannot be told apart from here (the old document is
      * alive and showing in both), so the tab keeps the showing
      * page's title instead of claiming the destination is loading,
-     * and the mark lets Copy address and the timeout notice say no
-     * more than is known. A fragment step never leaves the
+     * and the mark lets Copy address say no more than is known. A fragment step never leaves the
      * document, handler or not. */
     tab.pendingBeforeUnload = !!tab.beforeUnload && tab.kind === 'web' &&
       !webFragment;

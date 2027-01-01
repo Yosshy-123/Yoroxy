@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy interface</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=0558ec9f6d00" />
+  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=8d39344716c0" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -95,6 +95,27 @@
         </button>
       </div>
       <div class="loadbar" aria-hidden="true"></div>
+      <div id="bookmark-bar" class="bookmark-bar" role="navigation" aria-label="Bookmarks">
+        <span id="bookmark-empty" class="bookmark-empty">No bookmarks yet</span>
+        <div id="bookmark-items" class="bookmark-items"></div>
+        <button id="bookmark-overflow" class="bookmark-overflow" type="button" title="More bookmarks" aria-label="More bookmarks" aria-haspopup="menu" aria-expanded="false" aria-controls="ctxmenu" hidden>
+          <span class="icon" data-icon="chevrons-right"></span>
+        </button>
+      </div>
+      <!-- A div, not a form: this document is sandboxed without
+       allow-forms, so a form could never submit (the address
+       bar handles Enter itself for the same reason). -->
+      <div id="bookmark-edit" class="bookmark-edit" role="group" aria-label="Edit bookmark" tabindex="-1" hidden>
+        <label class="bookmark-edit-field">Name
+          <input id="bookmark-edit-title" type="text" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="bookmark-edit-field bookmark-edit-address-field">Address
+          <input id="bookmark-edit-address" type="text" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" aria-describedby="bookmark-edit-error" />
+        </label>
+        <p id="bookmark-edit-error" class="bookmark-edit-error" role="alert" hidden></p>
+        <button id="bookmark-edit-save" class="bookmark-edit-btn bookmark-edit-save" type="button">Save</button>
+        <button id="bookmark-edit-cancel" class="bookmark-edit-btn" type="button">Cancel</button>
+      </div>
       <div id="find-bar" class="find-bar" role="search" aria-label="Find in page" hidden>
         <div class="find-box">
           <input
@@ -140,6 +161,6 @@
        #main inert, and a menu over the drawer still steps zoom). -->
   <p id="zoom-status" class="visually-hidden" role="status" aria-live="polite"></p>
 
-  <script src="/assets/dist/shell-ui.js?v=ca223dd25023"></script>
+  <script src="/assets/dist/shell-ui.js?v=21b9e997f4f4"></script>
 </body>
 </html>

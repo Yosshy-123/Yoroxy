@@ -66,10 +66,20 @@ describe('security: site permissions', () => {
         await askMedia(frame, '{ video: true }');
         const title = await waitForPrompt(page);
         assert.ok(title.includes('camera'), `prompt names the camera: ${title}`);
+        // The bookmarks bar and its edit form stand inert
+        // under the prompt, as the toolbar does.
+        assert.deepEqual(await page.ui.evaluate(() => [
+          document.getElementById('bookmark-bar').inert,
+          document.getElementById('bookmark-edit').inert,
+        ]), [true, true], 'the bar is inert under the prompt');
         assert.ok(!title.includes('microphone'), `prompt does not name the microphone: ${title}`);
         // The page rewrites its own constraints while the prompt is up.
         await frame.evaluate(() => { window.__constraints.audio = true; });
         await decideChecked(page, 'allow');
+        assert.deepEqual(await page.ui.evaluate(() => [
+          document.getElementById('bookmark-bar').inert,
+          document.getElementById('bookmark-edit').inert,
+        ]), [false, false], 'and usable again after it');
         const outcome = await waitPerm(frame);
         assert.ok(
           outcome === 'granted:video' || outcome === 'NotAllowedError',

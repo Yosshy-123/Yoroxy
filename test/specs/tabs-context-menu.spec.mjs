@@ -128,7 +128,7 @@ describe('tab context menu', () => {
     });
   });
 
-  it('LP-T1: a tab long press opens the menu only while the pressing pointer stays', async () => {
+  it('LP-T1: a tab long press opens the menu only while the pressing pointer stays, and its release runs nothing', async () => {
     await withShellTest({ loadPath: '/p2', extraTabs: 1 }, async (page) => {
       await withFailureArtifacts('LP-T1', page, async () => {
         const tab = '.tab:nth-child(1)';
@@ -180,6 +180,116 @@ describe('tab context menu', () => {
         assert.equal((await tabsInfo(page)).findIndex((t) => t.active),
           activeBefore,
           'releasing a long press does not also activate the tab');
+        await page.keyboard.press('Escape');
+        await pollUntil(() => contextMenuOpen(page), (open) => !open,
+          { timeoutMs: 5000, message: 'Escape closes the tab menu' });
+
+        // A contextmenu arriving before the timer (a touch
+        // browser firing it first) opens the menu and arms
+        // the same release suppression: the release click
+        // does not activate the tab either.
+        const releaseOn = async (selector, pointerId) => {
+          await page.ui.evaluate(([sel, id]) => {
+            const el = document.querySelector(sel);
+            const r = el.getBoundingClientRect();
+            el.dispatchEvent(new PointerEvent('pointerup', {
+              bubbles: true, pointerId: id, pointerType: 'touch',
+              button: 0, clientX: r.left + 5, clientY: r.top + 5,
+            }));
+            el.dispatchEvent(new PointerEvent('click', {
+              bubbles: true, pointerId: id, pointerType: 'touch',
+              button: 0, clientX: r.left + 5, clientY: r.top + 5,
+            }));
+          }, [selector, pointerId]);
+        };
+        const closeMenu = async () => {
+          await page.keyboard.press('Escape');
+          await pollUntil(() => contextMenuOpen(page),
+            (open) => !open,
+            { timeoutMs: 5000, message: 'Escape closes the menu' });
+        };
+        await dispatchPointer(page, tab, 'pointerdown',
+          { pointerId: 4 });
+        await page.ui.evaluate((sel) => {
+          const el = document.querySelector(sel);
+          const r = el.getBoundingClientRect();
+          el.dispatchEvent(new MouseEvent('contextmenu', {
+            bubbles: true, cancelable: true,
+            clientX: r.left + 5, clientY: r.top + 5,
+          }));
+        }, tab);
+        await pollUntil(() => contextMenuOpen(page), (open) => open,
+          { timeoutMs: 5000,
+            message: 'a contextmenu before the timer opens the tab menu' });
+        await releaseOn(tab, 4);
+        assert.equal((await tabsInfo(page)).findIndex((t) => t.active),
+          activeBefore,
+          'releasing after a contextmenu-first press does not activate the tab');
+        await closeMenu();
+
+        // A long press on the tab's close button opens the
+        // tab menu as a right-click there does, and its
+        // release does not close the tab.
+        const tabsBefore = (await tabsInfo(page)).length;
+        await dispatchPointer(page, `${tab} .tab-close`,
+          'pointerdown', { pointerId: 5 });
+        await pollUntil(() => contextMenuOpen(page), (open) => open,
+          { timeoutMs: 5000,
+            message: 'a close-button long press opens the tab menu' });
+        await releaseOn(`${tab} .tab-close`, 5);
+        assert.equal((await tabsInfo(page)).length, tabsBefore,
+          'releasing a close-button long press does not close the tab');
+        await closeMenu();
+
+        // A long press on the New Tab button opens the strip
+        // menu, and its release opens no tab; a long press on
+        // the empty strip (the list's own area and the bar
+        // beyond it) opens the same menu.
+        await dispatchPointer(page, '#new-tab-btn', 'pointerdown',
+          { pointerId: 6 });
+        await pollUntil(() => contextMenuOpen(page), (open) => open,
+          { timeoutMs: 5000,
+            message: 'a New Tab long press opens the strip menu' });
+        await releaseOn('#new-tab-btn', 6);
+        assert.equal((await tabsInfo(page)).length, tabsBefore,
+          'releasing a New Tab long press opens no tab');
+        await closeMenu();
+        for (const [selector, pointerId] of
+            [['#tablist', 7], ['#tabbar', 8]]) {
+          await dispatchPointer(page, selector, 'pointerdown',
+            { pointerId });
+          await pollUntil(() => contextMenuOpen(page),
+            (open) => open,
+            { timeoutMs: 5000,
+              message: `an empty-strip long press on ${selector} opens the strip menu` });
+          await releaseOn(selector, pointerId);
+          await closeMenu();
+        }
+
+        // A suppression left standing by a release that ended
+        // elsewhere (the pen left the tab, no pointerup
+        // reached this document) does not swallow the next
+        // press's click: a mouse press discards it and
+        // activates the tab.
+        await dispatchPointer(page, tab, 'pointerdown',
+          { pointerId: 9, pointerType: 'pen' });
+        await pollUntil(() => contextMenuOpen(page), (open) => open,
+          { timeoutMs: 5000, message: 'the long press opens the tab menu' });
+        await dispatchPointer(page, tab, 'pointerleave',
+          { pointerId: 9, pointerType: 'pen' });
+        await closeMenu();
+        await dispatchPointer(page, tab, 'pointerdown',
+          { pointerId: 10, pointerType: 'mouse' });
+        await page.ui.evaluate((sel) => {
+          const el = document.querySelector(sel);
+          const r = el.getBoundingClientRect();
+          el.dispatchEvent(new PointerEvent('click', {
+            bubbles: true, pointerId: 10, pointerType: 'mouse',
+            button: 0, clientX: r.left + 5, clientY: r.top + 5,
+          }));
+        }, tab);
+        assert.equal((await tabsInfo(page)).findIndex((t) => t.active),
+          0, 'the next genuine press activates the tab');
       });
     });
   });

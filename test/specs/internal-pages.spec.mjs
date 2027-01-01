@@ -191,16 +191,73 @@ describe('internal pages', () => {
           await frame.fill('#bookmark-edit-url', `${fixtureBase}/b`);
           await frame.click('.saved-edit-form button[type="submit"]');
           await frame.waitForSelector('#bookmark-edit-error:not([hidden])');
-          await frame.evaluate(() => {
-            [...document.querySelectorAll('.saved-edit-form button')]
-              .find((b) => b.textContent === 'Cancel').click();
-          });
+          // A modified Escape is not the form's; plain Escape
+          // cancels, returning focus to the Edit button.
+          await frame.press('#bookmark-edit-url', 'Shift+Escape');
+          assert.ok(await frame.$('.saved-edit-form'),
+            'Shift+Escape does not cancel the edit');
+          await frame.press('#bookmark-edit-url', 'Escape');
+          await frame.waitForFunction(() =>
+            !document.querySelector('.saved-edit-form'),
+          null, { polling: 100 });
+          assert.equal(await frame.evaluate(() =>
+            document.activeElement.getAttribute('aria-label')),
+          'Edit bookmark Renamed',
+          'Escape returns focus to the Edit button');
           assert.equal(
             await page.evaluate(
               () => localStorage.getItem('yoroxy:bookmarks')),
             storedBefore,
             'the refused duplicate edit left the stored list unchanged',
           );
+
+          // The bookmark being edited goes (deleted in
+          // another tab): the editor and its draft stand,
+          // named as gone, focus still in the editor - as
+          // the bookmarks bar's form stands - and saving
+          // is refused the same way. Cancelling lands
+          // focus on the neighbouring row, not the body.
+          await frame.evaluate(() => {
+            const row = document.querySelector('#bookmark-list .saved-row');
+            [...row.querySelectorAll('button')]
+              .find((b) => b.textContent === 'Edit').click();
+          });
+          await frame.fill('#bookmark-edit-title', 'Draft kept');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.removeBookmark(`${base}/a`);
+          }, fixtureBase);
+          await frame.waitForFunction(() =>
+            document.getElementById('bookmark-edit-error')
+              .textContent.includes('no longer saved'),
+          null, { polling: 100 });
+          assert.equal(await frame.inputValue('#bookmark-edit-title'),
+            'Draft kept', 'the gone bookmark edit keeps its draft');
+          assert.equal(await frame.evaluate(() =>
+            document.activeElement.id), 'bookmark-edit-title',
+          'focus stays in the editor, not on the body');
+          await frame.click('.saved-edit-form button[type="submit"]');
+          await frame.waitForFunction(() =>
+            document.getElementById('bookmark-edit-error')
+              .textContent.includes('no longer saved') &&
+            document.activeElement.id === 'bookmark-edit-url',
+          null, { polling: 100 });
+          assert.equal(await frame.inputValue('#bookmark-edit-title'),
+            'Draft kept', 'the refused save keeps the draft');
+          await frame.click('#bookmark-edit-cancel');
+          await frame.waitForFunction(() =>
+            !document.querySelector('.saved-edit-form'),
+          null, { polling: 100 });
+          assert.notEqual(await frame.evaluate(() =>
+            document.activeElement.tagName), 'BODY',
+          'cancelling the gone edit lands focus on a neighbour');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.restoreBookmark(
+              { url: `${base}/a`, title: 'Renamed', at: 1 }, 0);
+          }, fixtureBase);
+          await frame.waitForFunction(() =>
+            document.querySelectorAll('#bookmark-list .saved-row')
+              .length === 2,
+          null, { polling: 100 });
 
           // The opened tabs are the ones whose ids are new, in
           // strip order among themselves, waited on by their

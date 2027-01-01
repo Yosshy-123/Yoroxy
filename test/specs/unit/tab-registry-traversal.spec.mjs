@@ -1,5 +1,5 @@
 /*
- * Unit tests for the two scripts split out of tab-manager.js. No browser:
+ * Unit tests for the tab registry and traversal scripts. No browser:
  * each script is evaluated in a bare vm context, as in browser-units.spec.mjs.
  *
  * R-UNIT-06  container/tab-registry.js   the list of tabs and its lookups
@@ -151,7 +151,7 @@ describe('tab registry', () => {
 
 describe('tab traversal', () => {
   function setup(win = {}) {
-    const Y = load('common/config.js', 'common/url-utils.js', 'container/tab-history.js', 'container/tab-registry.js', 'container/tab-traversal.js');
+    const Y = load('common/config.js', 'common/stored-address.js', 'common/url-utils.js', 'container/tab-history.js', 'container/tab-registry.js', 'container/tab-traversal.js');
     const calls = { navigate: [], refresh: 0, update: 0 };
     const traversal = Y.tabTraversal.create({
       navigate: (_tab, desc) => calls.navigate.push(JSON.parse(JSON.stringify(desc))),
@@ -277,7 +277,7 @@ describe('tab traversal', () => {
   });
 
   it('R-UNIT-07: a same-document step the browser will not traverse moves in place, and later steps do not wait again', async () => {
-    const Y = load('common/config.js', 'common/url-utils.js', 'container/tab-history.js', 'container/tab-registry.js', 'container/tab-traversal.js');
+    const Y = load('common/config.js', 'common/stored-address.js', 'common/url-utils.js', 'container/tab-history.js', 'container/tab-registry.js', 'container/tab-traversal.js');
     const gone = [];
     const moved = [];
     const navigated = [];

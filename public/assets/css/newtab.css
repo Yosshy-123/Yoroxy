@@ -3,8 +3,7 @@
 ========================= */
 
 body {
-  /* At least one screen; saved lists make the page scroll normally
-   * rather than clipping inside a fixed height. */
+  /* At least one screen. */
   min-height: 100dvh;
   background: linear-gradient(
     180deg,
@@ -73,40 +72,6 @@ body {
   letter-spacing: -0.02em;
   text-align: center;
   color: var(--color-accent-strong);
-}
-
-/* Shortcut row under the search bar, on the card's centre axis with
- * the brand, the search bar and the Discord pill below. */
-.page-nav {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 6px;
-  margin-top: 20px;
-}
-
-.nav-link {
-  display: inline-flex;
-  align-items: center;
-  min-height: 36px;
-  padding: 6px 14px;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
-  background: var(--color-glass-bg);
-  color: var(--color-text-primary);
-  font-size: 0.875rem;
-  text-decoration: none;
-}
-
-.nav-link:hover {
-  background: var(--color-hover);
-}
-
-.nav-link:focus-visible,
-.saved-settings-link:focus-visible,
-.saved-item:focus-visible {
-  outline: var(--focus-ring);
-  outline-offset: 2px;
 }
 
 /* ---- search ---- */
@@ -260,34 +225,6 @@ body {
   }
 }
 
-/* Too narrow for one row of four: a 2x2 grid instead of a 3+1 wrap.
- * The columns may shrink below a label's width (minmax(0, ...)):
- * a plain 1fr keeps the label's minimum and pushes the grid past
- * the card on a very narrow screen, so the label ellipsizes
- * instead of overflowing. */
-@media (max-width: 480px) {
-  .page-nav {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .nav-link {
-    justify-content: center;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-}
-
-/* At 200px wide a half-card column clips "Bookmarks"/"Downloads";
- * one column gives each label the full card width. */
-@media (max-width: 15rem) {
-  .page-nav {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 @media (forced-colors: active) {
   .card,
   .searchbar {
@@ -317,7 +254,7 @@ body {
   }
 }
 
-/* Address suggestions and saved-page lists. */
+/* Address suggestions. */
 
 /* The list's rows stand in suggestions.css; the New Tab list is a
  * card under the search box. */
@@ -340,87 +277,3 @@ body {
   background: var(--color-bg-elevated);
 }
 
-.saved {
-  width: 100%;
-  margin: 28px 0 0;
-  text-align: left;
-}
-
-.saved:empty {
-  display: none;
-}
-
-.saved-heading {
-  margin: 20px 0 8px;
-  font-size: 13px;
-  color: var(--color-text-secondary);
-}
-
-.saved-heading:first-child {
-  margin-top: 0;
-}
-
-.saved-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.saved-item {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  min-height: 44px;
-  padding: 10px 14px;
-  text-decoration: none;
-  border: 1px solid var(--color-border);
-  border-radius: 12px;
-  background: var(--color-bg-elevated);
-  color: var(--color-text-primary);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  min-width: 0;
-}
-
-.saved-item:hover {
-  background: var(--color-hover);
-}
-
-.saved-item-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 600;
-}
-
-.saved-item-url {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--color-text-secondary);
-  font-size: 12px;
-}
-
-.saved-more {
-  margin: 8px 0 0;
-  color: var(--color-text-secondary);
-  font-size: 0.875rem;
-  line-height: 1.5;
-}
-
-.saved-settings-link {
-  display: inline-flex;
-  align-items: center;
-  min-height: 36px;
-  color: var(--color-accent-text-on-tint);
-  font-weight: 600;
-}
-
-/* Touch targets on coarse pointers; fine-pointer sizes stand. */
-@media (pointer: coarse) {
-  .nav-link,
-  .saved-settings-link {
-    min-height: 44px;
-  }
-}

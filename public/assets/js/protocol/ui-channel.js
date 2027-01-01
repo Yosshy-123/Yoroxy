@@ -178,12 +178,16 @@
       }
       while (queue.length >= MAX_QUEUE) {
         /*
-         * Drop the most disposable queued message first: one-shot requests,
-         * then incremental updates, and only then full tab state or a toast,
-         * which nothing re-sends.
+         * Drop the most disposable queued message first: one-shot
+         * requests and answers a later send supersedes (a history
+         * list, a find result, the bookmark list, an edit answer),
+         * then incremental updates, and only then full tab state or
+         * a toast, which nothing re-sends.
          */
         var tiers = [
-          ['ui:focusAddress', 'ui:suggestions', 'ui:shortcut', 'ui:permissionCancel'],
+          ['ui:focusAddress', 'ui:suggestions', 'ui:shortcut',
+            'ui:permissionCancel', 'ui:historyEntries',
+            'ui:findResult', 'ui:bookmarks', 'ui:bookmarkEditResult'],
           ['ui:update', 'ui:layout'],
           ['ui:tabs', 'ui:active'],
           ['ui:toast', 'ui:permissionRequest']
@@ -209,9 +213,14 @@
       var msg = validate(FROM_UI, ev.data);
       if (!msg) return;
       if (opts.gate && !opts.gate(msg)) return;
-      if (isToastAnswer(msg)) toasts.release(msg.id);
-      /* A decision for a request that is not outstanding (already answered,
-       * or cancelled since) is dropped, never delivered. */
+      /* An answer for a toast or a request that is not
+       * outstanding (already answered, cancelled since, or
+       * never sent) is dropped, never delivered: it cannot be
+       * attributed to the toast or request it names. */
+      if (isToastAnswer(msg)) {
+        if (!toasts.has(msg.id)) return;
+        toasts.release(msg.id);
+      }
       if (msg.type === 'ui:permissionDecision') {
         if (!permissions.has(msg.id)) return;
         permissions.release(msg.id);

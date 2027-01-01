@@ -5,8 +5,10 @@
  * the whole shell over a New Tab page, the shell with the http
  * warning standing, and each overlay state: the drawer, main
  * menu, tab menu, site panel, find bar, address suggestions,
- * and the permission prompt) and the standalone internal pages
- * (New Tab, Settings, History, Bookmarks, Downloads, Version,
+ * the bookmarks bar's edit form, and the permission prompt).
+ * A-01b scans the standalone internal pages
+ * (New Tab, Settings - its site-permission rows populated as
+ * well as empty - History, Bookmarks, Downloads, Version,
  * and Error, with the confirm dialog overflowing on Settings).
  * The one internal
  * page not scanned is controller-host.html: a hidden host
@@ -70,11 +72,14 @@ const ALLOWED_MODERATE_RULES = {
   'tab menu (open)': { region: 1 },
   'site panel (open)': {},
   'find bar (open)': {},
+  'bookmark edit form (open)': {},
+  'bookmark edit form (refused)': {},
   'suggestions (open)': {},
   'permission prompt (open)': {},
   'confirm dialog (overflowing)': {},
   'newtab page': {},
   'settings page': {},
+  'settings page (permissions)': {},
   'history page': {},
   'bookmarks page': {},
   'downloads page': {},
@@ -94,11 +99,14 @@ const ALLOWED_INCOMPLETE_RULES = {
   'tab menu (open)': ['bypass', 'color-contrast'],
   'site panel (open)': ['bypass'],
   'find bar (open)': ['bypass'],
+  'bookmark edit form (open)': ['bypass'],
+  'bookmark edit form (refused)': ['bypass'],
   'suggestions (open)': ['bypass'],
   'permission prompt (open)': ['bypass'],
   'confirm dialog (overflowing)': [],
   'newtab page': ['aria-valid-attr-value', 'color-contrast'],
   'settings page': ['color-contrast'],
+  'settings page (permissions)': ['color-contrast'],
   'history page': ['color-contrast'],
   'bookmarks page': ['color-contrast'],
   'downloads page': ['color-contrast'],
@@ -197,7 +205,7 @@ describe('accessibility scan', () => {
       'the allowance maps record exactly the scans that ran');
   });
 
-  it('A-01: shell chrome has no critical/serious/minor axe violations and only the allowed moderate ones, horizontal, vertical, and with the main menu open', async () => {
+  it('A-01: shell chrome has no critical/serious/minor axe violations and only the allowed moderate ones, in both layouts, whole over a New Tab, with the http warning, the drawer, and each overlay open (main and tab menus, site panel, find bar, suggestions, bookmark edit form open and refused, permission prompt)', async () => {
     for (const { layout, failureArtifact } of [
       { layout: 'horizontal', failureArtifact: 'A-01-shell-horizontal' },
       { layout: 'vertical', failureArtifact: 'A-01-shell-vertical' },
@@ -236,8 +244,9 @@ describe('accessibility scan', () => {
     });
     // Each overlay state over a web page, scanned as it
     // stands: the site panel, the find bar, the address
-    // suggestions, a tab's right-click menu, and the
-    // permission prompt a page's geolocation request raises.
+    // suggestions, a tab's right-click menu, the bookmarks
+    // bar's edit form, and the permission prompt a page's
+    // geolocation request raises.
     await withShellTest({ loadPath: '/', contextOptions: { viewport: { width: 1200, height: 800 } } }, async (page) => {
       await withFailureArtifacts('A-01-overlays', page, async () => {
         const scan = async (label) => {
@@ -262,6 +271,43 @@ describe('accessibility scan', () => {
         await page.click('.tab', { button: 'right' });
         await page.waitForSelector('#ctxmenu:not([hidden])');
         await scan('tab menu (open)');
+        await page.keyboard.press('Escape');
+        await page.click('#bookmark-btn');
+        await page.waitForSelector('#bookmark-items .bookmark-item');
+        await page.click('#bookmark-items .bookmark-item',
+          { button: 'right' });
+        await page.waitForSelector('#ctxmenu:not([hidden])');
+        await page.ui.evaluate(() => {
+          [...document.querySelectorAll('#ctxmenu button')]
+            .find((b) => b.textContent.includes('Edit')).click();
+        });
+        await page.waitForSelector('#bookmark-edit:not([hidden])');
+        // The scan judges the form only if its fields stand
+        // visible in it: a form opened empty or collapsed
+        // would pass the scan having shown axe nothing.
+        assert.deepEqual(await page.ui.evaluate(() =>
+          ['bookmark-edit-title', 'bookmark-edit-address']
+            .map((id) => {
+              const input = document.getElementById(id);
+              const r = input.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 &&
+                getComputedStyle(input).visibility !== 'hidden';
+            })), [true, true],
+        'the edit form fields stand visible for the scan');
+        await scan('bookmark edit form (open)');
+        // The refused-edit state stands in the same form: an
+        // address that may not be saved names the refusal in
+        // it, aria-invalid on the field, and that shape is
+        // scanned as it stands.
+        await page.fill('#bookmark-edit-address',
+          'ftp://example.com/');
+        await page.click('.bookmark-edit-save');
+        await page.waitForSelector(
+          '#bookmark-edit-error:not([hidden])');
+        assert.equal(await page.getAttribute(
+          '#bookmark-edit-address', 'aria-invalid'), 'true',
+        'the refused address is marked invalid');
+        await scan('bookmark edit form (refused)');
         await page.keyboard.press('Escape');
         const frame = await activeFrame(page);
         frame.evaluate(() => {
@@ -303,7 +349,7 @@ describe('accessibility scan', () => {
     });
   });
 
-  it('A-01b: internal pages (New Tab, Settings, History, Bookmarks, Downloads, Version, Error) have no critical/serious/minor axe violations and only the allowed moderate ones', async () => {
+  it('A-01b: internal pages (New Tab, Settings with populated site permissions, History, Bookmarks, Downloads, Version, Error) have no critical/serious/minor axe violations and only the allowed moderate ones', async () => {
     const { appBase } = await ensureServers();
     await withBrowser(launchBrowser(), async (browser) => {
       const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
@@ -361,6 +407,44 @@ describe('accessibility scan', () => {
         });
         await page.close();
       }
+      // Settings with saved permissions standing: the list
+      // pages above scan empty, so the permission rows, their
+      // Remove buttons and the tools row are scanned populated.
+      const permissions = await context.newPage();
+      await withFailureArtifacts('A-01b-settings-permissions',
+        permissions, async () => {
+          await permissions.goto(appBase + '/internal/settings.html');
+          await permissions.waitForSelector('#engine-list > *');
+          await permissions.evaluate(() => {
+            const stored = JSON.parse(
+              localStorage.getItem('yoroxy:settings') || '{}');
+            stored.permissions = [
+              { origin: 'https://alpha.example', feature: 'camera' },
+              {
+                origin: 'https://alpha.example',
+                feature: 'microphone',
+                expiresAt: Date.now() + 86400000,
+              },
+              { origin: 'https://beta.example', feature: 'geolocation' },
+            ];
+            localStorage.setItem(
+              'yoroxy:settings', JSON.stringify(stored));
+          });
+          await permissions.goto(
+            appBase + '/internal/settings.html?section=content');
+          await permissions.waitForSelector(
+            '#permission-list .permission-row');
+          assert.equal(await permissions.evaluate(() =>
+            [...document.querySelectorAll(
+              '#permission-list .permission-remove')]
+              .every((b) => b.getBoundingClientRect().height > 0)),
+          true, 'the permission Remove buttons stand visible');
+          const results = await new AxeBuilder({ page: permissions })
+            .analyze();
+          assertAxeResults(results, 'settings page (permissions)');
+          pageErrors.assertNoUnexpectedPageErrors();
+        });
+      await permissions.close();
       // The confirmation dialog with both its text and its
       // answer row overflowing (a 256x160 window), scanned as
       // it stands: the named scrolling region is a Tab stop

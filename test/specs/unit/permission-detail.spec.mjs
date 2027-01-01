@@ -74,6 +74,42 @@ describe('permission detail and denied policy features', () => {
     assert.equal(
       normalize({ identityProviders: [''] }, ['identity-credentials-get']),
       undefined);
+    // An origin list's entries are origins, not short strings:
+    // a path, a non-http scheme, a bare host and an empty
+    // paymentMethods list are each outside the shape, while an
+    // origin past the XR item cap stands under the origin cap
+    // and one past that cap does not. The XR list keeps its
+    // own item cap.
+    for (const bad of [
+      'https://pay.example/manifest', 'ftp://pay.example',
+      'pay.example', 'https://pay.example:443',
+    ]) {
+      assert.equal(
+        normalize({ paymentMethods: [bad] }, ['payment']),
+        undefined, `paymentMethods entry ${bad} is no origin`);
+      assert.equal(
+        normalize({ identityProviders: [bad] },
+          ['identity-credentials-get']),
+        undefined, `identityProviders entry ${bad} is no origin`);
+    }
+    assert.equal(
+      normalize({ paymentMethods: [] }, ['payment']), undefined,
+      'an empty paymentMethods list is no detail shape');
+    const longOrigin = 'https://' + 'a'.repeat(120) + '.example';
+    assert.deepEqual(
+      plain(normalize({ paymentMethods: [longOrigin] }, ['payment'])),
+      { paymentMethods: [longOrigin] },
+      'an origin past the XR item cap stands under the origin cap');
+    assert.equal(
+      normalize(
+        { paymentMethods: ['https://' + 'a'.repeat(520) + '.example'] },
+        ['payment']),
+      undefined, 'an origin past the origin cap is refused');
+    assert.equal(
+      normalize(
+        { xrMode: 'inline', xrRequiredFeatures: ['x'.repeat(101)] },
+        ['xr-spatial-tracking']),
+      undefined, 'an XR feature name keeps the item cap');
     // An inline XR session asking for a wider feature is a detail
     // of the same shape as an immersive one.
     assert.deepEqual(

@@ -54,22 +54,11 @@
    * an expired entry is dropped when settings are read, and an entry
    * with no expiresAt stands until removed. */
   var PERMISSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
-  var MAX_PERMISSION_ORIGIN = C.MAX_PERMISSION_ORIGIN;
   /* How many stored permission entries are examined at most. */
   var MAX_SCANNED_PERMISSIONS = 1000;
 
   function isPermissionFeature(v) {
     return PERMISSION_FEATURES.indexOf(v) !== -1;
-  }
-
-  function isPermissionOrigin(v) {
-    if (typeof v !== 'string' || v.length > MAX_PERMISSION_ORIGIN) return false;
-    try {
-      var u = new URL(v);
-      return (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === v;
-    } catch (err) {
-      return false;
-    }
   }
 
   /* Built-in engines live in code (not in storage) so that a corrected
@@ -201,7 +190,7 @@
     for (var g = 0; g < scannedGrants && out.permissions.length < MAX_PERMISSIONS; g++) {
       var grant = grants[g];
       if (!grant || typeof grant !== 'object' || Array.isArray(grant)) continue;
-      if (!isPermissionOrigin(grant.origin) || !isPermissionFeature(grant.feature)) continue;
+      if (!Y.permissionDetail.isOrigin(grant.origin) || !isPermissionFeature(grant.feature)) continue;
       if (grant.origin.indexOf('https://') !== 0) continue;
       /* An expired grant is gone, not revived by being read, and it
        * claims neither the duplicate slot nor the detail budget of a
@@ -299,7 +288,6 @@
     MAX_SCANNED_ENGINES: MAX_SCANNED_ENGINES,
     PERMISSION_TTL_MS: PERMISSION_TTL_MS,
     SETTINGS_KEYS: SETTINGS_KEYS,
-    isPermissionOrigin: isPermissionOrigin,
     isPermissionFeature: isPermissionFeature,
     defaults: defaults,
     sanitize: sanitize,

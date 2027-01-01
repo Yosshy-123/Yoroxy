@@ -68,12 +68,22 @@
       var at = S.getDownloads().findIndex(function (d) {
         return d.id === item.id;
       });
+      if (at === -1) {
+        status('That download was already removed from the list.',
+          false);
+        render();
+        return;
+      }
       var removed = S.removeDownload(item.id);
       P.showUndo('"' + item.filename +
         '" removed from the download list.' + (removed ? '' :
           ' The removal could not be saved to storage, so it ' +
           'may return when this window closes.'), function () {
-        if (!S.restoreDownload(item, at)) {
+        var restored = S.restoreDownload(item, at);
+        if (restored === 'restored-unsaved') {
+          status('Download restored in this window only: the ' +
+            'change could not be saved to storage.', true);
+        } else if (!restored) {
           status('"' + item.filename +
             '" could not be restored to the download list.', true);
         }
@@ -139,6 +149,7 @@
       },
       confirmLabel: 'Clear list',
       doneText: 'Download list cleared.',
+      alreadyText: 'The download list was already empty.',
       sectionId: 'downloads',
       feature: 'downloads',
       clear: function () { return S.clearDownloads(); }

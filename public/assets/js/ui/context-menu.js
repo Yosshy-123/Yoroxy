@@ -13,7 +13,17 @@
  *
  *   Y.ui.showContextMenu(x, y, items, opts?)
  *   items: [{ label, action, disabled?, hint?, checked?, radio?,
- *             detail?, icon?, ariaLabel? } | { separator: true } |
+ *             detail?, icon?, ariaLabel?, contextAction?,
+ *             middleAction? } | { separator: true } |
+ *          action(ev) runs on the row's click, with the click
+ *          event, so a row can tell a modifier click from a
+ *          plain one; contextAction(x, y) replaces the menu
+ *          with another at that point on a right-click or a
+ *          touch or pen long press of the row (the release
+ *          runs neither the row nor a row of the menu that
+ *          replaced it), and middleAction()
+ *          runs on a middle-click of it, each as the control
+ *          behind the row would.
  *           { zoom: { percent, canOut, canIn, onStep(direction) } }]
  *          a zoom item is the Zoom row: the label, the current
  *          percent, and minus / plus buttons that step the level
@@ -35,7 +45,12 @@
  *          as an outside press); align is 'left' or 'right' for a
  *          menu anchored to a control's edge; focusChecked starts
  *          focus on the checked item instead of the first.
- *   Y.ui.hideContextMenu()   close it if it is open, restoring focus
+ *   Y.ui.hideContextMenu(restoreFocus?)
+ *                            close it if it is open, restoring
+ *                            focus unless restoreFocus is false -
+ *                            the caller then puts focus where it
+ *                            belongs itself (a rebuild that
+ *                            removes the return button, say)
  *   Y.ui.contextMenuKey()    the open menu's key, or null
  *   Y.ui.updateContextZoom(percent, canOut, canIn)
  *                            the open menu's zoom row follows a level
@@ -62,6 +77,125 @@
   var menuAlign = null;
   /* The open menu's zoom row, for updateContextZoom. */
   var menuZoom = null;
+
+  /* Pointers whose long press replaced the menu, keyed by
+   * pointerId: the release click that follows must run
+   * nothing. The row pressed is removed when the menu is
+   * replaced, so its implicit pointer capture goes with it
+   * and the release is hit-tested afresh - onto a row of
+   * the new menu standing under the finger, whose own
+   * click handler knows nothing of the press. The
+   * suppression therefore stands at document level, past
+   * the menu that was replaced and the one that replaced
+   * it, and the new menu's rows answer it too. The whole
+   * release sequence is swallowed, not the click alone:
+   * the compatibility mousedown before it, landing just
+   * past the new menu's edge, would otherwise take focus
+   * out of the menu and close it on focusout. Those
+   * compatibility events carry no pointerId of their own
+   * (the click does), and the pointerup itself may never
+   * reach the document - its capture element was the row
+   * removed - so they are judged by a suppression
+   * standing at all, unless a mouse or pen press stands
+   * behind them: that press's own pointerdown precedes
+   * its mousedown, as no compatibility mousedown's does,
+   * so a genuine mouse or pen press while the finger is
+   * still held is not swallowed. It is spent by that one
+   * release click, wherever it lands, and cleared after
+   * the pointer's release, on a later press reusing the
+   * pointer's id, or on blur either way, so that press
+   * is not swallowed and a release that produced no
+   * click does not leave it standing over it. A press
+   * with another id clears nothing: the long-pressing
+   * pointer may still be held beside it, its release
+   * still to swallow, whether or not a menu stands. */
+  var releaseClickSuppress = Object.create(null);
+  function suppressReleaseClick(pointerId) {
+    if (pointerId === null || pointerId === undefined) return;
+    releaseClickSuppress[pointerId] = true;
+  }
+  function takeReleaseClickSuppress(pointerId) {
+    if (!releaseClickSuppress[pointerId]) return false;
+    delete releaseClickSuppress[pointerId];
+    return true;
+  }
+  /* A mouse or pen pointerdown awaiting its mousedown, and
+   * that press standing until its mouseup: the genuine
+   * press the compatibility suppression above must not
+   * swallow. A touch pointerdown arms neither - its
+   * compatibility mousedown comes after its release, not
+   * after its press. */
+  var mouseDownPending = false;
+  var mousePressStanding = false;
+  document.addEventListener('mousedown', function (ev) {
+    if (mouseDownPending) {
+      mouseDownPending = false;
+      mousePressStanding = true;
+      return;
+    }
+    /* Only while a menu stands: that is the focus the
+     * compatibility mousedown would take, and a
+     * suppression left standing by a release that
+     * produced no click must not swallow mouse presses
+     * for the rest of the session. */
+    if (!menuEl || menuEl.hidden ||
+        !Object.keys(releaseClickSuppress).length) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  }, true);
+  document.addEventListener('mouseup', function (ev) {
+    if (mousePressStanding) {
+      mousePressStanding = false;
+      return;
+    }
+    if (!menuEl || menuEl.hidden ||
+        !Object.keys(releaseClickSuppress).length) return;
+    /* preventDefault alone: the compatibility mouseup
+     * must not run the press it lands on, but the
+     * document-level cleanup other handlers hang on
+     * mouseup (the address bar's, ui/toolbar.js) is not
+     * this suppression's to stop. */
+    ev.preventDefault();
+  }, true);
+  document.addEventListener('click', function (ev) {
+    if (!takeReleaseClickSuppress(ev.pointerId)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  }, true);
+  document.addEventListener('pointerdown', function (ev) {
+    /* Only the suppression naming this press's id: reusing
+     * the id proves that pointer's release already ended,
+     * wherever it ended, while another pointer's
+     * suppression may still name a finger held beside
+     * this press. */
+    delete releaseClickSuppress[ev.pointerId];
+    if (ev.pointerType === 'mouse' || ev.pointerType === 'pen') {
+      mouseDownPending = true;
+    }
+  }, true);
+  global.addEventListener('blur', function () {
+    releaseClickSuppress = Object.create(null);
+    mouseDownPending = false;
+    mousePressStanding = false;
+  });
+  ['pointerup', 'pointercancel'].forEach(function (type) {
+    document.addEventListener(type, function (ev) {
+      /* A mouse or pen press whose mousedown never came (its
+       * pointerdown was prevented) leaves no pending press
+       * for a later compatibility mousedown to be mistaken
+       * for. */
+      if (ev.pointerType === 'mouse' || ev.pointerType === 'pen') {
+        mouseDownPending = false;
+      }
+      if (!releaseClickSuppress[ev.pointerId]) return;
+      var ownerId = ev.pointerId;
+      /* After the click this release produces, as the
+       * toolbar's suppression clears (ui/toolbar.js). */
+      setTimeout(function () {
+        delete releaseClickSuppress[ownerId];
+      }, 0);
+    });
+  });
 
   /* A hint names the shortcut as the menu prints it ('Ctrl+P',
    * 'Alt+Left'); aria-keyshortcuts names the same chord by key
@@ -164,6 +298,12 @@
     menuKey = (opts && opts.key) || null;
     menuAnchorEl = (opts && opts.anchorEl) || null;
     menuAlign = (opts && opts.align) || null;
+    /* The rows' long-press timers, cancelled when this menu
+     * closes: a press still standing when the menu goes - by
+     * Escape, an outside press, a permission prompt, or the
+     * next menu replacing this one - must not fire afterwards
+     * and revive a menu (closing the one that replaced it). */
+    var pressCancels = [];
     var buttons = [];
     var itemCount = items.reduce(function (count, item) {
       return count + (item.separator ? 0 : item.zoom ? 2 : 1);
@@ -229,6 +369,10 @@
           zb.disabled = spec[0] === 'out'
             ? !item.zoom.canOut : !item.zoom.canIn;
           zb.addEventListener('click', function () {
+            /* The release of the long press that replaced
+             * the menu runs nothing here either: the
+             * document-level suppression above stops that
+             * click in its capture phase, before any row. */
             /* Stepping zoom does not close the menu. */
             item.zoom.onStep(spec[1]);
           });
@@ -302,10 +446,89 @@
         b.appendChild(hint);
       }
       b.title = item.detail ? item.label + '\n' + item.detail : item.label;
-      b.addEventListener('click', function () {
+      /* A touch or pen long press on a row with a
+       * contextAction replaces the menu as a right-click
+       * does, as a long press on the control behind the row
+       * opens its menu (ui/bookmark-bar.js): the contextmenu
+       * event alone is not fired by every touch browser.
+       * The release must not also run the row: replacing
+       * the menu removes this row, so the suppression
+       * stands at document level alone (above), where the
+       * release click is stopped in its capture phase
+       * before any row of either menu. A contextmenu
+       * arriving first cancels the timer and arms that
+       * same suppression. */
+      var pressTimer = null;
+      var pressId = null;
+      var pressX = 0;
+      var pressY = 0;
+      function cancelPress() {
+        if (pressTimer !== null) {
+          clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+        pressId = null;
+      }
+      b.addEventListener('click', function (ev) {
         hideContextMenu(true);
-        item.action();
+        item.action(ev);
       });
+      if (item.contextAction) {
+        pressCancels.push(cancelPress);
+        b.addEventListener('pointerdown', function (ev) {
+          if (ev.pointerType === 'mouse' || ev.button !== 0) return;
+          if (pressId !== null) return;
+          pressId = ev.pointerId;
+          pressX = ev.clientX;
+          pressY = ev.clientY;
+          pressTimer = setTimeout(function () {
+            pressTimer = null;
+            suppressReleaseClick(pressId);
+            var action = item.contextAction;
+            hideContextMenu(false);
+            action(pressX, pressY);
+          }, 500);
+        });
+        b.addEventListener('pointermove', function (ev) {
+          if (pressTimer !== null && ev.pointerId === pressId &&
+              (Math.abs(ev.clientX - pressX) > 10 ||
+               Math.abs(ev.clientY - pressY) > 10)) {
+            cancelPress();
+          }
+        });
+        b.addEventListener('pointerleave', function (ev) {
+          if (ev.pointerId === pressId) cancelPress();
+        });
+        ['pointerup', 'pointercancel'].forEach(function (type) {
+          b.addEventListener(type, function (ev) {
+            if (ev.pointerId === pressId) cancelPress();
+          });
+        });
+        b.addEventListener('contextmenu', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          /* A touch or pen press standing behind this event
+           * releases onto the new menu, as the timer's
+           * does; a mouse right-click has no press standing
+           * and its release produces no click to suppress. */
+          suppressReleaseClick(pressId);
+          cancelPress();
+          var action = item.contextAction;
+          hideContextMenu(false);
+          action(ev.clientX, ev.clientY);
+        });
+      }
+      if (item.middleAction) {
+        b.addEventListener('mousedown', function (ev) {
+          if (ev.button === 1) ev.preventDefault();
+        });
+        b.addEventListener('auxclick', function (ev) {
+          if (ev.button !== 1) return;
+          ev.preventDefault();
+          hideContextMenu(true);
+          item.middleAction();
+        });
+      }
       menuEl.appendChild(b);
       buttons.push(b);
     });
@@ -475,6 +698,7 @@
       vv.addEventListener('scroll', place);
     }
     menuCleanup = function () {
+      pressCancels.forEach(function (cancel) { cancel(); });
       document.removeEventListener('keydown', onKey, true);
       document.removeEventListener('pointerdown', onOutside, true);
       menuEl.removeEventListener('focusout', onFocusOut);
@@ -490,7 +714,9 @@
   Y.ui.showContextMenu = showContextMenu;
   /* Re-place the open menu (interface zoom changed its size). */
   Y.ui.placeContextMenu = place;
-  Y.ui.hideContextMenu = function () { hideContextMenu(true); };
+  Y.ui.hideContextMenu = function (restoreFocus) {
+    hideContextMenu(restoreFocus !== false);
+  };
   Y.ui.contextMenuKey = function () {
     return Y.ui.contextMenuOpen() ? menuKey : null;
   };

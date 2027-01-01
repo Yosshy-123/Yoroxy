@@ -2,6 +2,7 @@
  * Origin display for the interface and the settings pages.
  *
  *   Y.originDisplay.displayOrigin(origin) -> string
+ *   Y.originDisplay.displayHost(host) -> string
  */
 (function (global) {
   'use strict';
@@ -76,12 +77,18 @@
     return String.fromCodePoint.apply(null, output);
   }
 
-  function displayOrigin(origin) {
-    var url;
-    try { url = new URL(origin); } catch (err) { return origin; }
-    if (url.hostname.indexOf('xn--') === -1) return origin;
+  /* A host as shown, by the same label rule: decoded for
+   * recognition with the exact host after it, a label whose
+   * decoding would reorder or re-split it standing in
+   * punycode. The sites-with-data list names hosts, not
+   * origins - its deletion is the host's, every scheme and
+   * port - so it shows the host this way rather than
+   * spelling an origin the data may never have stood under. */
+  function displayHost(host) {
+    if (typeof host !== 'string' ||
+        host.indexOf('xn--') === -1) return host;
     var strip = Y.text && Y.text.stripControlBidi;
-    var labels = url.hostname.split('.').map(function (label) {
+    var labels = host.split('.').map(function (label) {
       if (label.indexOf('xn--') !== 0) return label;
       var decoded = punycodeDecode(label.slice(4));
       if (decoded === null || decoded === '' || !strip ||
@@ -89,11 +96,25 @@
           /[\u3002\uff0e\uff61]/.test(decoded)) return label;
       return decoded;
     });
-    var shown = url.protocol + '//' + labels.join('.') +
+    var shown = labels.join('.');
+    return shown === host ? host : shown + ' (' + host + ')';
+  }
+
+  function displayOrigin(origin) {
+    var url;
+    try { url = new URL(origin); } catch (err) { return origin; }
+    if (url.hostname.indexOf('xn--') === -1) return origin;
+    var shownHost = displayHost(url.hostname);
+    /* displayHost appends the exact host where it decoded;
+     * the origin form carries the exact origin instead. */
+    var decoded = shownHost.replace(
+      ' (' + url.hostname + ')', '');
+    var shown = url.protocol + '//' + decoded +
       (url.port ? ':' + url.port : '');
     return shown === origin ? origin : shown + ' (' + origin + ')';
   }
 
-
-  Y.originDisplay = Object.freeze({ displayOrigin: displayOrigin });
+  Y.originDisplay = Object.freeze({
+    displayOrigin: displayOrigin, displayHost: displayHost
+  });
 })(window);

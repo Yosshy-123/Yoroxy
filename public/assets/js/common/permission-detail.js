@@ -37,7 +37,14 @@
  * reason: the browser connects to the provider itself once the
  * request is allowed. An empty identityProviders list is a
  * request whose providers named no readable http(s) config URL;
- * the native call refuses those itself.
+ * the native call refuses those itself. An empty
+ * paymentMethods list names no method host at all, which the
+ * unnamed form (no detail) already says, so it is not a shape
+ * here. Every entry of either list is an origin within the
+ * origin cap, judged by isOrigin below, not a short string:
+ * the prompt names these hosts as the ones the browser
+ * contacts, so anything but an origin there would name a
+ * contact that is not the one made.
  *
  * normalize(detail, features) -> the canonical detail (fixed key
  * order, XR lists deduplicated and sorted, a missing XR list filled
@@ -60,6 +67,10 @@
  * coverage, renewal and restore check shares.
  * hasForbiddenChars(text) -> whether text carries a control, bidi,
  * zero-width or unpaired-surrogate character (below).
+ * isOrigin(text) -> whether text is an http(s) origin exactly as a
+ * URL serialises it (scheme, host and port, nothing else), within
+ * the origin cap: the one judgement the wire validator, the stored
+ * grants and a detail's storageAccessFor all make.
  */
 (function (global) {
   'use strict';
@@ -120,18 +131,30 @@
     return false;
   }
 
+  function isOrigin(value) {
+    if (typeof value !== 'string' ||
+        value.length > C.MAX_PERMISSION_ORIGIN) return false;
+    try {
+      var u = new URL(value);
+      return (u.protocol === 'http:' || u.protocol === 'https:') &&
+        u.origin === value;
+    } catch (err) {
+      return false;
+    }
+  }
+
   function detailItemOk(text) {
     return !!text && text.length <= C.MAX_PERMISSION_DETAIL_ITEM &&
       !hasForbiddenChars(text);
   }
 
-  function detailList(value) {
+  function detailList(value, itemOk) {
     if (!Array.isArray(value) ||
         value.length > C.MAX_PERMISSION_DETAIL_LIST) return undefined;
     var seen = Object.create(null);
     var out = [];
     for (var i = 0; i < value.length; i++) {
-      if (typeof value[i] !== 'string' || !detailItemOk(value[i])) return undefined;
+      if (typeof value[i] !== 'string' || !itemOk(value[i])) return undefined;
       if (!seen[value[i]]) {
         seen[value[i]] = true;
         out.push(value[i]);
@@ -170,23 +193,23 @@
         if (value !== 'inline' && value !== 'immersive-vr' &&
             value !== 'immersive-ar') return undefined;
         out[key] = value;
-      } else if (key === 'xrRequiredFeatures' || key === 'xrOptionalFeatures' ||
-          key === 'paymentMethods' || key === 'identityProviders') {
-        var list = detailList(value);
+      } else if (key === 'xrRequiredFeatures' ||
+          key === 'xrOptionalFeatures') {
+        var list = detailList(value, detailItemOk);
         if (list === undefined) return undefined;
         out[key] = list;
+      } else if (key === 'paymentMethods' ||
+          key === 'identityProviders') {
+        var origins = detailList(value, isOrigin);
+        if (origins === undefined ||
+            (key === 'paymentMethods' && !origins.length)) {
+          return undefined;
+        }
+        out[key] = origins;
       } else if (key === 'storageAccessFor') {
         if (typeof value !== 'string' ||
             value.length > C.MAX_PERMISSION_ORIGIN) return undefined;
-        if (value !== '') {
-          var originOk = false;
-          try {
-            var u = new URL(value);
-            originOk = (u.protocol === 'http:' || u.protocol === 'https:') &&
-              u.origin === value;
-          } catch (err) { /* not an origin */ }
-          if (!originOk) return undefined;
-        }
+        if (value !== '' && !isOrigin(value)) return undefined;
         out[key] = value;
       } else if (key === 'fileSystemAccess' ||
           key === 'filePickerAccess') {
@@ -239,6 +262,7 @@
     key: detailKey,
     identityKey: identityKey,
     findGrant: findGrant,
-    hasForbiddenChars: hasForbiddenChars
+    hasForbiddenChars: hasForbiddenChars,
+    isOrigin: isOrigin
   });
 })(window);
