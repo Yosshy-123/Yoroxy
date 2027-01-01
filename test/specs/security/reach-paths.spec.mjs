@@ -263,22 +263,17 @@ describe('security: reaching the shell from a proxied page', () => {
          * unsandboxed about:blank or cross-origin child's
          * initial document still stands on the embedder, as a
          * browser leaves it. window[index] stands native
-         * throughout (the residual above). One more route
-         * stands native in Firefox alone: a parser-inserted
+         * throughout (the residual above). A parser-inserted
          * named child read by the script that follows it
-         * answers the real child on the named route (its
-         * initial document, title still empty, readable), the
-         * same class of residual as window[index]; the frames
-         * route below and every dynamically inserted child
-         * further down answer the facade on both engines. */
+         * answers the facade on the named route as on the
+         * frames route, and every dynamically inserted child
+         * further down does the same, on both engines. */
         assert.deepEqual(
           await frame.evaluate(() => window.__isoParserEarly),
-          { namedDoc: browserEngineName() === 'firefox'
-              ? '' : 'ERR SecurityError',
+          { namedDoc: 'ERR SecurityError',
             framesDoc: 'ERR SecurityError' },
           'a parser-inserted sandboxed child answers the facade ' +
-          'to the script that follows it, except the Firefox ' +
-          'named-access residual');
+          'to the script that follows it');
         const early = await frame.evaluate(() => window.__isoEarly());
         for (const label of ['Sand', 'SandSrcdoc', 'SandBlank']) {
           for (const field of ['namedDoc', 'bareDoc', 'framesDoc',
