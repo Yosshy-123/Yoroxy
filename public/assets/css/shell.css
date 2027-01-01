@@ -721,7 +721,11 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 .find-box {
   display: flex;
   /* The count and the buttons wrap under the field instead of
-   * standing past the right edge at a high interface zoom. */
+   * standing past the right edge at a high interface zoom. The
+   * field's flex basis is its intrinsic width (below), not a
+   * wider fixed basis: line breaking uses the basis before any
+   * shrinking, so a basis wider than the box would wrap the
+   * count and buttons under the field at ordinary zoom too. */
   flex-wrap: wrap;
   align-items: center;
   gap: .125rem;
@@ -742,7 +746,7 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
 }
 
 .find-input {
-  flex: 0 1 13.75rem;
+  flex: 0 1 auto;
   min-width: 0;
   height: 1.875rem;
   padding: 0;
