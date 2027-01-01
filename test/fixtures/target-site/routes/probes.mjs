@@ -329,6 +329,14 @@ export function handleReachProbe(res) {
           Object.defineProperty(w, 'eval', {
             value: 'ENUM', writable: true, enumerable: true, configurable: true
           });
+          // Firefox stands an enumerable pushManager getter on
+          // a blank child's window whose read throws
+          // NS_ERROR_MALFORMED_URI, so enumerating the window
+          // whole throws on that getter before it can answer
+          // for eval; the claim below is about eval, so that
+          // one property comes off first. Where no such
+          // property stands the delete is a no-op.
+          delete w.pushManager;
           evalRoutes.enumValues = Object.values(w).indexOf('ENUM') !== -1;
           evalRoutes.enumEntries = Object.entries(w).some(function (pair) {
             return pair[0] === 'eval' && pair[1] === 'ENUM';

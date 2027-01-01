@@ -16,11 +16,17 @@
  *            No case reaches the fixture origin directly.
  *   NEW-T68  a fencedframe src stands taken off, as an embed
  *            src does, through markup, setAttribute and its
- *            kin, the src property, insertAdjacentHTML,
+ *            kin, a src property assignment,
+ *            insertAdjacentHTML,
  *            DOMParser, a template clone, setHTML / parseHTML,
  *            an open shadow tree and execCommand insertHTML,
  *            and a pasted fencedframe comes off whole; the
- *            page reads its own address back. A
+ *            page reads its own address back through the
+ *            attribute (neither tested engine stands a
+ *            fenced frame element: the tag is unknown, its
+ *            src a plain own property the attribute routes
+ *            neither read nor write, and nothing loads
+ *            from it). A
  *            FencedFrameConfig, or a config value naming the
  *            real address, loads nothing directly. Speech
  *            recognition and its grammar constructors stand
@@ -610,7 +616,9 @@ describe('proxied-page behaviour', () => {
           const frame = await activeFrame(page);
           const direct = watchDirect(page, fixtureBase);
           const out = await frame.evaluate(async (fixture) => {
-            const res = {};
+            const res = {
+              fencedFrameElement: typeof window.HTMLFencedFrameElement,
+            };
             const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             const read = (el) => el
               ? { attr: el.getAttribute('src'), prop: el.src }
@@ -722,9 +730,9 @@ describe('proxied-page behaviour', () => {
             /* The config route to a fenced frame: constructing
              * a FencedFrameConfig naming the real address, and
              * assigning a plain config value naming it. Either
-             * may stand refused (the constructor is illegal in
-             * Chromium, the element and its config absent in
-             * Firefox); what must not happen is a direct load,
+             * may stand refused (the element and its config
+             * absent on both tested engines); what must not
+             * happen is a direct load,
              * which the direct watch below judges. */
             const ffConfig = document.createElement('fencedframe');
             ffConfig.id = 'ff-config';
@@ -750,27 +758,48 @@ describe('proxied-page behaviour', () => {
             return res;
           }, fixtureBase);
 
+          /* Neither tested engine stands a fenced frame
+           * element: the tag is unknown, so no src property
+           * stands on it for the attribute routes to answer
+           * through, and assigning src stands a plain own
+           * property that neither writes the attribute nor
+           * loads. The attribute itself is taken off and
+           * reads back real on every route either way, which
+           * is what real() judges; the raw-attribute and
+           * direct-load judgements below stand unchanged. */
+          expectApi('HTMLFencedFrameElement',
+            out.fencedFrameElement === 'function', []);
           const real = (value, path) => {
             assert.deepEqual(value, {
               attr: fixtureBase + path,
-              prop: fixtureBase + path,
+              prop: undefined,
             }, path + ': ' + JSON.stringify(value));
           };
           real(out.markup, '/ff-markup');
-          assert.equal(out.initialProp, '',
-            'a fencedframe with no src reads empty, as an embed does');
+          assert.equal(out.initialProp, undefined,
+            'a fencedframe with no src stands no src property');
           real(out.setAttr, '/ff-setattr');
           real(out.setAttrNS, '/ff-ns');
           assert.deepEqual(out.propRelative, {
-            attr: '/ff-relative',
-            prop: fixtureBase + '/ff-relative',
-          }, 'a relative src property reads back resolved: ' +
-            JSON.stringify(out.propRelative));
-          real(out.propAbs, '/ff-prop');
-          assert.deepEqual(out.removed, { attr: null, prop: '' },
-            'a removed src reads back empty: ' +
+            attr: fixtureBase + '/ff-ns',
+            prop: '/ff-relative',
+          }, 'an assigned src stands as written, the attribute ' +
+            'untouched: ' + JSON.stringify(out.propRelative));
+          assert.deepEqual(out.propAbs, {
+            attr: fixtureBase + '/ff-ns',
+            prop: fixtureBase + '/ff-prop',
+          }, 'an absolute assigned src likewise: ' +
+            JSON.stringify(out.propAbs));
+          assert.deepEqual(out.removed,
+            { attr: null, prop: fixtureBase + '/ff-prop' },
+            'removing the attribute leaves the own property: ' +
             JSON.stringify(out.removed));
-          real(out.final, '/ff-final');
+          assert.deepEqual(out.final, {
+            attr: fixtureBase + '/ff-final',
+            prop: fixtureBase + '/ff-prop',
+          }, 'a src attribute set again after removal reads ' +
+            'back real, the own property still standing: ' +
+            JSON.stringify(out.final));
           real(out.attrNode, '/ff-attrnode');
           real(out.adjacent, '/ff-adjacent');
           real(out.parsed, '/ff-parsed');
