@@ -1039,7 +1039,7 @@ describe('proxied-page behaviour', () => {
           await waitForTabCount(page, 1);
 
           // Closing the tab itself deletes its entries; the
-          // Undo reopen restores them. A keeper tab stands so
+          // Reopening restores them. A keeper tab stands so
           // the close is an ordinary one, not the last tab's.
           await typeAddress(page, fixtureBase + '/p3', { alt: true });
           await waitForTabCount(page, 2);
@@ -1048,8 +1048,7 @@ describe('proxied-page behaviour', () => {
             window.Yoroxy.shell.tabs.activate(id), origId);
           await page.locator('.tab .tab-close').first().click();
           await waitForTabCount(page, 1);
-          await page.waitForSelector('#toasts .toast');
-          await page.click('.toast-action');
+          await page.keyboard.press('Alt+Shift+T');
           await waitForTabCount(page, 2);
           await waitLoaded();
           assert.equal(await sessionOf(await activeFrame(page)),
