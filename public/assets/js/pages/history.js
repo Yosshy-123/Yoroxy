@@ -17,6 +17,13 @@
   P.initNav('history');
   P.initUndo();
 
+  /* The search text the shell receives is capped
+   * (shell-client.js): the box is capped the same way, as the
+   * find bar's is, so the open-tabs list and the saved lists
+   * below are judged by one and the same query instead of the
+   * shell matching a prefix the page then filters whole. */
+  $('history-search').maxLength = Y.config.MAX_HISTORY_QUERY;
+
   var query = '';
   var queryText = '';
   var getQuery = P.initListSearch('history-search',
@@ -35,16 +42,28 @@
   var historyTabs = null;
   var historyFetchSeq = 0; // only the newest fetch may render
 
+  /* Clearing the list under the focus hands it to the
+   * section, as a rebuild leaving no row does. */
+  function clearHistoryList() {
+    var list = $('history-list');
+    var hadFocus = list.contains(document.activeElement);
+    list.textContent = '';
+    if (hadFocus) $('history').focus();
+  }
+
   function renderHistoryList() {
     var list = $('history-list');
     var status = $('history-status');
     /* A rebuild (a search, a refetch after a settings change)
-     * puts focus back on the same entry's Go button, by the
+     * puts focus back on the same entry's title, by the
      * identity each row carries below, instead of dropping it
      * to the page body. */
     var capturedFocus = P.captureSavedFocus(list);
     list.textContent = '';
-    if (!historyTabs) return;
+    if (!historyTabs) {
+      if (capturedFocus) $('history').focus();
+      return;
+    }
     var shown = 0;
     historyTabs.forEach(function (tab) {
       var entries = tab.entries.filter(function (entry) {
@@ -85,25 +104,21 @@
         var main = el('div', 'saved-main');
         var host = '';
         try { host = new URL(entry.url).hostname; } catch (err) { /* shown as-is */ }
-        main.appendChild(el('span', 'saved-title',
-          entry.current
-            ? (entry.title || 'Current page') + ' (current page)'
-            : (entry.title || host || entry.url)));
-        main.appendChild(el('span', 'saved-url', entry.url));
-        if (entry.truncated && !entry.current) {
-          main.appendChild(el('span', 'saved-meta',
-            'Address too long to jump to from here; use Back / ' +
-            'Forward in that tab.'));
-        }
-        row.appendChild(main);
-        var actions = el('span', 'saved-actions');
+        /* The title itself opens the entry, as in a
+         * browser's history list; the current page's title
+         * is plain text, since it stands where it would go. */
+        var titleText = entry.current
+          ? (entry.title || 'Current page') + ' (current page)'
+          : (entry.title || host || entry.url);
         if (!entry.current && !entry.truncated) {
-          var go = el('button', 'btn btn-small', 'Go');
-          go.type = 'button';
-          go.setAttribute('data-focus-control', 'go');
-          go.setAttribute('aria-label', 'Go to ' + entry.url +
-            ' in the tab "' + (tab.title || tab.url) + '"');
-          go.addEventListener('click', function () {
+          var titleBtn = el('button', 'saved-title', titleText);
+          titleBtn.type = 'button';
+          titleBtn.setAttribute('data-focus-control', 'go');
+          /* The name starts with the visible title. */
+          titleBtn.setAttribute('aria-label', titleText +
+            ', go to ' + entry.url + ' in the tab "' +
+            (tab.title || tab.url) + '"');
+          titleBtn.addEventListener('click', function () {
             /* The entry is named by its place and address: the
              * tab may have moved since the list was fetched, and
              * the shell recomputes the step from where it stands. */
@@ -114,9 +129,17 @@
                 true);
             }
           });
-          actions.appendChild(go);
+          main.appendChild(titleBtn);
+        } else {
+          main.appendChild(el('span', 'saved-title', titleText));
         }
-        row.appendChild(actions);
+        main.appendChild(el('span', 'saved-url', entry.url));
+        if (entry.truncated && !entry.current) {
+          main.appendChild(el('span', 'saved-meta',
+            'Address too long to jump to from here; use Back / ' +
+            'Forward in that tab.'));
+        }
+        row.appendChild(main);
         list.appendChild(row);
       });
       if (tab.omittedBefore) {
@@ -155,10 +178,9 @@
       historyFetchTimer = null;
     }
     historyFetchAt = now;
-    var list = $('history-list');
     var status = $('history-status');
     if (!Y.shellClient.inShell()) {
-      list.textContent = '';
+      clearHistoryList();
       P.showStatus(status,
         'History is available inside the shell.', true);
       return;
@@ -172,14 +194,14 @@
       if (fetchSeq !== historyFetchSeq) return;
       historyLoaded = true;
       if (!Array.isArray(tabs)) {
-        list.textContent = '';
+        clearHistoryList();
         P.showStatus(status,
           'History could not be read from the shell.', true);
         return;
       }
       historyTabs = tabs;
       if (!tabs.length) {
-        list.textContent = '';
+        clearHistoryList();
         P.showStatus(status, 'No open tabs.');
         return;
       }
@@ -219,8 +241,6 @@
      * search box is never
      * hidden on this page, so it needs no entry. */
     var capturedControl = P.captureControlFocus([
-      [$('closed-list').querySelector('.saved-empty button'),
-        'closed-tabs'],
       [$('closed-clear'), 'closed-tabs'],
       [$('session-list').querySelector('.saved-empty button'),
         'session'],
@@ -230,7 +250,7 @@
 
     var closed = S.getClosedTabs();
     P.renderSavedList('closed-list', filtered(closed), {
-      emptyText: query && closed.length
+      emptyText: query
         ? 'No closed tab matches "' + queryText + '".'
         : 'No closed tabs recorded.',
       onOpen: function (item, _index, newTab) {
@@ -268,9 +288,10 @@
                 'Closed tab restored in this window only: the ' +
                 'change could not be saved to storage.', true);
             } else if (!restored) {
-              P.savedStatus('closed-tabs')('Closed tab "' +
-                (item.title || item.url) + '" could not be restored.',
-                true);
+              P.savedStatus('closed-tabs')(
+                P.listBlockedText('closedTabs') ||
+                'Closed tab "' + (item.title || item.url) +
+                '" could not be restored.', true);
             }
           });
         P.focusAfterDelete($('closed-list'), shownIndex, 'closed-tabs');
@@ -369,7 +390,9 @@
                 'only: the change could not be saved to ' +
                 'storage.', true);
             } else if (!restored) {
-              P.savedStatus('session')('"' + (item.title || item.url) +
+              P.savedStatus('session')(
+                P.listBlockedText('sessionRestore') ||
+                '"' + (item.title || item.url) +
                 '" could not be restored to the saved session.', true);
             }
           });

@@ -912,77 +912,110 @@ describe('browser units', () => {
       { type: 'ui:update', tab: { ...tabView, loading: false }, activeId: 'tab-1' }),
       'loadState alone says whether the tab is loading');
 
-    // The bookmarks bar: an action names the bookmark by its
-    // address, and only an edit carries the new title and
-    // address beside it.
+    // The bookmarks bar: an action names a bookmark by its
+    // address or a folder by its id, and only the actions
+    // that state new values carry them.
     const barUrl = 'https://example.com/';
+    const barBase = { type: 'ui:bookmark', url: '', title: '',
+      address: '', id: '', parent: '', index: -1 };
     for (const action of ['open', 'openNew', 'delete']) {
       assert.ok(ok(FROM_UI, {
-        type: 'ui:bookmark', action, url: barUrl, title: '', address: '',
+        ...barBase, action, url: barUrl,
       }), `ui:bookmark ${action}`);
       assert.ok(!ok(FROM_UI, {
-        type: 'ui:bookmark', action, url: barUrl,
-        title: 'Named', address: '',
+        ...barBase, action, url: barUrl, title: 'Named',
       }), `${action} carries no title`);
       assert.ok(!ok(FROM_UI, {
-        type: 'ui:bookmark', action, url: barUrl,
-        title: '', address: 'https://other.example/',
+        ...barBase, action, url: barUrl,
+        address: 'https://other.example/',
       }), `${action} carries no address`);
     }
     assert.ok(ok(FROM_UI, {
-      type: 'ui:bookmark', action: 'edit', url: barUrl,
+      ...barBase, action: 'edit', url: barUrl,
       title: 'Renamed', address: 'https://other.example/',
-    }), 'ui:bookmark edit');
+      parent: 'folder1',
+    }), 'ui:bookmark edit into a folder');
     assert.ok(ok(FROM_UI, {
-      type: 'ui:bookmark', action: 'edit', url: barUrl,
-      title: '', address: barUrl,
-    }), 'an edit may clear the title');
+      ...barBase, action: 'edit', url: barUrl,
+      title: '', address: barUrl, parent: ':keep',
+    }), 'an edit may clear the title and keep its folder');
+    assert.ok(ok(FROM_UI, {
+      ...barBase, action: 'edit', url: barUrl,
+      title: '', address: barUrl, parent: 'keep',
+    }), 'a folder id spelled keep is a folder, not the keep mark');
     assert.ok(!ok(FROM_UI, {
-      type: 'ui:bookmark', action: 'edit', url: barUrl,
+      ...barBase, action: 'edit', url: barUrl,
       title: 'Renamed', address: '',
     }), 'an edit names its address');
+    assert.ok(ok(FROM_UI, {
+      ...barBase, action: 'move', url: barUrl,
+      parent: 'folder1', index: 0,
+    }), 'a bookmark moves into a folder');
+    assert.ok(ok(FROM_UI, {
+      ...barBase, action: 'move', id: 'folder1', index: 2,
+    }), 'a folder reorders');
     assert.ok(!ok(FROM_UI, {
-      type: 'ui:bookmark', action: 'move', url: barUrl,
-      title: '', address: '',
-    }), 'only the four actions');
+      ...barBase, action: 'move', url: barUrl, id: 'folder1',
+    }), 'a move names one node');
+    assert.ok(ok(FROM_UI, {
+      ...barBase, action: 'addFolder', id: 'folder1',
+      title: 'Dev',
+    }), 'a folder is added by id');
+    assert.ok(ok(FROM_UI, {
+      ...barBase, action: 'deleteFolder', id: 'folder1',
+    }), 'a folder is deleted by id');
+    assert.ok(ok(FROM_UI, {
+      ...barBase, action: 'addCurrent', parent: 'folder1',
+    }), 'the current page is added into a folder');
     assert.ok(!ok(FROM_UI, {
-      type: 'ui:bookmark', action: 'open',
+      ...barBase, action: 'explode', url: barUrl,
+    }), 'only the stated actions');
+    assert.ok(!ok(FROM_UI, {
+      ...barBase, action: 'open',
       url: 'u'.repeat(Y.config.MAX_STORED_URL + 1),
-      title: '', address: '',
     }), 'the named address is capped');
     assert.ok(!ok(FROM_UI, {
-      type: 'ui:bookmark', action: 'edit', url: barUrl,
+      ...barBase, action: 'edit', url: barUrl,
       title: 't'.repeat(Y.config.MAX_STORED_TITLE + 1),
       address: barUrl,
     }), 'the edit title is capped');
     assert.ok(!ok(FROM_UI, {
-      type: 'ui:bookmark', action: 'edit', url: barUrl, title: '',
+      ...barBase, action: 'edit', url: barUrl, title: '',
       address: 'u'.repeat(Y.config.MAX_STORED_URL + 1),
     }), 'the edit address is capped');
     assert.ok(!ok(FROM_UI, {
-      type: 'ui:bookmark', action: 'open', url: barUrl,
-      title: '', address: '', extra: 1,
+      ...barBase, action: 'open', url: barUrl, extra: 1,
     }), 'a bar action carries nothing else');
 
     // The list the bar shows: at most the stored cap of
     // address-and-title pairs, nothing beside them.
-    const barItem = { url: barUrl, title: 'Example' };
+    const barItem = { kind: 'bookmark', id: '', url: barUrl,
+      title: 'Example', parent: '' };
     assert.ok(ok(FROM_CONTAINER, {
-      type: 'ui:bookmarks',
+      type: 'ui:bookmarks', blocked: '',
       items: Array(Y.config.MAX_BOOKMARKS).fill(barItem),
     }), 'a full bookmark list');
     assert.ok(!ok(FROM_CONTAINER, {
-      type: 'ui:bookmarks',
+      type: 'ui:bookmarks', blocked: '',
       items: Array(Y.config.MAX_BOOKMARKS + 1).fill(barItem),
     }), 'one past the bookmark cap');
     assert.ok(!ok(FROM_CONTAINER, {
-      type: 'ui:bookmarks',
+      type: 'ui:bookmarks', blocked: '',
       items: [{ ...barItem, at: 1 }],
     }), 'a bar item names no time');
     assert.ok(!ok(FROM_CONTAINER, {
-      type: 'ui:bookmarks',
-      items: [{ url: barUrl, title: 't'.repeat(Y.config.MAX_STORED_TITLE + 1) }],
+      type: 'ui:bookmarks', blocked: '',
+      items: [{ ...barItem,
+        title: 't'.repeat(Y.config.MAX_STORED_TITLE + 1) }],
     }), 'a bar title is capped');
+    assert.ok(ok(FROM_CONTAINER, {
+      type: 'ui:bookmarks', items: [barItem],
+      blocked: 'Saved data could not be read whole.',
+    }), 'the bar list names why it cannot change');
+    assert.ok(!ok(FROM_CONTAINER, {
+      type: 'ui:bookmarks', items: [barItem],
+      blocked: 'b'.repeat(Y.config.MAX_TOAST_MESSAGE + 1),
+    }), 'the blocked wording is capped');
 
     // The edit answer: landed names the address it stands
     // under and no refusal; refused names the refusal and no
@@ -1060,15 +1093,12 @@ describe('browser units', () => {
     assert.deepEqual(legacy.features, { sessionRestore: false },
       'switches for lists that have none do not survive a read');
 
-    assert.equal(S.toggleBookmark('https://example.com/', 'Example'), 'added');
-    assert.equal(S.toggleBookmark('https://user:secret@example.com/', 'Creds'), 'removed',
-      'the credential form removes the bookmark under its stripped form');
-    assert.equal(S.toggleBookmark('https://user:secret@example.com/', 'Creds'), null,
+    assert.ok(S.addBookmark('https://example.com/', 'Example', null));
+    assert.equal(S.addBookmark('https://user:secret@example.com/', 'Creds', null), null,
       'credentials are never stored');
-    assert.equal(S.toggleBookmark('https://example.com/', 'Example'), 'added');
-    assert.equal(S.toggleBookmark('https://example.com/' + 'a'.repeat(9000), 'Long'), null, 'past the stored-URL cap');
+    assert.equal(S.addBookmark('https://example.com/' + 'a'.repeat(9000), 'Long', null), null, 'past the stored-URL cap');
     assert.equal(S.getBookmarks().length, 1);
-    assert.equal(S.toggleBookmark('https://example.com/', 'Example'), 'removed');
+    assert.equal(S.removeBookmark('https://example.com/'), true);
     assert.equal(S.recordClosedTab('https://example.com/a', 'A'), true);
     assert.equal(S.getClosedTabs().length, 1);
     assert.equal(S.saveSession([{ url: 'https://example.com/', title: 'Example' }], 0), true);
@@ -1167,7 +1197,7 @@ describe('browser units', () => {
     // the shell's "Loading…" placeholder as the title: the host
     // stands instead, in bookmarks, closed tabs and the saved
     // session alike.
-    assert.equal(S2.toggleBookmark('https://loading.example/page', 'Loading…'), 'added');
+    assert.ok(S2.addBookmark('https://loading.example/page', 'Loading…', null));
     assert.equal(
       plain(S2.getBookmarks()).find((b) => b.url === 'https://loading.example/page').title,
       'loading.example',
@@ -1358,7 +1388,7 @@ describe('browser units', () => {
     assert.equal(Y.settingsSchema.sanitize({ theme: 'light' }).theme, 'light');
     assert.equal(Y.settingsSchema.sanitize({ theme: 'purple' }).theme, 'system');
 
-    S.toggleBookmark('https://example.com/', 'Example');
+    S.addBookmark('https://example.com/', 'Example', null);
     const added = S.addEngine({ name: 'Secret', template: 'https://user:pw@example.com/?q=%s' });
     assert.equal(added.ok, true);
     const exported = plain(S.exportData());
@@ -2981,7 +3011,7 @@ describe('browser units', () => {
 
     // Automatic recording refuses, and the values stand unchanged:
     // nothing new is recorded until the user discards them.
-    assert.equal(S.toggleBookmark('https://example.com/', 'Example'), null);
+    assert.equal(S.addBookmark('https://example.com/', 'Example', null), null);
     assert.equal(S.recordClosedTab('https://example.com/', 'Example'), false);
     assert.equal(S.recordDownload({
       filename: 'a.txt', url: 'https://example.com/a.txt',
@@ -3009,8 +3039,7 @@ describe('browser units', () => {
     assert.equal(S.unreadableList('bookmarks'), null);
     assert.equal(S.discardUnreadableList('bookmarks'), false,
       'nothing unreadable left to discard');
-    assert.equal(S.toggleBookmark('https://example.com/', 'Example'),
-      'added');
+    assert.ok(S.addBookmark('https://example.com/', 'Example', null));
 
     // A list holding an entry this version would drop is not
     // readable whole: the readable entries still show, but
@@ -3042,8 +3071,8 @@ describe('browser units', () => {
     assert.equal(S.removeBookmark('https://kept.example/'), false);
     assert.equal(S.updateBookmark('https://kept.example/',
       'https://moved.example/', 'Moved'), null);
-    assert.equal(S.toggleBookmark('https://kept.example/', 'Kept'),
-      null, 'the toggle removal refuses too');
+    assert.equal(S.addBookmark('https://new.example/', 'New', null),
+      null, 'adding refuses too');
     assert.equal(P.readKey(keys.bookmarks), damagedBookmarks,
       'the damaged remainder stands');
     assert.equal(S.discardUnreadableList('bookmarks'), true);
@@ -3123,49 +3152,32 @@ describe('browser units', () => {
     assert.equal(S2.unreadableList('bookmarks'), 'also not json');
     assert.deepEqual(plain(S2.exportData()).unreadableLists,
       ['bookmarks']);
-    assert.equal(S2.toggleBookmark('https://example.com/', 'Example'),
-      null);
+    assert.equal(S2.addBookmark('https://example.com/', 'Example', null), null);
     assert.equal(backing.get('yoroxy:bookmarks'), 'also not json');
     assert.equal(S2.discardUnreadableList('bookmarks'), true);
   });
 
-  it('R-UNIT-37: toggleBookmark removes by the stripped form, adds never', () => {
+  it('R-UNIT-37: addBookmark refuses credentials and non-http, adds never', () => {
     const S = load(...SETTINGS_FILES).settings;
-    assert.equal(S.toggleBookmark('https://example.com/page', 'Page'),
-      'added');
     assert.equal(
-      S.toggleBookmark('https://user:pw@example.com/page', 'Page'),
-      'removed', 'credentials strip to the bookmarked address');
-    assert.deepEqual(plain(S.getBookmarks()), []);
-    assert.equal(
-      S.toggleBookmark('https://user:pw@example.com/page', 'Page'),
+      S.addBookmark('https://user:pw@example.com/page', 'Page', null),
       null, 'adding the credential address stays refused');
     assert.deepEqual(plain(S.getBookmarks()), []);
-
-    // Normalisation is part of the stripped form: host case and
-    // the default port name the same bookmark.
-    assert.equal(S.toggleBookmark('https://example.com/page', 'Page'),
-      'added');
-    assert.equal(
-      S.toggleBookmark('https://user:pw@EXAMPLE.com:443/page', 'Page'),
-      'removed');
-    // A non-http address names no bookmark and removes nothing.
-    assert.equal(S.toggleBookmark('https://example.com/page', 'Page'),
-      'added');
-    assert.equal(S.toggleBookmark('ftp://example.com/page', 'Page'), null);
+    assert.ok(S.addBookmark('https://example.com/page', 'Page', null));
+    // A non-http address names no bookmark.
+    assert.equal(S.addBookmark('ftp://example.com/page', 'Page', null),
+      null);
     assert.equal(S.getBookmarks().length, 1);
 
     // Past the stored-URL cap only because of its credentials:
-    // the stripped form is the bookmark standing there.
+    // refused, and the stripped form standing there is untouched.
     const long = 'https://example.com/' + 'a'.repeat(8170);
     assert.equal(long.length, 8190);
-    assert.equal(S.toggleBookmark(long, 'Long'), 'added');
+    assert.ok(S.addBookmark(long, 'Long', null));
     const credentialLong =
       'https://user:pw@example.com/' + 'a'.repeat(8170);
     assert.ok(credentialLong.length > 8192);
-    assert.equal(S.toggleBookmark(credentialLong, 'Long'), 'removed');
-    assert.equal(S.toggleBookmark(credentialLong, 'Long'), null,
-      'and adding it back stays refused');
+    assert.equal(S.addBookmark(credentialLong, 'Long', null), null);
 
     // An address under the cap as handed in whose normalised
     // form passes it (each あ becomes nine characters) is
@@ -3175,7 +3187,7 @@ describe('browser units', () => {
     assert.ok(expanding.length < 8192);
     assert.ok(new URL(expanding).href.length > 8192);
     const before = S.getBookmarks().length;
-    assert.equal(S.toggleBookmark(expanding, 'Wide'), null);
+    assert.equal(S.addBookmark(expanding, 'Wide', null), null);
     assert.equal(S.getBookmarks().length, before);
     assert.equal(S.unreadableList('bookmarks'), null);
     assert.equal(S.recordClosedTab(expanding, 'Wide'), false);
@@ -5578,8 +5590,8 @@ describe('browser units', () => {
     // A saved title carries no control, bidi-override,
     // zero-width or unpaired-surrogate characters, as the
     // other saved text fields do not.
-    assert.equal(S.toggleBookmark('https://t.example/',
-      'A\u0007B\u202EC\u200bD\ud800E'), 'added');
+    assert.ok(S.addBookmark('https://t.example/',
+      'A\u0007B\u202EC\u200bD\ud800E', null));
     assert.equal(S.getBookmarks()[0].title, 'ABCDE');
     // A download source or id holding unpaired surrogates
     // does not make the written list unreadable: the source
@@ -6183,7 +6195,7 @@ describe('browser units', () => {
     assert.equal(S.setTheme('light'), false);
     assert.equal(S.setSessionRestore(true), false);
     assert.equal(S.setSessionRestore(false), false);
-    assert.equal(S.toggleBookmark('https://new.example/', 'New'), null);
+    assert.equal(S.addBookmark('https://new.example/', 'New', null), null);
     assert.equal(
       S.grantPermissions('https://example.com', ['microphone'], null),
       null);
@@ -6200,12 +6212,12 @@ describe('browser units', () => {
     assert.equal(S.load().features.sessionRestore, true);
     assert.equal(backing.get('yoroxy:bookmarks'), savedBookmarks,
       'the unseen list was not deleted as stale');
-    assert.equal(S.toggleBookmark('https://new.example/', 'New'), null);
+    assert.equal(S.addBookmark('https://new.example/', 'New', null), null);
     assert.equal(backing.get('yoroxy:bookmarks'), savedBookmarks);
     assert.equal(S.discardUnreadableList('bookmarks'), true);
     assert.equal(backing.has('yoroxy:bookmarks'), false);
-    assert.equal(S.toggleBookmark('https://new.example/', 'New'),
-      'added', 'recording resumes after the confirmed discard');
+    assert.ok(S.addBookmark('https://new.example/', 'New', null),
+      'recording resumes after the confirmed discard');
   });
 
   it('R-UNIT-64: a full quota is reported, and multi-key changes roll back whole', () => {
@@ -6242,8 +6254,8 @@ describe('browser units', () => {
       key: (i) => [...backing.keys()][i] ?? null,
     };
     const S = loadWithStorage(storage, ...files).settings;
-    assert.equal(S.toggleBookmark('https://new.example/', 'New'),
-      'added-unsaved');
+    assert.equal(S.addBookmark('https://new.example/', 'New', null)
+      .persisted, false, 'a memory-only add says so');
     assert.equal(S.restoreBookmark(
       { url: 'https://back.example/', title: 'Back', at: 2 }, 0),
     'restored-unsaved',
@@ -6389,8 +6401,7 @@ describe('browser units', () => {
     ]) {
       backing.set('yoroxy:bookmarks', raw);
       assert.equal(S.unreadableList('bookmarks'), raw);
-      assert.equal(S.toggleBookmark('https://new.example/', 'New'),
-        null);
+      assert.equal(S.addBookmark('https://new.example/', 'New', null), null);
       assert.equal(backing.get('yoroxy:bookmarks'), raw);
     }
     // Past the longest value this version writes: unreadable,
@@ -6930,6 +6941,7 @@ describe('browser units', () => {
         tabIndex: 0,
         handlers: {},
         attrs: {},
+        style: {},
         appendChild(child) { this.children.push(child); return child; },
         setAttribute(k, v) { this.attrs[k] = v; },
         getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
@@ -6939,11 +6951,13 @@ describe('browser units', () => {
           left: 0, right: 100, top: 0, bottom: 20,
           width: 100, height: 20,
         }),
+        getClientRects: () => [{}],
         contains(other) {
           return other === this || this.children.includes(other);
         },
         focus() { documentFake.activeElement = this; },
         select() {},
+        remove() {},
       };
       Object.defineProperty(el, 'textContent', {
         get() { return this._text || ''; },
@@ -6961,26 +6975,35 @@ describe('browser units', () => {
       createElement: () => makeElement(''),
       addEventListener: () => {},
     };
+    const winHandlers = {};
     const win = {
       crypto: webcrypto,
-      addEventListener: () => {},
+      innerWidth: 1000,
+      innerHeight: 700,
+      addEventListener: (type, fn) => { winHandlers[type] = fn; },
     };
     const context = pageRealm(win, { document: documentFake });
     runScripts(context, ['common/config.js', 'ui/bookmark-bar.js']);
     const Y = win.Yoroxy;
     Y.icons = { svg: () => '' };
-    Y.storedAddress = { storableUrl: (url) => url };
+    Y.storedAddress = { storableUrl: (url) => url,
+      bookmarkEditRefusalText: () => 'address refused' };
     let menuItems = null;
+    let menuOpts = null;
     Y.ui.permissionPromptOpen = () => false;
     Y.ui.contextMenuKey = () => null;
-    Y.ui.showContextMenu = (x, y, items) => { menuItems = items; };
+    Y.ui.showContextMenu = (x, y, items, opts) => {
+      menuItems = items; menuOpts = opts;
+    };
+    Y.ui.hideContextMenu = () => {};
     const sent = [];
     const bar = Y.ui.createBookmarkBar({
       send: (...args) => sent.push(args),
     });
     assert.equal(bar.closeEdit(), false,
       'no form standing: Escape is not the form layer');
-    bar.setBookmarks([{ url: 'https://a.example/', title: 'A' }]);
+    bar.setBookmarks([{ kind: 'bookmark', id: '',
+      url: 'https://a.example/', title: 'A', parent: '' }]);
     const itemButton = elements['bookmark-items'].children[0];
     itemButton.handlers.contextmenu({
       preventDefault: () => {}, clientX: 0, clientY: 0,
@@ -6988,11 +7011,13 @@ describe('browser units', () => {
     menuItems.find((item) => item.label === 'Edit…').action();
     assert.equal(elements['bookmark-edit'].hidden, false,
       'the edit form stands');
-    // Save, and the container does not answer yet: the
-    // form is locked pending. Escape is consumed by its
-    // layer - it neither closes the form nor falls
-    // through to stopping the load - wherever focus
-    // stands, as with focus in the form itself.
+    // Type a name and save, and the container does not
+    // answer yet: the form is locked pending. Escape is
+    // consumed by its layer - it neither closes the form
+    // nor falls through to stopping the load - wherever
+    // focus stands, as with focus in the form itself.
+    elements['bookmark-edit-title'].value = 'A renamed';
+    elements['bookmark-edit-title'].handlers.input();
     elements['bookmark-edit-save'].handlers.click();
     assert.equal(sent.length, 1, 'the save was sent');
     assert.equal(elements['bookmark-edit-title'].disabled, true,
@@ -7003,10 +7028,524 @@ describe('browser units', () => {
       'pending: Escape is the form layer');
     assert.equal(elements['bookmark-edit'].hidden, false,
       'and the form stands until the answer lands');
-    bar.editResult({ ok: true, address: 'https://a.example/' });
+    // A late answer naming another bookmark (the star
+    // popup's edit landing after this form opened) neither
+    // closes this form nor names its refusal in it.
+    bar.editResult({ ok: false, url: 'https://other.example/',
+      address: '', message: 'That folder is no longer saved.' });
+    assert.equal(elements['bookmark-edit'].hidden, false,
+      'another bookmark\'s answer leaves the form standing');
+    assert.equal(elements['bookmark-edit-title'].disabled, true,
+      'and still pending its own answer');
+    // The folder form does not replace the pending edit
+    // form either: its answer's form stands locked.
+    bar.setBookmarks([
+      { kind: 'folder', id: 'dev', url: '', title: 'Dev',
+        parent: '' },
+      { kind: 'bookmark', id: '', url: 'https://a.example/',
+        title: 'A', parent: '' },
+    ]);
+    elements['bookmark-items'].children[0].handlers.contextmenu({
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    menuItems.find((item) => item.label === 'Rename…').action();
+    assert.equal(elements['bookmark-edit'].hidden, false,
+      'renaming a folder does not hide the pending edit form');
+    // The container's address refusal (the address was
+    // bookmarked meanwhile) marks the address invalid, as
+    // the form's own refusal does; a folder refusal does not.
+    bar.editResult({ ok: false, url: 'https://a.example/',
+      address: '', message: 'address refused' });
+    assert.equal(elements['bookmark-edit'].hidden, false,
+      'the refused edit form stands');
+    assert.equal(
+      elements['bookmark-edit-address'].getAttribute('aria-invalid'),
+      'true', 'the address refusal marks the address invalid');
+    bar.editResult({ ok: true, url: 'https://a.example/',
+      address: 'https://a.example/', message: '' });
     assert.equal(elements['bookmark-edit'].hidden, true,
       'the answer closes the form');
     assert.equal(bar.closeEdit(), false,
       'no form standing again');
+    // Move to folder: the folder the bookmark stands in is
+    // checked, and choosing it again sends no move (which
+    // would reorder it to that folder's end).
+    bar.setBookmarks([
+      { kind: 'folder', id: 'dev', url: '', title: 'Dev',
+        parent: '' },
+      { kind: 'folder', id: 'docs', url: '', title: 'Docs',
+        parent: 'dev' },
+      { kind: 'bookmark', id: '', url: 'https://a.example/',
+        title: 'A', parent: 'dev' },
+    ]);
+    const devButton = elements['bookmark-items'].children[0];
+    devButton.handlers.click({});
+    const panel = elements['bookmark-panels'].children[0];
+    const aRow = panel.children.find(
+      (row) => row.__nodeKey === 'b:https://a.example/');
+    aRow.handlers.contextmenu({
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    menuItems.find(
+      (item) => item.label === 'Move to folder…').action();
+    const sentBefore = sent.length;
+    const devItem = menuItems.find(
+      (item) => item.label.trim() === 'Dev');
+    assert.equal(devItem.checked, true,
+      'the standing folder is checked');
+    assert.equal(devItem.radio, true,
+      'the standing folder is one radio choice of one');
+    assert.equal(menuOpts.focusChecked, true,
+      'the move menu opens on the standing folder');
+    devItem.action();
+    assert.equal(sent.length, sentBefore,
+      'choosing the standing folder moves nothing');
+    menuItems.find(
+      (item) => item.label.trim() === 'Docs').action();
+    assert.equal(sent.length, sentBefore + 1,
+      'choosing another folder moves it there');
+    // A new folder at the entry cap is refused in the
+    // folder form, draft standing, as the popup refuses
+    // it before offering a phantom folder: nothing is
+    // sent for the container to refuse over a closed form.
+    bar.setBookmarks(Array.from(
+      { length: Y.config.MAX_BOOKMARKS }, (_, i) => ({
+        kind: 'bookmark', id: '',
+        url: `https://filler-${i}.example/`, title: 'F',
+        parent: '',
+      })));
+    elements['bookmark-bar'].handlers.contextmenu({
+      target: { closest: () => null },
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    menuItems.find(
+      (item) => item.label === 'Add folder…').action();
+    assert.equal(elements['bookmark-folder-edit'].hidden, false,
+      'the folder form stands');
+    elements['bookmark-folder-name'].value = 'Draft folder';
+    const sentAtCap = sent.length;
+    elements['bookmark-folder-save'].handlers.click();
+    assert.equal(sent.length, sentAtCap,
+      'the capped folder save sends nothing');
+    assert.equal(elements['bookmark-folder-edit'].hidden, false,
+      'the capped folder form stands');
+    assert.match(elements['bookmark-folder-error'].textContent,
+      /bookmark limit is reached/,
+      'the cap is named in the form');
+    assert.equal(elements['bookmark-folder-name'].value,
+      'Draft folder', 'with its draft');
+    elements['bookmark-folder-cancel'].handlers.click();
+
+    // The bar ground's menu hands focus back to a control
+    // that can take it, never the bar itself: the control
+    // focus stood on, or the bar's first item with focus
+    // nowhere standing.
+    const toasts = [];
+    Y.ui.toast = (opts) => toasts.push(opts.message);
+    bar.setBookmarks([{ kind: 'bookmark', id: '',
+      url: 'https://a.example/', title: 'A', parent: '' }]);
+    documentFake.activeElement =
+      documentFake.getElementById('address');
+    elements['bookmark-bar'].handlers.contextmenu({
+      target: { closest: () => null },
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    assert.equal(menuOpts.returnFocus.id, 'address',
+      'the bar menu returns focus where it stood');
+    documentFake.activeElement = null;
+    elements['bookmark-bar'].handlers.contextmenu({
+      target: { closest: () => null },
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    assert.equal(menuOpts.returnFocus,
+      elements['bookmark-items'].children[0],
+      'with focus nowhere, the bar menu returns to its first item');
+    // A list change under the bar menu closes it, as under
+    // an item menu, instead of leaving it over a return
+    // control the rebuild removed.
+    let menuHidden = 0;
+    Y.ui.contextMenuKey = () => 'bookmark-bar';
+    Y.ui.hideContextMenu = () => { menuHidden++; };
+    bar.setBookmarks([{ kind: 'bookmark', id: '',
+      url: 'https://b.example/', title: 'B', parent: '' }]);
+    assert.equal(menuHidden, 1,
+      'a changed list closes the bar menu');
+    Y.ui.contextMenuKey = () => null;
+
+    // The star popup's draft stands when the list goes
+    // unreadable under it: Done and Remove refuse in place
+    // instead of closing over the refusal and losing the
+    // typed name, as the edit and folder forms stand.
+    bar.setBookmarks([{ kind: 'bookmark', id: '',
+      url: 'https://a.example/', title: 'A', parent: '' }]);
+    bar.openPopup('https://a.example/');
+    elements['bookmark-popup-name'].value = 'Draft name';
+    const sentBeforePopup = sent.length;
+    bar.setBookmarks([{ kind: 'bookmark', id: '',
+      url: 'https://a.example/', title: 'A', parent: '' }],
+      'The saved bookmarks could not be read whole.');
+    elements['bookmark-popup-done'].handlers.click();
+    assert.equal(elements['bookmark-popup'].hidden, false,
+      'the blocked popup stands on Done');
+    assert.equal(elements['bookmark-popup-name'].value,
+      'Draft name', 'with its draft');
+    assert.equal(sent.length, sentBeforePopup,
+      'the blocked Done sends no edit');
+    elements['bookmark-popup-remove'].handlers.click();
+    assert.equal(elements['bookmark-popup'].hidden, false,
+      'the blocked popup stands on Remove');
+    assert.equal(sent.length, sentBeforePopup,
+      'the blocked Remove sends no delete');
+    assert.ok(toasts.some((m) => m.includes('could not be read')),
+      'the blocked popup names the refusal');
+    bar.setBookmarks([{ kind: 'bookmark', id: '',
+      url: 'https://a.example/', title: 'A', parent: '' }], '');
+    elements['bookmark-popup-done'].handlers.click();
+    assert.equal(elements['bookmark-popup'].hidden, true,
+      'once readable, Done closes the popup');
+    assert.equal(sent.length, sentBeforePopup + 1,
+      'and the draft lands as one edit');
+
+    // A panel placed for a larger window is clamped whole
+    // into the window as it shrinks, anchor standing or not.
+    bar.setBookmarks([
+      { kind: 'folder', id: 'dev', url: '', title: 'Dev',
+        parent: '' },
+      { kind: 'bookmark', id: '', url: 'https://a.example/',
+        title: 'A', parent: 'dev' },
+    ]);
+    elements['bookmark-items'].children[0].handlers.click({});
+    const devPanel = elements['bookmark-panels'].children.at(-1);
+    devPanel.offsetHeight = 50;
+    devPanel.style.left = '500px';
+    devPanel.style.top = '500px';
+    win.innerWidth = 400;
+    win.innerHeight = 300;
+    winHandlers.resize();
+    assert.equal(devPanel.style.left, '292px',
+      'the panel stands whole in the narrower window');
+    assert.equal(devPanel.style.top, '242px',
+      'the panel stands whole in the shorter window');
+    bar.setBookmarks([{ kind: 'bookmark', id: '',
+      url: 'https://a.example/', title: 'A', parent: '' }]);
+    bar.openPopup('https://a.example/');
+    elements['bookmark-popup'].offsetWidth = 100;
+    elements['bookmark-popup'].offsetHeight = 50;
+    elements['bookmark-popup'].style.right = '500px';
+    elements['bookmark-popup'].style.top = '500px';
+    winHandlers.resize();
+    assert.equal(elements['bookmark-popup'].style.right, '292px',
+      'the popup stands whole in the narrower window');
+    assert.equal(elements['bookmark-popup'].style.top, '242px',
+      'the popup stands whole in the shorter window');
+    // Its new-folder field makes it taller: it is clamped
+    // whole again at once, not only at the next resize.
+    elements['bookmark-popup'].offsetHeight = 290;
+    elements['bookmark-popup-folder'].options = [];
+    elements['bookmark-popup-new-folder'].handlers.click();
+    assert.equal(elements['bookmark-popup'].style.top, '8px',
+      'the taller popup stands whole in the window');
+    elements['bookmark-popup-done'].handlers.click();
+
+    // Editing a bookmark filed in a folder: cancelling
+    // lands focus on that folder's bar button, not the
+    // bar's first item, and any field's change takes a
+    // standing refusal down, as in the manager's editor.
+    bar.setBookmarks([
+      { kind: 'bookmark', id: '', url: 'https://b.example/',
+        title: 'B', parent: '' },
+      { kind: 'folder', id: 'dev', url: '', title: 'Dev',
+        parent: '' },
+      { kind: 'bookmark', id: '', url: 'https://a.example/',
+        title: 'A', parent: 'dev' },
+    ]);
+    elements['bookmark-edit-folder'].options = [];
+    elements['bookmark-folder-parent'].options = [];
+    const devBtn = elements['bookmark-items'].children[1];
+    devBtn.handlers.click({});
+    const aPanelRow = elements['bookmark-panels'].children.at(-1)
+      .children.find((row) =>
+        row.__nodeKey === 'b:https://a.example/');
+    aPanelRow.handlers.contextmenu({
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    menuItems.find((item) => item.label === 'Edit…').action();
+    assert.equal(elements['bookmark-edit'].hidden, false,
+      'the nested edit form stands');
+    elements['bookmark-edit-error'].hidden = false;
+    elements['bookmark-edit-error'].textContent = 'refused';
+    elements['bookmark-edit-address']
+      .setAttribute('aria-invalid', 'true');
+    elements['bookmark-edit-folder'].handlers.change();
+    assert.equal(elements['bookmark-edit-error'].hidden, true,
+      'choosing a folder takes the refusal down');
+    assert.equal(elements['bookmark-edit-address']
+      .getAttribute('aria-invalid'), null,
+    'and its invalid mark with it');
+    // Escape in the edit form closes that form, even with
+    // the star popup standing over another bookmark.
+    bar.openPopup('https://b.example/');
+    elements['bookmark-edit'].handlers.keydown({
+      key: 'Escape', preventDefault: () => {},
+      stopPropagation: () => {},
+    });
+    assert.equal(elements['bookmark-edit'].hidden, true,
+      'Escape closes the edit form it stood in');
+    assert.equal(elements['bookmark-popup'].hidden, false,
+      'the standing popup is not the layer it took');
+    assert.equal(documentFake.activeElement, devBtn,
+      'cancelling a filed bookmark lands on its folder');
+    elements['bookmark-popup-done'].handlers.click();
+
+    // The folder form's save says Add for a new folder, as
+    // the manager's editor does, and Save for a rename;
+    // cancelling a nested rename lands on its parent.
+    elements['bookmark-bar'].handlers.contextmenu({
+      target: { closest: () => null },
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    menuItems.find(
+      (item) => item.label === 'Add folder…').action();
+    assert.equal(elements['bookmark-folder-save'].textContent,
+      'Add', 'a new folder is added, not saved');
+    elements['bookmark-folder-cancel'].handlers.click();
+    devBtn.handlers.contextmenu({
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    menuItems.find((item) => item.label === 'Rename…').action();
+    assert.equal(elements['bookmark-folder-save'].textContent,
+      'Save', 'a rename is saved');
+    elements['bookmark-folder-cancel'].handlers.click();
+    assert.equal(documentFake.activeElement, devBtn,
+      'cancelling a folder rename lands back on it');
+
+    // Move to folder is a submenu: it says so, its panel
+    // anchor names the panel it controls, and returning
+    // from the submenu reopens the item menu on that item.
+    devBtn.handlers.click({});
+    const devPanel2 = elements['bookmark-panels'].children.at(-1);
+    assert.equal(devPanel2.id, 'bookmark-panel-0',
+      'the folder panel stands named');
+    assert.equal(devBtn.getAttribute('aria-controls'),
+      'bookmark-panel-0',
+      'its anchor controls that panel');
+    const aRow2 = devPanel2.children.find(
+      (row) => row.__nodeKey === 'b:https://a.example/');
+    aRow2.handlers.contextmenu({
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    const moveItem = menuItems.find(
+      (item) => item.label === 'Move to folder…');
+    assert.equal(moveItem.submenu, true,
+      'Move to folder opens a submenu and says so');
+    moveItem.action();
+    assert.equal(typeof menuOpts.onBack, 'function',
+      'the submenu can return to its parent menu');
+    menuOpts.onBack();
+    assert.equal(menuOpts.focusLabel, 'Move to folder…',
+      'returning lands focus back on the submenu item');
+
+    // A typed draft is not thrown away by opening another
+    // editor over it: the standing form keeps it.
+    const bBtn = elements['bookmark-items'].children[0];
+    bBtn.handlers.contextmenu({
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    menuItems.find((item) => item.label === 'Edit…').action();
+    elements['bookmark-edit-title'].value = 'Draft B';
+    devBtn.handlers.contextmenu({
+      preventDefault: () => {}, clientX: 0, clientY: 0,
+    });
+    menuItems.find((item) => item.label === 'Rename…').action();
+    assert.equal(elements['bookmark-edit'].hidden, false,
+      'the dirty edit form stands');
+    assert.equal(elements['bookmark-edit-title'].value, 'Draft B',
+      'with its draft');
+    assert.equal(elements['bookmark-folder-edit'].hidden, true,
+      'the folder form does not replace it');
+    assert.ok(toasts.some((m) => m.includes('its draft stands')),
+      'and the refusal is named');
+    elements['bookmark-edit-cancel'].handlers.click();
+
+    // The star popup's new folder, named and filed before
+    // the container's answer comes back: the rename and
+    // the filing are sent behind its creation, not dropped
+    // for a folder the list has not shown yet, and no
+    // false "no longer saved" is named.
+    bar.openPopup('https://b.example/');
+    assert.equal(
+      elements['bookmark-btn'].getAttribute('aria-expanded'),
+      'true', 'the star stands expanded over its popup');
+    elements['bookmark-popup-folder'].options = [];
+    const sentBeforeNewFolder = sent.length;
+    elements['bookmark-popup-new-folder'].handlers.click();
+    const created = sent.slice(sentBeforeNewFolder)
+      .find((entry) => entry[0] === 'addFolder');
+    assert.ok(created, 'the new folder creation was sent');
+    elements['bookmark-popup-folder-name'].value = 'Typed folder';
+    const toastsBeforeDone = toasts.length;
+    elements['bookmark-popup-done'].handlers.click();
+    const afterDone = sent.slice(sentBeforeNewFolder);
+    assert.ok(afterDone.some((entry) =>
+      entry[0] === 'renameFolder' &&
+      entry[1].id === created[1].id &&
+      entry[2].title === 'Typed folder'),
+    'the typed folder name lands behind the creation');
+    assert.ok(afterDone.some((entry) =>
+      entry[0] === 'edit' &&
+      entry[2].parent === created[1].id),
+    'and the bookmark is filed into it');
+    assert.ok(!toasts.slice(toastsBeforeDone)
+      .some((m) => m.includes('no longer saved')),
+    'with no false gone-folder refusal');
+    assert.equal(
+      elements['bookmark-btn'].getAttribute('aria-expanded'),
+      'false', 'the star stands collapsed again');
+  });
+
+  it('R-UNIT-77: bookmark folders nest, move, delete with undo, and a pre-folder list reads as the bar', () => {
+    const data = new Map();
+    data.set('yoroxy:bookmarks', JSON.stringify([
+      { url: 'https://a.example/', title: 'A', at: 1 },
+      { url: 'https://b.example/', title: 'B', at: 2 },
+    ]));
+    const storage = {
+      getItem: (k) => (data.has(k) ? data.get(k) : null),
+      setItem: (k, v) => data.set(k, String(v)),
+      removeItem: (k) => data.delete(k),
+      key: (i) => [...data.keys()][i] ?? null,
+      get length() { return data.size; },
+    };
+    const Y = loadWithStorage(storage, ...SETTINGS_FILES);
+    const S = Y.settings;
+    // The pre-folder list is the bar, in order.
+    assert.deepEqual(plain(S.getBookmarkNodes()).map((n) => n.title),
+      ['A', 'B']);
+    const dev = S.createBookmarkFolder('Dev', null, 'dev');
+    assert.equal(dev.id, 'dev');
+    const docs = S.createBookmarkFolder('Docs', 'dev', 'docs');
+    assert.equal(docs.parent, 'dev', 'folders nest');
+    assert.equal(S.createBookmarkFolder('Again', null, 'dev'), null,
+      'a folder id stands once');
+    assert.equal(S.addBookmark('https://c.example/', 'C', 'docs').parent,
+      'docs');
+    assert.equal(S.addBookmark('https://c.example/', 'C2', null).existing,
+      true, 'an address is bookmarked once, wherever it stands');
+    // Move B into Dev, then reorder the bar.
+    assert.equal(S.moveBookmarkNode(
+      { url: 'https://b.example/' }, 'dev', 0), true);
+    assert.deepEqual(plain(S.getBookmarkNodes())
+      .filter((n) => (n.parent || '') === 'dev')
+      .map((n) => n.title), ['B', 'Docs']);
+    assert.equal(S.moveBookmarkNode({ folderId: 'dev' }, 'docs'), null,
+      'a folder cannot move into its own subtree');
+    assert.equal(S.moveBookmarkNode(
+      { url: 'https://a.example/' }, 'missing'), null,
+      'a move into no folder refuses');
+    // Rename and sort.
+    assert.equal(S.renameBookmarkFolder('docs', 'Guides').title,
+      'Guides');
+    S.addBookmark('https://z.example/', 'Zoo', null);
+    assert.equal(S.sortBookmarks(null), true);
+    assert.deepEqual(plain(S.getBookmarkNodes())
+      .filter((n) => !n.parent).map((n) => n.title),
+      ['Dev', 'A', 'Zoo'], 'sort puts folders first, then by name');
+    // Delete a folder with its contents, then undo it whole.
+    const deleted = S.deleteBookmarkFolder('dev');
+    assert.equal(deleted.removed.length, 4);
+    assert.deepEqual(plain(S.getBookmarks()).map((b) => b.title),
+      ['A', 'Zoo']);
+    assert.equal(S.restoreBookmarkNodes(deleted.removed), 'restored');
+    assert.deepEqual(plain(S.getBookmarks())
+      .map((b) => [b.title, b.parent || '']).sort(),
+      [['A', ''], ['B', 'dev'], ['C', 'docs'], ['Zoo', '']],
+      'the undo puts every bookmark back in its folder');
+    assert.equal(S.featureCount('bookmarks'), 4,
+      'the count is bookmarks, not folders');
+    // Export carries the tree; import reads it back, and a
+    // pre-folder export imports as the bar.
+    const exported = plain(S.exportData());
+    assert.equal(exported.bookmarks
+      .filter((b) => b.folder).length, 2);
+    const checked = S.validateImport(exported);
+    assert.equal(checked.ok, true, JSON.stringify(checked.errors));
+    assert.equal(checked.counts.bookmarks, 4);
+    const legacy = S.validateImport({
+      format: 'yoroxy-export', version: 1, settings: {},
+      bookmarks: [{ url: 'https://old.example/', title: 'Old', at: 1 }],
+      closedTabs: [], downloads: [], session: null,
+    });
+    assert.equal(legacy.ok, true, JSON.stringify(legacy.errors));
+    assert.equal(legacy.data.bookmarks[0].parent, undefined);
+    const cyclic = S.validateImport({
+      format: 'yoroxy-export', version: 1, settings: {},
+      bookmarks: [
+        { id: 'x', folder: true, title: 'X', at: 1, parent: 'y' },
+        { id: 'y', folder: true, title: 'Y', at: 1, parent: 'x' },
+      ],
+      closedTabs: [], downloads: [], session: null,
+    });
+    assert.equal(cyclic.ok, false, 'a folder cycle is refused');
+    assert.equal(checked.counts.bookmarkFolders, 2,
+      'the import counts folders beside bookmarks');
+    // A folder carrying an address, and a bookmark carrying
+    // a folder id, are refused rather than silently
+    // dropping the stated field.
+    for (const bad of [
+      [{ id: 'x', folder: true, title: 'X', at: 1,
+        url: 'https://x.example/' }],
+      [{ url: 'https://x.example/', title: 'X', at: 1, id: 'x' }],
+      [{ url: 'https://x.example/', title: 'X', at: 1,
+        folder: false }],
+    ]) {
+      assert.equal(S.validateImport({
+        format: 'yoroxy-export', version: 1, settings: {},
+        bookmarks: bad, closedTabs: [], downloads: [],
+        session: null,
+      }).ok, false, JSON.stringify(bad));
+    }
+    // A folder undo whose id stands again over another
+    // folder is not that folder restored.
+    const gone = S.deleteBookmarkFolder('dev');
+    S.createBookmarkFolder('Other', null, 'dev');
+    assert.equal(S.restoreBookmarkNodes(gone.removed), null,
+      'another folder under the id is not the undo restored');
+    assert.equal(S.deleteBookmarkFolder('dev').removed.length >= 1,
+      true);
+    // A bulk merge at the cap whose snapshot names a child
+    // before its folder roots the child instead of writing
+    // a list whose parent names no folder (which would
+    // read damaged and refuse every later change).
+    const S2 = load(...SETTINGS_FILES).settings;
+    for (let i = 0; i < 199; i++) {
+      S2.addBookmark(`https://filler-${i}.example/`, 'F', null);
+    }
+    const merged = plain(S2.restoreFeature({
+      feature: 'bookmarks',
+      list: [
+        { url: 'https://kid.example/', title: 'Kid', at: 1,
+          parent: 'late' },
+        { id: 'late', folder: true, title: 'Late', at: 1 },
+      ],
+    }, false));
+    assert.deepEqual(merged,
+      { restored: 1, missing: 1, persisted: true });
+    const kid = plain(S2.getBookmarkNodes())
+      .find((n) => n.url === 'https://kid.example/');
+    assert.equal(kid.parent, undefined,
+      'the child stands at the root, its folder missing');
+    assert.equal(S2.listBlockedText('bookmarks'), '',
+      'the merged list still reads whole');
+    // Filing by edit lands at the folder's end, as drag,
+    // Move to folder and the folder picker do - not at
+    // the place the old flat position names.
+    S.createBookmarkFolder('Tail', null, 'tail');
+    S.addBookmark('https://d.example/', 'D', 'tail');
+    S.updateBookmark('https://z.example/', {
+      title: 'Zoo', url: 'https://z.example/', parent: 'tail',
+    });
+    assert.deepEqual(plain(S.getBookmarkNodes())
+      .filter((n) => n.parent === 'tail').map((n) => n.title),
+      ['D', 'Zoo'], 'an edit filing into a folder appends there');
   });
 });

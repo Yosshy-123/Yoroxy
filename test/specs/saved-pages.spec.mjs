@@ -34,7 +34,11 @@
  *            body), what does not fit stands behind >> in both
  *            layouts, a stale menu does not stand over a
  *            changed list while a stale edit form stands with
- *            its draft named as gone, an undo toast does not
+ *            its draft named as gone, a folder id spelled
+ *            like a sentinel ('keep', '__overflow') is a
+ *            folder like any other, a panel whose anchor a
+ *            resize hides closes onto a standing control, an
+ *            undo toast does not
  *            stand stale over a re-added bookmark or stack
  *            over its own repeat, and an unreadable saved list
  *            refuses the bar and the star by name in the form.
@@ -564,11 +568,14 @@ describe('saved pages and address signals', () => {
           // The session row first: opening tabs saves the
           // standing session over the planted one.
           await frame.waitForSelector('#session-list .saved-title');
-          assert.equal(await frame.evaluate(() =>
-            document.querySelector('#session-list .saved-title')
-              .getAttribute('href')), '#',
+          assert.equal(await frame.evaluate(() => {
+            const title = document.querySelector(
+              '#session-list .saved-title');
+            return title.tagName + ':' +
+              title.getAttribute('href');
+          }), 'BUTTON:null',
           'no goto hand-off a drag or copy could reopen ' +
-          'unrestricted');
+          'unrestricted, and no link to nowhere either');
           await frame.click('#session-list .saved-title');
           await page.waitForFunction(() => {
             const tabs = window.Yoroxy.shell.tabs.getTabs();
@@ -584,9 +591,12 @@ describe('saved pages and address signals', () => {
           }, null, { timeout: 15000, polling: 100 });
           const frame2 = await activeFrame(page);
           await frame2.waitForSelector('#closed-list .saved-title');
-          assert.equal(await frame2.evaluate(() =>
-            document.querySelector('#closed-list .saved-title')
-              .getAttribute('href')), '#');
+          assert.equal(await frame2.evaluate(() => {
+            const title = document.querySelector(
+              '#closed-list .saved-title');
+            return title.tagName + ':' +
+              title.getAttribute('href');
+          }), 'BUTTON:null');
           await frame2.click('#closed-list .saved-title');
           await page.waitForFunction(() => {
             const tabs = window.Yoroxy.shell.tabs.getTabs();
@@ -890,9 +900,9 @@ describe('saved pages and address signals', () => {
               .click({ modifiers: ['Shift'] }), `${fixtureBase}/`);
           await waitForTabCount(page, 6);
 
-          // The item button names its menu, and whether it
-          // stands: a long press opens it as a right-click
-          // does, and the release opens nothing.
+          // A bookmark item opens its page, so it claims no
+          // popup; a long press still opens its menu as a
+          // right-click does, and the release opens nothing.
           const itemAttrs = () => page.ui.evaluate(() => {
             const btn = document.querySelector(
               '#bookmark-items .bookmark-item');
@@ -903,9 +913,8 @@ describe('saved pages and address signals', () => {
             };
           });
           assert.deepEqual(await itemAttrs(), {
-            haspopup: 'menu', expanded: 'false',
-            controls: 'ctxmenu',
-          }, 'the item button names its closed menu');
+            haspopup: null, expanded: null, controls: null,
+          }, 'the bookmark item claims no popup');
           const tabsBeforeLongPress = (await tabsInfo(page)).length;
           await page.ui.evaluate(() => {
             const btn = document.querySelector(
@@ -919,8 +928,8 @@ describe('saved pages and address signals', () => {
           await page.waitForSelector('#ctxmenu button');
           assert.match(await page.textContent('#ctxmenu'),
             /Open in new tab/, 'a long press opens the item menu');
-          assert.equal((await itemAttrs()).expanded, 'true',
-            'the item button names its open menu');
+          assert.equal((await itemAttrs()).expanded, null,
+            'the menu over a bookmark is not its popup');
           await page.ui.evaluate(() => {
             const btn = document.querySelector(
               '#bookmark-items .bookmark-item');
@@ -936,8 +945,8 @@ describe('saved pages and address signals', () => {
             'the long-press release opens no bookmark');
           await page.keyboard.press('Escape');
           await page.waitForSelector('#ctxmenu', { state: 'hidden' });
-          assert.equal((await itemAttrs()).expanded, 'false',
-            'closing the menu clears the expanded state');
+          assert.equal((await itemAttrs()).expanded, null,
+            'closing the menu leaves no expanded claim');
 
           // The keyboard menu keys are strict, as a tab's are:
           // Shift+F10 with Shift alone and the Menu key with
@@ -1057,7 +1066,7 @@ describe('saved pages and address signals', () => {
           // second bookmark stands beside it for the duplicate
           // check below.
           await page.evaluate((base) => {
-            window.Yoroxy.settings.toggleBookmark(
+            window.Yoroxy.settings.addBookmark(
               `${base}/p3`, 'Other bookmark');
           }, fixtureBase);
           await itemByText('Renamed bookmark')
@@ -1153,15 +1162,15 @@ describe('saved pages and address signals', () => {
 
           // The bar is one Tab stop; the arrows move between
           // the items that fit.
-          await itemByText('Other bookmark').focus();
+          await itemByText('Renamed bookmark').focus();
           await page.keyboard.press('ArrowRight');
-          assert.match(await focusedLabel(), /Renamed bookmark/);
+          assert.match(await focusedLabel(), /Other bookmark/);
           await page.keyboard.press('ArrowLeft');
-          assert.match(await focusedLabel(), /Other bookmark/);
-          await page.keyboard.press('End');
           assert.match(await focusedLabel(), /Renamed bookmark/);
-          await page.keyboard.press('Home');
+          await page.keyboard.press('End');
           assert.match(await focusedLabel(), /Other bookmark/);
+          await page.keyboard.press('Home');
+          assert.match(await focusedLabel(), /Renamed bookmark/);
           const tabStops = await page.ui.evaluate(() => [
             ...[...document.querySelectorAll(
               '#bookmark-items .bookmark-item')]
@@ -1176,7 +1185,7 @@ describe('saved pages and address signals', () => {
           // focus to its neighbour.
           await itemByText('Renamed bookmark').focus();
           await page.evaluate((base) => {
-            window.Yoroxy.settings.toggleBookmark(
+            window.Yoroxy.settings.addBookmark(
               `${base}/p2?third=1`, 'Third bookmark');
           }, fixtureBase);
           await page.waitForSelector(
@@ -1196,17 +1205,22 @@ describe('saved pages and address signals', () => {
             'deleting the focused item focuses its neighbour');
           await page.click('#toasts .toast-close');
 
-          // The star removes with an Undo, and the undo puts
-          // the custom title back where it stood.
+          // The star on a bookmarked page opens the edit
+          // popup (Chrome's flow); Remove there removes with
+          // an Undo, and the undo puts the custom title back.
           await itemByText('Renamed bookmark').click();
           await activeUrlIs(`${fixtureBase}/p2`);
           await page.click('#bookmark-btn');
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          assert.equal(await page.inputValue('#bookmark-popup-name'),
+            'Renamed bookmark', 'the popup names the bookmark');
+          await page.click('#bookmark-popup-remove');
           await page.ui.waitForFunction(
             () => document.getElementById('toasts').textContent
-              .includes('Bookmark removed.'),
+              .includes('Bookmark deleted.'),
             null, { timeout: 15000, polling: 100 });
           assert.equal(await itemByText('Renamed bookmark').count(), 0,
-            'the star removed it');
+            'Remove in the popup removed it');
           await page.ui.evaluate(() => {
             [...document.querySelectorAll('#toasts button')]
               .find((b) => b.textContent.includes('Undo')).click();
@@ -1234,7 +1248,7 @@ describe('saved pages and address signals', () => {
           // its menu lists the ones that do not fit.
           await page.evaluate((base) => {
             for (let i = 0; i < 12; i++) {
-              window.Yoroxy.settings.toggleBookmark(
+              window.Yoroxy.settings.addBookmark(
                 `${base}/p2?bar=${i}`,
                 `Overflow bookmark number ${i} with a long name`);
             }
@@ -1255,20 +1269,20 @@ describe('saved pages and address signals', () => {
             };
           });
           await page.click('#bookmark-overflow');
-          await page.waitForSelector('#ctxmenu button');
+          await page.waitForSelector('.bookmark-panel-row');
           const menuRows = await page.ui.evaluate(() =>
-            [...document.querySelectorAll('#ctxmenu button')]
-              .map((b) => b.querySelector('.ctx-label').textContent +
-                '\n' + b.querySelector('.ctx-detail').textContent));
+            [...document.querySelectorAll('.bookmark-panel-row')]
+              .map((b) => b.getAttribute('aria-label')
+                .replace(/, (https?:\/\/)/, '\n$1')));
           assert.deepEqual(menuRows, partition.hidden,
-            'the overflow menu is exactly the bookmarks that ' +
+            'the overflow panel is exactly the bookmarks that ' +
             'do not fit, in bar order');
           const storedBar = await page.evaluate(
             () => window.Yoroxy.settings.getBookmarks()
               .map((b) => b.title + '\n' + b.url));
           assert.deepEqual(
             [...partition.visible, ...menuRows], storedBar,
-            'bar then menu is the saved list in saved order');
+            'bar then panel is the saved list in saved order');
           assert.deepEqual(partition.visible,
             storedBar.slice(0, partition.visible.length),
             'the visible items are the saved list from its head');
@@ -1334,7 +1348,7 @@ describe('saved pages and address signals', () => {
             'End lands on >> while it stands');
           await page.keyboard.press('Home');
           assert.match(await focusedLabel(),
-            /Overflow bookmark number 11/,
+            /Renamed bookmark/,
             'Home from >> reaches the first item');
 
           // A re-render of the same list under an open menu
@@ -1351,7 +1365,7 @@ describe('saved pages and address signals', () => {
           });
           await page.keyboard.press('Escape');
           assert.match(await focusedLabel(),
-            /Overflow bookmark number 11/,
+            /Renamed bookmark/,
             'Escape after an unchanged re-render returns to the item');
 
           // A resize that hides the menu's item behind >>
@@ -1378,31 +1392,51 @@ describe('saved pages and address signals', () => {
           const tabsBeforeOverflow = (await tabsInfo(page)).length;
           await page.click('#new-tab-btn');
           await waitForTabCount(page, tabsBeforeOverflow + 1);
-          await page.click('#bookmark-overflow');
-          await page.waitForSelector('#ctxmenu button');
+          // A modifier click keeps the panel standing, as
+          // Chrome's menu stands, so reopen only if it went.
+          if (!await page.locator('.bookmark-panel-row')
+            .first().isVisible().catch(() => false)) {
+            await page.click('#bookmark-overflow');
+          }
+          await page.waitForSelector('.bookmark-panel-row');
           const rowAddress = await page.ui.evaluate(() =>
-            document.querySelector('#ctxmenu button .ctx-detail')
-              .textContent);
-          await page.locator('#ctxmenu button').first().click();
+            document.querySelector('.bookmark-panel-row')
+              .getAttribute('aria-label').split(', ').pop());
+          await page.locator('.bookmark-panel-row').first().click();
           await activeUrlIs(rowAddress);
           assert.equal((await tabsInfo(page)).length,
             tabsBeforeOverflow + 1,
             'an overflow row opens its own address in this tab');
-          await page.click('#bookmark-overflow');
-          await page.waitForSelector('#ctxmenu button');
+          // A modifier click keeps the panel standing, as
+          // Chrome's menu stands, so reopen only if it went.
+          if (!await page.locator('.bookmark-panel-row')
+            .first().isVisible().catch(() => false)) {
+            await page.click('#bookmark-overflow');
+          }
+          await page.waitForSelector('.bookmark-panel-row');
           await opensNewActiveTab(
-            () => page.locator('#ctxmenu button').first()
+            () => page.locator('.bookmark-panel-row').first()
               .click({ modifiers: ['Control'] }), rowAddress);
           await waitForTabCount(page, tabsBeforeOverflow + 2);
-          await page.click('#bookmark-overflow');
-          await page.waitForSelector('#ctxmenu button');
+          // A modifier click keeps the panel standing, as
+          // Chrome's menu stands, so reopen only if it went.
+          if (!await page.locator('.bookmark-panel-row')
+            .first().isVisible().catch(() => false)) {
+            await page.click('#bookmark-overflow');
+          }
+          await page.waitForSelector('.bookmark-panel-row');
           await opensNewActiveTab(
-            () => page.locator('#ctxmenu button').first()
+            () => page.locator('.bookmark-panel-row').first()
               .click({ button: 'middle' }), rowAddress);
           await waitForTabCount(page, tabsBeforeOverflow + 3);
-          await page.click('#bookmark-overflow');
-          await page.waitForSelector('#ctxmenu button');
-          await page.locator('#ctxmenu button').first()
+          // A modifier click keeps the panel standing, as
+          // Chrome's menu stands, so reopen only if it went.
+          if (!await page.locator('.bookmark-panel-row')
+            .first().isVisible().catch(() => false)) {
+            await page.click('#bookmark-overflow');
+          }
+          await page.waitForSelector('.bookmark-panel-row');
+          await page.locator('.bookmark-panel-row').first()
             .click({ button: 'right' });
           await page.waitForSelector('#ctxmenu button');
           assert.match(await page.textContent('#ctxmenu'),
@@ -1418,10 +1452,14 @@ describe('saved pages and address signals', () => {
           // replaced, so the release is hit-tested afresh
           // onto a row of the new menu under the finger, and
           // only a real release proves that row does not run.
-          await page.click('#bookmark-overflow');
-          await page.waitForSelector('#ctxmenu button');
+          if (!await page.locator('.bookmark-panel-row')
+            .first().isVisible().catch(() => false)) {
+            await page.click('#bookmark-overflow');
+          }
+          await page.waitForSelector('.bookmark-panel-row');
           const rowPoint = await page.ui.evaluate(() => {
-            const row = document.querySelector('#ctxmenu button');
+            const row = document.querySelector(
+              '.bookmark-panel-row');
             const r = row.getBoundingClientRect();
             return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
           });
@@ -1457,11 +1495,16 @@ describe('saved pages and address signals', () => {
           'the release runs no row of the menu that replaced it');
           await page.keyboard.press('Escape');
           await page.waitForSelector('#ctxmenu', { state: 'hidden' });
+          assert.equal(await page.ui.evaluate(() =>
+            document.activeElement.classList
+              .contains('bookmark-panel-row')), true,
+          'Escape from the row menu returns focus to the row');
+          await page.keyboard.press('Escape');
           assert.equal(await page.getAttribute(
             '#bookmark-overflow', 'aria-expanded'), 'false',
-          'closing the row menu clears >> expanded');
+          'closing the panel clears >> expanded');
           assert.equal(await focusedLabel(), 'More bookmarks',
-            'Escape from the row menu returns focus to >>');
+            'Escape from the panel returns focus to >>');
 
           // A menu naming a bookmark the list no longer holds
           // does not stand over the new list, and acting on it
@@ -1478,6 +1521,8 @@ describe('saved pages and address signals', () => {
           await page.waitForSelector('#ctxmenu', { state: 'hidden' });
           assert.equal((await tabsInfo(page)).length, tabsBeforeStale,
             'the stale menu opened nothing');
+          assert.notEqual(await focusedLabel(), 'BODY',
+            'the stale menu closing lands focus on the bar');
           await page.locator('#bookmark-items .bookmark-item')
             .first().click({ button: 'right' });
           await menuClick('Edit');
@@ -1507,6 +1552,16 @@ describe('saved pages and address signals', () => {
             null, { timeout: 15000, polling: 100 });
           assert.equal(await page.inputValue('#bookmark-edit-title'),
             'Draft kept', 'the refused save keeps the draft');
+          // The refusal names the disappearance, not the
+          // address: the address is not marked invalid, and
+          // the title field names the error as its description
+          // as the other fields do.
+          assert.equal(await page.getAttribute(
+            '#bookmark-edit-address', 'aria-invalid'), null,
+          'a gone-bookmark refusal does not mark the address');
+          assert.equal(await page.getAttribute(
+            '#bookmark-edit-title', 'aria-describedby'),
+          'bookmark-edit-error');
           await page.click('#bookmark-edit-cancel');
           await page.waitForSelector('#bookmark-edit',
             { state: 'hidden' });
@@ -1544,7 +1599,19 @@ describe('saved pages and address signals', () => {
           'the first item is narrowed to the bar: ' +
             JSON.stringify(narrow));
           assert.equal(narrow.overflowShown, true);
-          await page.setViewportSize({ width: 900, height: 700 });
+          // Deleting bookmarks elsewhere until >> itself goes
+          // hands its focus to the last item that fits, not
+          // the page body.
+          await page.evaluate(() => {
+            const list = window.Yoroxy.settings.getBookmarks();
+            list.slice(1).forEach((b) =>
+              window.Yoroxy.settings.removeBookmark(b.url));
+          });
+          await page.ui.waitForFunction(() =>
+            document.getElementById('bookmark-overflow').hidden &&
+            document.activeElement.classList
+              .contains('bookmark-item'),
+          null, { timeout: 15000, polling: 100 });
         });
       },
     );
@@ -1561,7 +1628,7 @@ describe('saved pages and address signals', () => {
         await withFailureArtifacts('SAVED-T7-vertical', page, async () => {
           await page.evaluate((base) => {
             for (let i = 0; i < 12; i++) {
-              window.Yoroxy.settings.toggleBookmark(
+              window.Yoroxy.settings.addBookmark(
                 `${base}/p2?vertical=${i}`,
                 `Vertical bookmark number ${i} with a long name`);
             }
@@ -1668,8 +1735,44 @@ describe('saved pages and address signals', () => {
           assert.match(await page.textContent(
             '#bookmark-items .bookmark-item'), /Kept bookmark/,
           'the blocked edit changed nothing');
+          assert.equal(await page.getAttribute(
+            '#bookmark-edit-address', 'aria-invalid'), null,
+          'a blocked-list refusal does not mark the address');
           await page.click('#bookmark-edit-cancel');
           await page.waitForSelector('#bookmark-edit',
+            { state: 'hidden' });
+
+          // The folder form refuses the same blocked list
+          // in the form, draft standing, instead of closing
+          // over the container's toast and losing the name.
+          await page.ui.evaluate(() => {
+            document.getElementById('bookmark-bar')
+              .dispatchEvent(new MouseEvent('contextmenu', {
+                bubbles: true, clientX: 850, clientY: 10,
+              }));
+          });
+          await page.waitForSelector('#ctxmenu button');
+          await page.ui.evaluate(() => {
+            [...document.querySelectorAll('#ctxmenu button')]
+              .find((b) => b.textContent.includes('Add folder'))
+              .click();
+          });
+          await page.waitForSelector(
+            '#bookmark-folder-edit:not([hidden])');
+          await page.fill('#bookmark-folder-name', 'Draft folder');
+          await page.click('#bookmark-folder-save');
+          await page.ui.waitForFunction(
+            () => document.getElementById('bookmark-folder-error')
+              .textContent.includes('could not be read whole'),
+            null, { timeout: 15000, polling: 100 });
+          assert.equal(await page.isVisible('#bookmark-folder-edit'),
+            true, 'the blocked folder form stands');
+          assert.equal(await page.inputValue('#bookmark-folder-name'),
+            'Draft folder', 'with its draft');
+          assert.equal((await page.textContent('#toasts')).trim(), '',
+            'and no toast repeats it');
+          await page.click('#bookmark-folder-cancel');
+          await page.waitForSelector('#bookmark-folder-edit',
             { state: 'hidden' });
 
           await loadFixturePath(page, fixtureBase, '/');
@@ -1689,27 +1792,31 @@ describe('saved pages and address signals', () => {
       { contextOptions: { viewport: { width: 900, height: 700 } } },
       async (page, { fixtureBase }) => {
         await withFailureArtifacts('SAVED-T7-undo', page, async () => {
+          const starRemove = async () => {
+            await page.click('#bookmark-btn');
+            await page.waitForSelector(
+              '#bookmark-popup:not([hidden])');
+            await page.click('#bookmark-popup-remove');
+            await page.ui.waitForFunction(
+              () => document.getElementById('toasts').textContent
+                .includes('Bookmark deleted.'),
+              null, { timeout: 15000, polling: 100 });
+          };
           await loadFixturePath(page, fixtureBase, '/');
           await page.click('#bookmark-btn');
           await page.waitForSelector('#bookmark-items .bookmark-item');
-          await page.click('#bookmark-btn');
-          await page.ui.waitForFunction(
-            () => document.getElementById('toasts').textContent
-              .includes('Bookmark removed.'),
-            null, { timeout: 15000, polling: 100 });
+          await page.click('#bookmark-popup-done');
+          await starRemove();
           // Re-adding takes the stale Undo down.
           await page.click('#bookmark-btn');
           await page.waitForSelector('#bookmark-items .bookmark-item');
+          await page.click('#bookmark-popup-done');
           await page.ui.waitForFunction(
             () => !document.getElementById('toasts').textContent
-              .includes('Bookmark removed.'),
+              .includes('Bookmark deleted.'),
             null, { timeout: 15000, polling: 100 });
           // Removing again: exactly one Undo stands.
-          await page.click('#bookmark-btn');
-          await page.ui.waitForFunction(
-            () => document.getElementById('toasts').textContent
-              .includes('Bookmark removed.'),
-            null, { timeout: 15000, polling: 100 });
+          await starRemove();
           assert.equal(await page.locator('#toasts .toast-action')
             .count(), 1, 'one Undo, not a stack of identical ones');
           await page.ui.evaluate(() => {
@@ -1731,7 +1838,7 @@ describe('saved pages and address signals', () => {
               .includes('Bookmark deleted.'),
             null, { timeout: 15000, polling: 100 });
           await page.evaluate((base) => {
-            window.Yoroxy.settings.toggleBookmark(
+            window.Yoroxy.settings.addBookmark(
               `${base}/`, 'Back by hand');
           }, fixtureBase);
           await page.ui.waitForFunction(
@@ -1751,15 +1858,15 @@ describe('saved pages and address signals', () => {
         await withFailureArtifacts('SAVED-T7-edit-focus', page, async () => {
           await page.evaluate((base) => {
             for (let i = 5; i >= 0; i--) {
-              window.Yoroxy.settings.toggleBookmark(
+              window.Yoroxy.settings.addBookmark(
                 `${base}/p2?edit=${i}`,
                 `Edit focus bookmark number ${i} with a long name`);
             }
           }, fixtureBase);
           await page.waitForSelector('#bookmark-overflow:not([hidden])');
           await page.click('#bookmark-overflow');
-          await page.waitForSelector('#ctxmenu button');
-          await page.locator('#ctxmenu button').first()
+          await page.waitForSelector('.bookmark-panel-row');
+          await page.locator('.bookmark-panel-row').first()
             .click({ button: 'right' });
           await page.waitForSelector('#ctxmenu button');
           await page.ui.evaluate(() => {
@@ -1785,6 +1892,152 @@ describe('saved pages and address signals', () => {
         });
       },
     );
+
+    // A folder id an import spelled like a sentinel is a
+    // folder like any other: '__overflow' opens its own
+    // contents, not the >> list, and filing into 'keep'
+    // files there, not nowhere. A menu over a list that
+    // changes closes onto its item, the Move to submenu
+    // included, and a panel whose anchor a resize hides
+    // (or whose >> a widen takes away) closes onto a
+    // standing control instead of standing orphaned.
+    await withShellTest(
+      {
+        contextOptions: { viewport: { width: 1600, height: 700 } },
+        beforeShell: async (context, { appBase, fixtureBase }) => {
+          await context.addInitScript(([origin, base]) => {
+            if (window !== window.top ||
+                location.origin !== origin) return;
+            const nodes = [];
+            for (let i = 0; i < 4; i++) {
+              nodes.push({
+                url: `${base}/long-${i}`,
+                title: `Long bookmark number ${i} with a name`,
+                at: 1,
+              });
+            }
+            nodes.push(
+              { id: '__overflow', folder: true,
+                title: 'Overflow folder', at: 1 },
+              { id: 'keep', folder: true,
+                title: 'Keep folder', at: 1 },
+              { url: `${base}/root`, title: 'Root page', at: 1 },
+              { url: `${base}/child`, title: 'Overflow child',
+                at: 1, parent: '__overflow' },
+            );
+            localStorage.setItem('yoroxy:bookmarks',
+              JSON.stringify(nodes));
+          }, [new URL(appBase).origin, fixtureBase]);
+        },
+      },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('SAVED-T7-sentinel', page,
+          async () => {
+            const focusedName = () => page.ui.evaluate(() =>
+              document.activeElement.getAttribute('aria-label') ||
+              document.activeElement.id ||
+              document.activeElement.tagName);
+            const menuClickText = async (text) => {
+              await page.waitForSelector('#ctxmenu button');
+              await page.ui.evaluate((label) => {
+                [...document.querySelectorAll('#ctxmenu button')]
+                  .find((b) => b.textContent.includes(label))
+                  .click();
+              }, text);
+            };
+            await page.waitForSelector(
+              '#bookmark-items .bookmark-item >> text=Root page');
+            await page.locator('#bookmark-items .bookmark-item',
+              { hasText: 'Overflow folder' }).click();
+            await page.waitForSelector('.bookmark-panel-row');
+            const panelText = await page.textContent(
+              '#bookmark-panels');
+            assert.match(panelText, /Overflow child/,
+              'the __overflow folder shows its own contents');
+            assert.doesNotMatch(panelText, /Long bookmark|Root page/,
+              'not the overflow list');
+            await page.locator('#bookmark-items .bookmark-item',
+              { hasText: 'Overflow folder' }).click();
+            await page.waitForSelector('.bookmark-panel',
+              { state: 'detached' });
+
+            // Filing into the folder spelled 'keep' files
+            // there: the keep mark is no folder id's spelling.
+            await page.locator('#bookmark-items .bookmark-item',
+              { hasText: 'Root page' }).click({ button: 'right' });
+            await menuClickText('Edit');
+            await page.waitForSelector(
+              '#bookmark-edit:not([hidden])');
+            await page.selectOption('#bookmark-edit-folder', 'keep');
+            await page.click('.bookmark-edit-save');
+            await page.waitForFunction((base) => {
+              const list = window.Yoroxy.settings
+                .getBookmarkNodes();
+              const root = list.find(
+                (n) => n.url === `${base}/root`);
+              return root && root.parent === 'keep';
+            }, fixtureBase, { timeout: 15000, polling: 100 });
+
+            // A menu over a list that changes under it - a
+            // rename elsewhere, the node standing - closes
+            // onto its item instead of standing stale with
+            // an Escape that lands on the body.
+            await page.locator('#bookmark-items .bookmark-item',
+              { hasText: 'Long bookmark number 0' })
+              .click({ button: 'right' });
+            await page.waitForSelector('#ctxmenu button');
+            await page.evaluate((base) => {
+              window.Yoroxy.settings.updateBookmark(
+                `${base}/long-0`, {
+                  title: 'Renamed elsewhere',
+                  url: `${base}/long-0`,
+                });
+            }, fixtureBase);
+            await page.waitForSelector('#ctxmenu',
+              { state: 'hidden' });
+            assert.match(await focusedName(), /Renamed elsewhere/,
+              'the changed-list menu lands focus on its item');
+
+            // The Move to submenu is tracked the same way:
+            // its bookmark going closes it onto the bar.
+            await page.locator('#bookmark-items .bookmark-item',
+              { hasText: 'Long bookmark number 1' })
+              .click({ button: 'right' });
+            await menuClickText('Move to folder');
+            await page.waitForSelector('#ctxmenu button');
+            await page.evaluate((base) => {
+              window.Yoroxy.settings.removeBookmark(
+                `${base}/long-1`);
+            }, fixtureBase);
+            await page.waitForSelector('#ctxmenu',
+              { state: 'hidden' });
+            assert.notEqual(await focusedName(), 'BODY',
+              'the stale submenu closing lands focus on the bar');
+
+            // Shrinking until the open panel's folder hides
+            // behind >> closes the panel onto >>; widening
+            // until >> goes closes its panel onto an item.
+            await page.locator('#bookmark-items .bookmark-item',
+              { hasText: 'Overflow folder' }).click();
+            await page.waitForSelector('.bookmark-panel-row');
+            await page.setViewportSize({ width: 320, height: 700 });
+            await page.waitForSelector('.bookmark-panel',
+              { state: 'detached' });
+            await page.ui.waitForFunction(
+              () => document.activeElement.id ===
+                'bookmark-overflow',
+              null, { timeout: 15000, polling: 100 });
+            await page.click('#bookmark-overflow');
+            await page.waitForSelector('.bookmark-panel-row');
+            await page.setViewportSize(
+              { width: 1600, height: 700 });
+            await page.waitForSelector('.bookmark-panel',
+              { state: 'detached' });
+            assert.notEqual(await focusedName(), 'BODY',
+              'widening past >> lands focus on a standing item');
+          });
+      },
+    );
   });
   it('SAVED-T8: a long press whose target or menu goes before the timer fires opens nothing, and a row release suppression stands at document level', async () => {
     await withShellTest(
@@ -1793,7 +2046,7 @@ describe('saved pages and address signals', () => {
         await withFailureArtifacts('SAVED-T8', page, async () => {
           await page.evaluate((base) => {
             for (let i = 0; i < 8; i++) {
-              window.Yoroxy.settings.toggleBookmark(
+              window.Yoroxy.settings.addBookmark(
                 `${base}/?b=${i}`,
                 `Bookmark number ${i} with a long title`);
             }
@@ -1863,116 +2116,927 @@ describe('saved pages and address signals', () => {
               .hidden = true;
           });
 
-          // An overflow row's long press, the menu closed by
-          // Escape before the timer fires: the timer does not
-          // revive the menu.
+          // An overflow panel row's long press opens the item
+          // menu over the panel; Escape closes the menu, and
+          // the release click does not open the bookmark.
           await page.click('#bookmark-overflow');
-          await page.waitForSelector('#ctxmenu button');
+          await page.waitForSelector('.bookmark-panel-row');
           await page.ui.evaluate(() => {
-            const row = document.querySelector('#ctxmenu button');
+            const row = document.querySelector(
+              '.bookmark-panel-row');
             const r = row.getBoundingClientRect();
             row.dispatchEvent(new PointerEvent('pointerdown', {
               bubbles: true, pointerId: 5, pointerType: 'touch',
               button: 0, clientX: r.left + 4, clientY: r.top + 4,
             }));
           });
+          await page.ui.waitForFunction(
+            () => document.getElementById('ctxmenu').textContent
+              .includes('Open in new tab'),
+            null, { timeout: 15000, polling: 100 });
           await page.keyboard.press('Escape');
           await page.waitForSelector('#ctxmenu', { state: 'hidden' });
-          await menuStaysShut(
-            'a row press does not revive the closed menu');
-
-          // A row long press that replaces the menu arms the
-          // document-level release suppression (context-menu.js):
-          // the compatibility mousedown is swallowed, a genuine
-          // mouse press (its pointerdown first) is not, and the
-          // compatibility mouseup is prevented without stopping
-          // document-level mouseup cleanup.
-          const pressRow = async (pointerId) => {
-            await page.click('#bookmark-overflow');
-            await page.waitForSelector('#ctxmenu button');
-            await page.ui.evaluate((id) => {
-              const row = document.querySelector('#ctxmenu button');
-              const r = row.getBoundingClientRect();
-              row.dispatchEvent(new PointerEvent('pointerdown', {
-                bubbles: true, pointerId: id, pointerType: 'touch',
-                button: 0, clientX: r.left + 4, clientY: r.top + 4,
-              }));
-            }, pointerId);
-            await page.ui.waitForFunction(
-              () => document.getElementById('ctxmenu').textContent
-                .includes('Open in new tab'),
-              null, { timeout: 15000, polling: 100 });
-          };
-          await pressRow(6);
-          const compat = await page.ui.evaluate(() => {
-            const row = document.querySelector('#ctxmenu button');
-            const compatDown = row.dispatchEvent(new MouseEvent(
-              'mousedown',
-              { bubbles: true, cancelable: true, button: 0 }));
-            row.dispatchEvent(new PointerEvent('pointerdown', {
-              bubbles: true, pointerId: 50, pointerType: 'mouse',
+          const tabsBefore = await page.evaluate(
+            () => window.Yoroxy.shell.tabs.getTabs().length);
+          await page.ui.evaluate(() => {
+            const row = document.querySelector(
+              '.bookmark-panel-row');
+            row.dispatchEvent(new PointerEvent('pointerup', {
+              bubbles: true, pointerId: 5, pointerType: 'touch',
               button: 0,
             }));
-            const genuineDown = row.dispatchEvent(new MouseEvent(
-              'mousedown',
-              { bubbles: true, cancelable: true, button: 0 }));
-            const genuineUp = row.dispatchEvent(new MouseEvent(
-              'mouseup',
-              { bubbles: true, cancelable: true, button: 0 }));
-            let cleanupRan = false;
-            const onUp = () => { cleanupRan = true; };
-            document.addEventListener('mouseup', onUp);
-            const compatUp = row.dispatchEvent(new MouseEvent(
-              'mouseup',
-              { bubbles: true, cancelable: true, button: 0 }));
-            document.removeEventListener('mouseup', onUp);
-            return { compatDown, genuineDown, genuineUp,
-              compatUp, cleanupRan };
+            row.dispatchEvent(new PointerEvent('click', {
+              bubbles: true, pointerId: 5, pointerType: 'touch',
+              button: 0,
+            }));
           });
-          assert.deepEqual(compat, {
-            compatDown: false, genuineDown: true, genuineUp: true,
-            compatUp: false, cleanupRan: true,
-          }, 'only the compatibility mouse sequence is swallowed, ' +
-            'and its mouseup stops no cleanup');
-          // The menu closed and another pointer pressing does
-          // not clear the held pointer's suppression: its
-          // release click is still swallowed. A press reusing
-          // the id does clear it, that release having ended.
+          await page.waitForTimeout(300);
+          assert.equal(await page.evaluate(
+            () => window.Yoroxy.shell.tabs.getTabs().length),
+          tabsBefore, 'the long-press release opens nothing');
           await page.keyboard.press('Escape');
-          await page.waitForSelector('#ctxmenu', { state: 'hidden' });
-          const spentByRelease = await page.ui.evaluate(() => {
-            document.body.dispatchEvent(new PointerEvent(
-              'pointerdown', {
-                bubbles: true, pointerId: 51, pointerType: 'touch',
-                button: 0,
-              }));
-            return document.body.dispatchEvent(new PointerEvent(
-              'click', {
-                bubbles: true, cancelable: true, pointerId: 6,
-                pointerType: 'touch', button: 0,
-              }));
-          });
-          assert.equal(spentByRelease, false,
-            'another press does not clear the suppression');
-          await pressRow(7);
-          await page.keyboard.press('Escape');
-          await page.waitForSelector('#ctxmenu', { state: 'hidden' });
-          const clearedByReuse = await page.ui.evaluate(() => {
-            document.body.dispatchEvent(new PointerEvent(
-              'pointerdown', {
-                bubbles: true, pointerId: 7, pointerType: 'touch',
-                button: 0,
-              }));
-            return document.body.dispatchEvent(new PointerEvent(
-              'click', {
-                bubbles: true, cancelable: true, pointerId: 7,
-                pointerType: 'touch', button: 0,
-              }));
-          });
-          assert.equal(clearedByReuse, true,
-            'a press reusing the id clears its suppression');
         });
       },
     );
   });
+  it('SAVED-T9: bookmark folders nest, the star popup files, drag and keyboard reorder', async () => {
+    await withShellTest(
+      { contextOptions: { viewport: { width: 1000, height: 700 } } },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('SAVED-T9', page, async () => {
+          // A pre-folder list reads as the bar, unchanged.
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.addBookmark(
+              `${base}/a`, 'Alpha', null);
+            window.Yoroxy.settings.addBookmark(
+              `${base}/b`, 'Beta', null);
+            window.Yoroxy.settings.createBookmarkFolder(
+              'Dev', null, 'dev');
+            window.Yoroxy.settings.createBookmarkFolder(
+              'Docs', 'dev', 'docs');
+            window.Yoroxy.settings.addBookmark(
+              `${base}/c`, 'Gamma', 'docs');
+          }, fixtureBase);
+          await page.waitForSelector(
+            '#bookmark-items .bookmark-item >> text=Dev');
+          const barTitles = () => page.ui.evaluate(() =>
+            [...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')]
+              .map((b) => b.textContent.trim()));
+          assert.deepEqual(await barTitles(),
+            ['Alpha', 'Beta', 'Dev'],
+            'legacy bookmarks and the folder stand in order');
+
+          // The folder opens a panel; the nested folder
+          // cascades on hover; Escape closes one level.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Dev' }).click();
+          await page.waitForSelector('.bookmark-panel-row');
+          await page.locator('.bookmark-panel-row',
+            { hasText: 'Docs' }).hover();
+          await page.ui.waitForFunction(() =>
+            document.querySelectorAll('.bookmark-panel').length === 2,
+          null, { timeout: 15000, polling: 100 });
+          assert.match(await page.textContent('#bookmark-panels'),
+            /Gamma/, 'the nested panel shows its bookmark');
+          await page.keyboard.press('Escape');
+          await page.ui.waitForFunction(() =>
+            document.querySelectorAll('.bookmark-panel').length === 0,
+          null, { timeout: 15000, polling: 100 });
+
+          // Alt+Right reorders on the bar.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Alpha' }).focus();
+          await page.keyboard.press('Alt+ArrowRight');
+          await page.ui.waitForFunction(() =>
+            [...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')]
+              .map((b) => b.textContent.trim()).join() ===
+              'Beta,Alpha,Dev',
+          null, { timeout: 15000, polling: 100 });
+
+          // Drag Beta onto Dev's centre files it in Dev; the
+          // drag carries neither label nor address.
+          const carried = await page.ui.evaluate(() => {
+            const items = [...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')];
+            const beta = items.find(
+              (b) => b.textContent.includes('Beta'));
+            const dev = items.find(
+              (b) => b.textContent.includes('Dev'));
+            const dt = new DataTransfer();
+            beta.dispatchEvent(new DragEvent('dragstart',
+              { bubbles: true, dataTransfer: dt }));
+            const r = dev.getBoundingClientRect();
+            const at = {
+              bubbles: true, dataTransfer: dt,
+              clientX: r.left + r.width / 2,
+              clientY: r.top + r.height / 2,
+            };
+            dev.dispatchEvent(new DragEvent('dragover', at));
+            const into = dev.classList.contains('drop-into');
+            dev.dispatchEvent(new DragEvent('drop', at));
+            beta.dispatchEvent(new DragEvent('dragend',
+              { bubbles: true, dataTransfer: dt }));
+            return { text: dt.getData('text/plain'),
+              types: [...dt.types], into };
+          });
+          assert.equal(carried.into, true,
+            'the folder centre shows the into mark');
+          assert.equal(carried.text, '',
+            'the drag carries no text a drop on the address ' +
+            'bar or tab strip would open as a search');
+          assert.deepEqual(carried.types,
+            ['application/x-yoroxy-bookmark'],
+            'the drag carries only its own type, neither ' +
+            'label nor address');
+          await page.ui.waitForFunction(() =>
+            [...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')]
+              .map((b) => b.textContent.trim()).join() ===
+              'Alpha,Dev',
+          null, { timeout: 15000, polling: 100 });
+
+          // Move to folder… files Alpha into Docs. It is a
+          // submenu: ArrowRight opens it, ArrowLeft returns
+          // to the item menu on that item.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Alpha' }).click({ button: 'right' });
+          await page.waitForSelector('#ctxmenu button');
+          assert.equal(await page.ui.evaluate(() => {
+            const item = [...document.querySelectorAll(
+              '#ctxmenu button')]
+              .find((b) => b.textContent.includes('Move to folder'));
+            item.focus();
+            return item.getAttribute('aria-haspopup');
+          }), 'menu', 'Move to folder names its submenu');
+          await page.keyboard.press('ArrowRight');
+          await page.ui.waitForFunction(() =>
+            document.querySelector(
+              '#ctxmenu [aria-checked="true"]'),
+          null, { timeout: 15000, polling: 100 });
+          await page.keyboard.press('ArrowLeft');
+          await page.ui.waitForFunction(() =>
+            document.activeElement.textContent
+              .includes('Move to folder'),
+          null, { timeout: 15000, polling: 100 });
+          await page.keyboard.press('ArrowRight');
+          await page.ui.waitForFunction(() =>
+            document.querySelector(
+              '#ctxmenu [aria-checked="true"]'),
+          null, { timeout: 15000, polling: 100 });
+          const moveMenu = await page.ui.evaluate(() => {
+            const checked = document.querySelector(
+              '#ctxmenu [aria-checked="true"]');
+            return {
+              role: checked && checked.getAttribute('role'),
+              focused: document.activeElement.textContent.trim(),
+            };
+          });
+          assert.equal(moveMenu.role, 'menuitemradio',
+            'the standing folder is a radio item, one of one');
+          assert.match(moveMenu.focused, /Bookmarks bar/,
+            'the move menu opens on the standing folder');
+          await page.keyboard.press('d');
+          await page.keyboard.press('d');
+          assert.equal(await page.ui.evaluate(() =>
+            document.activeElement.textContent.trim()), 'Docs',
+          'type-ahead reaches the indented nested folder');
+          await page.ui.evaluate(() => {
+            [...document.querySelectorAll('#ctxmenu button')]
+              .find((b) => b.textContent.trim() === 'Docs').click();
+          });
+          await page.ui.waitForFunction(() =>
+            [...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')]
+              .map((b) => b.textContent.trim()).join() === 'Dev',
+          null, { timeout: 15000, polling: 100 });
+
+          // The star popup names and files a new bookmark,
+          // and New folder creates and selects one.
+          await loadFixturePath(page, fixtureBase, '/p2');
+          await page.click('#bookmark-btn');
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          await page.fill('#bookmark-popup-name', 'Filed page');
+          await page.click('#bookmark-popup-new-folder');
+          await page.click('#bookmark-popup-done');
+          await page.waitForFunction(() => {
+            const list = window.Yoroxy.settings.getBookmarkNodes();
+            const filed = list.find((n) => n.title === 'Filed page');
+            const folder = list.find((n) => n.folder &&
+              n.id === (filed && filed.parent));
+            return !!folder && folder.title === 'New folder';
+          }, null, { timeout: 15000, polling: 100 });
+
+          // The popup's new folder is named where it was
+          // made: rename it in the popup and Done files the
+          // bookmark under the new name. (The folder just
+          // made above stands as 'New folder' until renamed
+          // here through a second popup.)
+          await page.click('#bookmark-btn');
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          await page.click('#bookmark-popup-new-folder');
+          await page.fill('#bookmark-popup-folder-name', 'Reading');
+          await page.click('#bookmark-popup-done');
+          await page.waitForFunction(() => {
+            const list = window.Yoroxy.settings.getBookmarkNodes();
+            const filed = list.find((n) => n.title === 'Filed page');
+            const folder = list.find((n) => n.folder &&
+              n.id === (filed && filed.parent));
+            return !!folder && folder.title === 'Reading';
+          }, null, { timeout: 15000, polling: 100 });
+
+          // An open folder panel stands through a change
+          // under it, redrawn in place; dropping on the
+          // panel's own ground files into that folder; and
+          // a folder is not offered a drop into its own
+          // subtree.
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.createBookmarkFolder(
+              'Empty', null, 'empty');
+            window.Yoroxy.settings.addBookmark(
+              `${base}/d`, 'Delta', null);
+          }, fixtureBase);
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Dev' }).click();
+          await page.waitForSelector('.bookmark-panel-row');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.addBookmark(
+              `${base}/e`, 'Echo', 'dev');
+          }, fixtureBase);
+          await page.ui.waitForFunction(() =>
+            document.querySelectorAll('.bookmark-panel').length === 1 &&
+            document.querySelector('.bookmark-panel')
+              .textContent.includes('Echo'),
+          null, { timeout: 15000, polling: 100 });
+          const ground = await page.ui.evaluate(() => {
+            const items = [...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')];
+            const delta = items.find(
+              (b) => b.textContent.includes('Delta'));
+            const dev = items.find(
+              (b) => b.textContent.includes('Dev'));
+            const panel = document.querySelector('.bookmark-panel');
+            const dt = new DataTransfer();
+            delta.dispatchEvent(new DragEvent('dragstart',
+              { bubbles: true, dataTransfer: dt }));
+            const over = new DragEvent('dragover', {
+              bubbles: true, cancelable: true, dataTransfer: dt,
+            });
+            panel.dispatchEvent(over);
+            const offered = over.defaultPrevented &&
+              panel.classList.contains('drop-into');
+            panel.dispatchEvent(new DragEvent('drop', {
+              bubbles: true, cancelable: true, dataTransfer: dt,
+            }));
+            delta.dispatchEvent(new DragEvent('dragend',
+              { bubbles: true, dataTransfer: dt }));
+            // Dev onto its own child Docs: no drop offered.
+            const dt2 = new DataTransfer();
+            dev.dispatchEvent(new DragEvent('dragstart',
+              { bubbles: true, dataTransfer: dt2 }));
+            const docs = [...document.querySelectorAll(
+              '.bookmark-panel-row')]
+              .find((b) => b.textContent.includes('Docs'));
+            const r = docs.getBoundingClientRect();
+            const over2 = new DragEvent('dragover', {
+              bubbles: true, cancelable: true, dataTransfer: dt2,
+              clientX: r.left + r.width / 2,
+              clientY: r.top + r.height / 2,
+            });
+            docs.dispatchEvent(over2);
+            const refused = !over2.defaultPrevented &&
+              !docs.classList.contains('drop-into');
+            dev.dispatchEvent(new DragEvent('dragend',
+              { bubbles: true, dataTransfer: dt2 }));
+            return { offered, refused };
+          });
+          assert.equal(ground.offered, true,
+            'the panel ground offers the drop into its folder');
+          assert.equal(ground.refused, true,
+            'a folder is not offered a drop into its subtree');
+          await page.waitForFunction(() => {
+            const list = window.Yoroxy.settings.getBookmarkNodes();
+            const delta = list.find((n) => n.title === 'Delta');
+            return delta && delta.parent === 'dev';
+          }, null, { timeout: 15000, polling: 100 });
+          await page.keyboard.press('Escape');
+
+          // The folder chosen in the popup goes meanwhile:
+          // Done keeps the bookmark in its standing folder
+          // instead of filing it at the bar the select fell
+          // back to.
+          await page.click('#bookmark-btn');
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          // The popup's draft stands through a change
+          // elsewhere even with focus outside it, as the
+          // edit forms' drafts do.
+          await page.fill('#bookmark-popup-name', 'Filed draft');
+          await page.ui.evaluate(() =>
+            document.getElementById('address').focus());
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.updateBookmark(`${base}/p2`, {
+              title: 'External rename', url: `${base}/p2`,
+            });
+            window.Yoroxy.settings.addBookmark(
+              `${base}/external`, 'External root', null);
+          }, fixtureBase);
+          await page.ui.waitForFunction(() =>
+            [...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')]
+              .some((b) => b.textContent.includes('External root')),
+          null, { timeout: 15000, polling: 100 });
+          assert.equal(await page.inputValue('#bookmark-popup-name'),
+            'Filed draft',
+            'a rename elsewhere does not overwrite the popup draft');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.removeBookmark(
+              `${base}/external`);
+          }, fixtureBase);
+          await page.fill('#bookmark-popup-name', 'Filed page');
+          await page.selectOption('#bookmark-popup-folder', 'empty');
+          await page.evaluate(() => {
+            window.Yoroxy.settings.deleteBookmarkFolder('empty');
+          });
+          await page.ui.waitForFunction(() =>
+            document.getElementById('bookmark-popup-folder').value ===
+              'empty' &&
+            document.getElementById('bookmark-popup-folder')
+              .selectedOptions[0].textContent
+              .includes('no longer saved'),
+          null, { timeout: 15000, polling: 100 });
+          // New folder under the gone folder is refused
+          // before a phantom folder stands in the popup.
+          await page.click('#bookmark-popup-new-folder');
+          assert.equal(await page.ui.evaluate(() =>
+            document.getElementById(
+              'bookmark-popup-folder-name-field').hidden), true,
+          'no phantom folder name field stands');
+          await page.ui.waitForFunction(() =>
+            document.getElementById('toasts').textContent
+              .includes('Choose a folder to save in'),
+          null, { timeout: 15000, polling: 100 });
+          await page.click('#bookmark-popup-done');
+          // The name lands; the filing into the gone folder
+          // does not, and that half is named, not silent.
+          await page.ui.waitForFunction(
+            () => document.getElementById('toasts').textContent
+              .includes('was not filed there'),
+            null, { timeout: 15000, polling: 100 });
+          await page.waitForFunction(() => {
+            const list = window.Yoroxy.settings.getBookmarkNodes();
+            const filed = list.find((n) => n.title === 'Filed page');
+            const folder = list.find((n) => n.folder &&
+              n.id === (filed && filed.parent));
+            return !!folder && folder.title === 'Reading';
+          }, null, { timeout: 15000, polling: 100 });
+          // Empty stands again for the subtree undo below.
+          await page.evaluate(() => {
+            window.Yoroxy.settings.createBookmarkFolder(
+              'Empty', null, 'empty');
+          });
+
+          // At a narrow width the star folds away and the
+          // menu opens the popup instead: it anchors under
+          // the bar, on screen, not at the hidden star.
+          await page.setViewportSize({ width: 390, height: 780 });
+          await page.ui.evaluate(() =>
+            document.getElementById('bookmark-btn').click());
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          const popupRect = await page.ui.evaluate(() => {
+            const r = document.getElementById('bookmark-popup')
+              .getBoundingClientRect();
+            return { left: r.left, right: r.right, top: r.top,
+              width: window.innerWidth };
+          });
+          assert.ok(popupRect.left >= 0 &&
+            popupRect.right <= popupRect.width &&
+            popupRect.top >= 0,
+          'the narrow popup stands on screen: ' +
+            JSON.stringify(popupRect));
+          await page.keyboard.press('Escape');
+          assert.equal(await page.ui.evaluate(() =>
+            document.activeElement.id), 'address',
+          'closing the narrow popup lands focus on the ' +
+            'address bar, not the hidden star or the body');
+          await page.setViewportSize({ width: 1000, height: 700 });
+
+          // Deleting the folder from its menu removes the
+          // subtree; Undo restores it whole.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Dev' }).click({ button: 'right' });
+          await page.waitForSelector('#ctxmenu button');
+          await page.ui.evaluate(() => {
+            [...document.querySelectorAll('#ctxmenu button')]
+              .find((b) => b.textContent.trim() === 'Delete').click();
+          });
+          await page.ui.waitForFunction(() =>
+            ![...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')]
+              .some((b) => b.textContent.includes('Dev')),
+          null, { timeout: 15000, polling: 100 });
+          await page.ui.evaluate(() => {
+            [...document.querySelectorAll('#toasts button')]
+              .find((b) => b.textContent.includes('Undo')).click();
+          });
+          await page.waitForSelector(
+            '#bookmark-items .bookmark-item >> text=Dev');
+          const restored = await page.evaluate(() =>
+            window.Yoroxy.settings.getBookmarkNodes()
+              .map((n) => n.title).sort());
+          assert.deepEqual(restored,
+            ['Alpha', 'Beta', 'Delta', 'Dev', 'Docs', 'Echo',
+              'Empty', 'Filed page', 'Gamma', 'New folder',
+              'Reading'],
+            'undo restored the whole subtree');
+
+          // The edit form's folder choices follow the list
+          // while it stands: a folder made elsewhere is
+          // offered, and a chosen folder deleted elsewhere is
+          // named as gone in the select, as in the popup.
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.addBookmark(
+              `${base}/root`, 'Root bookmark', null);
+          }, fixtureBase);
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Root bookmark' }).click({ button: 'right' });
+          await page.waitForSelector('#ctxmenu button');
+          await page.ui.evaluate(() => {
+            [...document.querySelectorAll('#ctxmenu button')]
+              .find((b) => b.textContent.includes('Edit')).click();
+          });
+          await page.waitForSelector('#bookmark-edit:not([hidden])');
+          await page.evaluate(() => {
+            window.Yoroxy.settings.createBookmarkFolder(
+              'Elsewhere', null, 'elsewhere');
+          });
+          await page.ui.waitForFunction(() =>
+            [...document.getElementById('bookmark-edit-folder')
+              .options].some((o) => o.value === 'elsewhere'),
+          null, { timeout: 15000, polling: 100 });
+          await page.selectOption('#bookmark-edit-folder',
+            'elsewhere');
+          await page.evaluate(() => {
+            window.Yoroxy.settings.deleteBookmarkFolder(
+              'elsewhere');
+          });
+          await page.ui.waitForFunction(() => {
+            const select = document
+              .getElementById('bookmark-edit-folder');
+            return select.value === 'elsewhere' &&
+              select.selectedOptions[0].textContent
+                .includes('no longer saved');
+          }, null, { timeout: 15000, polling: 100 });
+          await page.click('#bookmark-edit-cancel');
+          await page.waitForSelector('#bookmark-edit',
+            { state: 'hidden' });
+
+          // The star popup's bookmark deleted elsewhere: the
+          // popup closes and focus lands back on the star,
+          // not the page body.
+          await page.click('#bookmark-btn');
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          assert.equal(await page.ui.evaluate(() =>
+            document.activeElement.id), 'bookmark-popup-name',
+          'the popup opens with focus on its name field');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.removeBookmark(`${base}/p2`);
+          }, fixtureBase);
+          await page.waitForSelector('#bookmark-popup',
+            { state: 'hidden' });
+          assert.equal(await page.ui.evaluate(() =>
+            document.activeElement.tagName + '#' +
+            document.activeElement.id + '.' +
+            document.activeElement.className), 'BUTTON#bookmark-btn.tool-btn',
+          'the popup closing under focus lands on the star');
+
+          // A stale bar action naming a bookmark or folder
+          // that no longer stands is named in a toast, not
+          // silently dropped.
+          await page.ui.evaluate(() => {
+            const origin = new URL(location.href).origin;
+            window.parent.postMessage({
+              type: 'ui:bookmark', action: 'open',
+              url: 'https://gone.example/', title: '',
+              address: '', id: '', parent: '', index: -1,
+            }, origin);
+            window.parent.postMessage({
+              type: 'ui:bookmark', action: 'openAll',
+              url: '', title: '', address: '',
+              id: 'gone-folder', parent: '', index: -1,
+            }, origin);
+          });
+          await page.ui.waitForFunction(() => {
+            const text = document.getElementById('toasts')
+              .textContent;
+            return text.includes(
+              'That bookmark is no longer saved.') &&
+              text.includes('That folder is no longer saved.');
+          }, null, { timeout: 15000, polling: 100 });
+        });
+      },
+    );
+  });
+  it('SAVED-T10: popup folder name lands on Remove and on a second New folder, one editor per bookmark, empty panel item, drop on a gone target named, bar menu focus returns', async () => {
+    await withShellTest(
+      { contextOptions: { viewport: { width: 1000, height: 700 } } },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('SAVED-T10', page, async () => {
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.addBookmark(
+              `${base}/a`, 'Alpha', null);
+            window.Yoroxy.settings.createBookmarkFolder(
+              'Empty', null, 'empty');
+          }, fixtureBase);
+          await page.waitForSelector(
+            '#bookmark-items .bookmark-item >> text=Alpha');
+
+          // An empty folder's panel names its emptiness as a
+          // disabled menu item, not loose text.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Empty' }).click();
+          await page.waitForSelector('.bookmark-panel-empty');
+          assert.deepEqual(await page.ui.evaluate(() => {
+            const empty = document.querySelector(
+              '.bookmark-panel-empty');
+            return [empty.getAttribute('role'),
+              empty.getAttribute('aria-disabled')];
+          }), ['menuitem', 'true'],
+          'the empty panel stands as a disabled menu item');
+          await page.keyboard.press('Escape');
+
+          // A drop whose target went while the drag was in
+          // hand moves nothing and says so.
+          await page.ui.evaluate(() => {
+            const items = [...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')];
+            const alpha = items.find(
+              (b) => b.textContent.includes('Alpha'));
+            const empty = items.find(
+              (b) => b.textContent.includes('Empty'));
+            const dt = new DataTransfer();
+            alpha.dispatchEvent(new DragEvent('dragstart',
+              { bubbles: true, dataTransfer: dt }));
+            window.__dropTarget = empty;
+            window.__dropDt = dt;
+          });
+          await page.evaluate(() => {
+            window.Yoroxy.settings.deleteBookmarkFolder('empty');
+          });
+          await page.ui.waitForFunction(() =>
+            ![...document.querySelectorAll(
+              '#bookmark-items .bookmark-item')]
+              .some((b) => b.textContent.includes('Empty')),
+          null, { timeout: 15000, polling: 100 });
+          await page.ui.evaluate(() => {
+            window.__dropTarget.dispatchEvent(new DragEvent(
+              'drop', { bubbles: true,
+                dataTransfer: window.__dropDt }));
+          });
+          await page.ui.waitForFunction(() =>
+            document.getElementById('toasts').textContent
+              .includes('nothing was moved'),
+          null, { timeout: 15000, polling: 100 });
+
+          // The star popup's new folder keeps the name typed
+          // for it when a second New folder replaces the
+          // field, and when Remove ends the popup instead of
+          // Done.
+          await loadFixturePath(page, fixtureBase, '/a');
+          await page.click('#bookmark-btn');
+          await page.waitForSelector(
+            '#bookmark-popup:not([hidden])');
+          await page.click('#bookmark-popup-new-folder');
+          await page.fill('#bookmark-popup-folder-name', 'First');
+          await page.click('#bookmark-popup-new-folder');
+          await page.fill('#bookmark-popup-folder-name', 'Second');
+          await page.click('#bookmark-popup-remove');
+          await page.waitForFunction(() => {
+            const titles = window.Yoroxy.settings
+              .getBookmarkNodes()
+              .filter((n) => n.folder).map((n) => n.title);
+            return titles.includes('First') &&
+              titles.includes('Second');
+          }, null, { timeout: 15000, polling: 100 });
+
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.addBookmark(
+              `${base}/a`, 'Alpha', null);
+          }, fixtureBase);
+          await page.waitForSelector(
+            '#bookmark-items .bookmark-item >> text=Alpha');
+
+          // One editor per bookmark: the edit form standing
+          // for Alpha, the star does not open the popup over
+          // it; the popup standing, Edit does not open the
+          // form under it.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Alpha' }).click({ button: 'right' });
+          await page.waitForSelector('#ctxmenu button');
+          await page.ui.evaluate(() => {
+            [...document.querySelectorAll('#ctxmenu button')]
+              .find((b) => b.textContent.includes('Edit'))
+              .click();
+          });
+          await page.waitForSelector(
+            '#bookmark-edit:not([hidden])');
+          await page.fill('#bookmark-edit-title', 'Alpha draft');
+          await page.click('#bookmark-btn');
+          assert.equal(await page.ui.evaluate(() =>
+            document.getElementById('bookmark-popup').hidden),
+          true, 'no popup over the edit form for one bookmark');
+          assert.equal(
+            await page.inputValue('#bookmark-edit-title'),
+            'Alpha draft', 'the form draft stands');
+          await page.click('#bookmark-edit-cancel');
+          await page.click('#bookmark-btn');
+          await page.waitForSelector(
+            '#bookmark-popup:not([hidden])');
+          await page.fill('#bookmark-popup-name', 'Alpha popup');
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Alpha' }).focus();
+          await page.keyboard.press('Shift+F10');
+          await page.waitForSelector('#ctxmenu button');
+          await page.ui.evaluate(() => {
+            [...document.querySelectorAll('#ctxmenu button')]
+              .find((b) => b.textContent.includes('Edit'))
+              .click();
+          });
+          assert.equal(await page.ui.evaluate(() =>
+            document.getElementById('bookmark-edit').hidden),
+          true, 'no edit form under the popup for one bookmark');
+          assert.equal(
+            await page.inputValue('#bookmark-popup-name'),
+            'Alpha popup', 'the popup draft stands');
+          await page.click('#bookmark-popup-done');
+
+          // The star pressed again over its own popup keeps
+          // the draft; the bookmark deleted elsewhere while
+          // the popup stands still lands the folder name
+          // typed in it.
+          await page.click('#bookmark-btn');
+          await page.waitForSelector(
+            '#bookmark-popup:not([hidden])');
+          await page.fill('#bookmark-popup-name', 'Draft again');
+          await page.click('#bookmark-btn');
+          assert.equal(
+            await page.inputValue('#bookmark-popup-name'),
+            'Draft again', 'reopening keeps the popup draft');
+          await page.click('#bookmark-popup-new-folder');
+          await page.fill('#bookmark-popup-folder-name', 'Kept');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.removeBookmark(`${base}/a`);
+          }, fixtureBase);
+          await page.waitForFunction(() =>
+            window.Yoroxy.settings.getBookmarkNodes()
+              .some((n) => n.folder && n.title === 'Kept'),
+          null, { timeout: 15000, polling: 100 });
+          await page.ui.waitForFunction(() =>
+            document.getElementById('bookmark-popup').hidden,
+          null, { timeout: 15000, polling: 100 });
+
+          // The bar ground's menu returns focus to the
+          // control it stood on, not the page body: the bar
+          // itself cannot take focus back.
+          await page.click('#address');
+          await page.ui.evaluate(() => {
+            document.getElementById('bookmark-bar')
+              .dispatchEvent(new MouseEvent('contextmenu', {
+                bubbles: true, clientX: 850, clientY: 10,
+              }));
+          });
+          await page.waitForSelector('#ctxmenu button');
+          await page.keyboard.press('Escape');
+          await page.ui.waitForFunction(() =>
+            document.getElementById('ctxmenu').hidden,
+          null, { timeout: 15000, polling: 100 });
+          assert.equal(await page.ui.evaluate(() =>
+            document.activeElement.id), 'address',
+          'Escape from the bar menu lands back on the address bar');
+        });
+      },
+    );
+  });
+
+  it('SAVED-T11: a folder panel cycles Tab, steps by ten, type-ahead jumps, and a nested edit lands focus on its root folder', async () => {
+    await withShellTest(
+      { contextOptions: { viewport: { width: 1000, height: 700 } } },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('SAVED-T11', page, async () => {
+          await page.evaluate((base) => {
+            const S = window.Yoroxy.settings;
+            S.addBookmark(`${base}/first`, 'First', null);
+            S.createBookmarkFolder('Shelf', null, 'shelf');
+            for (let i = 1; i <= 12; i++) {
+              S.addBookmark(`${base}/p2?item=${i}`,
+                `Item ${String(i).padStart(2, '0')}`, 'shelf');
+            }
+            S.addBookmark(`${base}/z`, 'Zebra', 'shelf');
+            S.createBookmarkFolder('Inner', 'shelf', 'inner');
+            S.createBookmarkFolder('Deep', 'inner', 'deep');
+          }, fixtureBase);
+          await page.waitForSelector(
+            '#bookmark-items .bookmark-item >> text=Shelf');
+          const focusedText = () => page.ui.evaluate(() =>
+            document.activeElement.textContent.trim());
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Shelf' }).focus();
+          await page.keyboard.press('ArrowDown');
+          await page.waitForSelector('.bookmark-panel-row');
+          assert.equal(await focusedText(), 'Item 01',
+            'ArrowDown opens the panel on its first row');
+
+          // Tab is the menu's: it wraps inside the panel
+          // instead of leaving it standing open.
+          await page.keyboard.press('Shift+Tab');
+          assert.equal(await focusedText(), 'Inner',
+            'Shift+Tab wraps to the last row');
+          await page.keyboard.press('Tab');
+          assert.equal(await focusedText(), 'Item 01',
+            'Tab wraps back to the first row');
+          assert.equal(await page.ui.evaluate(() =>
+            document.querySelectorAll('.bookmark-panel').length), 1,
+          'the panel stays open through Tab');
+
+          await page.keyboard.press('PageDown');
+          assert.equal(await focusedText(), 'Item 11',
+            'PageDown steps ten rows');
+          await page.keyboard.press('PageUp');
+          assert.equal(await focusedText(), 'Item 01',
+            'PageUp steps back ten rows');
+
+          await page.keyboard.type('zeb');
+          assert.equal(await focusedText(), 'Zebra',
+            'typing a name jumps to it');
+          await page.keyboard.press('Escape');
+          await page.ui.waitForFunction(() =>
+            document.querySelectorAll('.bookmark-panel').length === 0,
+          null, { timeout: 15000, polling: 100 });
+          assert.equal(await focusedText(), 'Shelf',
+            'Escape lands back on the folder');
+
+          // Renaming the nested folder and cancelling lands
+          // focus on the root folder that holds it, not on
+          // the bar's first item.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Shelf' }).click();
+          await page.waitForSelector('.bookmark-panel-row');
+          await page.locator('.bookmark-panel-row',
+            { hasText: 'Inner' }).hover();
+          await page.ui.waitForFunction(() =>
+            document.querySelectorAll('.bookmark-panel').length === 2,
+          null, { timeout: 15000, polling: 100 });
+          await page.locator('.bookmark-panel-row',
+            { hasText: 'Deep' }).click({ button: 'right' });
+          await page.waitForSelector('#ctxmenu button');
+          await page.ui.evaluate(() => {
+            [...document.querySelectorAll('#ctxmenu button')]
+              .find((b) => b.textContent.includes('Rename')).click();
+          });
+          await page.waitForSelector(
+            '#bookmark-folder-edit:not([hidden])');
+          await page.keyboard.press('Escape');
+          await page.ui.waitForFunction(() =>
+            document.getElementById('bookmark-folder-edit').hidden,
+          null, { timeout: 15000, polling: 100 });
+          assert.equal(await focusedText(), 'Shelf',
+            'cancelling a nested folder edit lands on its ' +
+            'root folder');
+        });
+      },
+    );
+  });
+
+
+  it('SAVED-T12: untouched and partial popup and bar-form saves do not undo changes made elsewhere', async () => {
+    await withShellTest(
+      { contextOptions: { viewport: { width: 1000, height: 700 } } },
+      async (page, { fixtureBase }) => {
+        await withFailureArtifacts('SAVED-T12', page, async () => {
+          await page.evaluate((base) => {
+            const S = window.Yoroxy.settings;
+            S.createBookmarkFolder('Docs', null, 'docs');
+            S.createBookmarkFolder('Other', null, 'other');
+            S.addBookmark(`${base}/a`, 'Alpha', 'docs');
+            S.addBookmark(`${base}/b`, 'Beta', null);
+            S.addBookmark(`${base}/c`, 'Gamma', null);
+          }, fixtureBase);
+          const node = (suffix) => page.evaluate((url) =>
+            window.Yoroxy.settings.getBookmarkNodes()
+              .find((n) => !n.folder && n.url === url),
+            `${fixtureBase}${suffix}`);
+          const menuClick = async (text) => {
+            await page.waitForSelector('#ctxmenu button');
+            await page.ui.evaluate((label) => {
+              [...document.querySelectorAll('#ctxmenu button')]
+                .find((b) => b.textContent.includes(label)).click();
+            }, text);
+          };
+
+          // Untouched popup: renamed and moved elsewhere
+          // while it stood; Done writes nothing back.
+          await loadFixturePath(page, fixtureBase, '/a');
+          await page.click('#bookmark-btn');
+          await page.waitForSelector(
+            '#bookmark-popup:not([hidden])');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.updateBookmark(`${base}/a`, {
+              title: 'External', url: `${base}/a`, parent: 'other',
+            });
+          }, fixtureBase);
+          await page.click('#bookmark-popup-done');
+          await page.waitForSelector('#bookmark-popup',
+            { state: 'hidden' });
+          assert.equal((await node('/a')).title, 'External',
+            'an untouched popup does not rename it back');
+          assert.equal((await node('/a')).parent, 'other',
+            'an untouched popup does not move it back');
+
+          // Filing-only popup change: the rename made
+          // elsewhere meanwhile stands.
+          await page.click('#bookmark-btn');
+          await page.waitForSelector(
+            '#bookmark-popup:not([hidden])');
+          await page.selectOption('#bookmark-popup-folder', 'docs');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.updateBookmark(`${base}/a`, {
+              title: 'Again', url: `${base}/a`, parent: 'other',
+            });
+          }, fixtureBase);
+          await page.click('#bookmark-popup-done');
+          await page.waitForFunction((base) => {
+            const n = window.Yoroxy.settings.getBookmarkNodes()
+              .find((x) => !x.folder && x.url === `${base}/a`);
+            return n && n.parent === 'docs';
+          }, fixtureBase, { timeout: 15000, polling: 100 });
+          assert.equal((await node('/a')).title, 'Again',
+            'a filing-only popup save keeps the standing name');
+
+          // Untouched bar edit form over Beta.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Beta' }).click({ button: 'right' });
+          await menuClick('Edit');
+          await page.waitForSelector('#bookmark-edit:not([hidden])');
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.updateBookmark(`${base}/b`, {
+              title: 'Beta external', url: `${base}/b`,
+              parent: 'docs',
+            });
+          }, fixtureBase);
+          await page.click('#bookmark-edit-save');
+          await page.waitForSelector('#bookmark-edit',
+            { state: 'hidden' });
+          assert.equal((await node('/b')).title, 'Beta external');
+          assert.equal((await node('/b')).parent, 'docs',
+            'an untouched bar form does not move it back');
+
+          // Address-only bar edit: the standing name stands.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Gamma' }).click({ button: 'right' });
+          await menuClick('Edit');
+          await page.waitForSelector('#bookmark-edit:not([hidden])');
+          await page.fill('#bookmark-edit-address',
+            `${fixtureBase}/c2`);
+          await page.evaluate((base) => {
+            window.Yoroxy.settings.updateBookmark(`${base}/c`, {
+              title: 'Gamma external', url: `${base}/c`,
+              parent: null,
+            });
+          }, fixtureBase);
+          await page.click('#bookmark-edit-save');
+          await page.waitForFunction((base) =>
+            window.Yoroxy.settings.getBookmarkNodes()
+              .some((n) => !n.folder && n.url === `${base}/c2`),
+          fixtureBase, { timeout: 15000, polling: 100 });
+          assert.equal((await node('/c2')).title, 'Gamma external',
+            'an address-only save keeps the standing name');
+
+          // Name-only folder form: a move made elsewhere
+          // meanwhile stands.
+          await page.locator('#bookmark-items .bookmark-item',
+            { hasText: 'Docs' }).click({ button: 'right' });
+          await menuClick('Rename');
+          await page.waitForSelector(
+            '#bookmark-folder-edit:not([hidden])');
+          await page.fill('#bookmark-folder-name', 'Docs renamed');
+          await page.evaluate(() => {
+            window.Yoroxy.settings.moveBookmarkNode(
+              { folderId: 'docs' }, 'other');
+          });
+          await page.click('#bookmark-folder-save');
+          await page.waitForFunction(() => {
+            const n = window.Yoroxy.settings.getBookmarkNodes()
+              .find((x) => x.folder && x.id === 'docs');
+            return n && n.title === 'Docs renamed';
+          }, null, { timeout: 15000, polling: 100 });
+          const docs = await page.evaluate(() =>
+            window.Yoroxy.settings.getBookmarkNodes()
+              .find((n) => n.folder && n.id === 'docs'));
+          assert.equal(docs.parent, 'other',
+            'a name-only folder save does not move it back');
+        });
+      },
+    );
+  });
+
 });

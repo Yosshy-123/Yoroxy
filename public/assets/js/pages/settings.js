@@ -156,11 +156,15 @@
   function standingDataParts() {
     var parts = [];
     LISTS.forEach(function (feature) {
-      var count = S.featureCount(feature);
+      /* Folders alone are standing data too. */
+      var count = feature === 'bookmarks'
+        ? S.getBookmarkNodes().length
+        : S.featureCount(feature);
       var unreadable = S.unreadableList(feature) !== null;
       var access = S.listAccessUnreadable(feature);
       if (!count && !unreadable && !access) return;
-      parts.push((count ? featureDataText(feature, count) : '') +
+      parts.push((count ? featureDataText(feature,
+          S.featureCount(feature)) : '') +
         (count && (unreadable || access) ? ' and ' : '') +
         (unreadable
           ? 'an unreadable saved value for ' + FEATURE_NAMES[feature]
@@ -310,6 +314,17 @@
     node.hidden = !warning;
   }
   addUrl.addEventListener('input', refreshAddWarning);
+  /* Any field's change takes the refusal down, as in the
+   * edit form and the bookmark editors. */
+  [addName, addUrl].forEach(function (field) {
+    field.addEventListener('input', function () {
+      showError($('add-name-error'), '');
+      showError($('add-url-error'), '');
+      showError($('add-general-error'), '');
+      setInvalid(addName, false);
+      setInvalid(addUrl, false);
+    });
+  });
 
   addForm.addEventListener('submit', function (ev) {
     ev.preventDefault();
@@ -1115,7 +1130,10 @@
     if (feature === 'closedTabs') {
       return plural(count, 'closed tab', 'closed tabs');
     }
-    return plural(count, 'saved page', 'saved pages');
+    return plural(count, 'bookmark', 'bookmarks') + ' in ' +
+      plural(S.getBookmarkNodes().filter(function (n) {
+        return n.folder;
+      }).length, 'folder', 'folders');
   }
 
   $('feature-session-restore').addEventListener('change', function (ev) {
@@ -1277,10 +1295,27 @@
     if (signature === brokenListsSignature) return;
     brokenListsSignature = signature;
     var host = $('lists-broken');
+    /* The rebuild replaces every banner, including one whose
+     * value did not change: focus standing in one lands back
+     * on the same control of the same list's banner, or on
+     * the section when that banner went, not the page body. */
+    var active = document.activeElement;
+    var focusFeature = null;
+    var focusAction = null;
+    if (active && host.contains(active)) {
+      var standingBanner = active.closest
+        ? active.closest('[data-broken-feature]') : null;
+      if (standingBanner) {
+        focusFeature =
+          standingBanner.getAttribute('data-broken-feature');
+        focusAction = active.getAttribute('data-broken-action');
+      }
+    }
     host.textContent = '';
     broken.forEach(function (feature) {
       var banner = el('div', 'banner');
       banner.setAttribute('role', 'alert');
+      banner.setAttribute('data-broken-feature', feature);
       var accessOnly = S.unreadableList(feature) === null;
       banner.appendChild(el('p', '',
         'Saved data for ' + FEATURE_NAMES[feature] +
@@ -1295,9 +1330,11 @@
       var actions = el('div', 'actions');
       var copy = el('button', 'btn btn-small', 'Copy unreadable value');
       copy.type = 'button';
+      copy.setAttribute('data-broken-action', 'copy');
       var discard = el('button', 'btn btn-small btn-danger',
         'Discard unreadable value');
       discard.type = 'button';
+      discard.setAttribute('data-broken-action', 'discard');
       if (!accessOnly) actions.appendChild(copy);
       actions.appendChild(discard);
       banner.appendChild(actions);
@@ -1312,6 +1349,7 @@
       field.readOnly = true;
       field.rows = 4;
       field.id = 'broken-list-text-' + feature;
+      field.setAttribute('data-broken-action', 'text');
       label.setAttribute('for', field.id);
       fallback.appendChild(label);
       fallback.appendChild(field);
@@ -1326,6 +1364,17 @@
          * the unreadable value still standing when it finishes. */
         copyText(raw).then(function (copied) {
           if (S.unreadableList(feature) !== raw) return;
+          /* The banner may have been rebuilt under the copy
+           * (another list's value changed): the report lands
+           * in the banner standing now, not the detached one. */
+          if (!status.isConnected) {
+            var current = host.querySelector(
+              '[data-broken-feature="' + feature + '"]');
+            if (!current) return;
+            status = current.querySelector('.notice');
+            fallback = current.querySelector('.field');
+            field = current.querySelector('textarea');
+          }
           if (copied) {
             showStatus(status, 'Unreadable value copied.');
             fallback.hidden = true;
@@ -1375,6 +1424,21 @@
       });
       host.appendChild(banner);
     });
+    if (focusFeature) {
+      var bannerNow = host.querySelector(
+        '[data-broken-feature="' + focusFeature + '"]');
+      var controlNow = bannerNow && focusAction
+        ? bannerNow.querySelector(
+            '[data-broken-action="' + focusAction + '"]') : null;
+      /* The fallback field stands hidden in a rebuilt banner,
+       * so it cannot take focus back; its Copy button can. */
+      if (controlNow && controlNow.closest('[hidden]')) {
+        controlNow = bannerNow.querySelector(
+          '[data-broken-action="copy"]');
+      }
+      if (controlNow) controlNow.focus();
+      else $('features').focus();
+    }
   }
 
   function renderFeatures(settings) {
@@ -1839,7 +1903,22 @@
     return legacy.test(name);
   }
 
+  /* Deletions run one at a time, in the order confirmed: two
+   * overlapping scopes confirmed back to back (a host, then
+   * every site) would otherwise race their asynchronous
+   * sweeps, count each other's removals, and report in
+   * whichever order they happened to finish. */
+  var siteDataDeletion = Promise.resolve();
   function deleteSiteData(host, allSites) {
+    var run = siteDataDeletion.then(function () {
+      return deleteSiteDataNow(host, allSites);
+    });
+    siteDataDeletion = run.then(
+      function () {}, function () {});
+    return run;
+  }
+
+  function deleteSiteDataNow(host, allSites) {
     /* No host and not all sites: a pattern that matches
      * nothing, so only the "null@" namespaces and the
      * whole-entry sweeps below delete anything. All sites:
@@ -2252,7 +2331,10 @@
      * list the export carries never gains the export itself. */
     showStatus($('export-status'),
       'Exported settings, ' +
-      plural(data.bookmarks.length, 'bookmark', 'bookmarks') + ', ' +
+      plural(data.bookmarks.filter(function (b) { return !b.folder; }).length, 'bookmark', 'bookmarks') +
+      ' in ' + plural(data.bookmarks.filter(function (b) {
+        return !!b.folder;
+      }).length, 'folder', 'folders') + ', ' +
       plural(data.closedTabs.length, 'closed tab', 'closed tabs') +
       ', ' + plural(data.downloads.length, 'download', 'downloads') +
       (data.session
@@ -2409,6 +2491,8 @@
             plural(counts.permissions, 'site permission',
               'site permissions') + ', ' +
             plural(counts.bookmarks, 'bookmark', 'bookmarks') +
+            ' in ' + plural(counts.bookmarkFolders || 0,
+              'folder', 'folders') +
             ', ' + plural(counts.closedTabs, 'closed tab',
               'closed tabs') + ', ' +
             plural(counts.downloads, 'download', 'downloads') +
@@ -2487,8 +2571,17 @@
                 'when this window closes.'
               : 'Import applied in this window only: it could ' +
                 'not be saved to storage.', !result.persisted);
+          /* The edit form named an engine as it stood
+           * before the import: it does not stand over the
+           * imported list, where its save would write the
+           * pre-import values back. */
+          engineView.stopEditing();
           showUndo('Settings and saved pages imported.', function () {
             var undo = S.restoreData(snapshot);
+            if (undo.applied) {
+              engineView.stopEditing();
+              render();
+            }
             if (!undo.persisted) {
               showStatus($('export-status'), undo.applied
                 ? 'Undo applied in this window only: it could ' +
@@ -2519,7 +2612,7 @@
         'custom search engine', 'custom search engines'),
       plural(settings.permissions.length,
         'saved site permission', 'saved site permissions'),
-      plural(S.featureCount('bookmarks'), 'bookmark', 'bookmarks'),
+      featureDataText('bookmarks', S.featureCount('bookmarks')),
       plural(S.featureCount('closedTabs'), 'closed tab',
         'closed tabs'),
       plural(S.featureCount('downloads'), 'download',
@@ -2582,15 +2675,6 @@
       confirmLabel: 'Reset',
       onConfirm: function () {
         var snapshot = S.snapshotData();
-        engineView.stopEditing();
-        showNotice('');
-        addForm.reset();
-        refreshAddWarning();
-        showError($('add-name-error'), '');
-        showError($('add-url-error'), '');
-        showError($('add-general-error'), '');
-        setInvalid(addName, false);
-        setInvalid(addUrl, false);
         var result = S.reset();
         if (!result.applied) {
           showStatus($('export-status'),
@@ -2600,6 +2684,19 @@
           $('reset').focus();
           return;
         }
+        /* Only once the reset landed: a reset that could
+         * not be applied changed nothing, and the drafts
+         * standing in the engine forms are not its to
+         * throw away. */
+        engineView.stopEditing();
+        showNotice('');
+        addForm.reset();
+        refreshAddWarning();
+        showError($('add-name-error'), '');
+        showError($('add-url-error'), '');
+        showError($('add-general-error'), '');
+        setInvalid(addName, false);
+        setInvalid(addUrl, false);
         if (!result.persisted) {
           showStatus($('export-status'), result.partial
             ? 'Reset only partly saved: some of it could not ' +
@@ -2610,6 +2707,10 @@
         }
         showUndo('Settings reset to defaults.', function () {
           var undo = S.restoreData(snapshot);
+          if (undo.applied) {
+            engineView.stopEditing();
+            render();
+          }
           if (!undo.persisted) {
             showStatus($('export-status'), undo.applied
               ? 'Undo applied in this window only: it could ' +
@@ -2805,17 +2906,30 @@
     var query = searchInput.value.trim().toLowerCase();
     var shown = 0;
     var total = 0;
+    /* A render under a standing search can hide the section
+     * focus stands in (its text matched through a name that
+     * just went): focus lands on the search field that hid
+     * it, not the page body. Typing in that field never
+     * stands in a section, so it is never taken. */
+    var focusHidden = false;
     document.querySelectorAll('.sections > .section').forEach(function (section) {
       if ((section.id === 'site' || section.id === 'share') &&
           !section.hasAttribute('data-available')) {
+        if (section.contains(document.activeElement)) {
+          focusHidden = true;
+        }
         section.hidden = true;
         return;
       }
       total++;
       var match = sectionMatches(section, query);
+      if (!match && section.contains(document.activeElement)) {
+        focusHidden = true;
+      }
       section.hidden = !match;
       if (match) shown++;
     });
+    if (focusHidden) searchInput.focus();
     var noResults = $('settings-no-results');
     noResults.hidden = shown !== 0;
     if (!shown) {

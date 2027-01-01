@@ -531,7 +531,7 @@ describe('consistency', () => {
         'highlighted and counted', 'find match cap'],
       [`The query is at most ${configValue('MAX_FIND_QUERY')} characters`,
         'find query cap'],
-      [`bookmarks (at most ${configValue('MAX_BOOKMARKS')},`,
+      [`bookmarks and their folders (at most ${configValue('MAX_BOOKMARKS')} entries in all,`,
         'bookmark cap'],
       [`restoring closed tabs (the last ` +
         `${numericConstant(store, 'MAX_CLOSED_TABS')} distinct addresses`,

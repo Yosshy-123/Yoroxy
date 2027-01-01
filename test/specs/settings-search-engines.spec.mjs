@@ -331,4 +331,230 @@ describe('settings: search engines', () => {
       });
     });
   });
+
+  it('SET-T6: a typed engine draft stands over another editor, untouched and partial saves keep standing values, and import and its undo close a stale editor', async () => {
+    await withShellTest({
+      injected: true,
+      settingsOverrides: {
+        search: {
+          defaultEngineId: 'startpage',
+          customEngines: [
+            { id: 'custom-aaaaaaaa', name: 'Alpha', template: 'https://a.example/?q=%s' },
+            { id: 'custom-bbbbbbbb', name: 'Beta', template: 'https://b.example/?q=%s' },
+          ],
+        },
+      },
+    }, async (page) => {
+      await withFailureArtifacts('SET-T6', page, async () => {
+        const frame = await openSettings(page);
+        const storedAlpha = async () =>
+          (await readStoredSettings(page)).search.customEngines
+            .find((e) => e.id === 'custom-aaaaaaaa');
+
+        // A typed draft is not thrown away by opening the
+        // other engine's editor.
+        await frame.click('[data-focus-key="edit:custom-aaaaaaaa"]');
+        await frame.fill('#edit-name', 'Draft alpha');
+        await frame.click('[data-focus-key="edit:custom-bbbbbbbb"]');
+        assert.equal(await frame.inputValue('#edit-name'),
+          'Draft alpha', 'the typed draft stands');
+        assert.match(await frame.textContent('#engine-notice'),
+          /its draft stands/);
+        assert.equal(await frame.evaluate(() =>
+          document.activeElement.id), 'edit-name',
+          'focus returns to the standing draft');
+        await frame.click('.engine-edit button[type="button"]');
+
+        // An untouched save writes nothing back over a
+        // change made elsewhere.
+        await frame.click('[data-focus-key="edit:custom-aaaaaaaa"]');
+        await page.evaluate(() => {
+          window.Yoroxy.settings.updateEngine('custom-aaaaaaaa', {
+            name: 'Alpha external',
+            template: 'https://a2.example/?q=%s',
+          });
+        });
+        await frame.click('.engine-edit button[type="submit"]');
+        await frame.waitForFunction(() =>
+          !document.querySelector('.engine-edit'),
+        null, { polling: 100 });
+        assert.equal((await storedAlpha()).name, 'Alpha external');
+        assert.equal((await storedAlpha()).template,
+          'https://a2.example/?q=%s');
+
+        // A name-only save keeps the standing template.
+        await frame.click('[data-focus-key="edit:custom-aaaaaaaa"]');
+        await frame.fill('#edit-name', 'Typed alpha');
+        await page.evaluate(() => {
+          window.Yoroxy.settings.updateEngine('custom-aaaaaaaa', {
+            name: 'Alpha external',
+            template: 'https://a3.example/?q=%s',
+          });
+        });
+        await frame.click('.engine-edit button[type="submit"]');
+        await frame.waitForFunction(() =>
+          !document.querySelector('.engine-edit'),
+        null, { polling: 100 });
+        assert.equal((await storedAlpha()).name, 'Typed alpha');
+        assert.equal((await storedAlpha()).template,
+          'https://a3.example/?q=%s',
+          'the unchanged template does not revert');
+
+        // Importing an engine under the edited id closes
+        // the stale editor instead of leaving its draft
+        // standing over the imported engine.
+        await frame.click('[data-focus-key="edit:custom-aaaaaaaa"]');
+        await frame.fill('#edit-name', 'Stale draft');
+        const imported = JSON.stringify({
+          format: 'yoroxy-export',
+          version: 1,
+          settings: {
+            search: {
+              defaultEngineId: 'startpage',
+              customEngines: [{
+                id: 'custom-aaaaaaaa', name: 'Imported',
+                template: 'https://imp.example/?q=%s',
+              }],
+            },
+            permissions: [],
+          },
+          bookmarks: [],
+          closedTabs: [],
+          session: null,
+        });
+        await frame.setInputFiles('#import-file', {
+          name: 'good.json',
+          mimeType: 'application/json',
+          buffer: Buffer.from(imported),
+        });
+        await frame.waitForSelector('#confirm-dialog[open]');
+        await frame.click('#confirm-dialog button[value="confirm"]');
+        await frame.waitForFunction(() =>
+          !document.querySelector('.engine-edit') &&
+          document.querySelector('#engine-list')
+            .textContent.includes('Imported'),
+        null, { polling: 100 });
+        assert.equal((await storedAlpha()).name, 'Imported');
+
+        // Undoing the import likewise closes an editor
+        // opened over the imported engine.
+        await frame.click('[data-focus-key="edit:custom-aaaaaaaa"]');
+        await frame.fill('#edit-name', 'Draft over imported');
+        await frame.click('#undo-btn');
+        await frame.waitForFunction(() =>
+          !document.querySelector('.engine-edit'),
+        null, { polling: 100 });
+        assert.equal((await storedAlpha()).name, 'Typed alpha');
+      });
+    });
+  });
+
+  it('SET-T7: engine refusals clear on typing, a draft over a deleted engine is named, and focus survives a search hiding its section and a broken-list rebuild', async () => {
+    await withShellTest({
+      injected: true,
+      settingsOverrides: {
+        search: {
+          defaultEngineId: 'startpage',
+          customEngines: [
+            { id: 'custom-aaaaaaaa', name: 'Alpha', template: 'https://a.example/?q=%s' },
+            { id: 'custom-bbbbbbbb', name: 'Beta', template: 'https://b.example/?q=%s' },
+          ],
+        },
+      },
+    }, async (page) => {
+      await withFailureArtifacts('SET-T7', page, async () => {
+        const frame = await openSettings(page);
+
+        // The add form's refusal and its aria-invalid come
+        // down when the field is corrected, as in the
+        // bookmark editors, instead of standing until the
+        // next submit.
+        await addEngine(frame, 'Alpha', 'https://c.example/?q=%s');
+        assert.notEqual((await fieldErrors(frame)).name, '');
+        assert.equal(await frame.getAttribute('#add-name',
+          'aria-invalid'), 'true');
+        await frame.fill('#add-name', 'Gamma');
+        assert.equal((await fieldErrors(frame)).name, '',
+          'typing clears the add refusal');
+        assert.equal(await frame.getAttribute('#add-name',
+          'aria-invalid'), null);
+
+        // The edit form's refusal clears the same way.
+        await frame.click('[data-focus-key="edit:custom-aaaaaaaa"]');
+        await frame.fill('#edit-name', 'Beta');
+        await frame.click('.engine-edit button[type="submit"]');
+        assert.notEqual(await frame.textContent('#edit-name-error'),
+          '');
+        assert.equal(await frame.getAttribute('#edit-name',
+          'aria-invalid'), 'true');
+        await frame.fill('#edit-name', 'Alpha draft');
+        assert.equal(await frame.textContent('#edit-name-error'),
+          '', 'typing clears the edit refusal');
+        assert.equal(await frame.getAttribute('#edit-name',
+          'aria-invalid'), null);
+
+        // The engine deleted elsewhere under a typed draft:
+        // the editor closes and the discarded draft is named,
+        // not silently dropped.
+        await page.evaluate(() => {
+          window.Yoroxy.settings.deleteEngine('custom-aaaaaaaa');
+        });
+        await frame.waitForFunction(() =>
+          !document.querySelector('.engine-edit') &&
+          document.getElementById('engine-notice').textContent
+            .includes('edit draft was discarded'),
+        null, { timeout: 15000, polling: 100 });
+        assert.match(await frame.textContent('#engine-notice'),
+          /"Alpha" is no longer saved/);
+        assert.notEqual(await frame.evaluate(() =>
+          document.activeElement.tagName), 'BODY',
+        'focus lands in the list, not the page body');
+
+        // A standing settings search matched the Search
+        // section through Beta's name; Beta going hides the
+        // section under the focus standing in it, and focus
+        // lands on the search field, not the page body.
+        await frame.fill('#settings-search', 'Beta');
+        assert.equal(await frame.isVisible('#search'), true);
+        await frame.focus('[data-focus-key="edit:custom-bbbbbbbb"]');
+        await page.evaluate(() => {
+          window.Yoroxy.settings.deleteEngine('custom-bbbbbbbb');
+        });
+        await frame.waitForFunction(() =>
+          document.getElementById('search').hidden &&
+          document.activeElement.id === 'settings-search',
+        null, { timeout: 15000, polling: 100 });
+        await frame.fill('#settings-search', '');
+
+        // A broken-list banner rebuild (another list's value
+        // changed) puts focus back on the same banner's
+        // Copy button instead of dropping it to the body.
+        await page.evaluate(() => {
+          localStorage.setItem('yoroxy:bookmarks', '{broken');
+          localStorage.setItem('yoroxy:downloads', '{broken');
+        });
+        await frame.waitForSelector(
+          '[data-broken-feature="bookmarks"] ' +
+          '[data-broken-action="copy"]');
+        await frame.evaluate(() => {
+          const copy = document.querySelector(
+            '[data-broken-feature="bookmarks"] ' +
+            '[data-broken-action="copy"]');
+          copy.dataset.beforeRebuild = '1';
+          copy.focus();
+        });
+        await page.evaluate(() => {
+          localStorage.setItem('yoroxy:downloads', '{broken-2');
+        });
+        await frame.waitForFunction(() => {
+          const copy = document.querySelector(
+            '[data-broken-feature="bookmarks"] ' +
+            '[data-broken-action="copy"]');
+          return copy && !copy.dataset.beforeRebuild &&
+            document.activeElement === copy;
+        }, null, { timeout: 15000, polling: 100 });
+      });
+    });
+  });
+
 });

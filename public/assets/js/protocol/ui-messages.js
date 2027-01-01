@@ -261,15 +261,47 @@
      * or menu acts on nothing. */
     'ui:bookmark': entry(
       {
-        action: V.oneOf(['open', 'openNew', 'edit', 'delete']),
+        action: V.oneOf(['open', 'openNew', 'edit', 'delete',
+          'addFolder', 'renameFolder', 'deleteFolder', 'move',
+          'addCurrent', 'openAll', 'sort']),
         url: V.str(C.MAX_STORED_URL),
         title: V.str(C.MAX_STORED_TITLE),
-        address: V.str(C.MAX_STORED_URL)
+        address: V.str(C.MAX_STORED_URL),
+        /* A folder's id, or '' when the action names a
+         * bookmark by address or no node at all. */
+        id: V.str(64),
+        /* The folder an add, edit or move lands in; '' is
+         * the root, and ':keep' (an edit that does not move
+         * the bookmark) is stated as such - a spelling no
+         * folder id can take, so a folder actually named
+         * 'keep' by an import is filed into like any other. */
+        parent: V.str(64),
+        /* The place among the new siblings a move lands at;
+         * -1 is the end. */
+        index: V.int(-1, C.MAX_BOOKMARKS)
       },
       function (msg) {
-        return msg.action === 'edit'
-          ? msg.address !== ''
-          : msg.title === '' && msg.address === '';
+        if (msg.action === 'edit') {
+          return msg.url !== '' && msg.address !== '' && msg.id === '';
+        }
+        if (msg.action === 'addFolder') {
+          return msg.url === '' && msg.address === '' && msg.id !== '';
+        }
+        if (msg.action === 'renameFolder' ||
+            msg.action === 'deleteFolder' ||
+            msg.action === 'openAll') {
+          return msg.url === '' && msg.address === '' && msg.id !== '';
+        }
+        if (msg.action === 'move') {
+          return msg.address === '' && msg.title === '' &&
+            ((msg.url !== '') !== (msg.id !== ''));
+        }
+        if (msg.action === 'addCurrent' || msg.action === 'sort') {
+          return msg.url === '' && msg.address === '' &&
+            msg.id === '' && msg.title === '';
+        }
+        return msg.url !== '' && msg.title === '' &&
+          msg.address === '' && msg.id === '';
       }
     ),
     /* Zoom the active tab's page one level in or out, or back to
@@ -434,13 +466,26 @@
      * address in list order, within the store's own caps. The
      * interface shows the title and names the address back in
      * 'ui:bookmark'; it never places the address where the
-     * browser would load it directly. */
+     * browser would load it directly. blocked names why the
+     * list cannot be changed ('' while it can), so a form
+     * whose save the container would refuse whole - the
+     * folder form, which no answer message reaches - refuses
+     * in the form with its draft standing instead. */
     'ui:bookmarks': {
       items: V.list(V.obj({
+        kind: V.oneOf(['bookmark', 'folder']),
+        id: V.str(64),
         url: V.str(C.MAX_STORED_URL),
-        title: V.str(C.MAX_STORED_TITLE)
-      }), C.MAX_BOOKMARKS)
+        title: V.str(C.MAX_STORED_TITLE),
+        parent: V.str(64)
+      }), C.MAX_BOOKMARKS),
+      blocked: V.str(C.MAX_TOAST_MESSAGE)
     },
+    /* The star's popup: the bookmark it edits, named by
+     * address, after the container added it or found it
+     * standing. The interface reads its name and folder
+     * from 'ui:bookmarks'. */
+    'ui:bookmarkPopup': { url: V.str(C.MAX_STORED_URL) },
     /* The answer to a bookmarks-bar edit ('ui:bookmark' with
      * action 'edit'): the edit form stands until this arrives,
      * so a refusal only the container can see - the saved list

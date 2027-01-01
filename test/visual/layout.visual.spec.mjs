@@ -375,7 +375,7 @@ describe('visual regression', () => {
           // is the bar's layout, not a fixture port.
           await page.evaluate(() => {
             for (let i = 11; i >= 0; i--) {
-              window.Yoroxy.settings.toggleBookmark(
+              window.Yoroxy.settings.addBookmark(
                 `https://example.com/bookmark-${i}`,
                 `Bookmark number ${i} with a long name`);
             }

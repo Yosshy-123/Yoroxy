@@ -113,12 +113,15 @@
       'ui:permissionRequest': requestPermission,
       'ui:permissionCancel': function (m) { if (permissionPrompt) permissionPrompt.cancel(m.id); },
       'ui:bookmarks': function (m) {
-        if (bookmarkBar) bookmarkBar.setBookmarks(m.items);
+        if (bookmarkBar) bookmarkBar.setBookmarks(m.items, m.blocked);
       },
       /* The answer to the bookmarks bar's locked edit form
        * (ui/bookmark-bar.js editResult). */
       'ui:bookmarkEditResult': function (m) {
         bookmarkBar.editResult(m);
+      },
+      'ui:bookmarkPopup': function (m) {
+        if (bookmarkBar) bookmarkBar.openPopup(m.url);
       }
     }
   });
@@ -327,7 +330,7 @@
         hideSitePanel();
       }));
       actions.appendChild(panelButton(
-        data.tab.bookmarked ? 'Remove bookmark' : 'Bookmark',
+        data.tab.bookmarked ? 'Edit bookmark' : 'Bookmark',
         function () {
           send('ui:action', { id: data.tab.id, action: 'bookmark' });
           hideSitePanel();
@@ -517,12 +520,20 @@
    * the highlights and returns focus to the page. */
   bookmarkBar = Y.ui.createBookmarkBar({
     send: function (action, item, fields) {
+      fields = fields || {};
       send('ui:bookmark', {
         action: action,
-        url: item.url,
-        title: fields ? fields.title : '',
-        address: fields ? fields.address : ''
+        url: item.url || '',
+        title: fields.title || '',
+        address: fields.address || '',
+        id: item.id || '',
+        parent: fields.parent !== undefined ? fields.parent
+          : (action === 'edit' ? ':keep' : ''),
+        index: typeof fields.index === 'number' ? fields.index : -1
       });
+    },
+    openManager: function () {
+      send('ui:internal', { page: 'bookmarks', section: null });
     }
   });
 
@@ -919,9 +930,10 @@
     /* Escape's layers, frontmost first: the modal drawer, then
      * the site panel while it holds the focus (the layer the
      * user is in closes first, not the one behind it), then
-     * the find bar, then the bookmarks bar's edit form, then
-     * the site panel or stopping the load. The edit form
-     * stands behind the find bar in this order: closing it throws its draft away, so
+     * the find bar, then the bookmarks bar's popup, folder
+     * panel or edit form, then the site panel or stopping
+     * the load. The edit form stands behind the find bar in
+     * this order: closing it throws its draft away, so
      * a find bar standing with it closes first; with focus in
      * the form itself its own Escape closes it before this
      * handler runs. Escape forwarded from a tab's page, which
@@ -1451,7 +1463,7 @@
 
   function bookmarkItem(tab, hint) {
     return {
-      label: tab && tab.bookmarked ? 'Remove bookmark'
+      label: tab && tab.bookmarked ? 'Edit bookmark'
         : (tab && tab.id === activeId ? 'Bookmark this page' : 'Bookmark tab'),
       hint: hint || undefined,
       icon: 'star',
@@ -1979,7 +1991,9 @@
     frameRequested = false;
     if (!layoutKnown) return;
     var modal = visible($('ctxmenu')) || visible($('drawer-backdrop')) ||
-      visible($('permission-backdrop'));
+      visible($('permission-backdrop')) ||
+      visible($('bookmark-popup')) ||
+      !!($('bookmark-panels') && $('bookmark-panels').children.length);
     var content = rectOf($('content'));
     var key = JSON.stringify([content, modal]);
     if (key === lastReport) return;
@@ -2006,7 +2020,9 @@
       return mutation.attributeName === 'data-drawer-open' ||
         mutation.target === $('ctxmenu') ||
         mutation.target === $('drawer-backdrop') ||
-        mutation.target === $('permission-backdrop');
+        mutation.target === $('permission-backdrop') ||
+        mutation.target === $('bookmark-popup') ||
+        mutation.target === $('bookmark-panels');
     });
     if (modalChange) report();
     else scheduleReport();
@@ -2022,6 +2038,8 @@
     attributeFilter: ['data-drawer-open', 'data-tab-layout', 'style']
   });
   geometryObserver.observe($('ctxmenu'), { attributes: true, attributeFilter: ['hidden'] });
+  geometryObserver.observe($('bookmark-popup'), { attributes: true, attributeFilter: ['hidden'] });
+  geometryObserver.observe($('bookmark-panels'), { childList: true });
   if ($('permission-backdrop')) {
     geometryObserver.observe($('permission-backdrop'), { attributes: true, attributeFilter: ['hidden'] });
   }

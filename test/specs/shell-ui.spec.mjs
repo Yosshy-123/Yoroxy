@@ -131,7 +131,7 @@ describe('shell interface', () => {
     });
   });
 
-  it('SHELL-UI-05: Alt+Shift+B bookmarks silently and removes with an undo', async () => {
+  it('SHELL-UI-05: Alt+Shift+B bookmarks into the popup, whose Remove undoes', async () => {
     await withShellTest(
       {},
       async (page, { fixtureBase }) => {
@@ -143,17 +143,25 @@ describe('shell interface', () => {
             () => document.getElementById('bookmark-btn')
               .getAttribute('aria-pressed') === 'true', null, { polling: 100 });
           assert.equal(await page.getAttribute('#bookmark-btn', 'aria-label'),
-            'Remove bookmark');
+            'Edit bookmark');
           assert.equal(await page.textContent('#toasts'), '',
             'adding a bookmark shows no toast');
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          await page.click('#bookmark-popup-done');
+          // Pressing it again edits the standing bookmark in
+          // the popup; removal is the popup's Remove.
           await page.keyboard.press('Alt+Shift+b');
+          await page.waitForSelector('#bookmark-popup:not([hidden])');
+          assert.equal(await page.getAttribute(
+            '#bookmark-btn', 'aria-pressed'), 'true');
+          await page.click('#bookmark-popup-remove');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn')
               .getAttribute('aria-pressed') === 'false', null, { polling: 100 });
           // A removal can lose a custom title and the place, so
           // it offers the same Undo as a bar deletion.
           assert.match(await page.textContent('#toasts'),
-            /Bookmark removed\./, 'removing names itself');
+            /Bookmark deleted\./, 'removing names itself');
           assert.match(await page.textContent('#toasts'), /Undo/,
             'removing offers an undo');
           await page.keyboard.press('Alt+Shift+b');
@@ -221,6 +229,18 @@ describe('shell interface', () => {
         await page.click('.tab:nth-child(1)');
         await page.click('#tabs-btn');
         await page.waitForSelector('#ctxmenu:not([hidden])');
+        // Shift beside a navigation key is not menu movement,
+        // as in a bookmark folder panel; the plain key moves.
+        const menuFocus = () => page.ui.evaluate(() =>
+          document.activeElement.textContent);
+        const menuStart = await menuFocus();
+        await page.keyboard.press('Shift+ArrowDown');
+        await page.keyboard.press('Shift+End');
+        assert.equal(await menuFocus(), menuStart,
+          'Shift+ArrowDown and Shift+End leave the menu focus');
+        await page.keyboard.press('ArrowDown');
+        assert.notEqual(await menuFocus(), menuStart,
+          'plain ArrowDown moves the menu focus');
         await page.keyboard.type('Page 2');
         assert.ok(
           (await page.ui.evaluate(() => document.activeElement.textContent))
