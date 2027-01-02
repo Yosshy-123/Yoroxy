@@ -140,10 +140,14 @@ body {
   width: 100%;
   box-sizing: border-box;
   height: 44px;
-  padding: 0 16px;
+  padding: 0 16px 0 44px;
   border: 1px solid var(--color-border);
-  border-radius: 12px;
+  border-radius: 999px;
   background: var(--color-bg-elevated);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23808080' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M21 21l-4.3-4.3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 14px center;
+  background-size: 20px;
   box-shadow: var(--shadow-soft);
   color: inherit;
   font: inherit;
@@ -165,7 +169,7 @@ input::placeholder {
 }
 
 .settings-search .btn {
-  border-radius: 12px;
+  border-radius: 999px;
 }
 
 .shortcut-list {
@@ -238,7 +242,7 @@ input::placeholder {
 
 .section {
   padding: 16px clamp(14px, 3vw, 20px);
-  border-radius: calc(var(--radius) + 2px);
+  border-radius: var(--radius);
   border: 1px solid var(--color-border);
   background: var(--color-glass-bg);
   box-shadow: var(--shadow-soft);
@@ -590,6 +594,15 @@ input::placeholder {
   font-size: 0.8125rem;
 }
 
+/* A button that deletes stored data or a saved entry
+ * carries .btn-danger on these pages (.bookmark-edit-danger
+ * in the shell's bookmark popup, a danger menu item in the
+ * shell's menus), in a row or standing alone, whether a
+ * confirmation or an undo follows it; a button that deletes
+ * nothing (Cancel, Clear search, Copy, Close tab) does not.
+ * Inside a saved row the non-deleting actions
+ * stand muted and the deleting one keeps this colour at
+ * full strength (.saved-actions below). */
 .btn-danger {
   color: var(--color-danger);
   border-color: color-mix(in srgb, var(--color-danger) 45%, transparent);
@@ -858,6 +871,15 @@ input::placeholder {
   cursor: pointer;
 }
 
+/* A saved list is a column of rows, not a ul: the editor
+ * row, the empty state, and (in the open-tabs history) the
+ * tab headings and omitted-entry notes stand in the same
+ * column as the rows, and a bookmark row is a named group
+ * the keyboard acts on, not a list item - a ul would claim
+ * a list whose children are not all items and whose items
+ * do not all read as items. The one list whose order is
+ * the meaning, a tab's Back / Forward stack, is an ol
+ * (.history-entry-list below). */
 .saved-list {
   display: flex;
   flex-direction: column;
@@ -869,8 +891,8 @@ input::placeholder {
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
-  min-height: 48px;
-  padding: 6px 8px;
+  min-height: 44px;
+  padding: 4px 8px;
   border-bottom: 1px solid var(--color-border);
   border-radius: 8px;
 }
@@ -913,18 +935,39 @@ input::placeholder {
 .saved-title {
   overflow: hidden;
   text-overflow: ellipsis;
-  font-weight: 600;
-  color: var(--color-accent-text-on-tint);
+  font-weight: 500;
+  color: var(--color-text-primary);
   text-decoration: none;
   white-space: nowrap;
   max-width: 100%;
   min-width: 0;
+  flex: 0 1 auto;
   background: none;
   border: 0;
   padding: 0;
   font: inherit;
   text-align: left;
+}
+
+/* Only a title that opens something takes the pointer and
+ * the hover underline; a plain title (the current history
+ * page, a download's name) is text. */
+a.saved-title,
+button.saved-title {
   cursor: pointer;
+}
+
+/* A long title ellipsizes instead of pushing the address
+ * to a second line: its cap leaves the address its column
+ * (the 12rem basis below, plus the 10px gap) and takes the
+ * rest of the row. Where the row is too narrow for that
+ * column the cap is half the row, less half the gap,
+ * instead: title and address then share the row about
+ * evenly while they are the two items on it. A third item
+ * beside them takes its own width first and can wrap the
+ * address below, so the even split is not promised then. */
+.saved-main:has(> .saved-url) > .saved-title {
+  max-width: max(calc(50% - 5px), calc(100% - 12rem - 10px));
 }
 
 .saved-url {
@@ -936,18 +979,123 @@ input::placeholder {
   font-size: 0.8125rem;
   white-space: nowrap;
 }
-.saved-main .saved-meta { flex: 1 1 100%; }
+.saved-main .saved-meta { flex: 0 1 auto; }
+
+/* One open tab's history: the tab heads its group, its
+ * entries stand under it, and the page the tab stands on
+ * carries a filled dot and a chip. */
+.history-tab + .history-tab {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-border);
+}
 
 .history-tab-title {
-  margin: 14px 0 4px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  background: var(--color-bg-subtle);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
   font-weight: 600;
-  font-size: 0.875rem;
-  overflow-wrap: anywhere;
+  font-size: 0.9375rem;
+  min-width: 0;
 }
-.history-tab-title:first-child { margin-top: 0; }
+
+.history-tab-icon {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  color: var(--color-text-secondary);
+}
+
+.history-tab-icon svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.history-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-chip {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--color-selected);
+  color: var(--color-accent-text-on-tint);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.history-tab-count {
+  margin-left: auto;
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* The stack as a timeline: one line through the dots, the
+ * current page tinted where the tab stands. */
+.history-entries {
+  position: relative;
+  margin-left: 8px;
+}
+.history-entry-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.history-entries::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  top: 14px;
+  bottom: 14px;
+  width: 1px;
+  background: var(--color-border);
+}
+.history-direction {
+  margin: 8px 0 0 30px;
+  color: var(--color-text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.history-row { border-bottom: 0; position: relative; }
+.history-row.is-current { background: var(--color-selected); }
+.history-row.is-current:hover { background: var(--color-selected); }
+
+.history-dot {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  width: 7px;
+  height: 7px;
+  margin: 8px 0 0 5px;
+  border-radius: 50%;
+  border: 1.5px solid var(--color-text-secondary);
+  background: var(--color-bg-elevated);
+}
+
+.history-row.is-current .history-dot {
+  background: var(--color-accent-strong);
+  border-color: var(--color-accent-strong);
+}
+
+.history-row.is-current .saved-title { font-weight: 600; }
+
+.history-omitted {
+  margin: 2px 0 2px 30px;
+  font-size: 0.8125rem;
+}
 
 .permission-tools {
   display: flex;
@@ -1186,11 +1334,13 @@ label.btn {
 
 /* ---- saved rows ---- */
 
-.saved-title:hover {
+a.saved-title:hover,
+button.saved-title:hover {
   text-decoration: underline;
 }
 
-.saved-title:focus-visible {
+a.saved-title:focus-visible,
+button.saved-title:focus-visible {
   outline: var(--focus-ring);
   outline-offset: 2px;
   border-radius: 4px;
@@ -1211,6 +1361,25 @@ label.btn {
 .saved-actions .btn {
   border-color: transparent;
   background: transparent;
+  min-height: 32px;
+  padding: 4px 8px;
+}
+
+/* Row actions stand muted, not hidden: a browser's
+ * bookmark manager shows its row menu outright, and an
+ * action that only appears on hover cannot be found. The
+ * muting is the secondary text colour, which reaches
+ * 4.5:1 on the row backgrounds; fading the whole row of
+ * actions with opacity took the small text under that
+ * line, the danger action furthest. Danger keeps its own
+ * colour at full strength. */
+@media (hover: hover) and (pointer: fine) {
+  .saved-actions .btn { color: var(--color-text-secondary); }
+  .saved-actions .btn-danger { color: var(--color-danger); }
+  .saved-row:hover .saved-actions .btn:not(.btn-danger),
+  .saved-row:focus-within .saved-actions .btn:not(.btn-danger) {
+    color: var(--color-text-primary);
+  }
 }
 .saved-actions .btn:hover {
   border-color: var(--color-border);
@@ -1225,11 +1394,9 @@ label.btn {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
   gap: 10px;
-  padding: 28px 16px;
+  padding: 10px 8px;
   color: var(--color-text-secondary);
-  text-align: center;
 }
 .saved-empty p { margin: 0; }
 
@@ -1458,13 +1625,23 @@ label.btn {
   .saved-edit-form input[type="text"] {
     min-height: 44px;
   }
+
+  .history-dot { margin-top: 18px; }
+}
+
+/* At the narrow width the row aligns to its top and the
+ * title stands 44px tall, so the icon drops to the
+ * title's centre; at wider widths the row centres the
+ * icon itself and the offset would strand it low. */
+@media (pointer: coarse) and (max-width: 640px) {
+  .bookmark-row-icon { margin-top: 13px; }
 }
 
 
 /* ---- bookmark manager ---- */
 .bookmark-manager {
   display: grid;
-  grid-template-columns: 190px minmax(0, 1fr);
+  grid-template-columns: 212px minmax(0, 1fr);
   gap: 18px;
   align-items: start;
 }
@@ -1502,19 +1679,42 @@ button.bookmark-tree-toggle:hover { background: var(--color-hover); }
   flex: 1;
   min-width: 0;
   min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
   padding: 4px 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 999px;
   background: transparent;
   color: var(--color-text-primary);
   font: inherit;
   font-size: 0.875rem;
   font-weight: 500;
   text-align: left;
-  white-space: nowrap;
+  cursor: pointer;
+}
+
+.bookmark-tree-icon {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  color: var(--color-accent-strong);
+}
+
+.bookmark-tree-icon svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.bookmark-tree-label {
   overflow: hidden;
   text-overflow: ellipsis;
-  cursor: pointer;
+  white-space: nowrap;
 }
 .bookmark-tree-name:hover { background: var(--color-hover); }
 .bookmark-tree-name.is-selected {
@@ -1530,11 +1730,29 @@ button.bookmark-tree-toggle:hover { background: var(--color-hover); }
 .bookmark-toolbar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   margin: 0 0 8px;
 }
-.bookmark-toolbar .btn { white-space: nowrap; }
+.bookmark-toolbar .btn {
+  white-space: nowrap;
+  border-color: var(--color-border);
+  background: transparent;
+  border-radius: 999px;
+  min-height: 32px;
+  padding: 4px 12px;
+  font-size: 0.8125rem;
+  color: var(--color-text-primary);
+  font-weight: 500;
+}
+
+.bookmark-toolbar .btn:hover:not(:disabled) {
+  background: var(--color-hover);
+}
+
+.bookmark-toolbar .btn:disabled {
+  color: var(--color-text-secondary);
+}
 .bookmark-breadcrumb {
   margin: 0;
   min-width: 0;
@@ -1545,6 +1763,32 @@ button.bookmark-tree-toggle:hover { background: var(--color-hover); }
   font-size: 0.9375rem;
 }
 .bookmark-toolbar-spacer { flex: 1; }
+
+/* The bulk actions under a saved list (open all, delete
+ * all, delete the closed-tab list / saved session) are
+ * quiet text actions; Restore stays the one filled button. */
+#bookmark-restore-all,
+#bookmark-clear,
+#closed-clear,
+#session-clear {
+  border-color: transparent;
+  background: transparent;
+  min-height: 36px;
+  padding: 4px 8px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+#bookmark-restore-all { color: var(--color-accent-text-on-tint); }
+
+#bookmark-clear,
+#closed-clear,
+#session-clear { color: var(--color-danger); }
+
+#bookmark-restore-all:hover,
+#bookmark-clear:hover,
+#closed-clear:hover,
+#session-clear:hover { background: var(--color-hover); }
 .bookmark-row-icon {
   flex: 0 0 auto;
   display: inline-grid;
@@ -1565,10 +1809,10 @@ button.bookmark-tree-toggle:hover { background: var(--color-hover); }
 }
 @media (max-width: 640px) {
   .bookmark-manager { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .bookmark-toolbar { flex-wrap: wrap; }
   .bookmark-tree {
     flex-direction: row;
-    flex-wrap: nowrap;
-    overflow-x: auto;
+    flex-wrap: wrap;
     padding-right: 0;
     padding-bottom: 8px;
     border-right: 0;
@@ -1580,7 +1824,6 @@ button.bookmark-tree-toggle:hover { background: var(--color-hover); }
    * actions take the next, right-aligned, instead of the
    * icon stranding on a line of its own. */
   .saved-row { align-items: flex-start; }
-  .bookmark-row-icon { margin-top: 2px; }
   .saved-main { flex: 1 1 0; }
   .saved-actions {
     flex: 1 1 100%;

@@ -2,19 +2,24 @@
  * Static contrast checks for the design tokens (A-04).
  *
  * tokens.css states its colour pairs in comments: secondary text
- * reaches 4.5:1 on the subtle and hover backgrounds, accent-strong is
- * text on the page backgrounds, accent-solid and danger-solid are
- * fills under white text, accent-text-on-tint is coloured text on a
- * tinted chip, danger and warning are text on the page background,
- * and warning-solid is a fill under dark text. The axe scan cannot
- * decide color-contrast on the internal pages (see
+ * reaches 4.5:1 on the subtle and hover backgrounds, accent-strong
+ * is text on the page backgrounds, accent-solid and danger-solid
+ * are fills under white text, accent-text-on-tint is coloured text
+ * on a tinted chip, danger is text on the page background and
+ * menu hover wash, warning on the page background, warning-solid
+ * a fill under dark text. The axe scan cannot decide
+ * color-contrast on the internal pages (see
  * test/a11y/scan.a11y.spec.mjs), so the pairs are computed here from
  * the token values themselves, in both themes, including the
  * placeholder colour (the secondary text colour, unfaded, on the
  * field backgrounds), the solid-button hover state (the fill
  * brightened by the factor the stylesheets actually use), the
- * prefers-contrast secondary colour and washes, and the print
- * palette's text colours on its backgrounds.
+ * prefers-contrast secondary and danger colours and washes,
+ * and the print palette's text colours on its backgrounds. The saved rows'
+ * action text is not a token pair - a fade or recolouring
+ * spelled with any selector changes it without touching a
+ * token - so it is measured as rendered in the a11y scan
+ * (A-01b), not read out of the stylesheet text here.
  *
  * The guarded permission buttons and disabled menu items read
  * in the secondary colour on the subtle / elevated backgrounds,
@@ -24,9 +29,26 @@
  *
  * This reads the token declarations, the derived-tint percentages,
  * the placeholder rules, the solid buttons' text colour, and every
- * brightness() factor in the stylesheets - not a rendered page. A
- * colour used as text somewhere these pairs do not name (a transient
- * pressed tint, say) is not checked here; --color-accent,
+ * brightness() factor in the stylesheets - not a rendered page.
+ * The pairs computed below are the ones named here and at
+ * their checks, not every text/background pair the
+ * stylesheets create. On the hover wash the named carriers
+ * are primary, secondary and danger text, over the page and
+ * glass backgrounds; on the pressed wash, primary text, and
+ * secondary text only over the elevated background for the
+ * named carriers (a suggestion row's address and source, a
+ * menu item's hint), a pressed tab and new-tab button
+ * taking the primary colour instead, and a pressed deleting
+ * menu item keeping the hover wash, which SAVED-T7 measures
+ * as rendered rather than this spec reading it out of the
+ * stylesheet text. A pair no check below names is not
+ * computed here and its declarations are not pinned: the
+ * menu detail and submenu secondary text, the tool and find
+ * icon colours on the pressed wash, accent-text-on-tint on
+ * the hover wash and on the toast action's stronger accent
+ * tint, danger text on its own tint, and secondary text
+ * under the address field's hover tint stand outside it.
+ * --color-accent,
  * --color-border, --color-glass-border, --focus-ring, and the
  * shadow tokens are not text colours and are not checked either.
  * The prefers-contrast and print blocks declare exactly the
@@ -38,13 +60,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { read, walk, withoutComments } from '../../support/repo-files.mjs';
+import { contrastRatio } from '../../support/contrast.mjs';
 
 const cssFiles = walk('public/assets/css', (f) => f.endsWith('.css'));
 const css = Object.fromEntries(cssFiles.map((f) => [f, withoutComments(read(f))]));
 // The print palette at the end of tokens.css redefines the light
-// tokens for paper, and the prefers-contrast block moves
-// secondary text toward the primary colour and strengthens the
-// washes. Both are read and computed below in their own right,
+// tokens for paper, and the prefers-contrast blocks move
+// secondary text toward the primary colour, strengthen danger
+// text in each theme, and strengthen the washes. Both are read
+// and computed below in their own right,
 // not stripped unread: a mix percentage or a print colour
 // changed past the contrast line must fail here. The print
 // block stands last in the file, so nothing after it escapes
@@ -53,10 +77,13 @@ const css = Object.fromEntries(cssFiles.map((f) => [f, withoutComments(read(f))]
 const tokensCss = css['public/assets/css/tokens.css'];
 const printBlock = tokensCss.match(/@media print \{([\s\S]*)\}\s*$/);
 assert.ok(printBlock, 'tokens.css ends with the print palette');
-const contrastBlock = tokensCss.match(
-  /@media \(prefers-contrast: more\) \{([\s\S]*?)\n\}\n/);
-assert.ok(contrastBlock, 'tokens.css has the prefers-contrast block');
-const tokens = tokensCss.replace(printBlock[0], '').replace(contrastBlock[0], '');
+const contrastBlocks = [...tokensCss.matchAll(
+  /@media \(prefers-contrast: more\)([^{]*)\{([\s\S]*?)\n\}\n/g)];
+assert.ok(contrastBlocks.length,
+  'tokens.css has the prefers-contrast blocks');
+const tokens = contrastBlocks.reduce(
+  (text, block) => text.replace(block[0], ''),
+  tokensCss.replace(printBlock[0], ''));
 
 /** Every custom-property declaration in a text, name -> values.
  * A declaration ends at its semicolon or at the block's closing
@@ -74,7 +101,23 @@ function declarationsIn(text) {
 
 const declared = declarationsIn(tokens);
 const printDeclared = declarationsIn(printBlock[1]);
-const contrastDeclared = declarationsIn(contrastBlock[1]);
+// The main prefers-contrast block (no further condition, the
+// plain :root selector) and the two dark-theme blocks beside
+// it, each named by its media condition and selector so a
+// danger value standing under the wrong one fails below
+// instead of being read as the theme it does not apply to.
+const contrastBlockParts = contrastBlocks.map((block) => ({
+  condition: block[1].trim(),
+  selector: block[2].match(/^\s*([^{]+)\{/)?.[1].trim(),
+  declared: declarationsIn(block[2]),
+}));
+const contrastMain = contrastBlockParts.find((block) =>
+  block.condition === '' && block.selector === ':root' &&
+  block.declared.has('--color-text-secondary'));
+assert.ok(contrastMain, 'tokens.css has the main prefers-contrast block');
+const contrastDeclared = contrastMain.declared;
+const contrastDarkBlocks = contrastBlockParts.filter(
+  (block) => block !== contrastMain);
 
 /** The single literal value of a token, as [r, g, b, a] in 0..1. */
 function tokenColor(name) {
@@ -90,7 +133,7 @@ function parseColor(value, label) {
     const h = hex[1].length === 3 ? [...hex[1]].map((c) => c + c).join('') : hex[1];
     return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).concat(1);
   }
-  const rgba = value.match(/^rgba\(\s*(\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\s*\)$/);
+  const rgba = value.match(/^rgba\(\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+(?:\.\d+)?)\s*\)$/);
   assert.ok(rgba, `${label}: ${value} is a colour this spec can read`);
   const channels = [Number(rgba[1]), Number(rgba[2]), Number(rgba[3])];
   const alpha = Number(rgba[4]);
@@ -114,7 +157,7 @@ function palette(prefix) {
 function tint(name) {
   const values = declared.get(name) ?? [];
   assert.equal(values.length, 1, `${name} is declared once`);
-  const m = values[0].match(/^color-mix\(in srgb, var\((--[a-z0-9-]+)\) ([\d.]+)%, transparent\)$/);
+  const m = values[0].match(/^color-mix\(in srgb, var\((--[a-z0-9-]+)\) (\d+(?:\.\d+)?)%, transparent\)$/);
   assert.ok(m, `${name}: ${values[0]} is a tint this spec can read`);
   return { source: m[1].replace(/^--color-/, ''), alpha: Number(m[2]) / 100 };
 }
@@ -126,19 +169,10 @@ const over = (fg, bg) => [0, 1, 2].map((i) => fg[3] * fg[i] + (1 - fg[3]) * bg[i
 const tintOver = (t, colors, bg) =>
   over([...colors[t.source].slice(0, 3), t.alpha * colors[t.source][3]], bg);
 
-function luminance([r, g, b]) {
-  const f = (x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
-  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-}
-
-function ratio(fg, bg) {
-  const [hi, lo] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
-  return (hi + 0.05) / (lo + 0.05);
-}
-
 /**
- * The literal text colour one exact selector declares in one
- * stylesheet, read as the cascade reads it at equal specificity:
+ * The text colour one exact selector declares in one
+ * stylesheet, as written, read as the cascade reads it at
+ * equal specificity:
  * the last color declaration among the rules naming that selector
  * (alone or in a selector list) wins, whether it stands in a
  * later rule or later in the same rule. Reading the first rule
@@ -150,7 +184,7 @@ function ratio(fg, bg) {
  * naming the element more specifically (a class added, a state
  * pseudo-class) is a different rule and is not read here.
  */
-function ruleColor(file, selector) {
+function ruleTextColor(file, selector) {
   let found = null;
   for (const rule of css[file].matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     const selectors = rule[1].split(',').map((s) => s.trim());
@@ -163,15 +197,20 @@ function ruleColor(file, selector) {
     }
   }
   assert.ok(found, `${file} ${selector} declares a text colour`);
-  return parseColor(found, `${file} ${selector}`);
+  return found;
+}
+
+function ruleColor(file, selector) {
+  return parseColor(ruleTextColor(file, selector), `${file} ${selector}`);
 }
 
 describe('colour contrast', () => {
   it('A-04: every claimed text colour pair in tokens.css reaches 4.5:1 in both themes, placeholders and solid-button hover included', () => {
 
     // The dark selectors wire each --color-* to its --dark-color-*
-    // value twice (system-dark and pinned-dark); a dropped or renamed
-    // assignment would silently keep the light value in the dark theme.
+    // value twice (system-dark and pinned-dark); danger-contrast
+    // alone is wired below. A dropped or renamed assignment would
+    // silently keep the light value in the dark theme.
     // The declaration counts are the cascade reading: each dark
     // token is declared once, and each --color-* exactly three
     // times (the light literal tokenColor reads, then the two
@@ -201,7 +240,8 @@ describe('colour contrast', () => {
         `${file} declares no colour token`);
     }
     for (const name of declared.keys()) {
-      if (!name.startsWith('--dark-color-')) continue;
+      if (!name.startsWith('--dark-color-') ||
+          name === '--dark-color-danger-contrast') continue;
       assert.equal(declared.get(name).length, 1, `${name} is declared once`);
       const target = `--color-${name.slice('--dark-color-'.length)}`;
       const values = declared.get(target) ?? [];
@@ -304,7 +344,7 @@ describe('colour contrast', () => {
     // this reader read - a var() or calc() factor fails here
     // rather than passing unread.
     const factors = cssFiles.flatMap((f) =>
-      [...css[f].matchAll(/brightness\(\s*([\d.]+)(%?)\s*\)/g)]
+      [...css[f].matchAll(/brightness\(\s*(\d+(?:\.\d+)?)(%?)\s*\)/g)]
         .map((m) => ({ file: f, factor: Number(m[1]) / (m[2] ? 100 : 1) })));
     assert.equal(factors.length,
       cssFiles.reduce((n, f) => n + (css[f].match(/brightness\(/g) || []).length, 0),
@@ -328,6 +368,32 @@ describe('colour contrast', () => {
       ruleColor('public/assets/css/tokens.css', '.discord-btn'),
     ];
     const badgeText = ruleColor('public/assets/css/shell.css', '.tab-permission-badge');
+
+    // The named pressed-wash carriers' text colours as
+    // declared: a pressed tab and new-tab button take the
+    // primary colour (the secondary colour they rest in
+    // falls under the line on the pressed wash over the
+    // subtle tab bar), and the named secondary carriers on
+    // that wash over the elevated background are a
+    // suggestion row's address and source and a menu item's
+    // hint. A recolouring of any of these named carriers
+    // fails here; other carriers on the wash are outside
+    // the named set (header comment) and are not pinned.
+    for (const [file, selector, value] of [
+      ['public/assets/css/shell.css',
+        '.tab:active:not(.is-active)', 'var(--color-text-primary)'],
+      ['public/assets/css/shell.css',
+        '.new-tab-btn:active', 'var(--color-text-primary)'],
+      ['public/assets/css/suggestions.css',
+        '.suggestion-url', 'var(--color-text-secondary)'],
+      ['public/assets/css/suggestions.css',
+        '.suggestion-source', 'var(--color-text-secondary)'],
+      ['public/assets/css/shell.css',
+        '.ctx-hint', 'var(--color-text-secondary)'],
+    ]) {
+      assert.equal(ruleTextColor(file, selector), value,
+        `${file} ${selector} declares ${value}`);
+    }
 
     const hover = tint('--color-hover');
     const pressed = tint('--color-pressed');
@@ -353,11 +419,34 @@ describe('colour contrast', () => {
     // block, in the form read here; another form fails rather
     // than passing unread. The block's other two declarations,
     // --color-border and --focus-ring, are not text colours
-    // and are not read (header comment).
+    // and are not read (header comment). Danger strengthens
+    // as a named value in each theme: the main block's, and
+    // the dark blocks', which stand under the two dark
+    // selectors and declare that one token each, assigned from
+    // the named dark value, so neither keeps the light value.
     assertDeclaredSet(contrastDeclared, [
-      '--color-text-secondary', '--color-hover', '--color-pressed',
-      '--color-border', '--focus-ring',
+      '--color-text-secondary', '--color-danger', '--color-hover',
+      '--color-pressed', '--color-border', '--focus-ring',
     ], 'the prefers-contrast block');
+    assert.deepEqual(
+      contrastDarkBlocks.map((block) =>
+        [block.condition, block.selector]).sort(),
+      [['', ':root[data-theme="dark"]'],
+        ['and (prefers-color-scheme: dark)',
+          ':root:not([data-theme="light"])']].sort(),
+      'the dark prefers-contrast blocks stand under both dark selectors');
+    for (const block of contrastDarkBlocks) {
+      assertDeclaredSet(block.declared, ['--color-danger'],
+        'a dark prefers-contrast block');
+      assert.deepEqual(block.declared.get('--color-danger'),
+        ['var(--dark-color-danger-contrast)'],
+        'a dark prefers-contrast block assigns the named value');
+    }
+    const contrastDanger = {
+      light: parseColor(contrastDeclared.get('--color-danger')[0],
+        'prefers-contrast danger (light)'),
+      dark: tokenColor('--dark-color-danger-contrast'),
+    };
     const mixShare = (name, pattern) => {
       const values = contrastDeclared.get(name) ?? [];
       assert.equal(values.length, 1, `${name} is declared once under prefers-contrast`);
@@ -366,11 +455,11 @@ describe('colour contrast', () => {
       return Number(m[1]) / 100;
     };
     const contrastSecondary = mixShare('--color-text-secondary',
-      /^color-mix\(in srgb, var\(--color-text-primary\) ([\d.]+)%, var\(--color-bg-base\)\)$/);
+      /^color-mix\(in srgb, var\(--color-text-primary\) (\d+(?:\.\d+)?)%, var\(--color-bg-base\)\)$/);
     const contrastHover = mixShare('--color-hover',
-      /^color-mix\(in srgb, var\(--color-text-primary\) ([\d.]+)%, transparent\)$/);
+      /^color-mix\(in srgb, var\(--color-text-primary\) (\d+(?:\.\d+)?)%, transparent\)$/);
     const contrastPressed = mixShare('--color-pressed',
-      /^color-mix\(in srgb, var\(--color-text-primary\) ([\d.]+)%, transparent\)$/);
+      /^color-mix\(in srgb, var\(--color-text-primary\) (\d+(?:\.\d+)?)%, transparent\)$/);
 
     const failures = [];
     // A translucent text colour is composited over its
@@ -384,7 +473,7 @@ describe('colour contrast', () => {
     const check = (theme, label, fg, bg) => {
       assert.equal(bg[3], 1,
         `${theme}: ${label} stands on a translucent background this spec cannot composite`);
-      const r = ratio(fg[3] === 1 ? fg : over(fg, bg), bg);
+      const r = contrastRatio(fg[3] === 1 ? fg : over(fg, bg), bg);
       if (r < 4.5) failures.push(`${theme}: ${label} is ${r.toFixed(2)}:1, under 4.5:1`);
     };
 
@@ -396,10 +485,21 @@ describe('colour contrast', () => {
         for (const fgName of textColors) {
           check(theme, `${fgName} on ${bgName}`, c[fgName], bg);
         }
-        // Secondary text on the hover wash, primary on the pressed
-        // wash, and the suggestion/notice text on the selected tint.
+        // Secondary and danger on hover, primary on pressed
+        // (the stronger wash of the primary colour itself, so
+        // primary on hover stands past it), secondary on
+        // pressed over the elevated background alone - the
+        // suggestion rows and menu hints; over the subtle
+        // background it falls under the line, which is why a
+        // pressed tab takes the primary colour - and
+        // suggestion/notice text on the selected tint.
         check(theme, `text-secondary on hover over ${bgName}`, c['text-secondary'], tintOver(hover, c, bg));
+        check(theme, `danger on hover over ${bgName}`, c.danger, tintOver(hover, c, bg));
         check(theme, `text-primary on pressed over ${bgName}`, c['text-primary'], tintOver(pressed, c, bg));
+        if (bgName === 'bg-elevated') {
+          check(theme, 'text-secondary on pressed over bg-elevated',
+            c['text-secondary'], tintOver(pressed, c, bg));
+        }
         for (const fgName of ['text-primary', 'text-secondary', 'accent-text-on-tint']) {
           check(theme, `${fgName} on selected over ${bgName}`, c[fgName], tintOver(selected, c, bg));
         }
@@ -412,6 +512,12 @@ describe('colour contrast', () => {
         for (const fgName of textColors) {
           check(theme, `${fgName} on glass over ${bgName}`, c[fgName], glass);
         }
+        // A hovered saved row stands on the hover wash over
+        // the glass card, its secondary and danger text on it.
+        check(theme, `text-secondary on hover over glass over ${bgName}`,
+          c['text-secondary'], tintOver(hover, c, glass));
+        check(theme, `danger on hover over glass over ${bgName}`,
+          c.danger, tintOver(hover, c, glass));
       }
 
       // Placeholders: secondary on the field backgrounds (elevated
@@ -423,8 +529,14 @@ describe('colour contrast', () => {
       // Under prefers-contrast the secondary colour is the mix
       // above of this theme's primary over its base background
       // (color-mix in srgb interpolates the sRGB channels), on
-      // the page backgrounds and the strengthened hover wash;
-      // primary text stands on the strengthened pressed wash.
+      // the page backgrounds, the strengthened hover wash, and
+      // the strengthened pressed wash over the elevated
+      // background;
+      // primary text stands on the strengthened pressed wash,
+      // and the strengthened danger colour stands on the page
+      // and glass backgrounds and the hover wash over them -
+      // the wash that took the unstrengthened colour under
+      // the line on a hovered saved row.
       const mixedSecondary = [0, 1, 2]
         .map((i) => contrastSecondary * c['text-primary'][i]
           + (1 - contrastSecondary) * c['bg-base'][i])
@@ -436,6 +548,29 @@ describe('colour contrast', () => {
           mixedSecondary, over([...c['text-primary'].slice(0, 3), contrastHover * c['text-primary'][3]], bg));
         check(theme, `prefers-contrast text-primary on pressed over ${bgName}`,
           c['text-primary'], over([...c['text-primary'].slice(0, 3), contrastPressed * c['text-primary'][3]], bg));
+        check(theme, `prefers-contrast danger on ${bgName}`,
+          contrastDanger[theme], bg);
+        check(theme, `prefers-contrast danger on hover over ${bgName}`,
+          contrastDanger[theme],
+          over([...c['text-primary'].slice(0, 3), contrastHover * c['text-primary'][3]], bg));
+      }
+      check(theme,
+        'prefers-contrast text-secondary on pressed over bg-elevated',
+        mixedSecondary,
+        over([...c['text-primary'].slice(0, 3),
+          contrastPressed * c['text-primary'][3]], c['bg-elevated']));
+      for (const bgName of ['bg-base', 'bg-subtle']) {
+        const glass = over(c['glass-bg'], c[bgName]);
+        check(theme,
+          `prefers-contrast text-secondary on hover over glass over ${bgName}`,
+          mixedSecondary,
+          over([...c['text-primary'].slice(0, 3),
+            contrastHover * c['text-primary'][3]], glass));
+        check(theme, `prefers-contrast danger on glass over ${bgName}`,
+          contrastDanger[theme], glass);
+        check(theme, `prefers-contrast danger on hover over glass over ${bgName}`,
+          contrastDanger[theme],
+          over([...c['text-primary'].slice(0, 3), contrastHover * c['text-primary'][3]], glass));
       }
 
       // Solid fills under their text colour, at rest and brightened

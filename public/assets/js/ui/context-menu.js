@@ -14,7 +14,8 @@
  *   Y.ui.showContextMenu(x, y, items, opts?)
  *   items: [{ label, action, disabled?, hint?, checked?, radio?,
  *             detail?, icon?, ariaLabel?, contextAction?,
- *             middleAction?, submenu? } | { separator: true } |
+ *             middleAction?, submenu?, danger? } |
+ *           { separator: true } |
  *          action(ev) runs on the row's click, with the click
  *          event, so a row can tell a modifier click from a
  *          plain one; contextAction(x, y) replaces the menu
@@ -39,7 +40,10 @@
  *          carries aria-haspopup and a chevron, and ArrowRight
  *          opens it as Enter does); detail is a second line
  *          under the label (a host, an address); icon names an
- *          icon from common/icons.js, or is a data: image URL.
+ *          icon from common/icons.js, or is a data: image URL;
+ *          danger marks an item that deletes stored data or a
+ *          saved entry, in the danger colour a deleting button
+ *          carries on the internal pages.
  *   opts: { onClose(), returnFocus, key, anchorEl, align,
  *           focusChecked, focusLabel, onBack() }
  *          key names the menu for Y.ui.contextMenuKey(), so the
@@ -406,6 +410,7 @@
       }
       var b = document.createElement('button');
       b.type = 'button';
+      if (item.danger) b.className = 'ctx-danger';
       b.setAttribute('role', item.checked === undefined
         ? 'menuitem' : (item.radio ? 'menuitemradio' : 'menuitemcheckbox'));
       if (item.checked !== undefined) {

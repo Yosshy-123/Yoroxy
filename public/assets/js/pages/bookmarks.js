@@ -92,6 +92,12 @@
     status('That ' + (node && node.folder ? 'folder' : 'bookmark') +
       ' is no longer saved, so nothing was moved.', true);
   }
+  /* The shell's bookmark bar carries its own copy of this
+   * walk (ui/bookmark-bar.js): the node shapes differ - a
+   * folder flag here, kind there - and a shared helper
+   * would need an adapter in each bundle for the forty
+   * lines it saved, so the copies stand, kept alike by
+   * hand where the choice itself changes. */
   function fillFolderSelect(select, list, value, excludeId) {
     select.textContent = '';
     var root = el('option', '', 'Bookmarks bar');
@@ -854,8 +860,13 @@
         row.appendChild(el('span', 'bookmark-tree-toggle'));
       }
       var btn = el('button', 'bookmark-tree-name' +
-        (selected === id && !query ? ' is-selected' : ''), label);
+        (selected === id && !query ? ' is-selected' : ''));
       btn.type = 'button';
+      var treeIcon = el('span', 'bookmark-tree-icon');
+      treeIcon.setAttribute('aria-hidden', 'true');
+      treeIcon.innerHTML = Y.icons.svg('folder');
+      btn.appendChild(treeIcon);
+      btn.appendChild(el('span', 'bookmark-tree-label', label));
       btn.setAttribute('data-focus-key', 'tree:' + id);
       if (selected === id && !query) {
         btn.setAttribute('aria-current', 'true');
@@ -1070,6 +1081,7 @@
       } else {
         row = P.savedRow(node, {
           identity: node.url,
+          hideSavedDate: true,
           meta: query ? pathOf(list, node.parent || '') : '',
           onOpenFailed: function () {
             status('That bookmark could not be opened from here.',

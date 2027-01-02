@@ -265,9 +265,9 @@ describe('visual regression', () => {
     });
   });
   it('V-07: History, Bookmarks, and Downloads pages', async () => {
-    await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }) }, async (page) => {
+    await withShellTest({ contextOptions: stableContext({ viewport: { width: 1200, height: 800 } }) }, async (page, { fixtureBase }) => {
       await withFailureArtifacts('V-07', page, async () => {
-        for (const name of ['history', 'bookmarks', 'downloads']) {
+        const openPage = async (name) => {
           await page.click('#address');
           await page.fill('#address', `yoroxy://${name}`);
           await page.press('#address', 'Enter');
@@ -276,8 +276,59 @@ describe('visual regression', () => {
               window.Yoroxy.shell.tabs.getActive().loadState !== 'loading',
             name, { polling: 100 },
           );
-          await screenshot(page, `${name}-page`);
-        }
+          return activeFrame(page);
+        };
+        // History with a stack to show: a web tab stepped
+        // back from Page 3 to Page 2, so the shot carries
+        // the Forward and Back headings, the entry count,
+        // the current page's tint and chip, the timeline,
+        // and a web entry's site name - the state the page
+        // exists for, not an empty list. The fixture port
+        // in the site names varies by run; its digits are
+        // far inside the diff allowance.
+        await loadFixturePath(page, fixtureBase, '/');
+        await loadFixturePath(page, fixtureBase, '/p2');
+        await loadFixturePath(page, fixtureBase, '/p3');
+        await page.click('#back-btn');
+        await page.waitForFunction(
+          (want) => window.Yoroxy.shell.tabs.getActive().url === want &&
+            window.Yoroxy.shell.tabs.getActive().loadState !== 'loading',
+          `${fixtureBase}/p2`, { polling: 100 },
+        );
+        await page.click('#new-tab-btn');
+        const history = await openPage('history');
+        await history.waitForFunction(() => {
+          const text = document.getElementById('history-list')
+            ?.textContent ?? '';
+          return text.includes('Forward') && text.includes('Back') &&
+            text.includes('Page 3') && text.includes('Current page');
+        }, null, { polling: 100 });
+        await screenshot(page, 'history-page');
+        // Downloads, empty as it stands before the seeding
+        // below puts bookmarks on the bar.
+        await openPage('downloads');
+        await screenshot(page, 'downloads-page');
+        // Bookmarks with a folder and rows standing: the
+        // tree, the folder row, and a bookmark row with
+        // its actions, instead of the empty state alone.
+        // Pin the fonts before seeding, as V-11 does: the
+        // bar's layout is judged from item widths when the
+        // list lands.
+        await pinFonts(page);
+        await page.evaluate(() => {
+          const S = window.Yoroxy.settings;
+          S.createBookmarkFolder('Reading', null, 'reading');
+          S.addBookmark('https://example.com/alpha', 'Alpha', 'reading');
+          S.addBookmark('https://example.com/beta', 'Beta', 'reading');
+          S.addBookmark('https://example.com/gamma', 'Gamma', null);
+        });
+        const bookmarks = await openPage('bookmarks');
+        await bookmarks.waitForFunction(() => {
+          const text = document.getElementById('bookmark-list')
+            ?.textContent ?? '';
+          return text.includes('Reading') && text.includes('Gamma');
+        }, null, { polling: 100 });
+        await screenshot(page, 'bookmarks-page');
       });
     });
   });

@@ -212,7 +212,10 @@
  *           resolved config this spec imports cannot differ
  *           from the one the lint CLI resolves), and the only
  *           inline lint directives in linted sources are the
- *           two stated ones. (The vendored files themselves are
+ *           four stated ones. src/server/wisp/** is linted
+ *           with the rest of src/** - it is hand-patched here -
+ *           and its two ASCII-range regexes are two of those
+ *           directives. (The vendored files themselves are
  *           verified by scripts/verify-vendor.mjs, which runs as
  *           pretest, in npm run check, and as its own CI step; this
  *           spec does not rerun it.)
@@ -1282,7 +1285,6 @@ describe('structure rules', () => {
         'public/scramjet/libcurl.js',
         'public/scramjet/scramjet.js',
         'public/assets/dist/**',
-        'src/server/wisp/**',
         'test/reports/**',
       ],
       'eslint ignores is exactly the stated list'
@@ -1410,9 +1412,10 @@ describe('structure rules', () => {
     // (/* eslint no-unused-vars: off */), the latter read by
     // its rule-and-colon shape so a prose comment opening
     // "eslint group patterns are ..." is not one. The directives in
-    // linted sources are the two stated ones - each disables
+    // linted sources are the four stated ones - each disables
     // one rule for one line, where matching control characters
-    // is the point - and any other (a file-wide disable, an
+    // (or the ASCII range that bounds them) is the point - and
+    // any other (a file-wide disable, an
     // enable, an environment or globals declaration) fails
     // here. Judged on the comment spans scanSource reads in
     // every source the ignores list above does not drop, so a
@@ -1421,7 +1424,6 @@ describe('structure rules', () => {
     const directives = [];
     const linted = walk('.', (f) => /\.(js|mjs)$/.test(f) &&
       !f.startsWith('public/assets/dist/') &&
-      !f.startsWith('src/server/wisp/') &&
       !(f.startsWith('public/scramjet/') && f !== 'public/scramjet/sw.js'));
     for (const file of linted) {
       const text = read(file);
@@ -1437,11 +1439,15 @@ describe('structure rules', () => {
       }
     }
     assert.deepEqual(directives, [
+      'src/server/wisp/server/filter.js: ' +
+        'eslint-disable-next-line no-control-regex -- the ASCII range is the point',
+      'src/server/wisp/server/net.js: ' +
+        'eslint-disable-next-line no-control-regex -- the ASCII range is the point',
       'test/specs/unit/run-report.spec.mjs: ' +
         'eslint-disable-next-line no-control-regex -- matching them is the point',
       'test/support/run-report.mjs: ' +
         'eslint-disable-next-line no-control-regex -- matching them is the point',
-    ], 'the only inline lint directives are the two stated ones');
+    ], 'the only inline lint directives are the four stated ones');
   });
 
   it('R-SEC-04: both entry points pass no test-only switch and the factory blocks local targets by default', () => {

@@ -102,10 +102,10 @@
     return typeof v === 'string' && /^req-\d{1,9}$/.test(v)
       ? Y.validators.ok(v) : Y.validators.NO;
   };
-  var TAB_ID = function (v) {
-    return typeof v === 'string' && /^tab-\d{1,9}$/.test(v)
-      ? Y.validators.ok(v) : Y.validators.NO;
-  };
+  /* The tab id shape stands in protocol/ui-messages.js,
+   * which this bundle loads first, as the shortcut entry
+   * below is read from there. */
+  var TAB_ID = Y.uiMessages.TAB_ID;
   var SAVED_TAB = V.obj({
     url: V.str(C.MAX_STORED_URL), title: V.str(C.MAX_STORED_TITLE),
     pinned: V.bool,

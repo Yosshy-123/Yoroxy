@@ -11,9 +11,13 @@
  *                          Node ES modules (the HTTP server, maintenance scripts)
  *   - test/**              Node ES modules that also embed browser code inside
  *                          page.evaluate(), hence both sets of globals
- * The vendored bundles in public/scramjet/ and src/server/wisp/** are not
- * linted; public/scramjet/sw.js is this repository's own service worker
- * entry and is. Because sw.js stays linted, the scramjet bundles are
+ * The vendored bundles in public/scramjet/ are not linted;
+ * public/scramjet/sw.js is this repository's own service worker
+ * entry and is. src/server/wisp/** is linted with the rest of
+ * src/**: it is hand-patched here, so it stands under the same
+ * rules, its two ASCII-range regexes carrying the stated
+ * no-control-regex directives R-SUP-01 pins. Because sw.js
+ * stays linted, the scramjet bundles are
  * ignored by enumeration below rather than by glob; the R-SUP-01
  * structure spec checks the enumeration names exactly the vendored
  * .js files besides sw.js, the ignores list as a whole is the
@@ -70,7 +74,6 @@ export default [
       'public/scramjet/libcurl.js',
       'public/scramjet/scramjet.js',
       'public/assets/dist/**',
-      'src/server/wisp/**',
       'test/reports/**',
     ],
   },

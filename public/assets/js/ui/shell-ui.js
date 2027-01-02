@@ -121,7 +121,7 @@
         bookmarkBar.editResult(m);
       },
       'ui:bookmarkPopup': function (m) {
-        if (bookmarkBar) bookmarkBar.openPopup(m.url);
+        if (bookmarkBar) bookmarkBar.openPopup(m.url, m.added);
       }
     }
   });

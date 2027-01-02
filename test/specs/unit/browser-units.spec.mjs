@@ -2689,7 +2689,7 @@ describe('browser units', () => {
 
     // Feature-off undo: the restored session stands.
     const S2 = loadStore().settings;
-    
+
     S2.saveSession(saved, 0);
     const featureSnap = plain(S2.snapshotFeature('sessionRestore'));
     S2.setSessionRestore(false);
@@ -2701,7 +2701,7 @@ describe('browser units', () => {
 
     // Import / reset undo: the restored session stands the same way.
     const S3 = loadStore().settings;
-    
+
     S3.saveSession(saved, 0);
     const dataSnap = plain(S3.snapshotData());
     S3.reset();
@@ -2717,7 +2717,7 @@ describe('browser units', () => {
     // A restore that turns the feature on with no session in it
     // leaves none standing, as a manual turn-on does.
     const S4 = loadStore().settings;
-    
+
     const emptySnap = plain(S4.snapshotData());
     S4.reset();
     assert.equal(S4.restoreData(emptySnap).persisted, true);
@@ -6855,6 +6855,12 @@ describe('browser units', () => {
     assert.equal(displayHost('xn--evil-ud7a.example'),
       'xn--evil-ud7a.example',
       'a bidi-decoding host label stands in punycode');
+    assert.equal(displayHost('example.com', '8443'),
+      'example.com:8443');
+    assert.equal(displayHost('xn--wgv71a.example', '8443'),
+      '\u65e5\u672c.example:8443 (xn--wgv71a.example:8443)',
+      'a port stands on both spellings, not after the ' +
+      'parenthesis where it would name the exact host alone');
     /* A subdomain label is its owner's to choose: one decoding
      * to a direction override, an isolate, a zero-width
      * character or a dot-equivalent separator is not decoded
@@ -7008,6 +7014,13 @@ describe('browser units', () => {
     itemButton.handlers.contextmenu({
       preventDefault: () => {}, clientX: 0, clientY: 0,
     });
+    // Delete deletes a saved entry and carries the danger
+    // kind a deleting button carries; the items that delete
+    // nothing do not.
+    assert.equal(
+      menuItems.filter((item) => item.danger)
+        .map((item) => item.label).join(','),
+      'Delete', 'only Delete is a danger menu item');
     menuItems.find((item) => item.label === 'Edit…').action();
     assert.equal(elements['bookmark-edit'].hidden, false,
       'the edit form stands');
@@ -7048,6 +7061,10 @@ describe('browser units', () => {
     elements['bookmark-items'].children[0].handlers.contextmenu({
       preventDefault: () => {}, clientX: 0, clientY: 0,
     });
+    assert.equal(
+      menuItems.filter((item) => item.danger)
+        .map((item) => item.label).join(','),
+      'Delete', 'only folder Delete is a danger menu item');
     menuItems.find((item) => item.label === 'Rename…').action();
     assert.equal(elements['bookmark-edit'].hidden, false,
       'renaming a folder does not hide the pending edit form');

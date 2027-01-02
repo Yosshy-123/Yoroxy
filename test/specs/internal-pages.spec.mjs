@@ -415,13 +415,82 @@ describe('internal pages', () => {
       await withFailureArtifacts('PAGES-T11', page, async () => {
         await loadFixturePath(page, fixtureBase, '/');
         await loadFixturePath(page, fixtureBase, '/p2');
+        await loadFixturePath(page, fixtureBase, '/p3');
+        // Step back to Page 2, then open History in its own
+        // tab: the web tab stands mid-stack, with Page 3
+        // ahead of it and Target Home behind it.
+        await page.click('#back-btn');
+        await page.waitForFunction(
+          (want) => window.Yoroxy.shell.tabs.getActive().url === want &&
+            window.Yoroxy.shell.tabs.getActive().loadState !== 'loading',
+          `${fixtureBase}/p2`, { timeout: 15000, polling: 100 },
+        );
+        await page.click('#new-tab-btn');
         const frame = await openInternal(page, 'yoroxy://history');
         await frame.waitForFunction(() =>
-          document.querySelectorAll('#history-list .saved-row').length >= 2,
+          document.querySelectorAll('#history-list .saved-row').length >= 3,
           null, { timeout: 15000, polling: 100 });
         const text = await frame.textContent('#history-list');
         assert.match(text, /Target Home/);
         assert.match(text, /Page 2/);
+        // The list reads as the open tabs' history: the
+        // section names it, each tab heads its group, and
+        // the page a tab stands on is marked, not renamed.
+        assert.equal(await frame.textContent('#history-title'),
+          'Open tabs');
+        assert.match(text, /Active tab/);
+        assert.match(text, /Current page/);
+        assert.doesNotMatch(text, /\(current page\)/);
+        assert.doesNotMatch(text, /\(active tab\)/);
+        // Entries below the current page stand under "Back",
+        // the direction that returns to them, and a web entry
+        // names its site instead of its whole address.
+        assert.match(text, /Back/);
+        assert.doesNotMatch(text, /\/p2/);
+        // The site name keeps its port: entries on one host
+        // at different ports are different sites.
+        assert.match(text, /127\.0\.0\.1:\d+/);
+        // The directions stand in order - Forward heading,
+        // Page 3, the current Page 2, Back heading, Target
+        // Home - as headings over lists, so the direction
+        // and the order are stated to assistive technology,
+        // not only drawn.
+        const order = await frame.evaluate(() =>
+          [...document.querySelectorAll(
+            '#history-list .history-direction, ' +
+            '#history-list .saved-title')]
+            .map((n) => n.textContent.trim()));
+        const at = (label) => order.findIndex(
+          (t) => t === label || t.startsWith(`${label},`));
+        assert.ok(at('Forward') !== -1 && at('Forward') < at('Page 3'),
+          `Forward heads Page 3: ${JSON.stringify(order)}`);
+        assert.ok(at('Page 3') < at('Page 2') &&
+          at('Page 2') < at('Back') && at('Back') < at('Target Home'),
+          `Page 3, current Page 2, Back, Target Home in order: ${
+            JSON.stringify(order)}`);
+        assert.equal(await frame.evaluate(() =>
+          [...document.querySelectorAll(
+            '#history-list .history-direction')]
+            .every((n) => n.tagName === 'H4' &&
+              !n.hasAttribute('aria-hidden'))), true,
+        'the direction headings are headings, not hidden text');
+        assert.equal(await frame.evaluate(() =>
+          [...document.querySelectorAll(
+            '#history-list .history-entry-list > li.saved-row')]
+            .length >= 2), true,
+        'the entries stand as list items');
+        // Printing keeps the entry names: a title button is
+        // the content, not a control around it.
+        await page.emulateMedia({ media: 'print' });
+        assert.notEqual(await frame.evaluate(() =>
+          getComputedStyle(document.querySelector(
+            '#history-list button.saved-title')).display), 'none',
+        'a history entry title prints');
+        assert.equal(await frame.evaluate(() =>
+          getComputedStyle(document.getElementById(
+            'history-search-clear')).display), 'none',
+        'the search control does not print');
+        await page.emulateMedia({ media: null });
         // The search box is capped at the query length the
         // shell receives, so the open-tabs list and the saved
         // lists are judged by the same query text.
@@ -436,18 +505,25 @@ describe('internal pages', () => {
           [...document.querySelectorAll('#history-list button')]
             .some((b) => b.textContent.trim() === 'Go')), false,
         'no Go button stands beside the entries');
-        await frame.evaluate(() => {
-          [...document.querySelectorAll(
-            '#history-list button.saved-title')]
-            .find((b) => b.textContent.includes('Target Home'))
-            .click();
-        });
+        // A real click on the title brings the web tab itself
+        // forward at that entry: the same tab, now active at
+        // the fixture home, and no tab added - a new tab
+        // opening the address, or another tab standing on it,
+        // does not pass for the entry being opened.
+        const beforeClick = await tabsInfo(page);
+        const webTab = beforeClick.find(
+          (t) => t.url === `${fixtureBase}/p2`);
+        assert.ok(webTab, 'the web tab stands on Page 2');
+        await frame.locator('#history-list button.saved-title',
+          { hasText: 'Target Home' }).click();
         await pollUntil(
-          async () => (await tabsInfo(page))
-            .find((t) => t.active)?.url,
-          (url) => url === `${fixtureBase}/`,
+          async () => tabsInfo(page),
+          (tabs) => tabs.length === beforeClick.length &&
+            tabs.some((t) => t.id === webTab.id && t.active &&
+              t.url === `${fixtureBase}/`),
           { timeoutMs: 15000, pollMs: 250,
-            message: 'clicking the history title goes to it' },
+            message: 'clicking the history title steps its own ' +
+              'tab to the entry and brings it forward' },
         );
       });
     });
@@ -491,6 +567,242 @@ describe('internal pages', () => {
           { timeoutMs: 15000, pollMs: 250,
             message: 'the History list names the page the other tab moved to' },
         );
+      });
+    });
+  });
+
+  it('PAGES-T11c: history search fetches through the throttle, re-filters in hand at once, and states counts only for the answered search', async () => {
+    await withShellTest({ injected: true }, async (page, { fixtureBase }) => {
+      await withFailureArtifacts('PAGES-T11c', page, async () => {
+        // History search: typing fetches through the
+        // one-second throttle, the entries in hand
+        // re-filter at once, and until the shell answers
+        // the standing text the list states no count and
+        // no no-match verdict. A capped answer says how
+        // many stand here and how many were left out.
+        await loadFixturePath(page, fixtureBase, '/');
+        await page.click('#new-tab-btn');
+        const frame = await openInternal(page, 'yoroxy://history');
+        await frame.waitForFunction(() =>
+          document.querySelector('#history-list')?.textContent
+            .includes('Target Home'),
+          null, { timeout: 15000, polling: 100 });
+        const webTab = (await tabsInfo(page)).find(
+          (t) => t.url === `${fixtureBase}/`);
+        assert.ok(webTab, 'the web tab stands on the fixture home');
+
+        // The page's historyList requests are held here
+        // instead of reaching the shell, so the fetch count
+        // and the answers are this test's: a capped answer
+        // (three earlier matches left out) stands in for the
+        // shell's, which no short fixture history reaches.
+        await frame.evaluate(() => {
+          const parent = window.parent;
+          const post = parent.postMessage.bind(parent);
+          window.__historyRequests = [];
+          parent.postMessage = (message, origin) => {
+            if (message && message.type === 'yoroxy:historyList') {
+              window.__historyRequests.push(
+                { id: message.id, query: message.query });
+              return;
+            }
+            return post(message, origin);
+          };
+        });
+        const requests = () => frame.evaluate(
+          () => window.__historyRequests);
+        const historyTabId = await page.evaluate(
+          () => window.Yoroxy.shell.tabs.getActive().id);
+        const answer = async (request, dataOverride) => {
+          await page.evaluate(({ tabId, historyTabId, id, dataOverride }) => {
+            const data = dataOverride !== undefined ? dataOverride : [{
+              id: tabId, title: 'Fixture tab',
+              url: 'https://fixture.example/', active: false,
+              omittedBefore: 3, omittedAfter: 0,
+              entries: [
+                { index: 0, url: 'https://alpha.example/',
+                  title: 'Alpha page', current: false,
+                  truncated: false },
+                { index: 1, url: 'https://beta.example/',
+                  title: 'Beta page', current: true,
+                  truncated: false },
+              ],
+            }];
+            document.querySelector(
+              `iframe[data-tab-id="${historyTabId}"]`)
+              .contentWindow.postMessage(
+                { type: 'yoroxy:response', id, data },
+                window.location.origin);
+          }, { tabId: webTab.id, historyTabId, id: request.id,
+            dataOverride });
+        };
+        const typeSearch = (values) => frame.evaluate((texts) => {
+          const input = document.getElementById('history-search');
+          for (const text of texts) {
+            input.value = text;
+            input.dispatchEvent(new Event('input',
+              { bubbles: true }));
+          }
+        }, values);
+
+        // The burst starts past the throttle second, so
+        // its first keystroke fetches at once and the rest
+        // is owed: one fetch for the burst, then one
+        // carrying the latest text, never one per
+        // keystroke. A re-read fetch may land while
+        // waiting; the throttle window is time and no page
+        // state signals its expiry, so the wait is
+        // time-based, until a whole throttle second passes
+        // with no fetch at all.
+        for (let attempt = 0; attempt < 10; attempt++) {
+          await frame.evaluate(
+            () => { window.__historyRequests = []; });
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          if ((await requests()).length === 0) break;
+          assert.ok(attempt < 9,
+            'the history fetches settle before the burst');
+        }
+        await typeSearch(['a', 'al', 'alpha']);
+        assert.deepEqual((await requests()).map((r) => r.query),
+          ['a'], 'a burst of keystrokes fetches once');
+        await answer((await requests())[0]);
+        await frame.waitForFunction(() =>
+          document.querySelector('#history-list').textContent
+            .includes('Alpha page'),
+          null, { timeout: 15000, polling: 100 });
+        // That answer was for 'a'; 'alpha' stands
+        // unanswered, so no count from the 'a' search
+        // stands beside the in-hand match.
+        const pending = await frame.textContent('#history-list');
+        assert.doesNotMatch(pending, /shown|not shown/,
+          'no count stands for the unanswered search');
+        assert.match(await frame.textContent('#history-status'),
+          /Searching history/,
+          'the pending search says it is searching');
+        await pollUntil(requests,
+          (list) => list.length === 2,
+          { timeoutMs: 15000, pollMs: 100,
+            message: 'the owed fetch carries the latest text' });
+        assert.equal((await requests())[1].query, 'alpha');
+        await answer((await requests())[1]);
+        await frame.waitForFunction(() =>
+          document.querySelector('#history-list').textContent
+            .includes('1 shown'),
+          null, { timeout: 15000, polling: 100 });
+        const capped = await frame.textContent('#history-list');
+        assert.doesNotMatch(capped, /Beta page/);
+        assert.match(capped,
+          /3 earlier matching entries not shown/,
+          'a capped list says how many were left out');
+
+        // A new search re-filters the entries in hand at
+        // once; the previous search's rows and counts do
+        // not stand beside the saved lists answering it.
+        await typeSearch(['beta']);
+        const immediate = await frame.textContent('#history-list');
+        assert.doesNotMatch(immediate, /Alpha page/,
+          'the in-hand entries answer the new search at once');
+        assert.match(immediate, /Beta page/,
+          'the in-hand match stands before the fetch answers');
+        assert.doesNotMatch(immediate, /shown|not shown/,
+          'the previous search counts do not stand');
+        await pollUntil(requests,
+          (list) => list.length === 3,
+          { timeoutMs: 15000, pollMs: 100,
+            message: 'the beta search fetches when owed' });
+        await answer((await requests())[2]);
+        await frame.waitForFunction(() =>
+          document.querySelector('#history-list').textContent
+            .includes('1 shown'),
+          null, { timeout: 15000, polling: 100 });
+
+        // A search with no match in hand states no verdict
+        // until its fetch answers; the answered search
+        // states it, with the omitted count beside it.
+        await typeSearch(['zzz']);
+        const unmatched = await frame.textContent('#history-list');
+        assert.doesNotMatch(unmatched,
+          /No history entry matches|shown|not shown/,
+          'no verdict or count for the unanswered search');
+        assert.match(await frame.textContent('#history-status'),
+          /Searching history/);
+        await pollUntil(requests,
+          (list) => list.length === 4,
+          { timeoutMs: 15000, pollMs: 100,
+            message: 'the zzz search fetches when owed' });
+        await answer((await requests())[3]);
+        await frame.waitForFunction(() =>
+          document.querySelector('#history-list').textContent
+            .includes('No history entry matches "zzz".'),
+          null, { timeout: 15000, polling: 100 });
+
+        // Clearing the search is pending the same way.
+        await typeSearch(['']);
+        const cleared = await frame.textContent('#history-list');
+        assert.match(cleared, /Alpha page/);
+        assert.doesNotMatch(cleared,
+          /shown|not shown|No history entries/,
+          'no count or verdict for the unanswered clear');
+        await pollUntil(requests,
+          (list) => list.length === 5,
+          { timeoutMs: 15000, pollMs: 100,
+            message: 'the cleared search fetches when owed' });
+        await answer((await requests())[4]);
+        await frame.waitForFunction(() =>
+          document.querySelector('#history-list').textContent
+            .includes('2 shown'),
+          null, { timeout: 15000, polling: 100 });
+
+        // A failed answer is not recorded as answered: its
+        // terminal status stands, the previous tabs do not
+        // return when the search text changes, and the owed
+        // fetch still carries the new text.
+        await typeSearch(['gamma']);
+        await pollUntil(requests,
+          (list) => list.length === 6,
+          { timeoutMs: 15000, pollMs: 100,
+            message: 'the gamma search fetches when owed' });
+        await answer((await requests())[5], null);
+        await frame.waitForFunction(() =>
+          document.querySelector('#history-status').textContent
+            .includes('could not be read'),
+          null, { timeout: 15000, polling: 100 });
+        await typeSearch(['delta']);
+        assert.doesNotMatch(await frame.textContent('#history-list'),
+          /Alpha page|Beta page/,
+          'a failed answer does not resurrect the previous tabs');
+        assert.match(await frame.textContent('#history-status'),
+          /could not be read/,
+          'the failed terminal status stands on re-render');
+
+        // An empty answer is answered, unlike the failed one:
+        // it states no open tabs, and a new search is pending
+        // against it, not answered by that verdict.
+        await pollUntil(requests,
+          (list) => list.length === 7,
+          { timeoutMs: 15000, pollMs: 100,
+            message: 'the delta search fetches when owed' });
+        assert.equal((await requests())[6].query, 'delta');
+        await answer((await requests())[6], []);
+        await frame.waitForFunction(() =>
+          document.querySelector('#history-status').textContent
+            .includes('No open tabs.'),
+          null, { timeout: 15000, polling: 100 });
+        await typeSearch(['alpha']);
+        assert.match(await frame.textContent('#history-status'),
+          /Searching history/);
+        await pollUntil(requests,
+          (list) => list.length === 8,
+          { timeoutMs: 15000, pollMs: 100,
+            message: 'the search after the empty answer fetches' });
+        assert.equal((await requests())[7].query, 'alpha');
+        await answer((await requests())[7]);
+        await frame.waitForFunction(() => {
+          const text =
+            document.querySelector('#history-list').textContent;
+          return text.includes('Alpha page') &&
+            text.includes('1 shown');
+        }, null, { timeout: 15000, polling: 100 });
       });
     });
   });

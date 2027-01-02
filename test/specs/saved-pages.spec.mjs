@@ -1195,7 +1195,37 @@ describe('saved pages and address signals', () => {
           await itemByText('Third bookmark').focus();
           await itemByText('Third bookmark')
             .click({ button: 'right' });
-          await menuClick('Delete');
+          await page.waitForSelector('#ctxmenu .ctx-danger');
+          // Pressed, the Delete item keeps the hover wash its
+          // danger colour reaches 4.5:1 on; the pressed wash
+          // would take it under (the pair is computed in the
+          // contrast spec, the wash it stands on measured
+          // here as rendered while the press is held). The
+          // release clicks the item, deleting as below.
+          await page.locator('#ctxmenu .ctx-danger').hover();
+          await page.mouse.down();
+          try {
+            assert.ok(await page.ui.evaluate(() => {
+              const b = document.querySelector('#ctxmenu .ctx-danger');
+              const probe = (property, value) => {
+                const span = b.appendChild(
+                  document.createElement('span'));
+                span.style[property] = value;
+                return getComputedStyle(span)[property];
+              };
+              return b.textContent.trim() === 'Delete' &&
+                b.matches(':active') &&
+                getComputedStyle(b).color ===
+                  probe('color', 'var(--color-danger)') &&
+                getComputedStyle(b).backgroundColor ===
+                  probe('backgroundColor', 'var(--color-hover)') &&
+                getComputedStyle(b).backgroundColor !==
+                  probe('backgroundColor', 'var(--color-pressed)');
+            }), 'the pressed Delete item carries the danger ' +
+              'colour on the hover wash');
+          } finally {
+            await page.mouse.up();
+          }
           await page.ui.waitForFunction(
             () => ![...document.querySelectorAll(
               '#bookmark-items .bookmark-item')]
