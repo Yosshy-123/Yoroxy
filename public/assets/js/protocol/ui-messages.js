@@ -8,6 +8,10 @@
  *   Y.uiMessages.SHORTCUT_ACTIONS the shell shortcut action names
  *   Y.uiMessages.SHORTCUT         the { action, index } entry both
  *                                 shortcut messages carry
+ *   Y.uiMessages.TAB_ID           the tab id shape, read by the
+ *                                 internal pages' bridge too
+ *                                 (container/bridge-internal.js),
+ *                                 so the shape stands once
  *
  * Both documents (container.html and shell-ui.html) load this file.
  */
@@ -21,7 +25,7 @@
   var NO = Y.validators.NO;
   var entry = Y.validators.entry;
 
-  var ID = function (v) { return typeof v === 'string' && /^tab-\d{1,9}$/.test(v) ? ok(v) : NO; };
+  var TAB_ID = function (v) { return typeof v === 'string' && /^tab-\d{1,9}$/.test(v) ? ok(v) : NO; };
   var TOAST_ID = function (v) { return typeof v === 'string' && /^toast-\d{1,9}$/.test(v) ? ok(v) : NO; };
   var PERMISSION_ID = function (v) { return typeof v === 'string' && /^perm-\d{1,9}$/.test(v) ? ok(v) : NO; };
 
@@ -151,7 +155,7 @@
   });
 
   var TAB_VIEW = V.obj({
-    id: ID,
+    id: TAB_ID,
     url: V.str(C.MAX_BRIDGE_URL),
     title: V.str(C.MAX_TAB_TITLE),
     favicon: FAVICON,
@@ -187,7 +191,7 @@
   }
 
   var TABS = entry(
-    { tabs: V.list(TAB_VIEW, C.MAX_TABS), activeId: V.nullable(ID),
+    { tabs: V.list(TAB_VIEW, C.MAX_TABS), activeId: V.nullable(TAB_ID),
       reopenCount: V.int(0, C.MAX_CLOSED_STACK) },
     tabsCheck
   );
@@ -215,12 +219,12 @@
     'ui:ready': { token: V.str(64) },
     'ui:geometry': { content: RECT, modal: V.bool },
     'ui:new': NONE,
-    'ui:activate': { id: ID },
-    'ui:close': { id: ID },
+    'ui:activate': { id: TAB_ID },
+    'ui:close': { id: TAB_ID },
     /* index is a position in the tab list, so its last valid value is
      * MAX_TABS - 1, not MAX_TABS */
-    'ui:move': { id: ID, index: V.int(0, C.MAX_TABS - 1) },
-    'ui:context': { id: ID, action: V.oneOf(['reload', 'stop', 'duplicate', 'pin', 'unpin', 'mute', 'unmute', 'close', 'closeOthers', 'closeAfter']) },
+    'ui:move': { id: TAB_ID, index: V.int(0, C.MAX_TABS - 1) },
+    'ui:context': { id: TAB_ID, action: V.oneOf(['reload', 'stop', 'duplicate', 'pin', 'unpin', 'mute', 'unmute', 'close', 'closeOthers', 'closeAfter']) },
     'ui:back': NONE,
     'ui:forward': NONE,
     'ui:reload': NONE,
@@ -248,7 +252,7 @@
      * copy its address, make a share link, or open its site
      * settings. The tab is named by id, never by address. */
     'ui:action': {
-      id: ID,
+      id: TAB_ID,
       action: V.oneOf(['bookmark', 'copy', 'share', 'site'])
     },
     'ui:reopenClosed': NONE,
@@ -382,7 +386,7 @@
   var FROM_CONTAINER = {
     'ui:tabs': TABS,
     'ui:active': TABS,
-    'ui:update': { tab: TAB_VIEW, activeId: V.nullable(ID) },
+    'ui:update': { tab: TAB_VIEW, activeId: V.nullable(TAB_ID) },
     'ui:layout': { layout: V.oneOf(['horizontal', 'vertical']),
       theme: V.oneOf(['system', 'light', 'dark']) },
     'ui:toast': { id: TOAST_ID, message: V.str(C.MAX_TOAST_MESSAGE), actionLabel: V.nullable(V.str(C.MAX_TOAST_ACTION_LABEL)), timeout: TIMEOUT,
@@ -406,7 +410,7 @@
      * selection on open rather than from the bar. */
     'ui:findResult': entry(
       {
-        id: ID,
+        id: TAB_ID,
         query: V.str(C.MAX_FIND_QUERY),
         current: V.int(0, C.MAX_FIND_MATCHES),
         total: V.int(0, C.MAX_FIND_MATCHES),
@@ -426,7 +430,7 @@
      * without passwords, capped by the container; they are
      * untrusted text like a tab title. */
     'ui:historyEntries': {
-      id: V.nullable(ID),
+      id: V.nullable(TAB_ID),
       direction: V.oneOf(['back', 'forward']),
       entries: V.list(V.obj({
         index: V.int(0, C.MAX_TAB_HISTORY_ENTRIES - 1),
@@ -483,9 +487,13 @@
     },
     /* The star's popup: the bookmark it edits, named by
      * address, after the container added it or found it
-     * standing. The interface reads its name and folder
+     * standing; `added` tells the two apart, as a browser's
+     * bubble titles them ("Bookmark added" / "Edit
+     * bookmark"). The interface reads its name and folder
      * from 'ui:bookmarks'. */
-    'ui:bookmarkPopup': { url: V.str(C.MAX_STORED_URL) },
+    'ui:bookmarkPopup': {
+      url: V.str(C.MAX_STORED_URL), added: V.bool
+    },
     /* The answer to a bookmarks-bar edit ('ui:bookmark' with
      * action 'edit'): the edit form stands until this arrives,
      * so a refusal only the container can see - the saved list
@@ -511,5 +519,5 @@
     )
   };
 
-  Y.uiMessages = Object.freeze({ FROM_UI: FROM_UI, FROM_CONTAINER: FROM_CONTAINER, SHORTCUT_ACTIONS: SHORTCUT_ACTIONS, SHORTCUT: SHORTCUT });
+  Y.uiMessages = Object.freeze({ FROM_UI: FROM_UI, FROM_CONTAINER: FROM_CONTAINER, SHORTCUT_ACTIONS: SHORTCUT_ACTIONS, SHORTCUT: SHORTCUT, TAB_ID: TAB_ID });
 })(window);

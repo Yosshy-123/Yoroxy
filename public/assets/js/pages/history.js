@@ -31,15 +31,38 @@
       query = q;
       queryText = text;
       renderSaved();
-      renderHistory(true);
+      /* The entries already in hand are re-filtered by the
+       * new text at once, as the saved lists are: while the
+       * fetch below waits out its throttle second, the
+       * open-tabs list must not stand on the previous
+       * search's results beside saved lists already answering
+       * the new one. Until the shell answers this text, the
+       * list shows the matches in hand and says it is
+       * searching: no no-match verdict and no shown or
+       * omitted count, which would be the previous search's
+       * numbers standing as this one's. */
+      if (historyTabs) renderHistoryList();
+      /* Through the fetch throttle, not past it: typing
+       * sends the shell one search a second at most, the
+       * owed re-read carrying the latest text, instead of
+       * a whole-history search per keystroke. */
+      renderHistory();
     });
 
   /* ----------------------------------------------------------- history */
 
   var historyFetchAt = -Infinity;
   var historyFetchTimer = null;
-  var historyLoaded = false;
+  /* The tabs in hand stand only for an answered fetch - an
+   * empty answer is answered, with no tabs: a failed answer
+   * clears them below, so its terminal status stands on a
+   * re-render instead of the previous tabs returning. */
   var historyTabs = null;
+  /* The query historyTabs answers. The list is pending
+   * while the search text differs from it: the entries in
+   * hand are the previous search's window, re-filtered,
+   * and its counts do not describe this search. */
+  var historyAnsweredQuery = null;
   var historyFetchSeq = 0; // only the newest fetch may render
 
   /* Clearing the list under the focus hands it to the
@@ -51,6 +74,12 @@
     if (hadFocus) $('history').focus();
   }
 
+  /* The open tabs' history, one group per tab: the tab's
+   * name heads its group (marked while it is the active
+   * tab), and its entries stand newest first with the page
+   * the tab stands on marked "Current page" - so the list
+   * reads as what it is, each tab's Back / Forward stack,
+   * not as a page of unexplained headings and links. */
   function renderHistoryList() {
     var list = $('history-list');
     var status = $('history-status');
@@ -64,6 +93,7 @@
       if (capturedFocus) $('history').focus();
       return;
     }
+    var pending = query !== historyAnsweredQuery;
     var shown = 0;
     historyTabs.forEach(function (tab) {
       var entries = tab.entries.filter(function (entry) {
@@ -73,43 +103,133 @@
       /* The shell searched the tab's whole history for the
        * query and sent the most recent matches: a tab with no
        * match in its full history vanishes, and one whose
-       * matches were capped still says how many were left out. */
+       * matches were capped still says how many were left out.
+       * While the search is pending a tab with no match in
+       * hand vanishes either way: whether it matches at all
+       * is what the fetch has not answered yet, and an empty
+       * group would stand as a verdict. */
       if (query && !entries.length &&
-          !tab.omittedBefore && !tab.omittedAfter) return;
+          (pending || (!tab.omittedBefore && !tab.omittedAfter))) return;
       shown += entries.length;
-      if (historyTabs.length > 1) {
-        list.appendChild(el('h3', 'history-tab-title',
-          (tab.title || tab.url) + (tab.active ? ' (active tab)' : '')));
+      var group = el('div', 'history-tab');
+      var head = el('h3', 'history-tab-title');
+      var icon = el('span', 'history-tab-icon');
+      icon.setAttribute('aria-hidden', 'true');
+      icon.innerHTML = Y.icons.svg('tabs');
+      head.appendChild(icon);
+      head.appendChild(el('span', 'history-tab-name',
+        tab.title || tab.url));
+      if (tab.active) {
+        head.appendChild(el('span', 'history-chip', 'Active tab'));
       }
-      if (!entries.length && !query) {
-        list.appendChild(el('p', 'row-desc', 'No history entries.'));
+      if (entries.length && !pending) {
+        /* The count is the entries standing here; while
+         * the shell left some out it says so, instead of
+         * reading as the tab's whole history. */
+        head.appendChild(el('span', 'history-tab-count',
+          tab.omittedBefore || tab.omittedAfter
+            ? entries.length + ' shown'
+            : plural(entries.length, 'page', 'pages')));
+      }
+      group.appendChild(head);
+      if (!entries.length && !query && !pending) {
+        group.appendChild(el('p', 'row-desc history-omitted',
+          'No history entries.'));
       }
       /* The list runs newest first, so the entries left out
        * after the window stand above it and the ones before it
-       * below. The window always holds the current page. */
-      if (tab.omittedAfter) {
-        list.appendChild(el('p', 'row-desc',
+       * below. Without a search the window always holds the
+       * current page; a search's window holds matches, and
+       * the current page stands in it only while it matches. */
+      if (!pending && tab.omittedAfter) {
+        group.appendChild(el('p', 'row-desc history-omitted',
           plural(tab.omittedAfter,
             query ? 'later matching entry' : 'later entry',
             query ? 'later matching entries' : 'later entries') +
           ' not shown.'));
       }
+      /* The stack as a timeline, newest first: entries the
+       * tab stepped back from stand above the current page
+       * under "Forward", the pages Back returns to below it
+       * under "Back" - the two directions a browser's own
+       * Back / Forward buttons move, named where they stand
+       * instead of left for the reader to infer. Each
+       * direction heads its own list, so the direction and
+       * the order reach assistive technology as they reach
+       * the eye; the current page stands between the lists
+       * under its chip. While a search hides the current
+       * page the directions cannot be told apart, so the
+       * matches stand in one list with no heading. The lists
+       * carry no reversed or start: their numbers are not
+       * shown, the headings and the omitted-entry notes say
+       * where the window stands, and a start would spell the
+       * entries' internal history index, which names nothing
+       * to the reader. */
+      var stack = el('div', 'history-entries');
+      group.appendChild(stack);
+      var currentEntry = entries.filter(function (entry) {
+        return entry.current;
+      })[0];
+      var sectionState = null;
+      var entryHost = stack;
+      function startSection(state) {
+        sectionState = state;
+        if (state === 'Forward' || state === 'Back') {
+          var heading = el('h4', 'history-direction', state);
+          heading.appendChild(el('span', 'visually-hidden',
+            state === 'Forward'
+              ? ', pages ahead of the current page, newest first'
+              : ', pages before the current page, newest first'));
+          stack.appendChild(heading);
+        }
+        if (state === 'Current') {
+          entryHost = stack;
+        } else {
+          entryHost = el('ol', 'history-entry-list');
+          stack.appendChild(entryHost);
+        }
+      }
       entries.slice().reverse().forEach(function (entry) {
-        var row = el('div', 'saved-row');
+        var state = !currentEntry ? ''
+          : entry.current ? 'Current'
+          : entry.index > currentEntry.index ? 'Forward' : 'Back';
+        if (state !== sectionState) startSection(state);
+        var rowClass = 'saved-row history-row' +
+          (entry.current ? ' is-current' : '');
+        var row = state === 'Current'
+          ? el('div', rowClass) : el('li', rowClass);
         /* The entry's identity across a rebuild: its tab, its
          * place in that tab's history, and its address - the
          * same name the Go action itself is verified by. */
         row.__savedIdentity = JSON.stringify(
           [tab.id, entry.index, entry.url]);
+        var dot = el('span', 'history-dot');
+        dot.setAttribute('aria-hidden', 'true');
+        row.appendChild(dot);
         var main = el('div', 'saved-main');
         var host = '';
-        try { host = new URL(entry.url).hostname; } catch (err) { /* shown as-is */ }
+        var port = '';
+        try {
+          var parsed = new URL(entry.url);
+          host = parsed.hostname;
+          port = parsed.port;
+        } catch (err) { /* shown as-is */ }
+        /* The site, named as displayHost names a host: an
+         * internationalised host decoded beside its exact
+         * punycode, the port standing on both spellings
+         * where one stands - two entries on one host at
+         * different ports are different sites to the reader
+         * too. No scheme: the entry's address stands in the
+         * title's tooltip and name, and the row names the
+         * site, as a browser's history list does. */
+        var shownHost = host
+          ? Y.originDisplay.displayHost(host, port) : '';
         /* The title itself opens the entry, as in a
          * browser's history list; the current page's title
-         * is plain text, since it stands where it would go. */
-        var titleText = entry.current
-          ? (entry.title || 'Current page') + ' (current page)'
-          : (entry.title || host || entry.url);
+         * is plain text, since it stands where it would go,
+         * and a chip beside it says so instead of the title
+         * carrying "(current page)" as part of its name. */
+        var titleText = entry.title || shownHost || entry.url;
         if (!entry.current && !entry.truncated) {
           var titleBtn = el('button', 'saved-title', titleText);
           titleBtn.type = 'button';
@@ -133,34 +253,48 @@
         } else {
           main.appendChild(el('span', 'saved-title', titleText));
         }
-        main.appendChild(el('span', 'saved-url', entry.url));
+        if (entry.current) {
+          main.appendChild(el('span', 'history-chip',
+            'Current page'));
+        }
+        /* A web entry names its site, as a browser's history
+         * list does; the full address stands in the title
+         * tooltip and the button's name. An internal page
+         * keeps its yoroxy:// address, which is its name. */
+        var shownAddress = /^https?:\/\//.test(entry.url) && host
+          ? shownHost : entry.url;
+        var address = el('span', 'saved-url', shownAddress);
+        if (shownAddress !== entry.url) address.title = entry.url;
+        main.appendChild(address);
         if (entry.truncated && !entry.current) {
           main.appendChild(el('span', 'saved-meta',
             'Address too long to jump to from here; use Back / ' +
             'Forward in that tab.'));
         }
         row.appendChild(main);
-        list.appendChild(row);
+        entryHost.appendChild(row);
       });
-      if (tab.omittedBefore) {
-        list.appendChild(el('p', 'row-desc',
+      if (!pending && tab.omittedBefore) {
+        group.appendChild(el('p', 'row-desc history-omitted',
           plural(tab.omittedBefore,
             query ? 'earlier matching entry' : 'earlier entry',
             query ? 'earlier matching entries' : 'earlier entries') +
           ' not shown.'));
       }
+      list.appendChild(group);
     });
-    if (query && !shown) {
+    if (query && historyTabs.length && !shown && !pending) {
       list.appendChild(el('p', 'row-desc',
         'No history entry matches "' + queryText + '".'));
     }
-    P.showStatus(status, '');
+    P.showStatus(status, pending ? 'Searching history…'
+      : historyTabs.length ? '' : 'No open tabs.');
     P.restoreSavedFocus(list, capturedFocus);
   }
 
-  function renderHistory(force) {
+  function renderHistory() {
     var now = performance.now();
-    if (!force && now - historyFetchAt < 1000) {
+    if (now - historyFetchAt < 1000) {
       /* Throttled, not dropped: the re-read is owed when the
        * second runs out, however the request arrived (the tab
        * brought forward, a settings change). One timer stands
@@ -168,7 +302,7 @@
       if (historyFetchTimer === null) {
         historyFetchTimer = setTimeout(function () {
           historyFetchTimer = null;
-          renderHistory(false);
+          renderHistory();
         }, 1000 - (now - historyFetchAt));
       }
       return;
@@ -180,31 +314,40 @@
     historyFetchAt = now;
     var status = $('history-status');
     if (!Y.shellClient.inShell()) {
+      historyTabs = null;
+      historyAnsweredQuery = null;
       clearHistoryList();
       P.showStatus(status,
         'History is available inside the shell.', true);
       return;
     }
-    if (force || !historyLoaded) P.showStatus(status, 'Loading history…');
+    if (!historyTabs) P.showStatus(status, 'Loading history…');
     var fetchSeq = ++historyFetchSeq;
+    var fetchedQuery = query;
     /* The query goes to the shell, which searches every open
      * tab's whole history: the entries sent back are the most
-     * recent matches, not a window searched only here. */
-    Y.shellClient.historyList(query).then(function (tabs) {
+     * recent matches, not a window searched only here. The
+     * answer is recorded against the query it was fetched
+     * for, not the text standing when it lands: a search
+     * typed while it was in flight is still pending. */
+    Y.shellClient.historyList(fetchedQuery).then(function (tabs) {
       if (fetchSeq !== historyFetchSeq) return;
-      historyLoaded = true;
+      /* A failed answer is not recorded as answered: it
+       * leaves no tabs in hand, so typing or a re-render
+       * cannot bring the previous tabs back beside its
+       * terminal status. An empty answer is answered, and
+       * renderHistoryList states it. The next fetch is owed
+       * through the throttle as any other. */
       if (!Array.isArray(tabs)) {
+        historyTabs = null;
+        historyAnsweredQuery = null;
         clearHistoryList();
         P.showStatus(status,
           'History could not be read from the shell.', true);
         return;
       }
+      historyAnsweredQuery = fetchedQuery;
       historyTabs = tabs;
-      if (!tabs.length) {
-        clearHistoryList();
-        P.showStatus(status, 'No open tabs.');
-        return;
-      }
       renderHistoryList();
     });
   }
@@ -509,14 +652,14 @@
   function render() {
     P.renderStorageWarning();
     renderSaved();
-    renderHistory(false);
+    renderHistory();
   }
 
   S.onChange(render);
   /* Brought forward after other tabs have moved, or another
    * tab landed or closed while this page stands: the open-tabs
    * list is re-read, as it was when the page loaded. */
-  Y.shellClient.onReRead(function () { renderHistory(false); });
+  Y.shellClient.onReRead(function () { renderHistory(); });
   global.addEventListener('hashchange', scrollToHash);
   render();
   scrollToHash();

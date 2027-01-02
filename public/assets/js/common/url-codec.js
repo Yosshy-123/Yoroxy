@@ -64,6 +64,15 @@
  * itself, so the serialised form carries the mechanism with it and
  * each serialised copy pools its own bytes.
  *
+ * isEncodedGoto(value) is the one reading of the codec form a
+ * #goto= hand-off carries - '~' (the nonce-less form) or '~.'
+ * (the current form) and base64url behind it - for the places
+ * that must tell that form from a plain address standing in a
+ * link: the launcher stripping a plain value, the container
+ * deciding what to decode, the share section deciding what to
+ * show. It is not serialised with encode/decode and needs no
+ * self-containment.
+ *
  * gotoTarget(url) is the one hand-off target a saved or refused
  * address is linked or navigated to outside the shell: an internal
  * page's own path for a yoroxy:// address, otherwise the container's
@@ -294,7 +303,13 @@
       /^https?:\/\//i.test(url) ? encodeUrl(url) : url);
   }
 
+  function isEncodedGoto(value) {
+    return typeof value === 'string' &&
+      /^~\.?[A-Za-z0-9_-]+$/.test(value);
+  }
+
   Y.urlCodec = Object.freeze({
-    encode: encodeUrl, decode: decodeUrl, gotoTarget: gotoTarget
+    encode: encodeUrl, decode: decodeUrl, gotoTarget: gotoTarget,
+    isEncodedGoto: isEncodedGoto
   });
 })(window);

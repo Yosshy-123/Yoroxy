@@ -466,7 +466,8 @@
       });
       if (standing) {
         refreshBookmarks();
-        sendToUi({ type: 'ui:bookmarkPopup', url: standing.url });
+        sendToUi({ type: 'ui:bookmarkPopup', url: standing.url,
+          added: false });
         return;
       }
       var added = Y.settings.addBookmark(url, target.title, null);
@@ -483,7 +484,8 @@
             kind: 'warning'
           });
         }
-        sendToUi({ type: 'ui:bookmarkPopup', url: added.url });
+        sendToUi({ type: 'ui:bookmarkPopup', url: added.url,
+          added: true });
       } else {
         toast({
           kind: 'error',
@@ -526,15 +528,20 @@
         toast({ message: 'This page cannot be shared as a link.', kind: 'error' });
         return;
       }
+      /* The receiving shell opens a handed-over address only
+       * within the address cap (initialTarget), so a longer
+       * address is refused here instead of making a link that
+       * lands on a New Tab. The encoded link's own length is
+       * not capped: it is the address that decides. */
+      if (clean.length > C.MAX_BRIDGE_URL) {
+        toast({ message: 'This address is too long to share as a link.', kind: 'error' });
+        return;
+      }
       if (Y.url.hasCredentials(url)) {
         toast({ kind: 'warning', message: 'The share link leaves out the credentials in this address.' });
       }
       var link = Y.url.appOrigin() + '/#goto=' +
         encodeURIComponent(Y.urlCodec.encode(clean));
-      if (link.length > 20000) {
-        toast({ message: 'This address is too long to share as a link.', kind: 'error' });
-        return;
-      }
       openSettingsAt('#share=' + encodeURIComponent(link));
       return;
     }
@@ -3940,7 +3947,7 @@
      * codec's hiding. No other plain address is taken. */
     if (goto === 'about:blank') return { kind: 'blank' };
     try {
-      var decoded = goto && /^~\.?[A-Za-z0-9_-]+$/.test(goto)
+      var decoded = Y.urlCodec.isEncodedGoto(goto)
         ? Y.urlCodec.decode(goto) : null;
       if (decoded === 'about:blank') return { kind: 'blank' };
       if (decoded && decoded.length <= C.MAX_BRIDGE_URL &&

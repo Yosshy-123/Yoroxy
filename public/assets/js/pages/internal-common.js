@@ -32,10 +32,23 @@
     return count + ' ' + (count === 1 ? one : many);
   }
 
+  /* When a saved row was saved, as a browser's history
+   * dates its rows: the time alone today, "Yesterday" with
+   * the time yesterday, the date and time before that. */
   function formatWhen(at) {
     if (!at || at < 0) return '';
     var date = new Date(at);
-    return isNaN(date.getTime()) ? '' : date.toLocaleString();
+    if (isNaN(date.getTime())) return '';
+    var time = date.toLocaleTimeString([],
+      { hour: 'numeric', minute: '2-digit' });
+    var startOfDay = function (d) {
+      return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    };
+    var days = Math.round(
+      (startOfDay(new Date()) - startOfDay(date)) / 86400000);
+    if (days === 0) return time;
+    if (days === 1) return 'Yesterday, ' + time;
+    return date.toLocaleDateString() + ', ' + time;
   }
 
   /* Copies text; resolves false when the browser refuses, so the
@@ -556,7 +569,9 @@
     main.appendChild(el('span', 'saved-url', item.url));
     var meta = [];
     if (opts.meta) meta.push(opts.meta);
-    if (item.at) meta.push('Saved ' + formatWhen(item.at));
+    if (item.at && !opts.hideSavedDate) {
+      meta.push(formatWhen(item.at));
+    }
     if (meta.length) {
       main.appendChild(el('span', 'saved-meta', meta.join(' · ')));
     }

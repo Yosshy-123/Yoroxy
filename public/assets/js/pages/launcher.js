@@ -53,26 +53,21 @@
    * already reached the server before this script runs, which
    * removing it here cannot undo.
    */
-  function isEncodedGoto(value) {
-    /* The codec form alone: '~' (the nonce-less form) or
-     * '~.' (the current form) and base64url behind it. A
-     * '~' in front of a plain address is not that form, so
-     * the address stands plain and is stripped below. */
-    return !!value && /^~\.?[A-Za-z0-9_-]+$/.test(value);
-  }
-
+  /* The codec form alone (urlCodec.isEncodedGoto): a '~' in
+   * front of a plain address is not that form, so the
+   * address stands plain and is stripped below. */
   function stripPlainGoto() {
     try {
       var u = new URL(global.location.href);
       var changed = false;
       if (u.searchParams.has('goto') &&
-          !isEncodedGoto(u.searchParams.get('goto'))) {
+          !Y.urlCodec.isEncodedGoto(u.searchParams.get('goto'))) {
         u.searchParams.delete('goto');
         changed = true;
       }
       if (u.hash.length > 1) {
         var hash = new URLSearchParams(u.hash.slice(1));
-        if (hash.has('goto') && !isEncodedGoto(hash.get('goto'))) {
+        if (hash.has('goto') && !Y.urlCodec.isEncodedGoto(hash.get('goto'))) {
           hash.delete('goto');
           var rest = hash.toString();
           u.hash = rest ? '#' + rest : '';
@@ -93,7 +88,7 @@
       if (!goto && global.location.hash.length > 1) {
         goto = new URLSearchParams(global.location.hash.slice(1)).get('goto');
       }
-      return isEncodedGoto(goto) ? goto : null;
+      return Y.urlCodec.isEncodedGoto(goto) ? goto : null;
     } catch (err) {
       return null;
     }

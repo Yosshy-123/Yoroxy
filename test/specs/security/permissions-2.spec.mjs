@@ -53,6 +53,7 @@ import {
 } from '../../support/shell.mjs';
 
 import { browserEngineName } from '../../support/browser.mjs';
+import { computedContrastRatio } from '../../support/contrast.mjs';
 
 describe('security: site permissions', () => {
   it('PERM-T11: an unknown-scheme link asks before leaving for another app', async () => {
@@ -304,22 +305,10 @@ describe('security: site permissions', () => {
           };
           return { allow: read('permission-allow'), always: read('permission-always') };
         });
-        const ratio = (fg, bg) => {
-          const parse = (value) => value.match(/[\d.]+/g)
-            .slice(0, 3).map((n) => Number(n) / 255);
-          const luminance = ([r, g, b]) => {
-            const f = (x) => (x <= 0.03928 ? x / 12.92
-              : ((x + 0.055) / 1.055) ** 2.4);
-            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-          };
-          const [hi, lo] = [luminance(parse(fg)), luminance(parse(bg))]
-            .sort((a, b) => b - a);
-          return (hi + 0.05) / (lo + 0.05);
-        };
         for (const [name, btn] of Object.entries(guarded)) {
           assert.equal(btn.ariaDisabled, 'true', `${name} reads unavailable`);
           assert.equal(btn.opacity, '1', `${name} is not faded as a whole`);
-          const r = ratio(btn.color, btn.background);
+          const r = computedContrastRatio(btn.color, btn.background);
           assert.ok(r >= 4.5,
             `guarded ${name} text ${btn.color} on ${btn.background} is ${r.toFixed(2)}:1, under 4.5:1`);
         }

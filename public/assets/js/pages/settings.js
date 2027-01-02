@@ -553,7 +553,7 @@
       filter.focus();
     });
     filterRow.appendChild(clearFilter);
-    var prune = el('button', 'btn btn-small', 'Remove expired');
+    var prune = el('button', 'btn btn-small btn-danger', 'Remove expired');
     prune.type = 'button';
     prune.id = 'permission-prune';
     prune.addEventListener('click', function () {
@@ -874,7 +874,7 @@
         main.appendChild(el('span', 'permission-expiry',
           expiryText(grant.expiresAt)));
         row.appendChild(main);
-        var remove = el('button', 'btn btn-small permission-remove', 'Remove');
+        var remove = el('button', 'btn btn-small btn-danger permission-remove', 'Remove');
         remove.type = 'button';
         remove.setAttribute('aria-label',
           'Remove ' + grantLabel(grant) + ' permission for ' +
@@ -1079,7 +1079,7 @@
         main.appendChild(el('span', 'permission-feature',
           Y.originDisplay.displayHost(host)));
         row.appendChild(main);
-        var remove = el('button', 'btn btn-small', 'Delete');
+        var remove = el('button', 'btn btn-small btn-danger', 'Delete');
         remove.type = 'button';
         remove.setAttribute('data-host', host);
         remove.setAttribute('aria-label',
@@ -1594,7 +1594,7 @@
         main.appendChild(el('span', 'permission-expiry',
           expiryText(grant.expiresAt)));
         row.appendChild(main);
-        var remove = el('button', 'btn btn-small permission-remove', 'Remove');
+        var remove = el('button', 'btn btn-small btn-danger permission-remove', 'Remove');
         remove.type = 'button';
         remove.setAttribute('data-grant', grant.feature + '\n' +
           Y.permissionDetail.key(grant.detail || null));
@@ -1635,7 +1635,7 @@
     }
     var actions = el('div', 'actions');
     if (grants.length) {
-      var revoke = el('button', 'btn',
+      var revoke = el('button', 'btn btn-danger',
         'Remove all ' + plural(grants.length, 'saved permission',
           'saved permissions'));
       revoke.type = 'button';
@@ -2190,7 +2190,7 @@
         new URL(params.value).hash.slice(1)).get('goto');
     } catch (err) { /* not a generated link, below */ }
     if (params.value.indexOf(expected) !== 0 ||
-        !goto || !/^~\.?[A-Za-z0-9_-]+$/.test(goto)) {
+        !Y.urlCodec.isEncodedGoto(goto)) {
       section.hidden = true;
       section.removeAttribute('data-available');
       if (toc) toc.hidden = true;

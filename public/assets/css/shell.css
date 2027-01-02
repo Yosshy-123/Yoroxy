@@ -261,6 +261,7 @@ html[data-tab-layout="vertical"] .tab {
 
 .tab:active:not(.is-active) {
   background: var(--color-pressed);
+  color: var(--color-text-primary);
 }
 
 .tab.is-active {
@@ -930,6 +931,19 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   background: var(--color-hover);
 }
 
+/* Remove deletes the bookmark, so it carries the danger
+ * colour, as a deleting .btn-danger does on the internal
+ * pages; New folder and Cancel delete nothing and stand
+ * in the ordinary colour. */
+.bookmark-edit-danger {
+  border-color: color-mix(in srgb, var(--color-danger) 45%, transparent);
+  color: var(--color-danger);
+}
+
+.bookmark-edit-danger:hover {
+  background: color-mix(in srgb, var(--color-danger) 10%, transparent);
+}
+
 .bookmark-edit-save {
   border-color: transparent;
   background: var(--color-accent-solid);
@@ -1009,49 +1023,79 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   font-size: .875rem;
 }
 
+/* The star's popup, shaped as a browser's bookmark bubble:
+ * a compact card anchored under the star, the field labels
+ * in a left column, Remove / Done at the foot. */
 .bookmark-popup {
   position: fixed;
   z-index: 70;
-  width: 19rem;
+  width: 21.25rem;
   max-width: calc(100vw - 1rem);
   max-height: calc(100dvh - 1rem);
   overflow-y: auto;
   display: grid;
-  gap: .625rem;
+  gap: .75rem;
   padding: 1rem;
   border: .0625rem solid var(--color-border);
-  border-radius: 1rem;
+  border-radius: .5rem;
   background: var(--color-bg-elevated);
-  box-shadow: 0 1rem 2.5rem rgb(0 0 0 / .25);
+  box-shadow: 0 .25rem 1.5rem rgb(0 0 0 / .28);
 }
 .bookmark-popup[hidden] { display: none; }
 .bookmark-popup-title {
-  margin: 0; font-size: 1rem; font-weight: 650;
+  margin: 0; font-size: .9375rem; font-weight: 600;
   color: var(--color-text-primary);
 }
 .bookmark-popup-field {
-  display: grid; gap: .25rem;
-  color: var(--color-text-secondary);
-  font-size: .75rem; font-weight: 600;
-}
-.bookmark-popup-field input, .bookmark-popup-field select {
-  width: 100%; min-width: 0; height: 2.25rem;
-  padding: 0 .625rem;
-  border: .0625rem solid var(--color-border);
-  border-radius: .5rem;
-  background: var(--color-bg-subtle);
+  display: grid;
+  grid-template-columns: 4.75rem minmax(0, 1fr);
+  align-items: center;
+  column-gap: .75rem;
   color: var(--color-text-primary);
-  font: inherit; font-size: .875rem; font-weight: 400;
+  font-size: .8125rem;
+}
+/* The grid above would otherwise stand over the hidden
+ * attribute and show the folder-name field, empty, from
+ * the moment the popup opens. */
+.bookmark-popup-field[hidden] { display: none; }
+.bookmark-popup-field input, .bookmark-popup-field select {
+  width: 100%; min-width: 0; height: 2rem;
+  padding: 0 .5rem;
+  border: .0625rem solid var(--color-border);
+  border-radius: .25rem;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  font: inherit; font-size: .875rem;
+}
+.bookmark-popup-field select {
+  appearance: none;
+  padding-right: 1.75rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23808080' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right .375rem center;
+  background-size: 1rem;
 }
 .bookmark-popup-field input:focus-visible,
 .bookmark-popup-field select:focus-visible {
   border-color: var(--color-accent-strong);
-  outline: var(--focus-ring);
-  outline-offset: .0625rem;
+  outline: .125rem solid var(--color-accent-strong);
+  outline-offset: -.0625rem;
 }
-.bookmark-popup-actions { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.bookmark-popup-actions {
+  display: flex; align-items: center; gap: .5rem; flex-wrap: wrap;
+  margin-top: .25rem;
+}
 .bookmark-popup-spacer { flex: 1; }
-.bookmark-popup-remove { color: var(--color-danger); }
+/* New folder is a quiet text action, as in the folder
+ * picker it stands in for; Remove keeps the plain button
+ * shape and colour a browser gives it. */
+#bookmark-popup-new-folder {
+  border-color: transparent;
+  background: transparent;
+  color: var(--color-accent-text-on-tint);
+  font-weight: 600;
+}
+#bookmark-popup-new-folder:hover { background: var(--color-hover); }
 
 /* =========================
    Find bar
@@ -1467,7 +1511,17 @@ html[data-tab-layout="vertical"] .tab.is-pinned {
   line-height: 1;
 }
 
-.ctxmenu button:hover:not(:disabled) {
+/* A deleting menu item carries the danger colour, as a
+ * deleting .btn-danger does on the internal pages; pressed,
+ * it keeps the hover wash, which the danger colour reaches
+ * 4.5:1 on in both themes, prefers-contrast included -
+ * the pressed wash would take it under. */
+.ctxmenu button.ctx-danger {
+  color: var(--color-danger);
+}
+
+.ctxmenu button:hover:not(:disabled),
+.ctxmenu button.ctx-danger:active:not(:disabled) {
   background: var(--color-hover);
 }
 

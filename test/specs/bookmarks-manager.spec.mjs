@@ -40,6 +40,20 @@ describe('bookmarks manager', () => {
             .length === 2, null, { polling: 100 });
         assert.match(await frame.textContent('#bookmark-breadcrumb'),
           /Bookmarks bar \/ Dev/);
+        // Printing keeps the folder names: the tree name is
+        // the content, not a control around it, while the
+        // toolbar controls do not print.
+        await page.emulateMedia({ media: 'print' });
+        assert.notEqual(await frame.evaluate(() =>
+          getComputedStyle([...document.querySelectorAll(
+            'button.bookmark-tree-name')]
+            .find((b) => b.textContent.includes('Dev'))).display),
+        'none', 'a folder name in the tree prints');
+        assert.equal(await frame.evaluate(() =>
+          getComputedStyle(document.getElementById(
+            'bookmark-sort')).display), 'none',
+        'the sort control does not print');
+        await page.emulateMedia({ media: null });
         // A rebuild keeps focus on the tree control it stood
         // on instead of dropping it to the page body.
         await frame.evaluate(() => {

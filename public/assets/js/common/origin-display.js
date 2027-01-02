@@ -2,7 +2,7 @@
  * Origin display for the interface and the settings pages.
  *
  *   Y.originDisplay.displayOrigin(origin) -> string
- *   Y.originDisplay.displayHost(host) -> string
+ *   Y.originDisplay.displayHost(host, port?) -> string
  */
 (function (global) {
   'use strict';
@@ -83,10 +83,16 @@
    * punycode. The sites-with-data list names hosts, not
    * origins - its deletion is the host's, every scheme and
    * port - so it shows the host this way rather than
-   * spelling an origin the data may never have stood under. */
-  function displayHost(host) {
-    if (typeof host !== 'string' ||
-        host.indexOf('xn--') === -1) return host;
+   * spelling an origin the data may never have stood under.
+   * A port, where the caller names one (a history entry's
+   * site), stands on both spellings as it stands on both
+   * in displayOrigin's form: appended after the parenthesis
+   * it would read as the exact host's alone, and the
+   * decoded name would name a different site. */
+  function displayHost(host, port) {
+    var suffix = port ? ':' + port : '';
+    if (typeof host !== 'string') return host;
+    if (host.indexOf('xn--') === -1) return host + suffix;
     var strip = Y.text && Y.text.stripControlBidi;
     var labels = host.split('.').map(function (label) {
       if (label.indexOf('xn--') !== 0) return label;
@@ -97,7 +103,8 @@
       return decoded;
     });
     var shown = labels.join('.');
-    return shown === host ? host : shown + ' (' + host + ')';
+    return shown === host ? host + suffix
+      : shown + suffix + ' (' + host + suffix + ')';
   }
 
   function displayOrigin(origin) {

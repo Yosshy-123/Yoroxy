@@ -27,7 +27,7 @@
  *
  *   Y.ui.createBookmarkBar({ send, openManager })
  *     -> { setBookmarks(items, blocked), editResult(message),
- *          openPopup(url), closeEdit() }
+ *          openPopup(url, added), closeEdit() }
  *   send(action, node, fields?) reports one action; node is
  *   { kind, id, url, title, parent } as last sent, fields
  *   carries { title, address, parent, index } as the action
@@ -67,6 +67,7 @@
       'bookmark-popup-folder-name-field');
     var popupFolderName = document.getElementById(
       'bookmark-popup-folder-name');
+    var popupTitle = document.getElementById('bookmark-popup-title');
     var popupRemove = document.getElementById('bookmark-popup-remove');
     var popupDone = document.getElementById('bookmark-popup-done');
     var panelsEl = document.getElementById('bookmark-panels');
@@ -142,7 +143,12 @@
     /* The folder choices a select offers: the bar, then every
      * folder in tree order, indented by depth. excludeId (the
      * folder being edited or moved) and its subtree are left
-     * out. */
+     * out. The bookmarks page carries its own copy of this
+     * walk (pages/bookmarks.js): the node shapes differ -
+     * kind here, a folder flag there - and a shared helper
+     * would need an adapter in each bundle for the forty
+     * lines it saved, so the copies stand, kept alike by
+     * hand where the choice itself changes. */
     function fillFolderSelect(select, value, excludeId) {
       select.textContent = '';
       var root = document.createElement('option');
@@ -258,7 +264,7 @@
           { label: 'Rename…', action: function () {
             startFolderEdit(node);
           } },
-          { label: 'Delete', action: function () {
+          { label: 'Delete', danger: true, action: function () {
             opts.send('deleteFolder', node);
           } },
           { separator: true },
@@ -308,7 +314,7 @@
               }
             });
           } },
-          { label: 'Delete', action: function () {
+          { label: 'Delete', danger: true, action: function () {
             opts.send('delete', node);
           } },
           { separator: true },
@@ -790,7 +796,7 @@
         }
       }
     }
-    function openPopup(url) {
+    function openPopup(url, added) {
       if (popupUrl === url) {
         /* The star pressed again over its own popup: the
          * draft stands, as an outside press would have
@@ -835,6 +841,13 @@
       popupNewFolderId = null;
       popupFolderNameField.hidden = true;
       popupName.value = node.title || '';
+      /* A browser's bubble says what just happened: the
+       * star added this bookmark, or it already stood and
+       * this edits it. */
+      if (popupTitle) {
+        popupTitle.textContent = added
+          ? 'Bookmark added' : 'Edit bookmark';
+      }
       fillFolderSelect(popupFolder, node.parent || '');
       popup.hidden = false;
       syncPopupExpanded();
@@ -1073,6 +1086,31 @@
           !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
         ev.preventDefault();
         popupDone.click();
+      } else if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey &&
+          !ev.metaKey) {
+        /* Tab cycles the popup's own controls instead of
+         * walking away from a popup that stands open: the
+         * draft stands wherever focus goes by other means
+         * (a press elsewhere applies it, the bar's menu
+         * leaves it standing), so the keyboard way out is
+         * Done, Remove, or Escape, as the dialog role
+         * promises. */
+        /* In the order they stand in the popup - name, folder,
+         * the new folder's name field under the folder select,
+         * then the action row - so Tab walks the popup as it
+         * reads instead of jumping to the action row and back
+         * up to the name field. */
+        var controls = [popupName, popupFolder, popupFolderName,
+          popupNewFolder, popupRemove, popupDone]
+          .filter(function (c) {
+            return c && c.getClientRects().length && !c.disabled;
+          });
+        var at = controls.indexOf(document.activeElement);
+        if (at !== -1) {
+          ev.preventDefault();
+          controls[(at + (ev.shiftKey ? -1 : 1) +
+            controls.length) % controls.length].focus();
+        }
       } else if (ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey &&
           !ev.metaKey && !ev.shiftKey) {
         ev.preventDefault();
@@ -2040,10 +2078,10 @@
           }
         } else {
           /* The popup's draft stands while it is open, as
-           * the edit forms' drafts do, wherever focus
-           * stands: a change elsewhere updates the folder
-           * choices (a chosen folder gone is named as
-           * gone), never the name or filing typed here. */
+           * the edit forms' drafts do: a change elsewhere
+           * updates the folder choices (a chosen folder
+           * gone is named as gone), never the name or
+           * filing typed here. */
           fillFolderSelect(popupFolder, popupFolder.value);
         }
       }

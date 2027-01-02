@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Yoroxy interface</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232d7be6'/%3E%3Cpath d='M18 14l14 18L46 14h-9L32 24l-5-10z' fill='white'/%3E%3Crect x='28' y='30' width='8' height='20' fill='white'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=c64c51484f64" />
+  <link rel="stylesheet" href="/assets/dist/shell-ui.css?v=15a766c944ac" />
 </head>
 <body>
   <noscript><p>Yoroxy needs JavaScript to run. Enable JavaScript for this site and reload the page.</p></noscript>
@@ -168,21 +168,21 @@
     </div>
   </div>
 
-  <div id="bookmark-popup" class="bookmark-popup" role="dialog" aria-label="Bookmark" hidden>
-    <p class="bookmark-popup-title">Bookmark</p>
-    <label class="bookmark-popup-field">Name
+  <div id="bookmark-popup" class="bookmark-popup" role="dialog" aria-labelledby="bookmark-popup-title" hidden>
+    <p class="bookmark-popup-title" id="bookmark-popup-title">Bookmark added</p>
+    <label class="bookmark-popup-field"><span>Name</span>
       <input id="bookmark-popup-name" type="text" autocomplete="off" spellcheck="false" />
     </label>
-    <label class="bookmark-popup-field">Folder
+    <label class="bookmark-popup-field"><span>Folder</span>
       <select id="bookmark-popup-folder"></select>
     </label>
-    <label class="bookmark-popup-field" id="bookmark-popup-folder-name-field" hidden>Folder name
+    <label class="bookmark-popup-field" id="bookmark-popup-folder-name-field" hidden><span>Folder name</span>
       <input id="bookmark-popup-folder-name" type="text" autocomplete="off" spellcheck="false" />
     </label>
     <div class="bookmark-popup-actions">
       <button id="bookmark-popup-new-folder" class="bookmark-edit-btn" type="button">New folder</button>
       <span class="bookmark-popup-spacer"></span>
-      <button id="bookmark-popup-remove" class="bookmark-edit-btn bookmark-popup-remove" type="button">Remove</button>
+      <button id="bookmark-popup-remove" class="bookmark-edit-btn bookmark-edit-danger" type="button">Remove</button>
       <button id="bookmark-popup-done" class="bookmark-edit-btn bookmark-edit-save" type="button">Done</button>
     </div>
   </div>
@@ -194,6 +194,6 @@
        #main inert, and a menu over the drawer still steps zoom). -->
   <p id="zoom-status" class="visually-hidden" role="status" aria-live="polite"></p>
 
-  <script src="/assets/dist/shell-ui.js?v=d313a2d12adf"></script>
+  <script src="/assets/dist/shell-ui.js?v=7e4c3b2db8c6"></script>
 </body>
 </html>

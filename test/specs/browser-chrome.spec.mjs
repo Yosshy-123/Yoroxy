@@ -163,9 +163,36 @@ describe('browser chrome', () => {
           );
           assert.equal(await page.getAttribute('#bookmark-btn', 'aria-label'), 'Edit bookmark');
           await page.waitForSelector('#bookmark-popup:not([hidden])');
+          // The bubble says what the star just did, as a
+          // browser's does, and its folder-name field stands
+          // hidden until New folder asks for a name.
+          assert.equal(await page.ui.evaluate(() =>
+            document.getElementById('bookmark-popup-title')
+              .textContent), 'Bookmark added');
+          assert.equal(await page.isVisible(
+            '#bookmark-popup-folder-name-field'), false,
+          'no empty folder-name field stands in the popup');
+          // Tab cycles the popup's own controls instead of
+          // walking away from a popup that stands open;
+          // Done, Remove, or Escape is the way out.
+          await page.focus('#bookmark-popup-done');
+          await page.keyboard.press('Tab');
+          assert.equal(await page.ui.evaluate(() =>
+            document.activeElement.id), 'bookmark-popup-name',
+          'Tab past the last control returns to the first');
+          await page.keyboard.press('Shift+Tab');
+          assert.equal(await page.ui.evaluate(() =>
+            document.activeElement.id), 'bookmark-popup-done',
+          'Shift+Tab before the first control goes to the last');
+          assert.equal(await page.ui.evaluate(() =>
+            document.getElementById('bookmark-popup').hidden),
+          false, 'the popup stands while Tab cycles it');
           await page.click('#bookmark-popup-done');
           await page.click('#bookmark-btn');
           await page.waitForSelector('#bookmark-popup:not([hidden])');
+          assert.equal(await page.ui.evaluate(() =>
+            document.getElementById('bookmark-popup-title')
+              .textContent), 'Edit bookmark');
           await page.click('#bookmark-popup-remove');
           await page.ui.waitForFunction(
             () => document.getElementById('bookmark-btn').getAttribute('aria-pressed') === 'false', null, { polling: 100 },

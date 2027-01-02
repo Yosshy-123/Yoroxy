@@ -202,6 +202,7 @@ function is_valid_hostname(hostname) {
   // a zone id, which names a local interface, not a destination.
   let name = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
   if (name.length > 253 || hostname.includes("%")) return false;
+  // eslint-disable-next-line no-control-regex -- the ASCII range is the point
   if (!/^[\x00-\x7f]*$/.test(name)) {
     name = domainToASCII(name);
     if (!name) return false;
@@ -245,8 +246,8 @@ function is_candidate_blocked(candidate, policy, destination_cidrs) {
   const range = candidate.ip.range();
   if (range === "unicast") {
     // ipaddr.js has no named range for most of the IPv6 space,
-    // so its unicast bucket also holds addresses outside the
-    // global unicast range 2000::/3 (1fff::1, 4000::1,
+    // so its unicast bucket also holds addresses outside
+    // the global unicast range 2000::/3 (1fff::1, 4000::1,
     // 8000::1, ...). Those are not web destinations and are
     // refused for everyone, like the
     // reserved ranges; IPv4-mapped and SIIT candidates were

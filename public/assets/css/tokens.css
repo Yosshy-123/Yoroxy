@@ -30,7 +30,11 @@
   --color-bg-subtle: #eef4fb;
   --color-bg-elevated: #ffffff;
 
-  /* text (secondary reaches 4.5:1 on the subtle and hover backgrounds) */
+  /* text (secondary reaches 4.5:1 on the subtle background, on
+   * the hover wash, and on the pressed wash over the elevated
+   * background; pressed over the subtle tab bar it would not,
+   * so a pressed tab and the new-tab button beside it take
+   * the primary colour) */
   --color-text-primary: #0b1220;
   --color-text-secondary: #596273;
 
@@ -42,12 +46,14 @@
   --color-accent-solid: #1f5aa8;
   --color-accent-text-on-tint: #1f5aa8;
 
-  /* status (danger is text/border on the page background; danger-solid
+  /* status (danger is text/border on the page and glass
+   * backgrounds and the hover wash over them, which a pressed
+   * deleting menu item keeps; danger-solid
    * is the fill under white text; warning is text on the page
    * background; warning-solid is the fill under dark text, the same
    * amber in both themes, where the light warning text colour as a
    * fill would leave dark text at 3.13:1) */
-  --color-danger: #c81e1e;
+  --color-danger: #b42318;
   --color-danger-solid: #c81e1e;
   --color-warning: #8a5a00;
   --color-warning-solid: #f0b429;
@@ -69,7 +75,8 @@
   --focus-ring: 2px solid var(--color-accent-strong);
 
   /* dark palette values, named once: the two dark selectors
-   * below (system-dark and pinned-dark) assign from these */
+   * below assign from these, the prefers-contrast dark
+   * blocks the danger-contrast one */
   --dark-color-bg-base: #071026;
   --dark-color-bg-subtle: #07152a;
   --dark-color-bg-elevated: #0b162f;
@@ -80,6 +87,7 @@
   --dark-color-accent-solid: #1f68d6;
   --dark-color-accent-text-on-tint: #7ab3ff;
   --dark-color-danger: #f97066;
+  --dark-color-danger-contrast: #f4908b;
   --dark-color-danger-solid: #c81e1e;
   --dark-color-warning: #f0b429;
   --dark-color-warning-solid: #f0b429;
@@ -199,7 +207,8 @@ button {
 }
 
 /* Solid danger buttons carry white text on the danger-solid fill in both
- * themes; the plain danger color is for text on the page background. */
+ * themes; the plain danger color is for text on the page and glass
+ * backgrounds and the hover wash over them. */
 .btn.btn-danger-solid {
   background: var(--color-danger-solid);
 }
@@ -324,17 +333,35 @@ button {
 
 /* More contrast asked for by the system: secondary text moves
  * toward the primary colour, borders and hover states strengthen,
- * and the focus ring thickens. The mixes are taken from the
- * active theme's own colours, so both themes follow. Forced
- * colors (below) is the stronger request and replaces author
- * colours outright. */
+ * danger text strengthens with them (the strengthened hover
+ * wash would otherwise take it under 4.5:1, on a hovered row
+ * and under its own hover tint), and the focus ring thickens.
+ * The mixes are taken from the active theme's own colours, so
+ * both themes follow; danger stands a quarter of the way from
+ * each theme's danger colour toward its primary colour, named
+ * as the value that mix lands on in each theme, as the dark
+ * palette above names its values. Forced colors (below) is the
+ * stronger request and replaces author colours outright. */
 @media (prefers-contrast: more) {
   :root {
     --color-text-secondary: color-mix(in srgb, var(--color-text-primary) 82%, var(--color-bg-base));
+    --color-danger: #8a1f1a;
     --color-border: color-mix(in srgb, var(--color-text-primary) 45%, transparent);
     --color-hover: color-mix(in srgb, var(--color-text-primary) 16%, transparent);
     --color-pressed: color-mix(in srgb, var(--color-text-primary) 24%, transparent);
     --focus-ring: 3px solid var(--color-accent-strong);
+  }
+}
+
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --color-danger: var(--dark-color-danger-contrast);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root[data-theme="dark"] {
+    --color-danger: var(--dark-color-danger-contrast);
   }
 }
 
@@ -384,7 +411,7 @@ button {
     --color-accent-strong: #1f68c8;
     --color-accent-solid: #1f5aa8;
     --color-accent-text-on-tint: #1f5aa8;
-    --color-danger: #c81e1e;
+    --color-danger: #b42318;
     --color-warning: #8a5a00;
     --color-glass-bg: #ffffff;
     --color-glass-border: transparent;
@@ -409,5 +436,17 @@ button {
   dialog,
   button {
     display: none !important;
+  }
+
+  /* A button that carries the content itself - a saved
+   * row's title, a bookmark folder's name in the tree -
+   * prints as the text it is; only the controls around
+   * the content go. */
+  button.saved-title {
+    display: inline-block !important;
+  }
+
+  button.bookmark-tree-name {
+    display: flex !important;
   }
 }

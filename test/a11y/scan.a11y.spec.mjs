@@ -9,7 +9,12 @@
  * A-01b scans the standalone internal pages
  * (New Tab, Settings - its site-permission rows populated as
  * well as empty - History, Bookmarks, Downloads, Version,
- * and Error, with the confirm dialog overflowing on Settings).
+ * and Error, with the confirm dialog overflowing on Settings),
+ * and measures a populated saved row's action text as
+ * rendered, in both themes, under prefers-contrast, and
+ * with the row and with the danger button hovered, each
+ * hover state in both themes with and without
+ * prefers-contrast.
  * The one internal
  * page not scanned is controller-host.html: a hidden host
  * document carrying only scripts and a noscript line, with no
@@ -37,6 +42,9 @@ import { ensureServers } from '../support/ensure-servers.mjs';
 import { launchBrowser, withBrowser } from '../support/browser.mjs';
 import { withFailureArtifacts } from '../support/failure-artifacts.mjs';
 import { activeFrame, guardPageErrors, tabsInfo, waitForTabCount, waitForTabTitle, withShellTest } from '../support/shell.mjs';
+import {
+  computedContrastRatio, contrastRatio,
+} from '../support/contrast.mjs';
 import AxeBuilder from '@axe-core/playwright';
 
 // The moderate-impact axe violations and the incomplete axe results
@@ -134,32 +142,126 @@ function describeViolations(violations) {
   return violations.map((v) => `${v.id} (${v.impact}): ${v.help} — ${v.nodes.length} node(s)`).join('\n');
 }
 
-/* Contrast of two computed colours ('rgb(r, g, b)' as
- * getComputedStyle reports an opaque colour), for the
- * indicator and disabled-text checks axe cannot decide from
- * the shell. A colour carrying alpha is refused rather than
- * read as its opaque channels: the ratio of a translucent
- * colour depends on what it is composited over, which this
- * helper does not know, so an alpha under 1 fails here
- * instead of passing on a ratio the drawn colour does not
- * have. */
-function contrastRatio(fg, bg) {
+/* Effective contrast of rendered text, for the saved-row
+ * actions: the button's computed colour composited over
+ * the computed background of it and every ancestor, each
+ * ancestor's filter and opacity applied to its whole
+ * subtree, over the page gradient's stops (the worst stop
+ * stands). A fade or recolouring spelled with any
+ * selector, a token override, or a filter stands in the
+ * computed styles whatever spelled it, where reading the
+ * stylesheet text would have to enumerate the spellings.
+ * A colour, filter, or background image this cannot read
+ * whole (a hue-rotate, a second background layer, say)
+ * fails instead of passing on the part it could read.
+ * Premultiplied [r,g,b,a]. */
+function renderedContrast({ color, chain }) {
+  const amount = (v) => Number(v.replace('%', '')) /
+    (v.endsWith('%') ? 100 : 1);
   const parse = (value) => {
     const m = value.match(
-      /^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\s*\)$/);
+      /^rgba?\((\d+(?:\.\d+)?)[, ]\s*(\d+(?:\.\d+)?)[, ]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d+(?:\.\d+)?%?))?\)$/)
+      || value.match(
+        /^color\(srgb\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s*\/\s*(\d+(?:\.\d+)?%?))?\)$/);
     assert.ok(m, `computed colour ${value} is readable`);
-    assert.ok(m[4] === undefined || Number(m[4]) === 1,
-      `computed colour ${value} carries alpha; its contrast ` +
-      'depends on what it is composited over');
-    return [Number(m[1]) / 255, Number(m[2]) / 255, Number(m[3]) / 255];
+    const scale = value.startsWith('color(') ? 1 : 255;
+    const alpha = m[4] === undefined ? 1 : amount(m[4]);
+    return [1, 2, 3].map((i) => Number(m[i]) / scale * alpha)
+      .concat(alpha);
   };
-  const luminance = ([r, g, b]) => {
-    const f = (x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
-    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+  const over = (fg, bg) => [0, 1, 2]
+    .map((i) => fg[i] + bg[i] * (1 - fg[3]))
+    .concat(fg[3] + bg[3] * (1 - fg[3]));
+  const applyFilter = (pixel, filter) => {
+    let out = pixel;
+    for (const [, name, arg] of filter === 'none' ? []
+      : filter.matchAll(/([a-z-]+)\(([^)]*)\)/g)) {
+      const k = amount(arg);
+      assert.ok(['brightness', 'opacity', 'contrast'].includes(name) &&
+        Number.isFinite(k), `computed filter ${filter} is readable`);
+      if (name === 'brightness') {
+        // Brightness scales the colour itself, not its
+        // premultiplied channels: unpremultiply first, as
+        // contrast below does, or a translucent pixel reads
+        // brighter than it draws.
+        if (out[3] > 0) {
+          out = out.map((c, i) => (i < 3
+            ? Math.min(1, c / out[3] * k) * out[3] : c));
+        }
+      } else if (name === 'opacity') {
+        out = out.map((c) => c * k);
+      } else if (out[3] > 0) {
+        out = out.map((c, i) => (i < 3
+          ? Math.min(1, Math.max(0, (c / out[3] - 0.5) * k + 0.5)) * out[3]
+          : c));
+      }
+    }
+    return out;
   };
-  const [hi, lo] = [luminance(parse(fg)), luminance(parse(bg))]
-    .sort((a, b) => b - a);
-  return (hi + 0.05) / (lo + 0.05);
+  // Glyph and beside-it background pixels, carried together
+  // so one gradient stop judges both.
+  let pairs = [{ fg: parse(color), bg: [0, 0, 0, 0] }];
+  for (const layer of chain) {
+    let stops = [null];
+    if (layer.backgroundImage !== 'none') {
+      // The whole background image is consumed: one linear
+      // gradient whose every part is its direction or a
+      // colour stop. A second layer, another gradient
+      // kind, or a part this cannot place leaves a residue
+      // and fails, instead of the stops it could extract
+      // standing for a background they are only part of.
+      const whole = layer.backgroundImage.match(
+        /^linear-gradient\(([\s\S]*)\)$/);
+      assert.ok(whole,
+        `computed background ${layer.backgroundImage} is readable`);
+      const parts = [];
+      let depth = 0;
+      let part = '';
+      for (const ch of whole[1]) {
+        if (ch === '(') depth += 1;
+        if (ch === ')') depth -= 1;
+        if (ch === ',' && depth === 0) {
+          parts.push(part);
+          part = '';
+        } else {
+          part += ch;
+        }
+      }
+      parts.push(part);
+      stops = [];
+      for (const [index, raw] of parts.entries()) {
+        const text = raw.trim();
+        if (index === 0 &&
+            /^-?\d+(?:\.\d+)?deg$/.test(text)) {
+          continue;
+        }
+        const stop = text.match(
+          /^((?:rgba?\([^)]*\)|color\(srgb [^)]*\)))(?:\s+-?\d+(?:\.\d+)?%)*$/);
+        assert.ok(stop,
+          `computed background ${layer.backgroundImage} is readable`);
+        stops.push(parse(stop[1]));
+      }
+      assert.ok(stops.length,
+        `computed background ${layer.backgroundImage} is readable`);
+    }
+    const bgColor = parse(layer.backgroundColor);
+    pairs = pairs.flatMap(({ fg, bg }) => stops.map((stop) => {
+      const draw = (pixel) => applyFilter(
+        over(stop ? over(pixel, stop) : pixel, bgColor), layer.filter)
+        .map((c) => c * Number(layer.opacity));
+      return { fg: draw(fg), bg: draw(bg) };
+    }));
+  }
+  let worst = Infinity;
+  for (const { fg, bg } of pairs) {
+    // Still translucent at the root, the backdrop stands
+    // over the canvas: both its ends judge it.
+    for (const canvas of [[1, 1, 1, 1], [0, 0, 0, 1]]) {
+      worst = Math.min(worst,
+        contrastRatio(over(fg, canvas), over(bg, canvas)));
+    }
+  }
+  return worst;
 }
 
 // Every label actually scanned, judged against both allowance
@@ -349,7 +451,7 @@ describe('accessibility scan', () => {
     });
   });
 
-  it('A-01b: internal pages (New Tab, Settings with populated site permissions, History, Bookmarks, Downloads, Version, Error) have no critical/serious/minor axe violations and only the allowed moderate ones', async () => {
+  it('A-01b: internal pages (New Tab, Settings with populated site permissions, History, Bookmarks, Downloads, Version, Error) have no critical/serious/minor axe violations and only the allowed moderate ones, and saved-row action text reaches 4.5:1 as rendered', async () => {
     const { appBase } = await ensureServers();
     await withBrowser(launchBrowser(), async (browser) => {
       const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
@@ -520,6 +622,120 @@ describe('accessibility scan', () => {
         pageErrors.assertNoUnexpectedPageErrors();
       });
       await tiny.close();
+      // A populated saved row's actions, measured as
+      // rendered (renderedContrast above): the muted and
+      // danger actions, at rest, with the row hovered
+      // (pointer on its title, not a button), and with the
+      // danger button itself hovered (its hover tint over
+      // the row's hover wash), each in both themes with
+      // and without prefers-contrast, whose strengthened
+      // hover wash is the state the danger colour once
+      // fell under 4.5:1 in. Fading the actions as a group
+      // once took this text under 4.5:1 while every token
+      // pair stayed green; the token pairs are computed in
+      // static/color-contrast.spec.mjs.
+      const saved = await context.newPage();
+      await withFailureArtifacts('A-01b-saved-row-contrast',
+        saved, async () => {
+          await saved.goto(appBase + '/internal/bookmarks.html');
+          await saved.evaluate(() => localStorage.setItem(
+            'yoroxy:bookmarks', JSON.stringify([{
+              url: 'https://alpha.example/', title: 'Alpha', at: 1,
+            }])));
+          await saved.goto(appBase + '/internal/bookmarks.html');
+          await saved.waitForSelector('#bookmark-list .saved-actions .btn');
+          const judgeActions = async (state) => {
+            // Judge the settled colours, not a hover
+            // transition's mid-frame (which interpolates in
+            // a colour space the settled styles never use).
+            await saved.evaluate(async () => {
+              const row = document.querySelector(
+                '#bookmark-list .saved-row');
+              await Promise.allSettled(
+                row.getAnimations({ subtree: true })
+                  .map((a) => a.finished));
+            });
+            const actions = await saved.evaluate(() =>
+              [...document.querySelectorAll(
+                '#bookmark-list .saved-actions .btn')].map((btn) => {
+                const chain = [];
+                for (let el = btn; el; el = el.parentElement) {
+                  const style = getComputedStyle(el);
+                  chain.push({
+                    backgroundColor: style.backgroundColor,
+                    backgroundImage: style.backgroundImage,
+                    opacity: style.opacity, filter: style.filter,
+                  });
+                }
+                return {
+                  text: btn.textContent, chain,
+                  danger: btn.classList.contains('btn-danger'),
+                  color: getComputedStyle(btn).color,
+                };
+              }));
+            assert.ok(actions.some((a) => a.danger) &&
+              actions.some((a) => !a.danger),
+            `${state}: a danger and a non-deleting action stand`);
+            for (const action of actions) {
+              const ratio = renderedContrast(action);
+              assert.ok(ratio >= 4.5,
+                `${state}: saved-row action "${action.text}" is ` +
+                `${ratio.toFixed(2)}:1 as rendered, under 4.5:1`);
+            }
+          };
+          const states = [
+            ['light', 'light', 'no-preference'],
+            ['dark', 'dark', 'no-preference'],
+            ['light prefers-contrast', 'light', 'more'],
+            ['dark prefers-contrast', 'dark', 'more'],
+          ];
+          // The hover each state claims, read from the page
+          // rather than assumed from the pointer's place:
+          // a pointer that missed the row, or landed on a
+          // button in the row state, fails instead of the
+          // resting colours passing as hovered ones.
+          const assertHover = async (state, row, danger) => {
+            assert.deepEqual(await saved.evaluate(() => {
+              const rowEl = document.querySelector(
+                '#bookmark-list .saved-row');
+              const dangerBtn = rowEl.querySelector(
+                '.saved-actions .btn-danger');
+              return [rowEl.matches(':hover'),
+                dangerBtn.matches(':hover')];
+            }), [row, danger],
+            `${state}: the row and danger button hover as claimed`);
+          };
+          for (const [state, colorScheme, contrast] of states) {
+            await saved.emulateMedia({ colorScheme, contrast });
+            await assertHover(state, false, false);
+            await judgeActions(state);
+          }
+          const rowBox = await saved.locator(
+            '#bookmark-list .saved-row').boundingBox();
+          assert.ok(rowBox, 'the saved row stands on screen');
+          await saved.mouse.move(
+            rowBox.x + 20, rowBox.y + rowBox.height / 2);
+          for (const [state, colorScheme, contrast] of states) {
+            await saved.emulateMedia({ colorScheme, contrast });
+            await assertHover(`${state} row hovered`, true, false);
+            await judgeActions(`${state} row hovered`);
+          }
+          const dangerBox = await saved.locator(
+            '#bookmark-list .saved-actions .btn-danger')
+            .boundingBox();
+          assert.ok(dangerBox, 'the danger action stands on screen');
+          await saved.mouse.move(
+            dangerBox.x + dangerBox.width / 2,
+            dangerBox.y + dangerBox.height / 2);
+          for (const [state, colorScheme, contrast] of states) {
+            await saved.emulateMedia({ colorScheme, contrast });
+            await assertHover(
+              `${state} danger button hovered`, true, true);
+            await judgeActions(`${state} danger button hovered`);
+          }
+          pageErrors.assertNoUnexpectedPageErrors();
+        });
+      await saved.close();
       await context.close();
     });
   });
@@ -625,7 +841,7 @@ describe('accessibility scan', () => {
             after.outlineStyle !== 'none' && parseFloat(after.outlineWidth) > 0
               ? after.outlineColor : after.pillBorderColor;
           assert.ok(indicatorColor, `${sel} has an indicator colour`);
-          const ratio = contrastRatio(indicatorColor, after.toolbarBg);
+          const ratio = computedContrastRatio(indicatorColor, after.toolbarBg);
           assert.ok(
             ratio >= 3,
             `${sel} focus indicator ${indicatorColor} on ${after.toolbarBg} is ${ratio.toFixed(2)}:1, under 3:1`
@@ -639,7 +855,7 @@ describe('accessibility scan', () => {
         const findIndicator = await indicatorOf('#find-input');
         assert.notEqual(findIndicator.pillShadow, 'none',
           'the find box shows its focus shadow');
-        const findRatio = contrastRatio(
+        const findRatio = computedContrastRatio(
           findIndicator.pillBorderColor, findIndicator.toolbarBg);
         assert.ok(
           findRatio >= 3,
@@ -705,7 +921,7 @@ describe('accessibility scan', () => {
           ['label', menu.disabledLabelColor],
           ['hint', menu.disabledHintColor],
         ]) {
-          const ratio = contrastRatio(color, menu.menuBg);
+          const ratio = computedContrastRatio(color, menu.menuBg);
           assert.ok(ratio >= 4.5,
             `disabled ${what} ${color} on ${menu.menuBg} is ${ratio.toFixed(2)}:1, under 4.5:1`);
         }

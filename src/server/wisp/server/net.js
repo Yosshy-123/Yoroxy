@@ -171,6 +171,7 @@ export function normalize_hostname(hostname) {
   if (!name.includes("%") && isIpAddress(name)) {
     return normalizeIpExact(name);
   }
+  // eslint-disable-next-line no-control-regex -- the ASCII range is the point
   if (/^[\x00-\x7f]*$/.test(name)) return name;
   return domainToASCII(name) || name;
 }
